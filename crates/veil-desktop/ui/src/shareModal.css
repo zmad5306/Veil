@@ -180,7 +180,8 @@
   justify-content: flex-start;
 }
 
-.share-refresh-error {
+.share-refresh-error,
+.share-action-error-with-cta {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -188,7 +189,8 @@
   gap: 10px;
 }
 
-.share-refresh-error-text {
+.share-refresh-error-text,
+.share-error-text {
   flex: 1 1 200px;
 }
 

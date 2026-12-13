@@ -35,6 +35,7 @@ pub mod state;
 pub mod viewer;
 pub mod watermark;
 pub mod workspace_browser;
+pub mod workspace_keys;
 pub mod workspace_manage;
 
 use std::sync::Arc;
@@ -153,6 +154,12 @@ pub use crate::workspace_browser::{
     WorkspaceBrowserEntryDto, WorkspaceSwitchPurgeDto, WorkspaceSyncEventDto,
     WorkspaceSyncEventSink, WorkspaceSyncManager, WorkspaceSyncSnapshotDto, WorkspaceTreeDto,
     WorkspaceTreeNodeDto, build_workspace_tree, classify_virtual_file,
+};
+pub use crate::workspace_keys::{
+    AccountDeviceSummaryDto, AccountDevicesDto, ListAccountDevicesRequest,
+    RevokeAccountDeviceRequest, RevokeAccountDeviceResponseDto, RotateWorkspaceWkekRequest,
+    RotateWorkspaceWkekResponseDto, list_account_devices_inner, revoke_account_device_inner,
+    rotate_workspace_wkek_inner,
 };
 pub use crate::workspace_manage::{
     CreateWorkspaceFolderRequest, CreatedWorkspaceFolderDto, DeleteWorkspaceItemRequest,
@@ -329,6 +336,10 @@ pub fn build_app_with_display_protection(
             workspace_manage::rename_workspace_item,
             workspace_manage::move_workspace_item,
             workspace_manage::delete_workspace_item,
+            // Stale-WKEK rotation & account device management (#183)
+            workspace_keys::rotate_workspace_wkek,
+            workspace_keys::list_account_devices,
+            workspace_keys::revoke_account_device,
             // Sandboxed LibreOfficeKit WYSIWYG Office bridge (#97)
             lok_bridge::lok_runtime_status,
             lok_bridge::lok_open_document,

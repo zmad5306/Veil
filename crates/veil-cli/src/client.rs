@@ -12,6 +12,7 @@
 //!   never headers, query strings, tokens, passwords, or bodies.
 
 use core::fmt;
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -29,7 +30,7 @@ use veil_core::dpop::{
     DPOP_NONCE_LEN, build_http_dpop_transcript, canonicalize_dpop_path_and_query,
     canonicalize_dpop_query_pairs, encode_b64url_nopad, format_dpop_proof_header,
 };
-use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
+use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId, is_workspace_manifest_resource_id};
 use veil_crypto::{CryptoError, SharedSecretHandle};
 use zeroize::Zeroizing;
 
@@ -55,6 +56,27 @@ pub const MAX_API_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum accepted error response body size from `veil-server` (64 KiB).
 pub const MAX_API_ERROR_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Canonical `wkek_epoch_status` value indicating an active workspace key epoch.
+pub const WKEK_EPOCH_STATUS_ACTIVE: &str = "active";
+
+/// Canonical `wkek_epoch_status` value indicating a stale workspace key epoch requiring `rotate-wkek`.
+pub const WKEK_EPOCH_STATUS_STALE: &str = "stale";
+
+/// Canonical `wkek_stale_reason` recorded when a device key is revoked.
+pub const WKEK_STALE_REASON_DEVICE_REVOKED: &str = "DEVICE_REVOKED";
+
+/// Canonical `wkek_stale_reason` recorded when a user account and all its keys are revoked.
+pub const WKEK_STALE_REASON_ACCOUNT_REVOKED: &str = "ACCOUNT_REVOKED";
+
+/// Canonical `wkek_stale_reason` recorded when a workspace-level member role is revoked.
+pub const WKEK_STALE_REASON_MEMBER_ROLE_REVOKED: &str = "MEMBER_ROLE_REVOKED";
+
+/// Canonical `wkek_stale_reason` recorded when active workspace manifest envelopes are directly revoked.
+pub const WKEK_STALE_REASON_ENVELOPE_REVOKED: &str = "ENVELOPE_REVOKED";
+
+/// Upper bound on paginated device-directory pages fetched in a single operation before failing closed.
+pub const MAX_DEVICE_KEY_PAGES: usize = 16;
 
 // ---------------------------------------------------------------------------
 // Response DTOs
@@ -251,6 +273,12 @@ pub struct DeviceKeyDto {
 pub struct DeviceListDto {
     /// Registered devices owned by the authenticated user.
     pub devices: Vec<DeviceKeyDto>,
+    /// Next pagination offset when additional devices exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
+    /// Indicates whether the server truncated this page and more devices remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 /// Device revocation acknowledgement returned by `POST /v1/devices/{device_id}/revoke`.
@@ -266,6 +294,10 @@ pub struct DeviceRevokeDto {
     pub revoked_at: DateTime<Utc>,
     /// Number of wrapped key envelopes cascade-revoked for this device.
     pub revoked_envelopes: u64,
+    /// Sorted, deduplicated workspace IDs whose active `WKEK` manifest epoch was atomically
+    /// marked stale because this device held a manifest envelope at `current_key_version`.
+    #[serde(default)]
+    pub affected_stale_workspace_ids: Vec<String>,
 }
 
 /// Client-wrapped key envelope submitted to `veil-server` create/share/rotate endpoints.
@@ -584,6 +616,17 @@ pub struct KeyEnvelopeAccessResponseDto {
     /// Authoritative current `WKEK` version (`res_workspace_manifest`) in this workspace.
     #[serde(default)]
     pub current_wk_version: Option<u32>,
+    /// Workspace `WKEK` epoch freshness status (`"active"` or `"stale"`), emitted on manifest
+    /// retrievals and member non-manifest retrievals and omitted for non-member resource-only guests.
+    #[serde(default)]
+    pub wkek_epoch_status: Option<String>,
+    /// Earliest revocation reason that transitioned the workspace `WKEK` epoch to `"stale"`
+    /// (`"DEVICE_REVOKED"`, `"ACCOUNT_REVOKED"`, `"MEMBER_ROLE_REVOKED"`, or `"ENVELOPE_REVOKED"`).
+    #[serde(default)]
+    pub wkek_stale_reason: Option<String>,
+    /// UTC timestamp of the earliest revocation that marked the workspace `WKEK` epoch stale.
+    #[serde(default)]
+    pub wkek_stale_since: Option<DateTime<Utc>>,
     /// Server Ed25519-signed capability claim.
     pub capability_claim: SignedCapabilityClaimDto,
     /// Distinct opaque user IDs holding active, non-revoked envelopes at `current_key_version`
@@ -596,6 +639,22 @@ pub struct KeyEnvelopeAccessResponseDto {
     /// envelope remains (`Some(false)`).
     #[serde(default)]
     pub all_active_envelopes_pq_hybrid: Option<bool>,
+}
+
+impl KeyEnvelopeAccessResponseDto {
+    /// Returns `true` iff the server reported a `"stale"` workspace `WKEK` epoch.
+    #[must_use]
+    pub fn is_wkek_stale(&self) -> bool {
+        self.wkek_epoch_status.as_deref() == Some(WKEK_EPOCH_STATUS_STALE)
+    }
+
+    /// Returns `true` iff this response is for a workspace manifest and the server populated
+    /// `active_recipient_user_ids`, proving the caller holds `Editable` + `KeyRotate` access.
+    #[must_use]
+    pub fn caller_can_rotate_wkek(&self) -> bool {
+        is_workspace_manifest_resource_id(&self.resource_id)
+            && !self.active_recipient_user_ids.is_empty()
+    }
 }
 
 /// Response returned by `POST /v1/keys/rotate`.
@@ -834,6 +893,8 @@ struct KeyRotatePayload<'a> {
     envelopes: &'a [WrappedEnvelopeInputDto],
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace_wrapped_dek: Option<&'a WorkspaceWrappedDekInputDto>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    require_pq: bool,
 }
 
 #[derive(Serialize)]
@@ -1274,10 +1335,107 @@ impl VeilApiClient {
 
     /// Lists enrolled devices for the authenticated user via `GET /v1/devices`.
     pub async fn list_devices(&self, access_token: &SecretText) -> Result<DeviceListDto, CliError> {
+        self.list_devices_page(access_token, None, None).await
+    }
+
+    /// Fetches a single paginated slice of enrolled devices for the authenticated user via
+    /// `GET /v1/devices`.
+    pub async fn list_devices_page(
+        &self,
+        access_token: &SecretText,
+        limit: Option<u64>,
+        offset: Option<u64>,
+    ) -> Result<DeviceListDto, CliError> {
+        let mut query_pairs: Vec<(&str, String)> = Vec::new();
+        if let Some(limit_val) = limit {
+            query_pairs.push(("limit", limit_val.to_string()));
+        }
+        if let Some(offset_val) = offset {
+            query_pairs.push(("offset", offset_val.to_string()));
+        }
         let resp = self
-            .send_empty(Method::GET, "/v1/devices", Some(access_token), None)
+            .send_request(
+                Method::GET,
+                "/v1/devices",
+                &query_pairs,
+                Some(access_token),
+                None,
+                true,
+                None,
+            )
             .await?;
         parse_json_response(resp).await
+    }
+
+    /// Fetches all pages of enrolled devices for the authenticated user via `GET /v1/devices`,
+    /// failing closed on truncation without `next_offset`, non-advancing offsets, or exceeding
+    /// [`MAX_DEVICE_KEY_PAGES`].
+    pub async fn list_all_devices(
+        &self,
+        access_token: &SecretText,
+    ) -> Result<DeviceListDto, CliError> {
+        self.list_all_devices_with_bounds(access_token, None, MAX_DEVICE_KEY_PAGES)
+            .await
+    }
+
+    pub(crate) async fn list_all_devices_with_bounds(
+        &self,
+        access_token: &SecretText,
+        page_size: Option<u64>,
+        max_pages: usize,
+    ) -> Result<DeviceListDto, CliError> {
+        if max_pages == 0 {
+            return Err(CliError::Transport(
+                "GET /v1/devices pagination bound max_pages must be at least 1".to_owned(),
+            ));
+        }
+
+        let mut aggregated = Vec::new();
+        let mut seen_device_ids = BTreeSet::new();
+        let mut current_offset = 0_u64;
+
+        for page_idx in 0..max_pages {
+            let page_offset = (page_idx > 0).then_some(current_offset);
+            let page = self
+                .list_devices_page(access_token, page_size, page_offset)
+                .await?;
+
+            for dev in page.devices {
+                if seen_device_ids.insert(dev.device_id.clone()) {
+                    aggregated.push(dev);
+                }
+            }
+
+            let is_truncated = page.truncated == Some(true);
+            match (is_truncated, page.next_offset) {
+                (false, None) => break,
+                (true, None) => {
+                    return Err(CliError::Transport(
+                        "GET /v1/devices truncated response without providing next_offset"
+                            .to_owned(),
+                    ));
+                }
+                (_, Some(next)) => {
+                    if next <= current_offset {
+                        return Err(CliError::Transport(format!(
+                            "GET /v1/devices returned non-advancing pagination offset {next} (current {current_offset})"
+                        )));
+                    }
+                    if page_idx + 1 >= max_pages {
+                        return Err(CliError::Transport(format!(
+                            "GET /v1/devices exceeded bounded pagination limit ({max_pages} pages)"
+                        )));
+                    }
+                    current_offset = next;
+                }
+            }
+        }
+
+        Ok(DeviceListDto {
+            devices: aggregated,
+            next_offset: None,
+            truncated: None,
+        })
     }
 
     /// Revokes an enrolled device key via `POST /v1/devices/{device_id}/revoke`.
@@ -1646,6 +1804,38 @@ impl VeilApiClient {
         device_id: &DeviceId,
         envelopes: &[WrappedEnvelopeInputDto],
     ) -> Result<KeyRotateResponseDto, CliError> {
+        self.rotate_keys_checked_with_options(
+            access_token,
+            step_up_token,
+            workspace_id,
+            resource_id,
+            new_blob_id,
+            new_key_version,
+            expected_current_key_version,
+            device_id,
+            envelopes,
+            false,
+        )
+        .await
+    }
+
+    /// Publishes rotated per-device wrapped key envelopes with optional optimistic-concurrency
+    /// `expected_current_key_version` check and optional strict Post-Quantum (`require_pq`)
+    /// enforcement via `POST /v1/keys/rotate`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rotate_keys_checked_with_options(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: &str,
+        new_key_version: u32,
+        expected_current_key_version: Option<u32>,
+        device_id: &DeviceId,
+        envelopes: &[WrappedEnvelopeInputDto],
+        require_pq: bool,
+    ) -> Result<KeyRotateResponseDto, CliError> {
         let payload = KeyRotatePayload {
             workspace_id: workspace_id.as_str(),
             resource_id: resource_id.as_str(),
@@ -1655,6 +1845,7 @@ impl VeilApiClient {
             device_id: device_id.as_str(),
             envelopes,
             workspace_wrapped_dek: None,
+            require_pq,
         };
         let resp = self
             .send_json(
@@ -1692,6 +1883,7 @@ impl VeilApiClient {
             device_id: device_id.as_str(),
             envelopes: &[],
             workspace_wrapped_dek: Some(workspace_wrapped_dek),
+            require_pq: false,
         };
         let resp = self
             .send_json(
@@ -1771,6 +1963,122 @@ impl VeilApiClient {
             )
             .await?;
         parse_json_response(resp).await
+    }
+
+    /// Fetches all pages of active registered device public keys for `target_user_id` via
+    /// `GET /v1/users/{user_id}/devices/public-keys`, failing closed on mismatched `user_id`,
+    /// truncation without `next_offset`, non-advancing offsets, or exceeding
+    /// [`MAX_DEVICE_KEY_PAGES`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_all_user_device_public_keys(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        target_user_id: &UserId,
+        workspace_id: &WorkspaceId,
+        resource_id: Option<&ResourceId>,
+        caller_device_id: &DeviceId,
+    ) -> Result<UserDevicePublicKeysResponseDto, CliError> {
+        self.get_all_user_device_public_keys_with_bounds(
+            access_token,
+            step_up_token,
+            target_user_id,
+            workspace_id,
+            resource_id,
+            caller_device_id,
+            None,
+            MAX_DEVICE_KEY_PAGES,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn get_all_user_device_public_keys_with_bounds(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        target_user_id: &UserId,
+        workspace_id: &WorkspaceId,
+        resource_id: Option<&ResourceId>,
+        caller_device_id: &DeviceId,
+        page_size: Option<u64>,
+        max_pages: usize,
+    ) -> Result<UserDevicePublicKeysResponseDto, CliError> {
+        if max_pages == 0 {
+            return Err(CliError::Transport(
+                "GET /v1/users/{user_id}/devices/public-keys pagination bound max_pages must be at least 1"
+                    .to_owned(),
+            ));
+        }
+
+        let mut aggregated = Vec::new();
+        let mut seen_device_ids = BTreeSet::new();
+        let mut current_offset = 0_u64;
+
+        for page_idx in 0..max_pages {
+            let page_offset = (page_idx > 0).then_some(current_offset);
+            let page = self
+                .get_user_device_public_keys_page(
+                    access_token,
+                    step_up_token,
+                    target_user_id,
+                    workspace_id,
+                    resource_id,
+                    caller_device_id,
+                    page_size,
+                    page_offset,
+                )
+                .await?;
+
+            if page.user_id != target_user_id.as_str() {
+                return Err(CliError::Transport(format!(
+                    "key directory returned mismatched user_id `{}` when querying `{target_user_id}`",
+                    page.user_id
+                )));
+            }
+
+            for dev in page.devices {
+                if dev.user_id != target_user_id.as_str() {
+                    return Err(CliError::Transport(format!(
+                        "key directory returned device `{}` owned by `{}` when querying `{target_user_id}`",
+                        dev.device_id, dev.user_id
+                    )));
+                }
+                if seen_device_ids.insert(dev.device_id.clone()) {
+                    aggregated.push(dev);
+                }
+            }
+
+            let is_truncated = page.truncated == Some(true);
+            match (is_truncated, page.next_offset) {
+                (false, None) => break,
+                (true, None) => {
+                    return Err(CliError::Transport(format!(
+                        "key directory truncated device keys for `{target_user_id}` without providing next_offset"
+                    )));
+                }
+                (_, Some(next)) => {
+                    if next <= current_offset {
+                        return Err(CliError::Transport(format!(
+                            "key directory returned non-advancing pagination offset {next} (current {current_offset}) for `{target_user_id}`"
+                        )));
+                    }
+                    if page_idx + 1 >= max_pages {
+                        return Err(CliError::Transport(format!(
+                            "key directory for `{target_user_id}` exceeded bounded pagination limit ({max_pages} pages)"
+                        )));
+                    }
+                    current_offset = next;
+                }
+            }
+        }
+
+        Ok(UserDevicePublicKeysResponseDto {
+            user_id: target_user_id.as_str().to_owned(),
+            devices: aggregated,
+            next_offset: None,
+            truncated: None,
+        })
     }
 
     /// Publishes client-rewrapped envelopes for additional recipients via
@@ -2673,5 +2981,594 @@ mod tests {
         assert_eq!(queries[0].get("offset").map(String::as_str), Some("0"));
         assert_eq!(queries[1].get("limit").map(String::as_str), Some("2"));
         assert_eq!(queries[1].get("offset").map(String::as_str), Some("2"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn key_envelope_access_response_dto_deserializes_active_stale_and_legacy_payloads() {
+        let base_claim = serde_json::json!({
+            "claims": {
+                "claim_id": "00000000-0000-4000-8000-000000000001",
+                "workspace_id": "ws_status_unit",
+                "resource_id": "res_workspace_manifest",
+                "user_id": "usr_owner",
+                "device_id": "dev_owner",
+                "access_mode": "editable",
+                "issued_at": "2026-12-13T13:50:00Z",
+                "expires_at": "2026-12-13T13:55:00Z",
+                "key_version": 1,
+                "watermark_required": false,
+                "server_key_id": "cap_ed25519_0000000000000000"
+            },
+            "signature_algorithm": "ed25519",
+            "signature_b64": "AAAA"
+        });
+
+        // 1. Active manifest with active_recipient_user_ids populated => rotatable, not stale.
+        let active_json = serde_json::json!({
+            "workspace_id": "ws_status_unit",
+            "resource_id": "res_workspace_manifest",
+            "current_blob_id": "blob_manifest_1",
+            "current_key_version": 1,
+            "user_id": "usr_owner",
+            "device_id": "dev_owner",
+            "totp_verified": true,
+            "totp_verified_at": "2026-12-13T13:50:00Z",
+            "envelopes": [],
+            "current_wk_version": 1,
+            "wkek_epoch_status": WKEK_EPOCH_STATUS_ACTIVE,
+            "capability_claim": base_claim,
+            "active_recipient_user_ids": ["usr_owner"],
+            "all_active_envelopes_pq_hybrid": true
+        });
+        let active: KeyEnvelopeAccessResponseDto = serde_json::from_value(active_json).unwrap();
+        assert!(!active.is_wkek_stale());
+        assert!(active.caller_can_rotate_wkek());
+        assert_eq!(
+            active.wkek_epoch_status.as_deref(),
+            Some(WKEK_EPOCH_STATUS_ACTIVE)
+        );
+        assert_eq!(active.wkek_stale_reason, None);
+        assert_eq!(active.wkek_stale_since, None);
+
+        // 2. Stale manifest with empty active_recipient_user_ids => stale, non-rotatable.
+        let stale_json = serde_json::json!({
+            "workspace_id": "ws_status_unit",
+            "resource_id": "res_workspace_manifest",
+            "current_blob_id": "blob_manifest_1",
+            "current_key_version": 1,
+            "user_id": "usr_viewer",
+            "device_id": "dev_viewer",
+            "totp_verified": true,
+            "totp_verified_at": "2026-12-13T13:50:00Z",
+            "envelopes": [],
+            "current_wk_version": 1,
+            "wkek_epoch_status": WKEK_EPOCH_STATUS_STALE,
+            "wkek_stale_reason": WKEK_STALE_REASON_DEVICE_REVOKED,
+            "wkek_stale_since": "2026-12-13T13:50:00Z",
+            "capability_claim": base_claim,
+            "active_recipient_user_ids": [],
+            "all_active_envelopes_pq_hybrid": true
+        });
+        let stale: KeyEnvelopeAccessResponseDto = serde_json::from_value(stale_json).unwrap();
+        assert!(stale.is_wkek_stale());
+        assert!(!stale.caller_can_rotate_wkek());
+        assert_eq!(
+            stale.wkek_stale_reason.as_deref(),
+            Some(WKEK_STALE_REASON_DEVICE_REVOKED)
+        );
+        assert_eq!(
+            stale.wkek_stale_since.map(|dt| dt.to_rfc3339()),
+            Some("2026-12-13T13:50:00+00:00".to_owned())
+        );
+
+        // 3. Non-manifest document with active_recipient_user_ids populated => caller_can_rotate_wkek == false.
+        let doc_json = serde_json::json!({
+            "workspace_id": "ws_status_unit",
+            "resource_id": "res_doc_restricted",
+            "current_blob_id": "blob_doc_1",
+            "current_key_version": 1,
+            "user_id": "usr_owner",
+            "device_id": "dev_owner",
+            "totp_verified": true,
+            "totp_verified_at": "2026-12-13T13:50:00Z",
+            "envelopes": [],
+            "capability_claim": base_claim,
+            "active_recipient_user_ids": ["usr_owner"]
+        });
+        let doc: KeyEnvelopeAccessResponseDto = serde_json::from_value(doc_json).unwrap();
+        assert!(!doc.caller_can_rotate_wkek());
+        assert!(!doc.is_wkek_stale());
+
+        // 4. Legacy / guest payload omitting wkek_* fields and explicit null payload both deserialize cleanly.
+        let legacy_null_json = serde_json::json!({
+            "workspace_id": "ws_status_unit",
+            "resource_id": "res_doc_guest",
+            "current_blob_id": "blob_doc_2",
+            "current_key_version": 1,
+            "user_id": "usr_guest",
+            "device_id": "dev_guest",
+            "totp_verified": true,
+            "totp_verified_at": "2026-12-13T13:50:00Z",
+            "envelopes": [],
+            "wkek_epoch_status": null,
+            "wkek_stale_reason": null,
+            "wkek_stale_since": null,
+            "capability_claim": base_claim
+        });
+        let legacy: KeyEnvelopeAccessResponseDto =
+            serde_json::from_value(legacy_null_json).unwrap();
+        assert!(!legacy.is_wkek_stale());
+        assert_eq!(legacy.wkek_epoch_status, None);
+        assert_eq!(legacy.wkek_stale_reason, None);
+        assert_eq!(legacy.wkek_stale_since, None);
+    }
+
+    #[test]
+    fn device_revoke_dto_serde_roundtrip_and_backward_compat() {
+        let with_stale = serde_json::json!({
+            "device_id": "dev_1",
+            "user_id": "usr_alice",
+            "status": "revoked",
+            "revoked_at": "2026-12-13T13:50:00Z",
+            "revoked_envelopes": 2,
+            "affected_stale_workspace_ids": ["ws_a", "ws_b"]
+        });
+        let parsed: DeviceRevokeDto = serde_json::from_value(with_stale).unwrap();
+        assert_eq!(parsed.affected_stale_workspace_ids, vec!["ws_a", "ws_b"]);
+        let roundtrip: DeviceRevokeDto =
+            serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+        assert_eq!(roundtrip, parsed);
+
+        // Empty list MUST always serialize the `affected_stale_workspace_ids` key.
+        let empty = DeviceRevokeDto {
+            affected_stale_workspace_ids: Vec::new(),
+            ..parsed.clone()
+        };
+        let empty_val = serde_json::to_value(&empty).unwrap();
+        assert_eq!(
+            empty_val.get("affected_stale_workspace_ids"),
+            Some(&serde_json::json!([]))
+        );
+
+        // Legacy payload omitting `affected_stale_workspace_ids` deserializes cleanly.
+        let legacy = serde_json::json!({
+            "device_id": "dev_1",
+            "user_id": "usr_alice",
+            "status": "revoked",
+            "revoked_at": "2026-12-13T13:50:00Z",
+            "revoked_envelopes": 0
+        });
+        let parsed_legacy: DeviceRevokeDto = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            parsed_legacy.affected_stale_workspace_ids,
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn device_list_dto_serde_backward_compat_and_pagination_fields() {
+        let legacy: DeviceListDto = serde_json::from_value(serde_json::json!({
+            "devices": []
+        }))
+        .unwrap();
+        assert_eq!(legacy.next_offset, None);
+        assert_eq!(legacy.truncated, None);
+        let serialized_legacy = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized_legacy.get("next_offset").is_none());
+        assert!(serialized_legacy.get("truncated").is_none());
+
+        let paginated: DeviceListDto = serde_json::from_value(serde_json::json!({
+            "devices": [],
+            "next_offset": 100,
+            "truncated": true
+        }))
+        .unwrap();
+        assert_eq!(paginated.next_offset, Some(100));
+        assert_eq!(paginated.truncated, Some(true));
+        let roundtrip: DeviceListDto =
+            serde_json::from_str(&serde_json::to_string(&paginated).unwrap()).unwrap();
+        assert_eq!(roundtrip, paginated);
+    }
+
+    #[tokio::test]
+    async fn rotate_keys_checked_and_with_options_serializes_require_pq_correctly() {
+        use std::net::Ipv4Addr;
+        use std::sync::{Arc, Mutex};
+
+        let captured_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured_bodies);
+
+        let app = axum::Router::new().route(
+            "/v1/keys/rotate",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let captured_clone = Arc::clone(&captured_clone);
+                async move {
+                    captured_clone.lock().unwrap().push(body);
+                    axum::Json(serde_json::json!({
+                        "workspace_id": "ws_rot",
+                        "resource_id": "res_workspace_manifest",
+                        "current_blob_id": "blob_v2",
+                        "current_key_version": 2,
+                        "revoked_previous_envelopes": 1,
+                        "stored_new_envelopes": 1,
+                        "updated_at": "2026-12-13T13:50:00Z"
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = VeilApiClient::new(&format!("http://{addr}")).unwrap();
+        let access = SecretText::new("access-token");
+        let ws_id = WorkspaceId::new("ws_rot").unwrap();
+        let res_id = ResourceId::new("res_workspace_manifest").unwrap();
+        let dev_id = DeviceId::new("dev_owner").unwrap();
+
+        client
+            .rotate_keys_checked(
+                &access,
+                None,
+                &ws_id,
+                &res_id,
+                "blob_v2",
+                2,
+                Some(1),
+                &dev_id,
+                &[],
+            )
+            .await
+            .unwrap();
+        client
+            .rotate_keys_checked_with_options(
+                &access,
+                None,
+                &ws_id,
+                &res_id,
+                "blob_v2",
+                2,
+                Some(1),
+                &dev_id,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        client
+            .rotate_keys_checked_with_options(
+                &access,
+                None,
+                &ws_id,
+                &res_id,
+                "blob_v2",
+                2,
+                Some(1),
+                &dev_id,
+                &[],
+                true,
+            )
+            .await
+            .unwrap();
+
+        server_handle.abort();
+
+        let bodies = captured_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies[0].get("require_pq").is_none());
+        assert!(bodies[1].get("require_pq").is_none());
+        assert_eq!(bodies[2].get("require_pq"), Some(&serde_json::json!(true)));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn get_all_user_device_public_keys_paginates_and_fails_closed_on_anomalies() {
+        use std::collections::HashMap;
+        use std::net::Ipv4Addr;
+
+        fn sample_pub_key(user_id: &str, device_id: &str) -> serde_json::Value {
+            serde_json::json!({
+                "device_id": device_id,
+                "user_id": user_id,
+                "public_key_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "algorithm": "x25519",
+                "trust_posture": "untrusted",
+                "status": "active",
+                "enrolled_at": "2026-12-13T13:50:00Z"
+            })
+        }
+
+        let app = axum::Router::new().route(
+            "/v1/users/{user_id}/devices/public-keys",
+            axum::routing::get(
+                move |axum::extract::Path(user_id): axum::extract::Path<String>,
+                      axum::extract::Query(params): axum::extract::Query<
+                    HashMap<String, String>,
+                >| async move {
+                    let offset = params
+                        .get("offset")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    match user_id.as_str() {
+                        "usr_multi" => match offset {
+                            0 => axum::Json(serde_json::json!({
+                                "user_id": "usr_multi",
+                                "devices": [
+                                    sample_pub_key("usr_multi", "dev_1"),
+                                    sample_pub_key("usr_multi", "dev_2")
+                                ],
+                                "next_offset": 2,
+                                "truncated": true
+                            })),
+                            2 => axum::Json(serde_json::json!({
+                                "user_id": "usr_multi",
+                                "devices": [
+                                    // Intentional overlap with page 0 to test deduplication
+                                    sample_pub_key("usr_multi", "dev_2"),
+                                    sample_pub_key("usr_multi", "dev_3"),
+                                    sample_pub_key("usr_multi", "dev_4")
+                                ],
+                                "next_offset": 4,
+                                "truncated": true
+                            })),
+                            _ => axum::Json(serde_json::json!({
+                                "user_id": "usr_multi",
+                                "devices": [sample_pub_key("usr_multi", "dev_5")]
+                            })),
+                        },
+                        "usr_wrong_page_uid" => axum::Json(serde_json::json!({
+                            "user_id": "usr_attacker",
+                            "devices": []
+                        })),
+                        "usr_wrong_dev_uid" => axum::Json(serde_json::json!({
+                            "user_id": "usr_wrong_dev_uid",
+                            "devices": [sample_pub_key("usr_attacker", "dev_bad")]
+                        })),
+                        "usr_trunc_no_cursor" => axum::Json(serde_json::json!({
+                            "user_id": "usr_trunc_no_cursor",
+                            "devices": [sample_pub_key("usr_trunc_no_cursor", "dev_1")],
+                            "truncated": true
+                        })),
+                        "usr_non_advancing" => axum::Json(serde_json::json!({
+                            "user_id": "usr_non_advancing",
+                            "devices": [sample_pub_key("usr_non_advancing", "dev_1")],
+                            "next_offset": offset,
+                            "truncated": true
+                        })),
+                        "usr_too_many_pages" => axum::Json(serde_json::json!({
+                            "user_id": "usr_too_many_pages",
+                            "devices": [sample_pub_key("usr_too_many_pages", &format!("dev_{offset}"))],
+                            "next_offset": offset + 1,
+                            "truncated": true
+                        })),
+                        _ => axum::Json(serde_json::json!({
+                            "user_id": user_id,
+                            "devices": []
+                        })),
+                    }
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = VeilApiClient::new(&format!("http://{addr}")).unwrap();
+        let access = SecretText::new("access-token");
+        let ws_id = WorkspaceId::new("ws_page").unwrap();
+        let caller_dev = DeviceId::new("dev_caller").unwrap();
+
+        // Happy path: 3 pages with overlapping device_id deduplicated cleanly in order.
+        let multi_uid = UserId::new("usr_multi").unwrap();
+        let all = client
+            .get_all_user_device_public_keys_with_bounds(
+                &access,
+                None,
+                &multi_uid,
+                &ws_id,
+                None,
+                &caller_dev,
+                Some(2),
+                4,
+            )
+            .await
+            .unwrap();
+        let ids: Vec<&str> = all.devices.iter().map(|d| d.device_id.as_str()).collect();
+        assert_eq!(ids, vec!["dev_1", "dev_2", "dev_3", "dev_4", "dev_5"]);
+        assert_eq!(all.next_offset, None);
+        assert_eq!(all.truncated, None);
+
+        // Anomaly 1: mismatched page.user_id
+        let err = client
+            .get_all_user_device_public_keys(
+                &access,
+                None,
+                &UserId::new("usr_wrong_page_uid").unwrap(),
+                &ws_id,
+                None,
+                &caller_dev,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliError::Transport(ref m) if m.contains("mismatched user_id")));
+
+        // Anomaly 2: mismatched device.user_id
+        let err = client
+            .get_all_user_device_public_keys(
+                &access,
+                None,
+                &UserId::new("usr_wrong_dev_uid").unwrap(),
+                &ws_id,
+                None,
+                &caller_dev,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliError::Transport(ref m) if m.contains("owned by")));
+
+        // Anomaly 3: truncated == Some(true) with next_offset == None
+        let err = client
+            .get_all_user_device_public_keys(
+                &access,
+                None,
+                &UserId::new("usr_trunc_no_cursor").unwrap(),
+                &ws_id,
+                None,
+                &caller_dev,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliError::Transport(ref m) if m.contains("next_offset")));
+
+        // Anomaly 4: non-advancing next_offset <= current_offset
+        let err = client
+            .get_all_user_device_public_keys(
+                &access,
+                None,
+                &UserId::new("usr_non_advancing").unwrap(),
+                &ws_id,
+                None,
+                &caller_dev,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliError::Transport(ref m) if m.contains("non-advancing")));
+
+        // Anomaly 5: exceeds max_pages cap
+        let err = client
+            .get_all_user_device_public_keys_with_bounds(
+                &access,
+                None,
+                &UserId::new("usr_too_many_pages").unwrap(),
+                &ws_id,
+                None,
+                &caller_dev,
+                Some(1),
+                3,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CliError::Transport(ref m) if m.contains("bounded pagination limit"))
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn list_all_devices_paginates_and_fails_closed_on_anomalies() {
+        use std::collections::HashMap;
+        use std::net::Ipv4Addr;
+
+        fn sample_device(device_id: &str) -> serde_json::Value {
+            serde_json::json!({
+                "device_id": device_id,
+                "user_id": "usr_owner",
+                "public_key_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "algorithm": "x25519",
+                "trust_posture": "untrusted",
+                "status": "active",
+                "enrolled_at": "2026-12-13T13:50:00Z"
+            })
+        }
+
+        let app = axum::Router::new().route(
+            "/v1/devices",
+            axum::routing::get(
+                move |headers: axum::http::HeaderMap,
+                      axum::extract::Query(params): axum::extract::Query<
+                    HashMap<String, String>,
+                >| async move {
+                    let mode = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let offset = params
+                        .get("offset")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    match mode {
+                        "Bearer multi" => match offset {
+                            0 => axum::Json(serde_json::json!({
+                                "devices": [sample_device("dev_a"), sample_device("dev_b")],
+                                "next_offset": 2,
+                                "truncated": true
+                            })),
+                            2 => axum::Json(serde_json::json!({
+                                "devices": [sample_device("dev_b"), sample_device("dev_c")]
+                            })),
+                            _ => axum::Json(serde_json::json!({ "devices": [] })),
+                        },
+                        "Bearer trunc_no_cursor" => axum::Json(serde_json::json!({
+                            "devices": [sample_device("dev_a")],
+                            "truncated": true
+                        })),
+                        "Bearer non_advancing" => axum::Json(serde_json::json!({
+                            "devices": [sample_device("dev_a")],
+                            "next_offset": offset,
+                            "truncated": true
+                        })),
+                        _ => axum::Json(serde_json::json!({
+                            "devices": [sample_device(&format!("dev_{offset}"))],
+                            "next_offset": offset + 1,
+                            "truncated": true
+                        })),
+                    }
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = VeilApiClient::new(&format!("http://{addr}")).unwrap();
+
+        let all = client
+            .list_all_devices_with_bounds(&SecretText::new("multi"), Some(2), 4)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = all.devices.iter().map(|d| d.device_id.as_str()).collect();
+        assert_eq!(ids, vec!["dev_a", "dev_b", "dev_c"]);
+        assert_eq!(all.next_offset, None);
+        assert_eq!(all.truncated, None);
+
+        let err = client
+            .list_all_devices(&SecretText::new("trunc_no_cursor"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliError::Transport(ref m) if m.contains("next_offset")));
+
+        let err = client
+            .list_all_devices(&SecretText::new("non_advancing"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliError::Transport(ref m) if m.contains("non-advancing")));
+
+        let err = client
+            .list_all_devices_with_bounds(&SecretText::new("infinite"), Some(1), 2)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CliError::Transport(ref m) if m.contains("bounded pagination limit"))
+        );
+
+        server_handle.abort();
     }
 }

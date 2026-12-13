@@ -29,10 +29,13 @@ use veil_cli::{
 use veil_core::{DeviceId, UserId, WorkspaceId};
 use veil_crypto::{KdfParams, MemoryLockPolicy, PurgeRegistry};
 use veil_desktop::{
-    DesktopAppState, DesktopError, DesktopRuntimeConfig, ListDocumentAccessRequest,
+    BrowseWorkspaceRequest, ChannelSyncEventSink, CreateWikiPageRequest, DesktopAppState,
+    DesktopError, DesktopRuntimeConfig, ListAccountDevicesRequest, ListDocumentAccessRequest,
     ListWorkspaceEntriesRequest, LoginRequest, OpenDocumentSessionRequest,
-    RevokeDocumentAccessRequest, SessionLifecycleStatus, ShareDocumentWithUserRequest,
-    StorageBackendConfig, UnlockVaultRequest, VerifyTotpRequest,
+    RevokeAccountDeviceRequest, RevokeDocumentAccessRequest, RotateWorkspaceWkekRequest,
+    SessionLifecycleStatus, ShareDocumentWithUserRequest, StorageBackendConfig, UnlockVaultRequest,
+    VerifyTotpRequest, WorkspaceSyncEventSink, WorkspaceSyncManager, list_account_devices_inner,
+    revoke_account_device_inner, rotate_workspace_wkek_inner, wiki_create_page_inner,
 };
 use veil_server::{
     AppState, Argon2Config, BOOTSTRAP_TOKEN_HEADER, Clock as _, InMemoryAuditStore,
@@ -844,4 +847,583 @@ async fn desktop_dpop_clock_skew_recovers_cleanly_under_strict_pop() {
 
     let refreshed_big = big_skew_state.refresh_session().await.unwrap();
     assert_eq!(refreshed_big.status, SessionLifecycleStatus::Authenticated);
+}
+
+#[tokio::test]
+async fn desktop_strict_dpop_stale_wkek_device_list_revoke_rotate_and_self_revoke_lifecycle() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let h = DpopDesktopHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let alice = h
+        .provision_user(
+            "s183_alice",
+            "s183_alice@veil.test",
+            "AliceS183Password!2026",
+            "dev_s183_alice_pri",
+            "AliceS183Passphrase!2026",
+        )
+        .await;
+    let bob = h
+        .provision_user(
+            "s183_bob",
+            "s183_bob@veil.test",
+            "BobS183Password!2026",
+            "dev_s183_bob_01",
+            "BobS183Passphrase!2026",
+        )
+        .await;
+    let carol = h
+        .provision_user(
+            "s183_carol",
+            "s183_carol@veil.test",
+            "CarolS183Password!2026",
+            "dev_s183_carol_01",
+            "CarolS183Passphrase!2026",
+        )
+        .await;
+
+    // Enroll a secondary PQ-hybrid v3 device for Alice from its own device session
+    // (under strict DPoP, each session binds to a single device_id).
+    let alice_sec_cfg = h.work_dir.path().join("cfg_s183_alice_sec");
+    fs::create_dir_all(&alice_sec_cfg).unwrap();
+    h.advance_totp_window();
+    let mut sec_login_in = ScriptedSecretInput::from_stdin_lines([
+        alice.password.clone(),
+        h.generate_totp_code(&alice.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &alice_sec_cfg,
+            &[
+                "login",
+                "--email",
+                &alice.email,
+                "--password-stdin",
+                "--totp-stdin",
+            ],
+            &mut sec_login_in,
+        )
+        .await;
+    h.advance_totp_window();
+    let sec_code = h.generate_totp_code(&alice.totp_secret);
+    let mut sec_in = ScriptedSecretInput::from_stdin_lines([alice.passphrase.clone(), sec_code]);
+    let _ = h
+        .run_cli(
+            &alice_sec_cfg,
+            &[
+                "device",
+                "enroll",
+                "--device-id",
+                "dev_s183_alice_sec",
+                "--label",
+                "Alice Backup Laptop",
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &mut sec_in,
+        )
+        .await;
+
+    // Alice creates a workspace, gets owner role, mounts it, adds Bob (editor) & Carol (viewer),
+    // and uploads an initial team-pool document `/Handbook.txt`.
+    h.advance_totp_window();
+    let mut create_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&alice.totp_secret),
+        alice.passphrase.clone(),
+    ]);
+    let ws_id = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Story183 Strict Vault",
+                "--device-id",
+                &alice.device_id,
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &mut create_in,
+        )
+        .await["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.assign_workspace_role(&mut admin, &ws_id, &alice.user_id, "owner")
+        .await;
+
+    h.advance_totp_window();
+    let mut mount_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&alice.totp_secret),
+        alice.passphrase.clone(),
+    ]);
+    let _ = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "workspace",
+                "mount",
+                "--workspace-id",
+                &ws_id,
+                "--device-id",
+                &alice.device_id,
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &mut mount_in,
+        )
+        .await;
+
+    for (member_uid, role) in [(&bob.user_id, "editor"), (&carol.user_id, "viewer")] {
+        h.advance_totp_window();
+        let mut add_in = ScriptedSecretInput::from_stdin_lines([
+            alice.passphrase.clone(),
+            h.generate_totp_code(&alice.totp_secret),
+        ]);
+        let _ = h
+            .run_cli(
+                &alice.config_dir,
+                &[
+                    "workspace",
+                    "add-member",
+                    "--workspace-id",
+                    &ws_id,
+                    "--user-id",
+                    member_uid,
+                    "--role",
+                    role,
+                    "--device-id",
+                    &alice.device_id,
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut add_in,
+            )
+            .await;
+    }
+
+    let doc_src = h.work_dir.path().join("Handbook.txt");
+    fs::write(&doc_src, b"Story 183 handbook plaintext v1").unwrap();
+    h.advance_totp_window();
+    let mut enc_in = ScriptedSecretInput::from_stdin_lines([
+        alice.passphrase.clone(),
+        h.generate_totp_code(&alice.totp_secret),
+    ]);
+    let handbook_res_id = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "encrypt",
+                "--workspace-id",
+                &ws_id,
+                "--input",
+                &doc_src.display().to_string(),
+                "--virtual-path",
+                "/Handbook.txt",
+                "--device-id",
+                &alice.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut enc_in,
+        )
+        .await["resource_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Prepare DesktopAppStates for Alice, Bob (editor), and Carol (viewer).
+    let alice_desk_cfg = h.work_dir.path().join("desk_s183_alice");
+    fs::create_dir_all(alice_desk_cfg.join("devices")).unwrap();
+    fs::copy(
+        alice
+            .config_dir
+            .join("devices/dev_s183_alice_pri.keystore.json"),
+        alice_desk_cfg.join("devices/dev_s183_alice_pri.keystore.json"),
+    )
+    .unwrap();
+    fs::copy(
+        alice_sec_cfg.join("devices/dev_s183_alice_sec.keystore.json"),
+        alice_desk_cfg.join("devices/dev_s183_alice_sec.keystore.json"),
+    )
+    .unwrap();
+    let state_alice = h.desktop_state_with_clock(&alice_desk_cfg, h.cli_clock());
+    let state_bob = h.desktop_state_with_clock(&bob.config_dir, h.cli_clock());
+    let state_carol = h.desktop_state_with_clock(&carol.config_dir, h.cli_clock());
+
+    // 1. Login Alice WITHOUT unlocking vault: `list_account_devices` MUST succeed while vault
+    //    is locked because `GET /v1/devices` only enforces `require_session`.
+    h.login_desktop(&state_alice, &alice, false).await;
+    let sid_alice = state_alice.session_state().session_id.unwrap();
+    assert!(!state_alice.session_state().vault_unlocked);
+
+    let locked_devices = list_account_devices_inner(
+        &state_alice,
+        ListAccountDevicesRequest {
+            expected_session_id: Some(sid_alice),
+        },
+    )
+    .await
+    .expect("list_account_devices must succeed while vault is locked");
+    assert_eq!(locked_devices.devices.len(), 2);
+    assert!(locked_devices.devices.iter().all(|d| d.is_post_quantum));
+    assert!(locked_devices.devices.iter().all(|d| d.status == "active"));
+    let locked_devices_json = serde_json::to_string(&locked_devices).unwrap();
+    assert!(!locked_devices_json.contains("public_key"));
+    assert!(!locked_devices_json.contains(&alice.passphrase));
+    assert!(!locked_devices_json.contains(&alice_desk_cfg.display().to_string()));
+
+    // Unlock Alice's primary device vault in RAM.
+    let unlocked = state_alice
+        .unlock_vault(UnlockVaultRequest {
+            passphrase: SecretText::new(alice.passphrase.clone()),
+            device_id: Some(alice.device_id.clone()),
+        })
+        .await
+        .unwrap();
+    assert!(unlocked.vault_unlocked);
+
+    let unlocked_devices = list_account_devices_inner(
+        &state_alice,
+        ListAccountDevicesRequest {
+            expected_session_id: Some(sid_alice),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        unlocked_devices.current_device_id.as_deref(),
+        Some(alice.device_id.as_str())
+    );
+    assert_eq!(
+        unlocked_devices
+            .devices
+            .iter()
+            .filter(|d| d.is_current_device)
+            .count(),
+        1
+    );
+
+    // 2. Peer device revocation (`dev_s183_alice_sec`) via RAM-unlocked DPoP + step-up.
+    h.refresh_step_up(&state_alice, &alice).await;
+    let peer_revoke = revoke_account_device_inner(
+        &state_alice,
+        RevokeAccountDeviceRequest {
+            device_id: "dev_s183_alice_sec".to_owned(),
+            expected_session_id: Some(sid_alice),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(peer_revoke.device_id, "dev_s183_alice_sec");
+    assert_eq!(peer_revoke.status, "revoked");
+    assert!(!peer_revoke.revoked_current_device);
+    assert_eq!(
+        peer_revoke.affected_stale_workspace_ids,
+        vec![ws_id.clone()]
+    );
+    assert!(peer_revoke.revoked_envelopes >= 1);
+    assert_eq!(
+        state_alice.session_state().status,
+        SessionLifecycleStatus::Authenticated
+    );
+    assert!(state_alice.session_state().vault_unlocked);
+
+    // Re-list account devices: secondary device is now `revoked` with timestamp.
+    let after_peer_list = list_account_devices_inner(
+        &state_alice,
+        ListAccountDevicesRequest {
+            expected_session_id: Some(sid_alice),
+        },
+    )
+    .await
+    .unwrap();
+    let sec_entry = after_peer_list
+        .devices
+        .iter()
+        .find(|d| d.device_id == "dev_s183_alice_sec")
+        .unwrap();
+    assert_eq!(sec_entry.status, "revoked");
+    assert!(sec_entry.revoked_at.is_some());
+
+    // 3. Stale posture across Owner (Alice), Editor (Bob), and Viewer (Carol).
+    let alice_entries = state_alice
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: ws_id.clone(),
+            device_id: None,
+            passphrase: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(alice_entries.wk_version, 1);
+    assert!(alice_entries.wkek_stale);
+    assert_eq!(
+        alice_entries.wkek_stale_reason.as_deref(),
+        Some("DEVICE_REVOKED")
+    );
+    assert!(alice_entries.wkek_stale_since.is_some());
+    assert!(alice_entries.caller_can_rotate_wkek);
+
+    let sync_mgr = Arc::new(WorkspaceSyncManager::new());
+    let (sink, _rx) = ChannelSyncEventSink::channel();
+    let alice_tree = sync_mgr
+        .browse_workspace_tree(
+            &state_alice,
+            BrowseWorkspaceRequest {
+                workspace_id: ws_id.clone(),
+                device_id: None,
+                passphrase: None,
+            },
+            sink as Arc<dyn WorkspaceSyncEventSink>,
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_tree.wk_version, 1);
+    assert!(alice_tree.wkek_stale);
+    assert_eq!(
+        alice_tree.wkek_stale_reason.as_deref(),
+        Some("DEVICE_REVOKED")
+    );
+    assert!(alice_tree.wkek_stale_since.is_some());
+    assert!(alice_tree.caller_can_rotate_wkek);
+    drop(sync_mgr);
+
+    h.login_desktop(&state_bob, &bob, true).await;
+    let sid_bob = state_bob.session_state().session_id.unwrap();
+    let bob_entries = state_bob
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: ws_id.clone(),
+            device_id: None,
+            passphrase: None,
+        })
+        .await
+        .unwrap();
+    assert!(bob_entries.wkek_stale);
+    assert_eq!(
+        bob_entries.wkek_stale_reason.as_deref(),
+        Some("DEVICE_REVOKED")
+    );
+    assert!(
+        !bob_entries.caller_can_rotate_wkek,
+        "Editor Bob must report caller_can_rotate_wkek=false"
+    );
+
+    h.login_desktop(&state_carol, &carol, true).await;
+    let carol_entries = state_carol
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: ws_id.clone(),
+            device_id: None,
+            passphrase: None,
+        })
+        .await
+        .unwrap();
+    assert!(carol_entries.wkek_stale);
+    assert!(
+        !carol_entries.caller_can_rotate_wkek,
+        "Viewer Carol must report caller_can_rotate_wkek=false"
+    );
+
+    // 4. Stale write gating (`409 WKEK_EPOCH_STALE`), non-admin rotation denial, & preserved reads!
+    h.refresh_step_up(&state_alice, &alice).await;
+    let stale_write_err = wiki_create_page_inner(
+        &state_alice,
+        CreateWikiPageRequest {
+            workspace_id: ws_id.clone(),
+            virtual_path: "/BlockedWhileStale.md".to_owned(),
+            initial_content: SecretText::new("# Blocked\n".to_owned()),
+            passphrase: None,
+            device_id: None,
+            expected_session_id: Some(sid_alice),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            stale_write_err,
+            DesktopError::Server {
+                status: 409,
+                ref code,
+                ..
+            } if code == "WKEK_EPOCH_STALE"
+        ),
+        "team-pool create while stale must fail with 409 WKEK_EPOCH_STALE, got: {stale_write_err:?}"
+    );
+
+    h.refresh_step_up(&state_bob, &bob).await;
+    let bob_rotate_err = rotate_workspace_wkek_inner(
+        &state_bob,
+        RotateWorkspaceWkekRequest {
+            workspace_id: ws_id.clone(),
+            require_pq: false,
+            device_id: None,
+            expected_session_id: Some(sid_bob),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(bob_rotate_err, DesktopError::CapabilityDenied(_)),
+        "Editor Bob must not rotate WKEK, got: {bob_rotate_err:?}"
+    );
+
+    // Preserved reads while stale for BOTH Owner Alice and Viewer Carol.
+    let alice_open = state_alice
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: handbook_res_id.clone(),
+            device_id: None,
+            passphrase: None,
+        })
+        .await
+        .expect("Owner Alice must still open existing documents while workspace is stale");
+    let _ = state_alice.close_document_session(alice_open.document_session_id);
+
+    let carol_open = state_carol
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: handbook_res_id.clone(),
+            device_id: None,
+            passphrase: None,
+        })
+        .await
+        .expect("Viewer Carol must still open existing documents while workspace is stale");
+    let _ = state_carol.close_document_session(carol_open.document_session_id);
+
+    // 5. Guided `rotate_workspace_wkek` recovery using RAM `unlocked_vault` (zero passphrases!).
+    h.refresh_step_up(&state_alice, &alice).await;
+    let rot = rotate_workspace_wkek_inner(
+        &state_alice,
+        RotateWorkspaceWkekRequest {
+            workspace_id: ws_id.clone(),
+            require_pq: true,
+            device_id: None,
+            expected_session_id: Some(sid_alice),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rot.workspace_id, ws_id);
+    assert_eq!(rot.previous_wk_version, 1);
+    assert_eq!(rot.new_wk_version, 2);
+    assert_eq!(rot.wrapped_device_count, 3);
+    assert_eq!(rot.recipient_user_count, 3);
+    assert!(rot.all_pq_hybrid);
+    assert!(!rot.wkek_stale);
+
+    let recovered_entries = state_alice
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: ws_id.clone(),
+            device_id: None,
+            passphrase: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(recovered_entries.wk_version, 2);
+    assert!(!recovered_entries.wkek_stale);
+    assert_eq!(recovered_entries.wkek_stale_reason, None);
+    assert_eq!(recovered_entries.wkek_stale_since, None);
+
+    // Team-pool write now resumes cleanly at WKEK v2!
+    let created_after_rot = wiki_create_page_inner(
+        &state_alice,
+        CreateWikiPageRequest {
+            workspace_id: ws_id.clone(),
+            virtual_path: "/ResumedAfterRotation.md".to_owned(),
+            initial_content: SecretText::new("# Resumed!\n".to_owned()),
+            passphrase: None,
+            device_id: None,
+            expected_session_id: Some(sid_alice),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .expect("team-pool writes must resume after WKEK rotation");
+    assert_eq!(created_after_rot.virtual_path, "/ResumedAfterRotation.md");
+
+    // Viewer Carol still opens historical v1 `/Handbook.txt` seamlessly via manifest key_chain!
+    let carol_hist = state_carol
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: handbook_res_id.clone(),
+            device_id: None,
+            passphrase: None,
+        })
+        .await
+        .expect("Viewer Carol must open historical v1 doc after WKEK v1->v2 rotation");
+    let _ = state_carol.close_document_session(carol_hist.document_session_id);
+
+    // 6. Self-revocation teardown (`dev_s183_alice_pri`) while holding an open document session.
+    let hook_fires = Arc::new(AtomicUsize::new(0));
+    let hook_fires_clone = Arc::clone(&hook_fires);
+    let _hook_id = state_alice
+        .session_purge_registry()
+        .register_hook(move |_| {
+            hook_fires_clone.fetch_add(1, Ordering::SeqCst);
+        });
+    let _open_before_self_revoke = state_alice
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: handbook_res_id,
+            device_id: None,
+            passphrase: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(state_alice.open_document_session_count(), 1);
+
+    h.refresh_step_up(&state_alice, &alice).await;
+    let self_revoke = revoke_account_device_inner(
+        &state_alice,
+        RevokeAccountDeviceRequest {
+            device_id: alice.device_id.clone(),
+            expected_session_id: Some(sid_alice),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(self_revoke.revoked_current_device);
+    assert_eq!(self_revoke.status, "revoked");
+    assert_eq!(
+        self_revoke.affected_stale_workspace_ids,
+        vec![ws_id.clone()]
+    );
+
+    // Deterministic RAM purge + Unauthenticated transition + PurgeRegistry hook fired!
+    let post_self_state = state_alice.session_state();
+    assert_eq!(
+        post_self_state.status,
+        SessionLifecycleStatus::Unauthenticated
+    );
+    assert!(!post_self_state.vault_unlocked);
+    assert_eq!(state_alice.open_document_session_count(), 0);
+    assert!(
+        hook_fires.load(Ordering::SeqCst) >= 1,
+        "PurgeRegistry hook must fire on self-device revocation"
+    );
+
+    // Subsequent protected IPC MUST fail closed without touching network or reusing revoked key.
+    let post_list_err = list_account_devices_inner(
+        &state_alice,
+        ListAccountDevicesRequest {
+            expected_session_id: Some(sid_alice),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            post_list_err,
+            DesktopError::NotAuthenticated(_) | DesktopError::SessionLocked(_)
+        ),
+        "subsequent IPC after self-revocation must fail closed, got: {post_list_err:?}"
+    );
 }

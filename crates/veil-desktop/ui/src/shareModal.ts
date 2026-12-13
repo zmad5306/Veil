@@ -1,10 +1,18 @@
 import { createNavIcon } from "./icons.ts";
 import {
+  formatDpopError,
+  isDpopError,
   isForbiddenError,
+  isRecipientNotInWorkspaceError,
+  isRotationRosterBlockedError,
   isSessionEndedError,
   isTotpStepUpError,
   isVaultLockedError,
+  isWorkspaceKeysStaleError,
   parseIpcError,
+  RECIPIENT_NOT_IN_WORKSPACE_ERROR_MESSAGE,
+  ROTATION_ROSTER_BLOCKED_ERROR_MESSAGE,
+  WORKSPACE_KEYS_STALE_ERROR_MESSAGE,
   type DocumentAccessGrantDto,
   type DocumentAccessListDto,
   type DocumentShareRole,
@@ -56,6 +64,8 @@ export interface ShareModalDeps {
   onToast: (message: string, tone?: ToastTone) => void;
   onSessionEnded?: () => void;
   cancelJitPrompt?: (reason: string) => void;
+  canRotateWorkspaceKeys?: (workspaceId: string) => boolean;
+  onRefreshWorkspaceKeys?: (workspaceId: string) => void;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -131,8 +141,20 @@ export function formatFriendlyShareError(
   err: unknown,
   action: "list" | "share" | "revoke",
 ): string {
+  if (isDpopError(err)) {
+    return formatDpopError(err);
+  }
   if (isForbiddenError(err)) {
     return SHARE_PERMISSION_DENIED_MESSAGE;
+  }
+  if (isWorkspaceKeysStaleError(err)) {
+    return WORKSPACE_KEYS_STALE_ERROR_MESSAGE;
+  }
+  if (isRotationRosterBlockedError(err)) {
+    return ROTATION_ROSTER_BLOCKED_ERROR_MESSAGE;
+  }
+  if (isRecipientNotInWorkspaceError(err)) {
+    return RECIPIENT_NOT_IN_WORKSPACE_ERROR_MESSAGE;
   }
   const parsed = parseIpcError(err);
   if (parsed) {
@@ -266,7 +288,9 @@ export class ShareModalController {
   private revokingUserId: string | null = null;
   private permissionDenied = false;
   private loadError: string | null = null;
+  private loadErrorRequiresKeyRefresh = false;
   private actionError: string | null = null;
+  private actionErrorRequiresKeyRefresh = false;
   private recipientDraft = "";
   private selectedRole: DocumentShareRole = "viewer";
   private inheritedExpanded = false;
@@ -324,7 +348,9 @@ export class ShareModalController {
     this.revokingUserId = null;
     this.permissionDenied = false;
     this.loadError = null;
+    this.loadErrorRequiresKeyRefresh = false;
     this.actionError = null;
+    this.actionErrorRequiresKeyRefresh = false;
     this.recipientDraft = "";
     this.selectedRole = "viewer";
     this.inheritedExpanded = false;
@@ -354,7 +380,9 @@ export class ShareModalController {
     this.revokingUserId = null;
     this.permissionDenied = false;
     this.loadError = null;
+    this.loadErrorRequiresKeyRefresh = false;
     this.actionError = null;
+    this.actionErrorRequiresKeyRefresh = false;
     this.recipientDraft = "";
     this.selectedRole = "viewer";
     this.inheritedExpanded = false;
@@ -392,6 +420,7 @@ export class ShareModalController {
     this.loadingInFlightGeneration = generation;
     this.loading = true;
     this.loadError = null;
+    this.loadErrorRequiresKeyRefresh = false;
     this.permissionDenied = false;
     this.deps.onStateChanged();
 
@@ -460,8 +489,10 @@ export class ShareModalController {
       if (isForbiddenError(err)) {
         this.permissionDenied = true;
         this.loadError = null;
+        this.loadErrorRequiresKeyRefresh = false;
       } else {
         this.loadError = formatFriendlyShareError(err, "list");
+        this.loadErrorRequiresKeyRefresh = isWorkspaceKeysStaleError(err);
       }
       if (wasInitialLoad) {
         this.pendingInitialFocus = true;
@@ -477,12 +508,14 @@ export class ShareModalController {
     }
     const recipientUserId = this.recipientDraft.trim();
     if (!recipientUserId) {
+      this.actionErrorRequiresKeyRefresh = false;
       this.actionError = "Enter a user ID to share this document.";
       this.pendingRecipientInputFocus = true;
       this.deps.onStateChanged();
       return;
     }
     if (!SHARE_RECIPIENT_USER_ID_PATTERN.test(recipientUserId)) {
+      this.actionErrorRequiresKeyRefresh = false;
       this.actionError =
         "Enter a valid user ID (letters, numbers, hyphens, or underscores only).";
       this.pendingRecipientInputFocus = true;
@@ -491,6 +524,7 @@ export class ShareModalController {
     }
     const currentUserId = this.deps.getCurrentUserId()?.trim();
     if (currentUserId && recipientUserId === currentUserId) {
+      this.actionErrorRequiresKeyRefresh = false;
       this.actionError = SHARE_SELF_ERROR_MESSAGE;
       this.pendingRecipientInputFocus = true;
       this.deps.onStateChanged();
@@ -502,6 +536,7 @@ export class ShareModalController {
     const deviceId = activeTarget.deviceId ?? this.deps.getDeviceId();
     this.submitting = true;
     this.actionError = null;
+    this.actionErrorRequiresKeyRefresh = false;
     this.deps.onStateChanged();
 
     try {
@@ -558,11 +593,13 @@ export class ShareModalController {
       if (isForbiddenError(err)) {
         this.permissionDenied = true;
         this.actionError = null;
+        this.actionErrorRequiresKeyRefresh = false;
         this.deps.onStateChanged();
         return;
       }
       const parsed = parseIpcError(err);
       this.actionError = formatFriendlyShareError(err, "share");
+      this.actionErrorRequiresKeyRefresh = isWorkspaceKeysStaleError(err);
       this.deps.onStateChanged();
       if (parsed?.code === "share_partial_failure") {
         await this.loadAccessList(generation, false);
@@ -577,6 +614,7 @@ export class ShareModalController {
     }
     const currentUserId = this.deps.getCurrentUserId()?.trim();
     if (currentUserId && recipientUserId === currentUserId) {
+      this.actionErrorRequiresKeyRefresh = false;
       this.actionError = "You cannot remove your own access to this document.";
       this.deps.onStateChanged();
       return;
@@ -585,6 +623,7 @@ export class ShareModalController {
     const generation = this.modalGeneration;
     this.revokingUserId = recipientUserId;
     this.actionError = null;
+    this.actionErrorRequiresKeyRefresh = false;
     this.deps.onStateChanged();
 
     try {
@@ -632,8 +671,10 @@ export class ShareModalController {
       if (isForbiddenError(err)) {
         this.permissionDenied = true;
         this.actionError = null;
+        this.actionErrorRequiresKeyRefresh = false;
       } else {
         this.actionError = formatFriendlyShareError(err, "revoke");
+        this.actionErrorRequiresKeyRefresh = isWorkspaceKeysStaleError(err);
       }
       this.deps.onStateChanged();
     }
@@ -745,12 +786,43 @@ export class ShareModalController {
       loadingEl.textContent = "Loading sharing settings…";
       body.appendChild(loadingEl);
     } else if (this.accessList === null) {
-      const errorBox = el("div", "jit-inline-error share-load-error");
-      errorBox.setAttribute("role", "alert");
-      errorBox.setAttribute("data-share-load-error", "true");
-      errorBox.textContent =
+      const canShowLoadRefreshCta =
+        this.loadErrorRequiresKeyRefresh &&
+        this.deps.canRotateWorkspaceKeys?.(activeTarget.workspaceId) === true &&
+        typeof this.deps.onRefreshWorkspaceKeys === "function";
+      const loadMessage =
         this.loadError ??
         "Unable to load sharing settings right now. Please try again.";
+      const errorBox = el(
+        "div",
+        canShowLoadRefreshCta
+          ? "jit-inline-error share-load-error share-action-error-with-cta"
+          : "jit-inline-error share-load-error",
+      );
+      errorBox.setAttribute("role", "alert");
+      errorBox.setAttribute("data-share-load-error", "true");
+      if (canShowLoadRefreshCta) {
+        errorBox.appendChild(el("span", "share-error-text", loadMessage));
+        const refreshKeysBtn = el(
+          "button",
+          "btn btn-secondary btn-sm",
+          "Refresh Workspace Keys",
+        );
+        refreshKeysBtn.type = "button";
+        refreshKeysBtn.disabled = this.isBusy();
+        refreshKeysBtn.setAttribute(
+          "data-share-action",
+          "refresh-workspace-keys",
+        );
+        refreshKeysBtn.addEventListener("click", () => {
+          const workspaceId = activeTarget.workspaceId;
+          this.close("refresh_workspace_keys");
+          this.deps.onRefreshWorkspaceKeys?.(workspaceId);
+        });
+        errorBox.appendChild(refreshKeysBtn);
+      } else {
+        errorBox.textContent = loadMessage;
+      }
       body.appendChild(errorBox);
 
       const retryRow = el("div", "share-retry-row");
@@ -775,10 +847,40 @@ export class ShareModalController {
 
       // Inline error alert (validation or share/revoke error)
       if (this.actionError) {
-        const alertEl = el("div", "jit-inline-error share-action-error");
+        const canShowRefreshCta =
+          this.actionErrorRequiresKeyRefresh &&
+          this.deps.canRotateWorkspaceKeys?.(activeTarget.workspaceId) === true &&
+          typeof this.deps.onRefreshWorkspaceKeys === "function";
+        const alertEl = el(
+          "div",
+          canShowRefreshCta
+            ? "jit-inline-error share-action-error share-action-error-with-cta"
+            : "jit-inline-error share-action-error",
+        );
         alertEl.setAttribute("role", "alert");
         alertEl.setAttribute("data-share-error", "true");
-        alertEl.textContent = this.actionError;
+        if (canShowRefreshCta) {
+          alertEl.appendChild(el("span", "share-error-text", this.actionError));
+          const refreshKeysBtn = el(
+            "button",
+            "btn btn-secondary btn-sm",
+            "Refresh Workspace Keys",
+          );
+          refreshKeysBtn.type = "button";
+          refreshKeysBtn.disabled = this.isBusy();
+          refreshKeysBtn.setAttribute(
+            "data-share-action",
+            "refresh-workspace-keys",
+          );
+          refreshKeysBtn.addEventListener("click", () => {
+            const workspaceId = activeTarget.workspaceId;
+            this.close("refresh_workspace_keys");
+            this.deps.onRefreshWorkspaceKeys?.(workspaceId);
+          });
+          alertEl.appendChild(refreshKeysBtn);
+        } else {
+          alertEl.textContent = this.actionError;
+        }
         body.appendChild(alertEl);
       }
 

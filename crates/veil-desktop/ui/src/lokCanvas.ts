@@ -19,7 +19,11 @@
  *   false tamper alarms while pinning `.veil-watermark-layer` over the entire Office stage.
  */
 
-import { formatIpcError, type OpenDocumentSessionDto } from "./ipc.ts";
+import {
+  formatIpcError,
+  isWorkspaceKeysStaleError,
+  type OpenDocumentSessionDto,
+} from "./ipc.ts";
 import { validateWatermarkSpecForOpen } from "./desktopSecurityGuards.ts";
 import {
   clearCanvas2d,
@@ -94,6 +98,7 @@ export interface LokEditorControllerOptions {
   ipc?: Partial<LokIpcDeps>;
   onStatusNotice?: (message: string) => void;
   onError?: (message: string) => void;
+  onWorkspaceKeysStaleError?: (workspaceId: string) => void;
   onDocumentClosed?: (documentSessionId: string) => void;
   onDocumentSaved?: (response: EditorSaveDocumentResponseDto) => void;
   onViewportOpen?: (documentSessionId: string) => void;
@@ -1557,7 +1562,9 @@ export class LokEditorController {
       }
       const msg = formatIpcError(err);
       this.saveStatusEl.textContent = "Save failed";
-      if (msg.toLowerCase().includes("conflict")) {
+      if (isWorkspaceKeysStaleError(err) && this.opts.onWorkspaceKeysStaleError) {
+        this.opts.onWorkspaceKeysStaleError(this.activeDocument.workspace_id);
+      } else if (msg.toLowerCase().includes("conflict")) {
         this.conflictBannerEl.textContent = `Sync conflict: ${msg}`;
         setHidden(this.conflictBannerEl, false);
       } else {

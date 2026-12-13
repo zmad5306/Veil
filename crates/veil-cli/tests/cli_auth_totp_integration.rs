@@ -1223,6 +1223,7 @@ async fn human_readable_flow_and_device_revoke_leaks_zero_secrets() {
         .await
         .unwrap();
     assert!(revoke_out.stdout.contains("Revoked device `dev_eve_01`"));
+    assert!(!revoke_out.stdout.contains("rotate-wkek"));
     non_enroll_stdout.push_str(&revoke_out.stdout);
 
     let status_out = harness.run(&["status"], &mut empty_in).await.unwrap();

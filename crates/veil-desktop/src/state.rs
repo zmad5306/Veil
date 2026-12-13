@@ -3526,6 +3526,11 @@ impl DesktopAppState {
                 entries,
                 folders: m.folders.iter().cloned().collect(),
                 unindexed_blobs,
+                wk_version: retrieved.current_key_version,
+                wkek_stale: retrieved.is_wkek_stale(),
+                wkek_stale_reason: retrieved.wkek_stale_reason.clone(),
+                wkek_stale_since: retrieved.wkek_stale_since,
+                caller_can_rotate_wkek: retrieved.caller_can_rotate_wkek(),
             }
         });
         manifest_handle.purge_now();
@@ -6221,6 +6226,190 @@ impl DesktopAppState {
         Ok(self.api.with_clock(Arc::clone(&self.clock)))
     }
 
+    /// Returns a clock-wired [`VeilApiClient`] that attaches `DPoP` signing when the
+    /// session's RAM `unlocked_vault` is currently unlocked and live, or falls back to a
+    /// Bearer-only client WITHOUT failing `VaultLocked` when the vault is locked.
+    ///
+    /// Used by read-only `GET /v1/devices` (`list_account_devices`), which enforces
+    /// `require_session` only on `veil-server`.
+    pub(crate) fn optional_dpop_or_bearer_api_client(
+        &self,
+        expected_session_id: Uuid,
+    ) -> Result<VeilApiClient, DesktopError> {
+        let vault_opt = {
+            let slot = lock_unpoisoned(&self.session);
+            match &*slot {
+                SessionSlot::Authenticated {
+                    session_id,
+                    unlocked_vault,
+                    ..
+                } if *session_id == expected_session_id => unlocked_vault.clone(),
+                _ => {
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session locked, logged out, or switched".to_owned(),
+                    ));
+                }
+            }
+        };
+
+        if let Some((dev_id, handle)) = vault_opt
+            && !handle.is_purged()
+        {
+            return Ok(self.api_client_for_keypair(&dev_id, &handle));
+        }
+
+        Ok(self.api.with_clock(Arc::clone(&self.clock)))
+    }
+
+    /// Atomically snapshots `(user_id, active_device_id, unlocked_vault_device_id)` for
+    /// `expected_session_id` under `self.session`.
+    pub(crate) fn authenticated_session_device_snapshot(
+        &self,
+        expected_session_id: Uuid,
+    ) -> Result<(String, Option<String>, Option<DeviceId>), DesktopError> {
+        let slot = lock_unpoisoned(&self.session);
+        match &*slot {
+            SessionSlot::Authenticated {
+                session_id,
+                user_id,
+                active_device_id,
+                unlocked_vault,
+                ..
+            } if *session_id == expected_session_id => {
+                let unlocked_dev_id = unlocked_vault
+                    .as_ref()
+                    .and_then(|(dev_id, handle)| (!handle.is_purged()).then(|| dev_id.clone()));
+                Ok((user_id.clone(), active_device_id.clone(), unlocked_dev_id))
+            }
+            _ => Err(DesktopError::SessionLocked(
+                "desktop session locked, logged out, or switched".to_owned(),
+            )),
+        }
+    }
+
+    /// Atomically checks whether the current session slot (including `Authenticated`,
+    /// `Locked`, or `PendingTotp`) carries `revoked_device_id` — or matches
+    /// `expected_session_id` when `force_if_session_matches` is `true` — and, if so,
+    /// deterministically purges all RAM secrets, unlocked vault handles, active documents,
+    /// watermark state, and subsystem purge hooks, transitioning directly to
+    /// `SessionSlot::Unauthenticated` so a revoked device is never retained in RAM or
+    /// carried forward in `SessionSlot::Locked`.
+    ///
+    /// Returns `(true, summary)` if a matching slot was purged and transitioned to
+    /// `Unauthenticated`, or `(false, zero_summary)` otherwise.
+    ///
+    /// Enforces canonical lock order (`session` -> `active_documents`) and releases all
+    /// mutexes before invoking purge hooks.
+    #[must_use]
+    pub(crate) fn purge_session_for_revoked_device_if_matching(
+        &self,
+        expected_session_id: Uuid,
+        revoked_device_id: &DeviceId,
+        force_if_session_matches: bool,
+    ) -> (bool, PurgeSummary) {
+        let zero_summary = PurgeSummary {
+            purged_document_sessions: 0,
+            purged_secret_targets: 0,
+        };
+        let drained_docs = {
+            let mut slot = lock_unpoisoned(&self.session);
+            match &*slot {
+                SessionSlot::Authenticated {
+                    handle,
+                    session_id,
+                    active_device_id,
+                    unlocked_vault,
+                    ..
+                } => {
+                    let device_matches = active_device_id.as_deref()
+                        == Some(revoked_device_id.as_str())
+                        || unlocked_vault
+                            .as_ref()
+                            .is_some_and(|(dev_id, _)| dev_id == revoked_device_id);
+                    let forced_match =
+                        *session_id == expected_session_id && force_if_session_matches;
+                    if !(device_matches || forced_match) {
+                        return (false, zero_summary);
+                    }
+                    let _ = self.bump_login_generation_locked(&slot);
+                    handle.purge_now();
+                    if let Some((_, vault_handle)) = unlocked_vault {
+                        vault_handle.purge_now();
+                    }
+                    *slot = SessionSlot::Unauthenticated;
+                    let mut docs = lock_unpoisoned(&self.active_documents);
+                    drain_active_documents_locked(&mut docs)
+                }
+                SessionSlot::Locked {
+                    active_device_id, ..
+                } if active_device_id.as_deref() == Some(revoked_device_id.as_str()) => {
+                    let _ = self.bump_login_generation_locked(&slot);
+                    *slot = SessionSlot::Unauthenticated;
+                    let mut docs = lock_unpoisoned(&self.active_documents);
+                    drain_active_documents_locked(&mut docs)
+                }
+                SessionSlot::PendingTotp {
+                    handle,
+                    active_device_id,
+                    ..
+                } if active_device_id.as_deref() == Some(revoked_device_id.as_str()) => {
+                    let _ = self.bump_login_generation_locked(&slot);
+                    handle.purge_now();
+                    *slot = SessionSlot::Unauthenticated;
+                    let mut docs = lock_unpoisoned(&self.active_documents);
+                    drain_active_documents_locked(&mut docs)
+                }
+                _ => {
+                    return (false, zero_summary);
+                }
+            }
+        };
+
+        let doc_purge = self.purge_drained_documents(drained_docs);
+        self.watermark_state().purge();
+        let file_close_report = self.session_registry.on_file_close();
+        let idle_report = self.session_registry.on_idle_timeout();
+
+        tracing::info!(
+            purged_document_sessions = doc_purge.purged_document_sessions,
+            "purged desktop session and credentials after self-device revocation"
+        );
+
+        (
+            true,
+            PurgeSummary {
+                purged_document_sessions: doc_purge.purged_document_sessions,
+                purged_secret_targets: doc_purge.purged_secret_targets
+                    + file_close_report.purged_targets
+                    + idle_report.purged_targets,
+            },
+        )
+    }
+
+    /// Convenience delegate to [`crate::workspace_keys::rotate_workspace_wkek_inner`].
+    pub async fn rotate_workspace_wkek(
+        &self,
+        request: crate::workspace_keys::RotateWorkspaceWkekRequest,
+    ) -> Result<crate::workspace_keys::RotateWorkspaceWkekResponseDto, DesktopError> {
+        crate::workspace_keys::rotate_workspace_wkek_inner(self, request).await
+    }
+
+    /// Convenience delegate to [`crate::workspace_keys::list_account_devices_inner`].
+    pub async fn list_account_devices(
+        &self,
+        request: crate::workspace_keys::ListAccountDevicesRequest,
+    ) -> Result<crate::workspace_keys::AccountDevicesDto, DesktopError> {
+        crate::workspace_keys::list_account_devices_inner(self, request).await
+    }
+
+    /// Convenience delegate to [`crate::workspace_keys::revoke_account_device_inner`].
+    pub async fn revoke_account_device(
+        &self,
+        request: crate::workspace_keys::RevokeAccountDeviceRequest,
+    ) -> Result<crate::workspace_keys::RevokeAccountDeviceResponseDto, DesktopError> {
+        crate::workspace_keys::revoke_account_device_inner(self, request).await
+    }
+
     /// Returns a reference to the local owner-only [`SessionStore`] (keystores & pins).
     #[must_use]
     pub(crate) fn session_store(&self) -> &SessionStore {
@@ -7286,7 +7475,7 @@ fn to_access_grant_dto(assignment: &WorkspaceRoleAssignmentDto) -> DocumentAcces
     }
 }
 
-fn map_dpop_missing_to_vault_locked(err: CliError) -> DesktopError {
+pub(crate) fn map_dpop_missing_to_vault_locked(err: CliError) -> DesktopError {
     match &err {
         CliError::Server {
             status: 401, code, ..
@@ -13035,5 +13224,114 @@ mod tests {
                 "expected {code} to trigger authoritative refresh revocation"
             );
         }
+    }
+
+    #[test]
+    fn purge_session_for_revoked_device_covers_pending_totp_locked_and_new_session_slots() {
+        let tmp = tempdir().unwrap();
+        let state = test_state(&tmp);
+        let now = state.now();
+        let expected_sid = Uuid::new_v4();
+        let other_sid = Uuid::new_v4();
+        let revoked_dev = DeviceId::new("dev_revoked_slot").unwrap();
+        let other_dev = DeviceId::new("dev_other_slot").unwrap();
+
+        let make_handle = |sid: Uuid, dev: &str| {
+            state.session_registry.register_secret(LocalSession {
+                version: SESSION_SCHEMA_VERSION,
+                server_url: "http://127.0.0.1:8443".to_owned(),
+                user_id: "usr_slot_test".to_owned(),
+                username: "slot@veil.test".to_owned(),
+                session_id: sid,
+                role: "editor".to_owned(),
+                access_token: SecretText::new("tok_slot".to_owned()),
+                refresh_token: SecretText::new("ref_slot".to_owned()),
+                access_expires_at: now + chrono::Duration::minutes(10),
+                refresh_expires_at: now + chrono::Duration::hours(1),
+                totp_enrolled: true,
+                step_up_token: None,
+                step_up_verified_at: None,
+                step_up_expires_at: None,
+                active_device_id: Some(dev.to_owned()),
+            })
+        };
+
+        // 1. Locked with DIFFERENT device must remain untouched.
+        *lock_unpoisoned(&state.session) = SessionSlot::Locked {
+            user_id: "usr_slot_test".to_owned(),
+            username: "slot@veil.test".to_owned(),
+            role: "editor".to_owned(),
+            totp_enrolled: true,
+            active_device_id: Some(other_dev.as_str().to_owned()),
+        };
+        let (purged, _) =
+            state.purge_session_for_revoked_device_if_matching(expected_sid, &revoked_dev, true);
+        assert!(!purged);
+        assert_eq!(state.session_state().status, SessionLifecycleStatus::Locked);
+
+        // 2. PendingTotp with DIFFERENT device must remain untouched; REVOKED device MUST purge.
+        for (dev, force, expect_purged) in [
+            (other_dev.as_str(), true, false),
+            (revoked_dev.as_str(), false, true),
+        ] {
+            let pending = make_handle(other_sid, dev);
+            *lock_unpoisoned(&state.session) = SessionSlot::PendingTotp {
+                handle: pending.clone(),
+                user_id: "usr_slot_test".to_owned(),
+                username: "slot@veil.test".to_owned(),
+                session_id: other_sid,
+                role: "editor".to_owned(),
+                totp_enrolled: true,
+                access_expires_at: now + chrono::Duration::minutes(10),
+                active_device_id: Some(dev.to_owned()),
+            };
+            let (purged, _) = state.purge_session_for_revoked_device_if_matching(
+                expected_sid,
+                &revoked_dev,
+                force,
+            );
+            assert_eq!(purged, expect_purged);
+            assert_eq!(pending.is_purged(), expect_purged);
+            if expect_purged {
+                assert_eq!(
+                    state.session_state().status,
+                    SessionLifecycleStatus::Unauthenticated
+                );
+                assert!(state.session_state().active_device_id.is_none());
+            } else {
+                assert_eq!(
+                    state.session_state().status,
+                    SessionLifecycleStatus::PendingTotp
+                );
+            }
+        }
+
+        // 3. Brand-new Authenticated session (different session_id) carrying REVOKED device
+        //    MUST ALSO be purged -> Unauthenticated.
+        let new_auth_handle = make_handle(other_sid, revoked_dev.as_str());
+        *lock_unpoisoned(&state.session) = SessionSlot::Authenticated {
+            handle: new_auth_handle.clone(),
+            user_id: "usr_slot_test".to_owned(),
+            username: "slot@veil.test".to_owned(),
+            session_id: other_sid,
+            role: "editor".to_owned(),
+            totp_enrolled: true,
+            totp_verified: true,
+            access_expires_at: now + chrono::Duration::minutes(10),
+            refresh_expires_at: now + chrono::Duration::hours(1),
+            refresh_epoch: 0,
+            step_up_expires_at: None,
+            active_device_id: Some(revoked_dev.as_str().to_owned()),
+            unlocked_vault: None,
+        };
+        let (purged, _) =
+            state.purge_session_for_revoked_device_if_matching(expected_sid, &revoked_dev, false);
+        assert!(purged);
+        assert!(new_auth_handle.is_purged());
+        assert_eq!(
+            state.session_state().status,
+            SessionLifecycleStatus::Unauthenticated
+        );
+        assert!(state.session_state().active_device_id.is_none());
     }
 }

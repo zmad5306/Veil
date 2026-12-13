@@ -1,5 +1,7 @@
 //! Client device X25519 key enrollment, listing, and revocation subcommands.
 
+use std::fmt::Write as _;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
@@ -9,11 +11,14 @@ use serde::Serialize;
 use veil_core::dpop::{
     DPOP_NONCE_LEN, build_device_self_pop_transcript, device_self_pop_kem_alg_id,
 };
-use veil_core::{DeviceId, DeviceKeyAlgorithm, UserId};
+use veil_core::{DeviceId, DeviceKeyAlgorithm, UserId, WorkspaceId};
 use veil_crypto::sha256_digest;
 
 use crate::client::{DeviceKeyDto, DeviceRevokeDto, DeviceSelfPopProof};
-use crate::commands::{CommandContext, sanitize_terminal_text, unlock_device_keypair_if_v3};
+use crate::commands::{
+    CommandContext, is_safe_copy_paste_workspace_id, sanitize_terminal_text,
+    unlock_device_keypair_if_v3,
+};
 use crate::error::CliError;
 use crate::keystore::EncryptedDeviceKeystore;
 use crate::{DeviceEnrollArgs, DeviceRevokeArgs};
@@ -449,7 +454,7 @@ fn render_device_enroll_output(
 pub async fn list(ctx: &mut CommandContext<'_>) -> Result<DeviceListOutput, CliError> {
     let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
     let active_device_id = session.active_device_id.clone();
-    let res = ctx.api.list_devices(&session.access_token).await;
+    let res = ctx.api.list_all_devices(&session.access_token).await;
     session.purge();
 
     let list = res?;
@@ -505,9 +510,21 @@ pub async fn revoke(
     // `session.active_device_id`, else `--device-id` (self-revocation). Unlock only if a
     // local v3 keystore exists for that caller device (preserving legacy v1/v2 & admin flows).
     let caller_device_id = match args.caller_device_id.as_deref() {
-        Some(explicit) => DeviceId::new(explicit)?,
+        Some(explicit) => match DeviceId::new(explicit) {
+            Ok(id) => id,
+            Err(err) => {
+                session.purge();
+                return Err(err.into());
+            }
+        },
         None => match session.active_device_id.as_deref() {
-            Some(active) => DeviceId::new(active)?,
+            Some(active) => match DeviceId::new(active) {
+                Ok(id) => id,
+                Err(err) => {
+                    session.purge();
+                    return Err(err.into());
+                }
+            },
             None => device_id.clone(),
         },
     };
@@ -558,18 +575,165 @@ pub async fn revoke(
     }
     session.purge();
 
-    if ctx.json {
-        ctx.write_json(&revoked)?;
-    } else {
-        writeln!(
-            ctx.stdout,
-            "Revoked device `{}` (status: {}, revoked_envelopes: {}).",
-            sanitize_terminal_text(&revoked.device_id),
-            sanitize_terminal_text(&revoked.status),
-            revoked.revoked_envelopes
-        )?;
-        ctx.stdout.flush()?;
-    }
+    render_device_revoke_output(ctx, &revoked)?;
 
     Ok(revoked)
+}
+
+fn format_device_revoke_text(revoked: &DeviceRevokeDto) -> String {
+    let mut buf = String::new();
+    let _ = writeln!(
+        buf,
+        "Revoked device `{}` (status: {}, revoked_envelopes: {}).",
+        sanitize_terminal_text(&revoked.device_id),
+        sanitize_terminal_text(&revoked.status),
+        revoked.revoked_envelopes
+    );
+
+    if revoked.affected_stale_workspace_ids.is_empty() {
+        return buf;
+    }
+
+    let _ = writeln!(
+        buf,
+        "Affected stale workspaces ({}) — new team-pool uploads and manifest shares are paused until WKEK rotation:",
+        revoked.affected_stale_workspace_ids.len()
+    );
+
+    let mut valid_workspace_ids: Vec<WorkspaceId> = Vec::new();
+    for raw_ws_id in &revoked.affected_stale_workspace_ids {
+        let sanitized = sanitize_terminal_text(raw_ws_id);
+        if is_safe_copy_paste_workspace_id(raw_ws_id)
+            && let Ok(valid) = WorkspaceId::new(raw_ws_id)
+        {
+            let _ = writeln!(buf, "  - {sanitized}");
+            valid_workspace_ids.push(valid);
+        } else {
+            let _ = writeln!(
+                buf,
+                "  - {sanitized} (invalid workspace_id; recovery command omitted)"
+            );
+        }
+    }
+
+    if !valid_workspace_ids.is_empty() {
+        let _ = writeln!(
+            buf,
+            "Rotate WKEK for each affected workspace (Owner/Admin):"
+        );
+        for ws_id in &valid_workspace_ids {
+            let _ = writeln!(
+                buf,
+                "  veil workspace rotate-wkek --workspace-id {}",
+                sanitize_terminal_text(ws_id.as_str())
+            );
+        }
+    }
+
+    buf
+}
+
+fn render_device_revoke_output(
+    ctx: &mut CommandContext<'_>,
+    revoked: &DeviceRevokeDto,
+) -> Result<(), CliError> {
+    if ctx.json {
+        ctx.write_json(revoked)?;
+    } else {
+        let rendered = format_device_revoke_text(revoked);
+        write!(ctx.stdout, "{rendered}")?;
+        ctx.stdout.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_revoke_dto(affected: Vec<&str>) -> DeviceRevokeDto {
+        DeviceRevokeDto {
+            device_id: "dev_01".to_owned(),
+            user_id: "usr_alice".to_owned(),
+            status: "revoked".to_owned(),
+            revoked_at: DateTime::parse_from_rfc3339("2026-12-13T13:50:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            revoked_envelopes: 2,
+            affected_stale_workspace_ids: affected.into_iter().map(str::to_owned).collect(),
+        }
+    }
+
+    #[test]
+    fn format_device_revoke_text_omits_stale_section_when_no_workspaces_affected() {
+        let mut dto = sample_revoke_dto(vec![]);
+        dto.revoked_envelopes = 0;
+        let text = format_device_revoke_text(&dto);
+        assert_eq!(
+            text,
+            "Revoked device `dev_01` (status: revoked, revoked_envelopes: 0).\n"
+        );
+        assert!(!text.contains("rotate-wkek"));
+        assert!(!text.contains("Affected stale workspaces"));
+    }
+
+    #[test]
+    fn format_device_revoke_text_prints_sanitized_workspaces_and_copy_paste_rotate_commands() {
+        let dto = sample_revoke_dto(vec![
+            "ws_00000000-0000-4000-8000-000000000001",
+            "ws_alpha_2",
+        ]);
+        let text = format_device_revoke_text(&dto);
+        assert!(
+            text.starts_with("Revoked device `dev_01` (status: revoked, revoked_envelopes: 2).\n")
+        );
+        assert!(text.contains("Affected stale workspaces (2)"));
+        assert!(text.contains("  - ws_00000000-0000-4000-8000-000000000001\n"));
+        assert!(text.contains("  - ws_alpha_2\n"));
+        assert!(text.contains("Rotate WKEK for each affected workspace (Owner/Admin):\n"));
+        assert!(text.contains(
+            "  veil workspace rotate-wkek --workspace-id ws_00000000-0000-4000-8000-000000000001\n"
+        ));
+        assert!(text.contains("  veil workspace rotate-wkek --workspace-id ws_alpha_2\n"));
+    }
+
+    #[test]
+    fn format_device_revoke_text_sanitizes_ansi_bidi_and_omits_command_for_invalid_workspace_ids() {
+        let dto = sample_revoke_dto(vec![
+            "ws_bad; rm -rf /",
+            "ws_bad$(whoami)",
+            "ws_\x1b[31mred\u{202e}evil",
+            "--remove-member",
+            "-h",
+            "-x",
+            "not_ws_prefix",
+            "ws_safe_1",
+        ]);
+        let text = format_device_revoke_text(&dto);
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\u{202e}'));
+        assert!(text.contains("\\x1b[31mred\\u{202e}evil"));
+        assert!(
+            text.contains("  - --remove-member (invalid workspace_id; recovery command omitted)")
+        );
+        assert!(text.contains("  - -h (invalid workspace_id; recovery command omitted)"));
+        assert!(
+            text.contains("  - not_ws_prefix (invalid workspace_id; recovery command omitted)")
+        );
+        assert!(text.contains("  veil workspace rotate-wkek --workspace-id ws_safe_1\n"));
+        for line in text.lines() {
+            if line.contains("veil workspace rotate-wkek --workspace-id") {
+                assert_eq!(
+                    line,
+                    "  veil workspace rotate-wkek --workspace-id ws_safe_1"
+                );
+            }
+        }
+
+        // When every workspace ID is invalid or option-like, omit the rotate-wkek header entirely.
+        let all_invalid = sample_revoke_dto(vec!["ws_bad; id", "--remove-member", "-h"]);
+        let all_invalid_text = format_device_revoke_text(&all_invalid);
+        assert!(!all_invalid_text.contains("Rotate WKEK for each affected workspace"));
+        assert!(!all_invalid_text.contains("veil workspace rotate-wkek"));
+    }
 }

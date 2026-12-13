@@ -35,15 +35,17 @@ use veil_cli::{
     KEYSTORE_FORMAT_VERSION_V3, ScriptedSecretInput, SecretText, SessionStore,
     WORKSPACE_MANIFEST_RESOURCE_ID, run_cli_with_io_and_clock,
 };
-use veil_core::{DeviceId, ResourceId, WorkspaceId};
+use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
-    CryptoError, KdfParams, ML_KEM_768_CIPHERTEXT_LEN, ML_KEM_768_PUBLIC_KEY_LEN, MemoryLockPolicy,
-    PurgeRegistry,
+    ClientKeyPair, CryptoError, KdfParams, ML_KEM_768_CIPHERTEXT_LEN, ML_KEM_768_PUBLIC_KEY_LEN,
+    MemoryLockPolicy, PurgeRegistry,
 };
 use veil_server::{
-    AppState, Argon2Config, BOOTSTRAP_TOKEN_HEADER, Clock as _, InMemoryAuditStore,
-    InMemoryIdentityStore, InMemoryKeyVaultStore, InMemoryPolicyStore, KeyVaultStore as _,
-    STEP_UP_HEADER, SecretBytes32, SecretString, ServerConfig, TestClock, build_router,
+    AppState, Argon2Config, BOOTSTRAP_TOKEN_HEADER, Clock as _, DeviceKeyStatus,
+    DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceTrustPosture, HardwareIsolationPosture,
+    InMemoryAuditStore, InMemoryIdentityStore, InMemoryKeyVaultStore, InMemoryPolicyStore,
+    KeyVaultStore as _, STEP_UP_HEADER, SecretBytes32, SecretString, ServerConfig, TestClock,
+    build_router,
 };
 
 const BOOTSTRAP_SECRET: &str = "veil-m6-pq-cli-e2e-bootstrap-2026";
@@ -2443,4 +2445,382 @@ async fn cli_require_pq_preflights_rotate_wkek_and_enforces_team_pool_and_rotate
         .json();
     assert_eq!(rot_all_ok["wk_version"], 2);
     assert!(rot_all_ok["rotated_documents"].as_u64().unwrap() >= 3);
+}
+
+#[tokio::test]
+async fn rotate_wkek_require_pq_forwards_flag_and_triggers_server_409_classical_blocker() {
+    use std::sync::Mutex;
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::Request;
+    use axum::response::Response;
+
+    struct RotateInterceptProxy {
+        upstream: String,
+        http: reqwest::Client,
+        key_vault: Arc<InMemoryKeyVaultStore>,
+        clock: Arc<TestClock>,
+        captured_rotate_bodies: Arc<Mutex<Vec<Value>>>,
+        inject_device_on_rotate: Arc<Mutex<Option<(String, String)>>>,
+    }
+
+    async fn intercept_handler(
+        State(state): State<Arc<RotateInterceptProxy>>,
+        req: Request<Body>,
+    ) -> Response {
+        let method = req.method().clone();
+        let uri = req.uri().clone();
+        let path_and_query = uri
+            .path_and_query()
+            .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned());
+        let headers = req.headers().clone();
+        let body_bytes = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
+
+        if method == axum::http::Method::POST && uri.path() == "/v1/keys/rotate" {
+            let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+            state.captured_rotate_bodies.lock().unwrap().push(parsed);
+
+            let maybe_inject = state.inject_device_on_rotate.lock().unwrap().take();
+            if let Some((target_user_id, device_id)) = maybe_inject {
+                let kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+                let rec = DevicePublicKeyRecord {
+                    device_id: DeviceId::new(&device_id).unwrap(),
+                    user_id: UserId::new(&target_user_id).unwrap(),
+                    public_key_x25519: *kp.public_key().as_bytes(),
+                    public_key_mlkem768: None,
+                    public_key_ed25519: None,
+                    algorithm: DevicePublicKeyAlgorithm::X25519,
+                    trust_posture: DeviceTrustPosture::Untrusted,
+                    hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+                    label: None,
+                    status: DeviceKeyStatus::Active,
+                    enrolled_at: state.clock.now(),
+                    revoked_at: None,
+                };
+                state.key_vault.register_device_key(rec).await.unwrap();
+            }
+        }
+
+        let mut out_req = state.http.request(
+            reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap(),
+            format!("{}{}", state.upstream, path_and_query),
+        );
+        for (name, val) in &headers {
+            if name != axum::http::header::HOST {
+                out_req = out_req.header(name.as_str(), val.as_bytes());
+            }
+        }
+        let upstream_resp = out_req.body(body_bytes.to_vec()).send().await.unwrap();
+        let status = axum::http::StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap();
+        let resp_headers = upstream_resp.headers().clone();
+        let resp_bytes = upstream_resp.bytes().await.unwrap_or_default();
+        let mut builder = Response::builder().status(status);
+        for (name, val) in &resp_headers {
+            if let Ok(v) = axum::http::HeaderValue::from_bytes(val.as_bytes()) {
+                builder = builder.header(name.as_str(), v);
+            }
+        }
+        builder.body(Body::from(resp_bytes)).unwrap()
+    }
+
+    fn count_blobs(ws_dir: &Path) -> usize {
+        fs::read_dir(ws_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .count()
+    }
+
+    // Spawn server with VEIL_REQUIRE_PQ_HYBRID_KEM=false so ONLY client `require_pq: true` enables strict PQ.
+    let mut h = PqCliHarness::spawn(false).await;
+    let upstream_url = h.server_url.clone();
+
+    let captured_rotate_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let inject_device_on_rotate: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+    let proxy_state = Arc::new(RotateInterceptProxy {
+        upstream: upstream_url,
+        http: Client::new(),
+        key_vault: Arc::clone(&h.key_vault),
+        clock: Arc::clone(&h.clock),
+        captured_rotate_bodies: Arc::clone(&captured_rotate_bodies),
+        inject_device_on_rotate: Arc::clone(&inject_device_on_rotate),
+    });
+    let proxy_router = Router::new()
+        .fallback(intercept_handler)
+        .with_state(proxy_state);
+    let proxy_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_handle = tokio::spawn(async move {
+        let _ = axum::serve(proxy_listener, proxy_router).await;
+    });
+    h.server_url = format!("http://{proxy_addr}");
+
+    let mut admin = h.bootstrap_admin().await;
+    let owner = h
+        .enroll_user(
+            "s183_pq_owner",
+            "s183_pq_owner@veil.test",
+            "PqOwnerPass!2026",
+            "dev_s183_pq_owner",
+            "PqOwnerDev!1",
+            false,
+        )
+        .await;
+    let bob = h
+        .enroll_user(
+            "s183_pq_bob",
+            "s183_pq_bob@veil.test",
+            "PqBobPass!2026",
+            "dev_s183_pq_bob",
+            "PqBobDev!1",
+            false,
+        )
+        .await;
+
+    // Enroll a second temporary owner device in its own config dir so revoking it transitions the workspace to stale.
+    let temp_cfg = h.work_dir.path().join("cfg_s183_pq_owner_temp");
+    fs::create_dir_all(&temp_cfg).unwrap();
+    h.advance_totp_window();
+    let mut temp_login_in = ScriptedSecretInput::from_stdin_lines([
+        "PqOwnerPass!2026".to_owned(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    h.run_cli(
+        &temp_cfg,
+        &[
+            "login",
+            "--email",
+            "s183_pq_owner@veil.test",
+            "--password-stdin",
+            "--totp-stdin",
+        ],
+        &mut temp_login_in,
+    )
+    .await
+    .unwrap();
+    h.advance_totp_window();
+    let mut temp_in = ScriptedSecretInput::from_stdin_lines([
+        "PqOwnerTempDev!1".to_owned(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    h.run_cli(
+        &temp_cfg,
+        &[
+            "device",
+            "enroll",
+            "--device-id",
+            "dev_s183_pq_owner_temp",
+            "--totp-stdin",
+            "--passphrase-stdin",
+        ],
+        &mut temp_in,
+    )
+    .await
+    .unwrap();
+
+    let ws_id = "ws_00000000-0000-4000-8000-00000000183c";
+    h.assign_role(&mut admin, ws_id, &owner.user_id, "owner")
+        .await;
+    h.advance_totp_window();
+    let mut create_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&owner.totp_secret),
+        owner.passphrase.clone(),
+    ]);
+    let create_json = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Strict PQ Intercept Vault",
+                "--workspace-id",
+                ws_id,
+                "--device-id",
+                &owner.device_id,
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &mut create_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    let ws_dir = PathBuf::from(create_json["workspace_dir"].as_str().unwrap());
+
+    h.advance_totp_window();
+    let mut add_bob_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    h.run_cli(
+        &owner.config_dir,
+        &[
+            "workspace",
+            "add-member",
+            "--workspace-id",
+            ws_id,
+            "--user-id",
+            &bob.user_id,
+            "--role",
+            "editor",
+            "--device-id",
+            &owner.device_id,
+            "--passphrase-stdin",
+            "--totp-stdin",
+        ],
+        &mut add_bob_in,
+    )
+    .await
+    .unwrap();
+
+    // Revoke temporary owner device -> workspace becomes stale.
+    h.advance_totp_window();
+    let mut rev_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&owner.totp_secret),
+        owner.passphrase.clone(),
+    ]);
+    h.run_cli(
+        &owner.config_dir,
+        &[
+            "device",
+            "revoke",
+            "--device-id",
+            "dev_s183_pq_owner_temp",
+            "--caller-device-id",
+            &owner.device_id,
+            "--totp-stdin",
+            "--passphrase-stdin",
+        ],
+        &mut rev_in,
+    )
+    .await
+    .unwrap();
+
+    let blobs_before = count_blobs(&ws_dir);
+    assert_eq!(blobs_before, 1);
+
+    // 1. Arm proxy to inject a concurrent classical x25519 device for Bob right when POST /v1/keys/rotate arrives.
+    *inject_device_on_rotate.lock().unwrap() =
+        Some((bob.user_id.clone(), "dev_bob_concurrent_v1".to_owned()));
+    h.advance_totp_window();
+    let mut strict_rot_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let strict_err = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "workspace",
+                "rotate-wkek",
+                "--workspace-id",
+                ws_id,
+                "--device-id",
+                &owner.device_id,
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut strict_rot_in,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(strict_err.http_status(), Some(409));
+    assert_eq!(
+        strict_err.server_code(),
+        Some("CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION"),
+        "expected live server 409 CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION, got: {strict_err:?}"
+    );
+    assert_eq!(
+        count_blobs(&ws_dir),
+        blobs_before,
+        "uncommitted staged manifest blob MUST be deleted on definitive 409 rejection"
+    );
+
+    // Verify wire body carried `"require_pq": true`.
+    {
+        let bodies = captured_rotate_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].get("require_pq"), Some(&json!(true)));
+    }
+
+    // Verify workspace remains stale at wk_version == 1.
+    h.advance_totp_window();
+    let mut st_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let st_json = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_id,
+                "--device-id",
+                &owner.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut st_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(st_json["wk_version"], 1);
+    assert_eq!(st_json["wkek_epoch_status"], "stale");
+
+    // 2. Negative control (NO --require-pq): inject another concurrent classical device on POST /v1/keys/rotate.
+    // Wire JSON MUST omit `require_pq`, server returns 409 ROTATION_ROSTER_INCOMPLETE (not CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION),
+    // and staged manifest blob is again rolled back cleanly.
+    *inject_device_on_rotate.lock().unwrap() =
+        Some((bob.user_id.clone(), "dev_bob_concurrent_v2".to_owned()));
+    h.advance_totp_window();
+    let mut non_strict_rot_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let roster_err = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "workspace",
+                "rotate-wkek",
+                "--workspace-id",
+                ws_id,
+                "--device-id",
+                &owner.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut non_strict_rot_in,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(roster_err.http_status(), Some(409));
+    assert_eq!(
+        roster_err.server_code(),
+        Some("ROTATION_ROSTER_INCOMPLETE"),
+        "without --require-pq, concurrent device must return 409 ROTATION_ROSTER_INCOMPLETE, got: {roster_err:?}"
+    );
+    assert_eq!(
+        count_blobs(&ws_dir),
+        blobs_before,
+        "uncommitted staged manifest blob MUST be deleted on 409 ROTATION_ROSTER_INCOMPLETE"
+    );
+    {
+        let bodies = captured_rotate_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[1].get("require_pq").is_none());
+    }
+
+    proxy_handle.abort();
 }

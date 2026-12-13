@@ -162,6 +162,9 @@ fn print_help() {
     println!(
         "    VEIL_DPOP_MAX_SKEW_SECS                 Max allowed DPoP clock skew in seconds, clamped to 15..=300 (default: 60)"
     );
+    println!(
+        "    VEIL_ENFORCE_STALE_WKEK_ON_REVOCATION   Fail closed (409 WKEK_EPOCH_STALE) on team-pool writes & manifest share while stale (default: true)"
+    );
 }
 
 fn init_tracing() {

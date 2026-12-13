@@ -25,12 +25,18 @@ use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use totp_rs::{Algorithm, Secret, TOTP};
-use veil_cli::{Cli, CliClock, CliError, ScriptedSecretInput, run_cli_with_io_and_clock};
-use veil_crypto::KdfParams;
+use veil_cli::{
+    Cli, CliClock, CliError, ScriptedSecretInput, WORKSPACE_MANIFEST_RESOURCE_ID,
+    run_cli_with_io_and_clock,
+};
+use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
+use veil_crypto::{Ed25519SigningKey, HybridClientKeyPair, KdfParams, MemoryLockPolicy};
 use veil_server::{
-    AppState, Argon2Config, BOOTSTRAP_TOKEN_HEADER, Clock as _, InMemoryAuditStore,
-    InMemoryIdentityStore, InMemoryKeyVaultStore, InMemoryPolicyStore, STEP_UP_HEADER,
-    SecretBytes32, SecretString, ServerConfig, TestClock, build_router,
+    AppState, Argon2Config, BOOTSTRAP_TOKEN_HEADER, Clock as _, DeviceKeyStatus,
+    DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceTrustPosture, HardwareIsolationPosture,
+    InMemoryAuditStore, InMemoryIdentityStore, InMemoryKeyVaultStore, InMemoryPolicyStore,
+    KeyVaultStore as _, STEP_UP_HEADER, SecretBytes32, SecretString, ServerConfig, TestClock,
+    build_router,
 };
 
 const BOOTSTRAP_SECRET: &str = "veil-m5-wkek-cli-e2e-bootstrap-2026";
@@ -69,6 +75,7 @@ struct EnrolledUser {
 struct M5CliHarness {
     server_url: String,
     clock: Arc<TestClock>,
+    key_vault: Arc<InMemoryKeyVaultStore>,
     http: Client,
     sync_root: TempDir,
     work_dir: TempDir,
@@ -77,11 +84,17 @@ struct M5CliHarness {
 
 impl M5CliHarness {
     async fn spawn() -> Self {
+        Self::spawn_with_max_devices(64).await
+    }
+
+    async fn spawn_with_max_devices(max_devices_per_user: usize) -> Self {
         let initial_time = Utc::now();
         let clock = Arc::new(TestClock::new(initial_time));
         let identity_store = Arc::new(InMemoryIdentityStore::new());
         let policy_store = Arc::new(InMemoryPolicyStore::new());
-        let key_vault = Arc::new(InMemoryKeyVaultStore::new());
+        let key_vault = Arc::new(InMemoryKeyVaultStore::with_max_devices_per_user(
+            max_devices_per_user,
+        ));
         let audit_store = Arc::new(InMemoryAuditStore::new());
 
         let mut config = ServerConfig::from_lookup(|key| {
@@ -98,12 +111,13 @@ impl M5CliHarness {
         config.capability_claim_ttl_secs = 120;
         config.totp_max_attempts = 10;
         config.totp_rate_limit_window_secs = 180;
+        config.max_devices_per_user = max_devices_per_user;
 
         let state = AppState::with_stores(
             Arc::new(config),
             identity_store,
             policy_store,
-            key_vault,
+            Arc::clone(&key_vault) as Arc<dyn veil_server::KeyVaultStore>,
             audit_store,
             Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
         )
@@ -121,6 +135,7 @@ impl M5CliHarness {
         Self {
             server_url: format!("http://{addr}"),
             clock,
+            key_vault,
             http: Client::new(),
             sync_root: tempfile::tempdir().unwrap(),
             work_dir: tempfile::tempdir().unwrap(),
@@ -172,6 +187,77 @@ impl M5CliHarness {
             config_dir.display().to_string(),
             "--sync-root".to_owned(),
             self.sync_root.path().display().to_string(),
+        ];
+        argv.extend(extra_args.iter().map(|s| (*s).to_owned()));
+
+        let cli = Cli::parse_from(argv);
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let res = run_cli_with_io_and_clock(
+            cli,
+            KdfParams::new(1024, 1, 1).unwrap(),
+            self.cli_clock(),
+            input,
+            &mut stdout_buf,
+            &mut stderr_buf,
+        )
+        .await;
+
+        res.map(|()| CmdOutput {
+            stdout: String::from_utf8(stdout_buf).unwrap(),
+            stderr: String::from_utf8(stderr_buf).unwrap(),
+        })
+    }
+
+    async fn run_cli_without_storage(
+        &self,
+        config_dir: &Path,
+        extra_args: &[&str],
+        input: &mut ScriptedSecretInput,
+    ) -> Result<CmdOutput, CliError> {
+        let mut argv = vec![
+            "veil".to_owned(),
+            "--server-url".to_owned(),
+            self.server_url.clone(),
+            "--config-dir".to_owned(),
+            config_dir.display().to_string(),
+        ];
+        argv.extend(extra_args.iter().map(|s| (*s).to_owned()));
+
+        let cli = Cli::parse_from(argv);
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let res = run_cli_with_io_and_clock(
+            cli,
+            KdfParams::new(1024, 1, 1).unwrap(),
+            self.cli_clock(),
+            input,
+            &mut stdout_buf,
+            &mut stderr_buf,
+        )
+        .await;
+
+        res.map(|()| CmdOutput {
+            stdout: String::from_utf8(stdout_buf).unwrap(),
+            stderr: String::from_utf8(stderr_buf).unwrap(),
+        })
+    }
+
+    async fn run_cli_with_sync_root(
+        &self,
+        config_dir: &Path,
+        sync_root: &Path,
+        extra_args: &[&str],
+        input: &mut ScriptedSecretInput,
+    ) -> Result<CmdOutput, CliError> {
+        let mut argv = vec![
+            "veil".to_owned(),
+            "--server-url".to_owned(),
+            self.server_url.clone(),
+            "--config-dir".to_owned(),
+            config_dir.display().to_string(),
+            "--sync-root".to_owned(),
+            sync_root.display().to_string(),
         ];
         argv.extend(extra_args.iter().map(|s| (*s).to_owned()));
 
@@ -381,6 +467,64 @@ impl M5CliHarness {
             passphrase: passphrase.to_owned(),
             config_dir,
         }
+    }
+
+    async fn enroll_extra_device(
+        &self,
+        label: &str,
+        email: &str,
+        password: &str,
+        totp_secret: &str,
+        device_id: &str,
+        passphrase: &str,
+    ) -> PathBuf {
+        let config_dir = self
+            .work_dir
+            .path()
+            .join(format!("cfg_{label}_{device_id}"));
+        fs::create_dir_all(&config_dir).unwrap();
+
+        self.advance_totp_window();
+        let mut login_in = ScriptedSecretInput::from_stdin_lines([
+            password.to_owned(),
+            self.generate_totp_code(totp_secret),
+        ]);
+        self.run_cli(
+            &config_dir,
+            &[
+                "--json",
+                "login",
+                "--email",
+                email,
+                "--password-stdin",
+                "--totp-stdin",
+            ],
+            &mut login_in,
+        )
+        .await
+        .unwrap();
+
+        self.advance_totp_window();
+        let mut dev_in = ScriptedSecretInput::from_stdin_lines([
+            passphrase.to_owned(),
+            self.generate_totp_code(totp_secret),
+        ]);
+        self.run_cli(
+            &config_dir,
+            &[
+                "--json",
+                "device",
+                "enroll",
+                "--device-id",
+                device_id,
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &mut dev_in,
+        )
+        .await
+        .unwrap();
+        config_dir
     }
 
     fn write_fixture(&self, name: &str, bytes: &[u8]) -> PathBuf {
@@ -1457,7 +1601,7 @@ impl M5CliHarness {
             Arc::new(config),
             identity_store,
             policy_store,
-            key_vault,
+            Arc::clone(&key_vault) as Arc<dyn veil_server::KeyVaultStore>,
             audit_store,
             Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
         )
@@ -1563,6 +1707,7 @@ impl M5CliHarness {
         Self {
             server_url: format!("http://{addr}"),
             clock,
+            key_vault,
             http: Client::new(),
             sync_root: tempfile::tempdir().unwrap(),
             work_dir: tempfile::tempdir().unwrap(),
@@ -2488,4 +2633,1114 @@ async fn m5_followup_cli_403_fail_closed_409_codes_rotate_all_403_and_lost_updat
             "rotate-all MUST fail closed on mid-batch {fatal_code}, got: {fatal_err:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn workspace_status_device_revoke_stale_gating_viewer_reads_and_rotate_wkek_recovery() {
+    let h = M5CliHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let owner = h
+        .enroll_user(
+            "s183_owner",
+            "s183_owner@veil.test",
+            "OwnerPass!2026",
+            "dev_owner_primary",
+            "OwnerDevPass!1",
+        )
+        .await;
+    let editor = h
+        .enroll_user(
+            "s183_editor",
+            "s183_editor@veil.test",
+            "EditorPass!2026",
+            "dev_editor_1",
+            "EditorDevPass!1",
+        )
+        .await;
+    let viewer = h
+        .enroll_user(
+            "s183_viewer",
+            "s183_viewer@veil.test",
+            "ViewerPass!2026",
+            "dev_viewer_1",
+            "ViewerDevPass!1",
+        )
+        .await;
+
+    // Enroll extra device `dev_owner_laptop` in its own config dir (ADR-005 1:1 session-device binding).
+    let _laptop_cfg = h
+        .enroll_extra_device(
+            "s183_owner_laptop",
+            "s183_owner@veil.test",
+            "OwnerPass!2026",
+            &owner.totp_secret,
+            "dev_owner_laptop",
+            "OwnerLaptopPass!1",
+        )
+        .await;
+
+    // Create two workspaces (ws_a, ws_b) using `dev_owner_primary` (create wraps all active owner devices,
+    // so both `dev_owner_primary` and `dev_owner_laptop` hold manifest envelopes on ws_a and ws_b).
+    let ws_a = "ws_00000000-0000-4000-8000-00000000183a";
+    let ws_b = "ws_00000000-0000-4000-8000-00000000183b";
+    for (ws_id, name) in [(ws_a, "Story 183 Alpha"), (ws_b, "Story 183 Beta")] {
+        h.assign_role(&mut admin, ws_id, &owner.user_id, "owner")
+            .await;
+        h.advance_totp_window();
+        let mut create_in = ScriptedSecretInput::from_stdin_lines([
+            h.generate_totp_code(&owner.totp_secret),
+            owner.passphrase.clone(),
+        ]);
+        h.run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "create",
+                "--name",
+                name,
+                "--workspace-id",
+                ws_id,
+                "--device-id",
+                &owner.device_id,
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &mut create_in,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Enroll a brand-new standalone device AFTER workspace creation so it holds ZERO manifest envelopes.
+    let _standalone_cfg = h
+        .enroll_extra_device(
+            "s183_owner_standalone",
+            "s183_owner@veil.test",
+            "OwnerPass!2026",
+            &owner.totp_secret,
+            "dev_owner_standalone",
+            "OwnerStandalonePass!1",
+        )
+        .await;
+
+    // Onboard Editor and Viewer into ws_a.
+    for (member, role) in [(&editor, "editor"), (&viewer, "viewer")] {
+        h.advance_totp_window();
+        let mut add_in = ScriptedSecretInput::from_stdin_lines([
+            owner.passphrase.clone(),
+            h.generate_totp_code(&owner.totp_secret),
+        ]);
+        h.run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "add-member",
+                "--workspace-id",
+                ws_a,
+                "--user-id",
+                &member.user_id,
+                "--role",
+                role,
+                "--device-id",
+                &owner.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut add_in,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Upload a team-pool doc `doc_v1` to ws_a.
+    let doc1_path = h.write_fixture("story183_doc1.txt", b"INITIAL_TEAM_DOCUMENT_V1");
+    h.advance_totp_window();
+    let mut enc1_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let doc1_json = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "encrypt",
+                "--workspace-id",
+                ws_a,
+                "--device-id",
+                &owner.device_id,
+                "--input",
+                doc1_path.to_str().unwrap(),
+                "--virtual-path",
+                "/Notes/Doc1.txt",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut enc1_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    let doc1_res_id = doc1_json["resource_id"].as_str().unwrap().to_owned();
+
+    // 1. Active `veil workspace status` WITH storage (--json & text).
+    h.advance_totp_window();
+    let mut st_json_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let active_json = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_a,
+                "--device-id",
+                &owner.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut st_json_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(active_json["workspace_id"], ws_a);
+    assert_eq!(active_json["wk_version"], 1);
+    assert_eq!(active_json["wkek_epoch_status"], "active");
+    assert!(active_json["wkek_stale_reason"].is_null());
+    assert!(active_json["wkek_stale_since"].is_null());
+    assert_eq!(active_json["all_active_envelopes_pq_hybrid"], true);
+    assert_eq!(active_json["access_mode"], "editable");
+    let rev_before = active_json["manifest_revision"].as_u64().unwrap();
+    assert!(rev_before >= 2);
+
+    h.advance_totp_window();
+    let mut st_text_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let active_text = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_a,
+                "--device-id",
+                &owner.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut st_text_in,
+        )
+        .await
+        .unwrap();
+    assert!(active_text.stdout.contains("wkek_epoch_status:  active"));
+    assert!(active_text.stdout.contains("manifest_revision:"));
+    assert!(!active_text.stdout.contains("action_required"));
+
+    // 2. Active `veil workspace status` WITHOUT storage configured succeeds cleanly with manifest_revision omitted.
+    h.advance_totp_window();
+    let mut st_nostor_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let nostor_json = h
+        .run_cli_without_storage(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_a,
+                "--device-id",
+                &owner.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut st_nostor_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(nostor_json["wk_version"], 1);
+    assert_eq!(nostor_json["wkek_epoch_status"], "active");
+    assert!(nostor_json.get("manifest_revision").is_none());
+
+    // 3. Revoke standalone device (zero affected workspaces) -> empty array in --json, single line in text.
+    h.advance_totp_window();
+    let mut rev_standalone_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&owner.totp_secret),
+        owner.passphrase.clone(),
+    ]);
+    let rev_standalone = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "device",
+                "revoke",
+                "--device-id",
+                "dev_owner_standalone",
+                "--caller-device-id",
+                &owner.device_id,
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &mut rev_standalone_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(rev_standalone["affected_stale_workspace_ids"], json!([]));
+
+    // 4. Revoke `dev_owner_laptop` (in BOTH ws_a and ws_b) in text mode -> lists both workspaces and exact rotate-wkek commands!
+    h.advance_totp_window();
+    let mut rev_laptop_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&owner.totp_secret),
+        owner.passphrase.clone(),
+    ]);
+    let rev_laptop_out = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "device",
+                "revoke",
+                "--device-id",
+                "dev_owner_laptop",
+                "--caller-device-id",
+                &owner.device_id,
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &mut rev_laptop_in,
+        )
+        .await
+        .unwrap();
+    assert!(
+        rev_laptop_out
+            .stdout
+            .contains("Revoked device `dev_owner_laptop`")
+    );
+    assert!(rev_laptop_out.stdout.contains(&format!("  - {ws_a}\n")));
+    assert!(rev_laptop_out.stdout.contains(&format!("  - {ws_b}\n")));
+    assert!(rev_laptop_out.stdout.contains(&format!(
+        "  veil workspace rotate-wkek --workspace-id {ws_a}\n"
+    )));
+    assert!(rev_laptop_out.stdout.contains(&format!(
+        "  veil workspace rotate-wkek --workspace-id {ws_b}\n"
+    )));
+
+    // 5. Stale `veil workspace status` as Owner, Viewer, and Editor + preserved reads + fail-closed write gating!
+    h.advance_totp_window();
+    let mut owner_stale_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let owner_stale_json = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_a,
+                "--device-id",
+                &owner.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut owner_stale_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(owner_stale_json["wk_version"], 1);
+    assert_eq!(owner_stale_json["wkek_epoch_status"], "stale");
+    assert_eq!(owner_stale_json["wkek_stale_reason"], "DEVICE_REVOKED");
+    assert!(owner_stale_json["wkek_stale_since"].is_string());
+
+    // Viewer can inspect status (view_only) AND open existing doc_v1 while stale!
+    h.advance_totp_window();
+    let mut viewer_st_in = ScriptedSecretInput::from_stdin_lines([
+        viewer.passphrase.clone(),
+        h.generate_totp_code(&viewer.totp_secret),
+    ]);
+    let viewer_st_json = h
+        .run_cli(
+            &viewer.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_a,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut viewer_st_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(viewer_st_json["wkek_epoch_status"], "stale");
+    assert_eq!(viewer_st_json["wkek_stale_reason"], "DEVICE_REVOKED");
+    assert_eq!(viewer_st_json["access_mode"], "view_only");
+
+    h.advance_totp_window();
+    let mut viewer_st_text_in = ScriptedSecretInput::from_stdin_lines([
+        viewer.passphrase.clone(),
+        h.generate_totp_code(&viewer.totp_secret),
+    ]);
+    let viewer_st_text = h
+        .run_cli(
+            &viewer.config_dir,
+            &[
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_a,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut viewer_st_text_in,
+        )
+        .await
+        .unwrap();
+    assert!(viewer_st_text.stdout.contains(&format!(
+        "Owner or Admin runs `veil workspace rotate-wkek --workspace-id {ws_a}`"
+    )));
+
+    h.advance_totp_window();
+    let mut viewer_open_in = ScriptedSecretInput::from_stdin_lines([
+        viewer.passphrase.clone(),
+        h.generate_totp_code(&viewer.totp_secret),
+    ]);
+    let viewer_open = h
+        .run_cli(
+            &viewer.config_dir,
+            &[
+                "--json",
+                "open",
+                "--workspace-id",
+                ws_a,
+                "--resource-id",
+                &doc1_res_id,
+                "--inspect-only",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut viewer_open_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(
+        viewer_open["plaintext_sha256"],
+        sha256_hex(b"INITIAL_TEAM_DOCUMENT_V1")
+    );
+
+    // Editor can read status + open doc_v1 while stale, but team-pool `encrypt` fails closed with 409 WKEK_EPOCH_STALE!
+    h.advance_totp_window();
+    let mut editor_st_in = ScriptedSecretInput::from_stdin_lines([
+        editor.passphrase.clone(),
+        h.generate_totp_code(&editor.totp_secret),
+    ]);
+    let editor_st = h
+        .run_cli(
+            &editor.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_a,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut editor_st_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(editor_st["wkek_epoch_status"], "stale");
+
+    let doc2_path = h.write_fixture("story183_doc2.txt", b"POST_ROTATION_TEAM_DOC_V2");
+    h.advance_totp_window();
+    let mut editor_enc_blocked_in = ScriptedSecretInput::from_stdin_lines([
+        editor.passphrase.clone(),
+        h.generate_totp_code(&editor.totp_secret),
+    ]);
+    let blocked_err = h
+        .run_cli(
+            &editor.config_dir,
+            &[
+                "--json",
+                "encrypt",
+                "--workspace-id",
+                ws_a,
+                "--input",
+                doc2_path.to_str().unwrap(),
+                "--virtual-path",
+                "/Notes/Doc2.txt",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut editor_enc_blocked_in,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(blocked_err.http_status(), Some(409));
+    assert_eq!(
+        blocked_err.server_code(),
+        Some("WKEK_EPOCH_STALE"),
+        "team-pool encrypt on stale workspace must fail closed with WKEK_EPOCH_STALE, got: {blocked_err:?}"
+    );
+
+    // 6. Full stale -> active recovery via `veil workspace rotate-wkek`.
+    h.advance_totp_window();
+    let mut rot_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let rot_json = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "rotate-wkek",
+                "--workspace-id",
+                ws_a,
+                "--device-id",
+                &owner.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rot_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(rot_json["previous_wk_version"], 1);
+    assert_eq!(rot_json["new_wk_version"], 2);
+    assert_eq!(rot_json["wkek_epoch_status"], "active");
+
+    // Verify `workspace status` now reports active & wk_version == 2 & incremented manifest_revision.
+    h.advance_totp_window();
+    let mut post_st_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let post_st_json = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_a,
+                "--device-id",
+                &owner.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut post_st_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(post_st_json["wk_version"], 2);
+    assert_eq!(post_st_json["wkek_epoch_status"], "active");
+    assert!(post_st_json["wkek_stale_reason"].is_null());
+    assert!(post_st_json["wkek_stale_since"].is_null());
+    assert!(post_st_json["manifest_revision"].as_u64().unwrap() > rev_before);
+
+    // Editor retries `encrypt` on ws_a -> succeeds, and Viewer can open both doc1 (historical WKEK) and doc2!
+    h.advance_totp_window();
+    let mut editor_enc_ok_in = ScriptedSecretInput::from_stdin_lines([
+        editor.passphrase.clone(),
+        h.generate_totp_code(&editor.totp_secret),
+    ]);
+    let doc2_json = h
+        .run_cli(
+            &editor.config_dir,
+            &[
+                "--json",
+                "encrypt",
+                "--workspace-id",
+                ws_a,
+                "--input",
+                doc2_path.to_str().unwrap(),
+                "--virtual-path",
+                "/Notes/Doc2.txt",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut editor_enc_ok_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    let doc2_res_id = doc2_json["resource_id"].as_str().unwrap().to_owned();
+
+    for (res_id, expected_bytes) in [
+        (doc1_res_id.as_str(), b"INITIAL_TEAM_DOCUMENT_V1".as_slice()),
+        (
+            doc2_res_id.as_str(),
+            b"POST_ROTATION_TEAM_DOC_V2".as_slice(),
+        ),
+    ] {
+        h.advance_totp_window();
+        let mut open_in = ScriptedSecretInput::from_stdin_lines([
+            viewer.passphrase.clone(),
+            h.generate_totp_code(&viewer.totp_secret),
+        ]);
+        let opened = h
+            .run_cli(
+                &viewer.config_dir,
+                &[
+                    "--json",
+                    "open",
+                    "--workspace-id",
+                    ws_a,
+                    "--resource-id",
+                    res_id,
+                    "--inspect-only",
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut open_in,
+            )
+            .await
+            .unwrap()
+            .json();
+        assert_eq!(opened["plaintext_sha256"], sha256_hex(expected_bytes));
+    }
+}
+
+#[tokio::test]
+async fn rotate_wkek_paginates_member_device_roster_across_multiple_pages() {
+    // Configure server & InMemoryKeyVaultStore to allow 150 devices so Bob's 105 active devices
+    // strictly exceed DEFAULT_DEVICE_LIST_LIMIT (100) and force 2-page pagination (100 + 5).
+    let h = M5CliHarness::spawn_with_max_devices(150).await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let owner = h
+        .enroll_user(
+            "page_owner",
+            "page_owner@veil.test",
+            "OwnerPagePass!2026",
+            "dev_page_owner_1",
+            "OwnerPageDev!1",
+        )
+        .await;
+    let bob = h
+        .enroll_user(
+            "page_bob",
+            "page_bob@veil.test",
+            "BobPagePass!2026",
+            "dev_bob_000",
+            "BobPageDev!1",
+        )
+        .await;
+
+    // Enroll a temporary second owner device in its own config dir so revoking it transitions the workspace to stale.
+    let _temp_cfg = h
+        .enroll_extra_device(
+            "page_owner_temp",
+            "page_owner@veil.test",
+            "OwnerPagePass!2026",
+            &owner.totp_secret,
+            "dev_page_owner_temp",
+            "OwnerPageTemp!1",
+        )
+        .await;
+
+    let ws_id = "ws_00000000-0000-4000-8000-00000000183e";
+    h.assign_role(&mut admin, ws_id, &owner.user_id, "owner")
+        .await;
+    h.advance_totp_window();
+    let mut create_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&owner.totp_secret),
+        owner.passphrase.clone(),
+    ]);
+    h.run_cli(
+        &owner.config_dir,
+        &[
+            "--json",
+            "workspace",
+            "create",
+            "--name",
+            "Paginated Roster Vault",
+            "--workspace-id",
+            ws_id,
+            "--device-id",
+            &owner.device_id,
+            "--totp-stdin",
+            "--passphrase-stdin",
+        ],
+        &mut create_in,
+    )
+    .await
+    .unwrap();
+
+    // Add Bob (initially 1 device) to workspace.
+    h.advance_totp_window();
+    let mut add_bob_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    h.run_cli(
+        &owner.config_dir,
+        &[
+            "--json",
+            "workspace",
+            "add-member",
+            "--workspace-id",
+            ws_id,
+            "--user-id",
+            &bob.user_id,
+            "--role",
+            "editor",
+            "--device-id",
+            &owner.device_id,
+            "--passphrase-stdin",
+            "--totp-stdin",
+        ],
+        &mut add_bob_in,
+    )
+    .await
+    .unwrap();
+
+    // Seed 104 additional active PQ-hybrid v3 devices for Bob (total = 105 active devices > 100 default page).
+    let bob_uid = UserId::new(&bob.user_id).unwrap();
+    let now = h.clock.now();
+    for idx in 1..=104_usize {
+        let kp = HybridClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+        let dpop = Ed25519SigningKey::generate(MemoryLockPolicy::NoLock).unwrap();
+        let rec = DevicePublicKeyRecord {
+            device_id: DeviceId::new(format!("dev_bob_{idx:03}")).unwrap(),
+            user_id: bob_uid.clone(),
+            public_key_x25519: *kp.public_key().x25519.as_bytes(),
+            public_key_mlkem768: Some(kp.public_key().ml_kem_768.as_bytes().to_vec()),
+            public_key_ed25519: Some(*dpop.verifying_key().unwrap().as_bytes()),
+            algorithm: DevicePublicKeyAlgorithm::X25519MlKem768,
+            trust_posture: DeviceTrustPosture::Untrusted,
+            hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+            label: None,
+            status: DeviceKeyStatus::Active,
+            enrolled_at: now,
+            revoked_at: None,
+        };
+        h.key_vault.register_device_key(rec).await.unwrap();
+    }
+
+    // Revoke `dev_page_owner_temp` to transition ws_id -> stale.
+    h.advance_totp_window();
+    let mut rev_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&owner.totp_secret),
+        owner.passphrase.clone(),
+    ]);
+    let rev_json = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "device",
+                "revoke",
+                "--device-id",
+                "dev_page_owner_temp",
+                "--caller-device-id",
+                &owner.device_id,
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &mut rev_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(rev_json["affected_stale_workspace_ids"], json!([ws_id]));
+
+    // Rotate WKEK: CLI MUST paginate Bob's 105 devices across 2 pages (100 + 5) and wrap all 106 devices!
+    h.advance_totp_window();
+    let mut rot_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let rot_json = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "rotate-wkek",
+                "--workspace-id",
+                ws_id,
+                "--device-id",
+                &owner.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rot_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(rot_json["new_wk_version"], 2);
+    assert_eq!(rot_json["wkek_epoch_status"], "active");
+    assert_eq!(rot_json["wrapped_devices"], 106);
+
+    // Spot-check that Bob's page-2 device (`dev_bob_104`) received an active key_version == 2 manifest envelope!
+    let page2_envs = h
+        .key_vault
+        .list_active_envelopes_for_device_version(
+            &WorkspaceId::new(ws_id).unwrap(),
+            &ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap(),
+            &bob_uid,
+            &DeviceId::new("dev_bob_104").unwrap(),
+            2,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !page2_envs.is_empty(),
+        "page-2 device dev_bob_104 must have an active key_version=2 manifest envelope"
+    );
+
+    // Confirm workspace status is now active at wk_version == 2.
+    h.advance_totp_window();
+    let mut st_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let st_json = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_id,
+                "--device-id",
+                &owner.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut st_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(st_json["wkek_epoch_status"], "active");
+    assert_eq!(st_json["wk_version"], 2);
+}
+
+#[tokio::test]
+async fn workspace_status_is_strictly_read_only_and_fails_closed_on_tampered_oversized_or_symlinked_manifest()
+ {
+    let h = M5CliHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let owner = h
+        .enroll_user(
+            "ro_status_owner",
+            "ro_status_owner@veil.test",
+            "RoStatusPass!2026",
+            "dev_ro_status_owner",
+            "RoStatusKey!2026",
+        )
+        .await;
+
+    let ws_id = "ws_00000000-0000-4000-8000-00000000183f";
+    h.assign_role(&mut admin, ws_id, &owner.user_id, "owner")
+        .await;
+
+    h.advance_totp_window();
+    let mut create_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&owner.totp_secret),
+        owner.passphrase.clone(),
+    ]);
+    let created = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "create",
+                "--name",
+                "ReadOnly Status Vault",
+                "--workspace-id",
+                ws_id,
+                "--device-id",
+                &owner.device_id,
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &mut create_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    let manifest_blob_id = created["manifest_blob_id"].as_str().unwrap().to_owned();
+    let original_manifest_path =
+        PathBuf::from(created["workspace_dir"].as_str().unwrap()).join(&manifest_blob_id);
+    let valid_manifest_bytes = fs::read(&original_manifest_path).unwrap();
+
+    // 1. Empty sync root: `veil workspace status` succeeds with `manifest_revision: None` AND
+    //    creates ZERO directories (`<empty_dir>/Veil` MUST NOT exist afterward).
+    let empty_sync = TempDir::new().unwrap();
+    h.advance_totp_window();
+    let mut empty_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let empty_out = h
+        .run_cli_with_sync_root(
+            &owner.config_dir,
+            empty_sync.path(),
+            &[
+                "--json",
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_id,
+                "--device-id",
+                &owner.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut empty_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(empty_out["wkek_epoch_status"], "active");
+    assert!(
+        empty_out.get("manifest_revision").is_none() || empty_out["manifest_revision"].is_null(),
+        "empty sync root should report manifest_revision: None, got: {empty_out}"
+    );
+    assert!(
+        !empty_sync.path().join("Veil").exists(),
+        "read-only `workspace status` must NOT create <sync_root>/Veil"
+    );
+    assert_eq!(
+        fs::read_dir(empty_sync.path()).unwrap().count(),
+        0,
+        "read-only `workspace status` must leave empty sync root completely untouched"
+    );
+
+    // 2. Unix `0o500` read-only sync root: succeeds with `manifest_revision: None` (and also
+    //    succeeds with `manifest_revision: Some(rev)` when a read-only manifest already exists).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct RestorePermGuard {
+            paths: Vec<PathBuf>,
+        }
+        impl Drop for RestorePermGuard {
+            fn drop(&mut self) {
+                for p in &self.paths {
+                    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+
+        let ro_sync = TempDir::new().unwrap();
+        let ro_guard = RestorePermGuard {
+            paths: vec![ro_sync.path().to_path_buf()],
+        };
+        fs::set_permissions(ro_sync.path(), fs::Permissions::from_mode(0o500)).unwrap();
+
+        h.advance_totp_window();
+        let mut ro_in = ScriptedSecretInput::from_stdin_lines([
+            owner.passphrase.clone(),
+            h.generate_totp_code(&owner.totp_secret),
+        ]);
+        let ro_out = h
+            .run_cli_with_sync_root(
+                &owner.config_dir,
+                ro_sync.path(),
+                &[
+                    "--json",
+                    "workspace",
+                    "status",
+                    "--workspace-id",
+                    ws_id,
+                    "--device-id",
+                    &owner.device_id,
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut ro_in,
+            )
+            .await
+            .unwrap()
+            .json();
+        assert_eq!(ro_out["wkek_epoch_status"], "active");
+        assert!(
+            ro_out.get("manifest_revision").is_none() || ro_out["manifest_revision"].is_null(),
+            "0o500 read-only sync root should report manifest_revision: None, got: {ro_out}"
+        );
+        drop(ro_guard);
+
+        // 3. Symlinked `<sync_root>/Veil` MUST still fail closed (never bypass symlink checks).
+        let sym_sync = TempDir::new().unwrap();
+        let real_target = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(real_target.path(), sym_sync.path().join("Veil")).unwrap();
+        h.advance_totp_window();
+        let mut sym_in = ScriptedSecretInput::from_stdin_lines([
+            owner.passphrase.clone(),
+            h.generate_totp_code(&owner.totp_secret),
+        ]);
+        let sym_err = h
+            .run_cli_with_sync_root(
+                &owner.config_dir,
+                sym_sync.path(),
+                &[
+                    "--json",
+                    "workspace",
+                    "status",
+                    "--workspace-id",
+                    ws_id,
+                    "--device-id",
+                    &owner.device_id,
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut sym_in,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                sym_err,
+                CliError::Storage(veil_storage::StorageError::Io(_))
+            ),
+            "symlinked Veil dir must fail closed with StorageError::Io, got: {sym_err:?}"
+        );
+    }
+
+    // 4. Existing workspace dir with missing manifest blob (`StorageError::NotFound`) degrades
+    //    cleanly to `manifest_revision: None`.
+    let blob_test_sync = TempDir::new().unwrap();
+    let blob_test_ws_dir = blob_test_sync.path().join("Veil").join(ws_id);
+    fs::create_dir_all(&blob_test_ws_dir).unwrap();
+    h.advance_totp_window();
+    let mut missing_blob_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let missing_blob_out = h
+        .run_cli_with_sync_root(
+            &owner.config_dir,
+            blob_test_sync.path(),
+            &[
+                "--json",
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_id,
+                "--device-id",
+                &owner.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut missing_blob_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(missing_blob_out["wkek_epoch_status"], "active");
+    assert!(
+        missing_blob_out.get("manifest_revision").is_none()
+            || missing_blob_out["manifest_revision"].is_null()
+    );
+
+    // 5. Corrupted/tampered manifest blob MUST fail closed with `CliError::Crypto`.
+    let mut tampered = valid_manifest_bytes.clone();
+    let flip_idx = tampered.len() - 1;
+    tampered[flip_idx] ^= 0xFF;
+    fs::write(blob_test_ws_dir.join(&manifest_blob_id), &tampered).unwrap();
+    h.advance_totp_window();
+    let mut tampered_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let tampered_err = h
+        .run_cli_with_sync_root(
+            &owner.config_dir,
+            blob_test_sync.path(),
+            &[
+                "--json",
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_id,
+                "--device-id",
+                &owner.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut tampered_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(tampered_err, CliError::Crypto(_)),
+        "tampered manifest AEAD must fail closed with CliError::Crypto, got: {tampered_err:?}"
+    );
+
+    // 6. Oversized manifest blob (> MAX_MANIFEST_BLOB_BYTES = 8 MiB + 1 KiB) MUST fail closed.
+    let oversized_len = veil_cli::commands::MAX_MANIFEST_BLOB_BYTES + 1;
+    fs::write(
+        blob_test_ws_dir.join(&manifest_blob_id),
+        vec![0xA5u8; oversized_len],
+    )
+    .unwrap();
+    h.advance_totp_window();
+    let mut oversized_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let oversized_err = h
+        .run_cli_with_sync_root(
+            &owner.config_dir,
+            blob_test_sync.path(),
+            &[
+                "--json",
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_id,
+                "--device-id",
+                &owner.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut oversized_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            oversized_err,
+            CliError::Storage(veil_storage::StorageError::StreamError(_))
+        ),
+        "oversized manifest blob must fail closed with StorageError::StreamError, got: {oversized_err:?}"
+    );
 }

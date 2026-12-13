@@ -19,11 +19,18 @@ import {
   createOfficeDocument,
   createWorkspaceFolder,
   deleteWorkspaceItem,
+  formatIpcError,
   isFolderNotEmptyError,
+  isRecipientNotInWorkspaceError,
+  isRotationRosterBlockedError,
+  isWorkspaceKeysStaleError,
   moveWorkspaceItem,
   parseIpcError,
+  RECIPIENT_NOT_IN_WORKSPACE_ERROR_MESSAGE,
   renameWorkspaceItem,
+  ROTATION_ROSTER_BLOCKED_ERROR_MESSAGE,
   uploadWorkspaceFiles,
+  WORKSPACE_KEYS_STALE_ERROR_MESSAGE,
   type CapabilityAccessMode,
   type CreatedDocumentDto,
   type CreateWorkspaceFolderResponseDto,
@@ -170,6 +177,11 @@ export interface WorkspaceTreeDto {
   sync_snapshot: WorkspaceSyncSnapshotDto;
   purged_previous_document_sessions: number;
   wiki_tree?: unknown;
+  wk_version?: number;
+  wkek_stale?: boolean;
+  wkek_stale_reason?: string | null;
+  wkek_stale_since?: string | null;
+  caller_can_rotate_wkek?: boolean;
 }
 
 export interface BrowseWorkspaceRequest {
@@ -296,6 +308,7 @@ export interface WorkspaceBrowserHostCallbacks {
   ) => Promise<void> | void;
   onTreeUpdated?: (tree: WorkspaceTreeDto | null) => void;
   onSyncSnapshotChanged?: (snapshot: WorkspaceSyncSnapshotDto) => void;
+  onWorkspaceKeysStaleError?: (workspaceId: string, canRotate: boolean) => void;
   isDisplayProtectionBlocked?: () => boolean;
   requestRender: () => void;
 }
@@ -698,6 +711,30 @@ export class WorkspaceBrowserController {
       return;
     }
     await this.handleBrowseWorkspace(wsId, this.getActiveDeviceId(), passphrase);
+  }
+
+  public async refreshWorkspaceTreeAfterKeyRefresh(
+    workspaceId: string,
+  ): Promise<void> {
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      return;
+    }
+    const session = this.host.getSession();
+    if (!session || session.status !== "authenticated") {
+      return;
+    }
+    if (!this.tree || this.tree.workspace_id !== workspaceId) {
+      return;
+    }
+    await this.handleBrowseWorkspace(
+      workspaceId,
+      this.getActiveDeviceId(),
+      undefined,
+      {
+        preserveFolderPath: true,
+        suppressOpenToast: true,
+      },
+    );
   }
 
   /**
@@ -1358,10 +1395,53 @@ export class WorkspaceBrowserController {
       return;
     }
 
+    const formatFailureReason = (item: {
+      code: string;
+      reason: string;
+    }): string => {
+      const code = item.code.trim();
+      const candidate = code
+        ? { code, message: item.reason }
+        : item.reason;
+      if (isWorkspaceKeysStaleError(candidate)) {
+        return WORKSPACE_KEYS_STALE_ERROR_MESSAGE;
+      }
+      if (isRotationRosterBlockedError(candidate)) {
+        return ROTATION_ROSTER_BLOCKED_ERROR_MESSAGE;
+      }
+      if (isRecipientNotInWorkspaceError(candidate)) {
+        return RECIPIENT_NOT_IN_WORKSPACE_ERROR_MESSAGE;
+      }
+      if (code) {
+        const formatted = formatIpcError(candidate);
+        if (!formatted.startsWith(`[${code}] `)) {
+          return formatted;
+        }
+      }
+      return item.reason;
+    };
+
+    const hasStaleKeyFailure = failed.some((item) =>
+      isWorkspaceKeysStaleError({ code: item.code, message: item.reason }),
+    );
+    const staleBannerFallbackActive =
+      hasStaleKeyFailure &&
+      !this.host.showToast &&
+      !this.host.onWorkspaceKeysStaleError;
+    if (hasStaleKeyFailure) {
+      const canRotate = this.tree.caller_can_rotate_wkek === true;
+      if (this.host.onWorkspaceKeysStaleError) {
+        this.host.onWorkspaceKeysStaleError(workspaceId, canRotate);
+      } else {
+        this.host.setBanner(null, WORKSPACE_KEYS_STALE_ERROR_MESSAGE);
+      }
+      this.host.requestRender();
+    }
+
     const formatFailureSummary = (): string => {
       const shown = failed
         .slice(0, 2)
-        .map((item) => `‘${item.filename}’: ${item.reason}`)
+        .map((item) => `‘${item.filename}’: ${formatFailureReason(item)}`)
         .join("; ");
       return failed.length > 2 ? `${shown}; …` : shown;
     };
@@ -1379,10 +1459,12 @@ export class WorkspaceBrowserController {
     }
 
     if (uploaded.length > 0 && failed.length > 0) {
-      this.notifyToast(
-        `Uploaded and encrypted ${uploaded.length} ${uploaded.length === 1 ? "file" : "files"}; ${failed.length} failed (${formatFailureSummary()}).`,
-        "warning",
-      );
+      if (!staleBannerFallbackActive) {
+        this.notifyToast(
+          `Uploaded and encrypted ${uploaded.length} ${uploaded.length === 1 ? "file" : "files"}; ${failed.length} failed (${formatFailureSummary()}).`,
+          "warning",
+        );
+      }
       await this.handleBrowseWorkspace(workspaceId, deviceId, undefined, {
         preserveFolderPath: true,
         suppressOpenToast: true,
@@ -1390,10 +1472,14 @@ export class WorkspaceBrowserController {
       return;
     }
 
+    if (staleBannerFallbackActive) {
+      return;
+    }
+
     const firstFailure = failed[0];
     if (failed.length === 1 && firstFailure) {
       this.notifyToast(
-        `Could not upload ‘${firstFailure.filename}’: ${firstFailure.reason}`,
+        `Could not upload ‘${firstFailure.filename}’: ${formatFailureReason(firstFailure)}`,
         "error",
       );
     } else {

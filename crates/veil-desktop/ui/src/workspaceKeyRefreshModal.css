@@ -1,0 +1,108 @@
+/* Guided Refresh Workspace Keys Modal — semantic design tokens only (zero bare hex/rgb literals) */
+
+.key-refresh-modal {
+  width: 100%;
+  max-width: 520px;
+}
+
+.key-refresh-modal-title {
+  overflow-wrap: anywhere;
+}
+
+.key-refresh-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.key-refresh-explanation {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.key-refresh-modal-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.key-refresh-summary {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.key-refresh-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.key-refresh-summary-key {
+  margin: 0;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.key-refresh-summary-val {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.key-refresh-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.key-refresh-checkbox {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.key-refresh-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.key-refresh-option-title {
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.key-refresh-option-hint {
+  font-size: 0.78rem;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.key-refresh-modal-footer {
+  margin-top: 4px;
+}
+
+@media print {
+  .key-refresh-modal-backdrop,
+  .key-refresh-modal {
+    display: none !important;
+  }
+}

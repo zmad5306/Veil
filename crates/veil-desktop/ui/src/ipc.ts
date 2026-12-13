@@ -190,6 +190,11 @@ export interface WorkspaceEntriesDto {
   entries: WorkspaceEntryDto[];
   folders?: string[];
   unindexed_blobs: string[];
+  wk_version?: number;
+  wkek_stale?: boolean;
+  wkek_stale_reason?: string | null;
+  wkek_stale_since?: string | null;
+  caller_can_rotate_wkek?: boolean;
 }
 
 export interface OpenDocumentSessionRequest {
@@ -400,6 +405,57 @@ export interface RevokeDocumentAccessResponseDto {
   inherited_workspace_role?: string;
 }
 
+export interface RotateWorkspaceWkekRequest {
+  workspace_id: string;
+  require_pq?: boolean;
+  device_id?: string | null;
+  expected_session_id?: string | null;
+}
+
+export interface RotateWorkspaceWkekResponseDto {
+  workspace_id: string;
+  previous_wk_version: number;
+  new_wk_version: number;
+  wrapped_device_count: number;
+  recipient_user_count: number;
+  all_pq_hybrid: boolean;
+  wkek_stale: boolean;
+}
+
+export interface ListAccountDevicesRequest {
+  expected_session_id?: string | null;
+}
+
+export interface AccountDeviceSummaryDto {
+  device_id: string;
+  label: string | null;
+  algorithm: string;
+  is_post_quantum: boolean;
+  status: string;
+  is_current_device: boolean;
+  enrolled_at: string;
+  revoked_at: string | null;
+}
+
+export interface AccountDevicesDto {
+  current_device_id: string | null;
+  devices: AccountDeviceSummaryDto[];
+}
+
+export interface RevokeAccountDeviceRequest {
+  device_id: string;
+  expected_session_id?: string | null;
+}
+
+export interface RevokeAccountDeviceResponseDto {
+  device_id: string;
+  status: string;
+  revoked_at: string;
+  revoked_envelopes: number;
+  affected_stale_workspace_ids: string[];
+  revoked_current_device: boolean;
+}
+
 export interface SetWindowFullscreenRequest {
   fullscreen: boolean;
 }
@@ -574,6 +630,28 @@ export function revokeDocumentAccess(
   });
 }
 
+export function rotateWorkspaceWkek(
+  request: RotateWorkspaceWkekRequest,
+): Promise<RotateWorkspaceWkekResponseDto> {
+  return invoke<RotateWorkspaceWkekResponseDto>("rotate_workspace_wkek", {
+    request,
+  });
+}
+
+export function listAccountDevices(
+  request: ListAccountDevicesRequest = {},
+): Promise<AccountDevicesDto> {
+  return invoke<AccountDevicesDto>("list_account_devices", { request });
+}
+
+export function revokeAccountDevice(
+  request: RevokeAccountDeviceRequest,
+): Promise<RevokeAccountDeviceResponseDto> {
+  return invoke<RevokeAccountDeviceResponseDto>("revoke_account_device", {
+    request,
+  });
+}
+
 export function setWindowFullscreen(
   request: SetWindowFullscreenRequest,
 ): Promise<void> {
@@ -652,11 +730,53 @@ function parseNonNegativeCount(value: unknown): number | undefined {
   return truncated === 0 ? 0 : truncated;
 }
 
-export function parseIpcError(err: unknown): IpcErrorDto | null {
-  if (typeof err !== "object" || err === null) {
+function tryParseJsonIpcError(raw: string): Partial<IpcErrorDto> | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) {
     return null;
   }
-  const candidate = err as Partial<IpcErrorDto>;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
+      return null;
+    }
+    const candidate = parsed as Partial<IpcErrorDto>;
+    if (
+      typeof candidate.code !== "string" &&
+      typeof candidate.message !== "string"
+    ) {
+      return null;
+    }
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
+export function parseIpcError(err: unknown): IpcErrorDto | null {
+  let candidate: Partial<IpcErrorDto>;
+  if (typeof err === "string") {
+    const parsedJson = tryParseJsonIpcError(err);
+    if (!parsedJson) {
+      return null;
+    }
+    candidate = parsedJson;
+  } else if (typeof err === "object" && err !== null) {
+    const obj = err as Partial<IpcErrorDto>;
+    if (typeof obj.code !== "string" && typeof obj.message === "string") {
+      const parsedJson = tryParseJsonIpcError(obj.message);
+      candidate = parsedJson ?? obj;
+    } else {
+      candidate = obj;
+    }
+  } else {
+    return null;
+  }
+
   if (typeof candidate.code !== "string" && typeof candidate.message !== "string") {
     return null;
   }
@@ -725,7 +845,8 @@ export function isSessionEndedError(err: unknown): boolean {
   }
   if (
     INVALID_TOTP_ERROR_CODES.has(parsed.code) ||
-    parsed.code === "INVALID_CREDENTIALS"
+    parsed.code === "INVALID_CREDENTIALS" ||
+    isDpopError(err)
   ) {
     return false;
   }
@@ -748,6 +869,9 @@ const SESSION_REFRESH_AUTH_ERROR_CODES = new Set([
 export function isSessionRefreshAuthError(err: unknown): boolean {
   const parsed = parseIpcError(err);
   if (!parsed) {
+    return false;
+  }
+  if (isDpopError(err)) {
     return false;
   }
   return (
@@ -784,6 +908,7 @@ export function isForbiddenError(err: unknown): boolean {
   }
   if (
     isTotpStepUpError(err) ||
+    isDpopError(err) ||
     parsed.code === "TOTP_ENROLLMENT_REQUIRED" ||
     ACCOUNT_INACTIVE_ERROR_CODES.has(parsed.code)
   ) {
@@ -792,13 +917,87 @@ export function isForbiddenError(err: unknown): boolean {
   return parsed.status === 403 || FORBIDDEN_ERROR_CODES.has(parsed.code);
 }
 
+export const WORKSPACE_KEYS_STALE_ERROR_MESSAGE =
+  "Uploads and shared edits are paused in this workspace until a workspace admin refreshes encryption keys.";
+
+export const ROTATION_ROSTER_BLOCKED_ERROR_MESSAGE =
+  "One or more team members have an outdated Veil app or changed device list. Update or remove legacy devices and try refreshing keys again.";
+
+export const RECIPIENT_NOT_IN_WORKSPACE_ERROR_MESSAGE =
+  "One or more selected people are not active members of this workspace. Refresh the workspace member list and try again.";
+
+export const DPOP_DEVICE_REVOKED_ERROR_MESSAGE =
+  "This device is no longer authorized for your Veil account. Sign in on another active device to continue.";
+
+export const DPOP_VERIFICATION_ERROR_MESSAGE =
+  "This device's security verification could not be confirmed. Check your system clock or unlock Veil and try again.";
+
+const DPOP_ERROR_CODES = new Set([
+  "DPOP_PROOF_MISSING",
+  "DPOP_PROOF_INVALID",
+  "DPOP_CLOCK_SKEW_EXCEEDED",
+  "DPOP_REPLAY_DETECTED",
+  "DPOP_DEVICE_REVOKED",
+  "DPOP_DEVICE_MISMATCH",
+  "DPOP_SESSION_DEVICE_MISMATCH",
+  "DPOP_NONCE_STORE_SATURATED",
+]);
+
+export function isDpopError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  if (!parsed) {
+    return false;
+  }
+  return (
+    DPOP_ERROR_CODES.has(parsed.code) || parsed.code.startsWith("DPOP_")
+  );
+}
+
+export function formatDpopError(err: unknown): string {
+  const parsed = parseIpcError(err);
+  if (parsed?.code === "DPOP_DEVICE_REVOKED") {
+    return DPOP_DEVICE_REVOKED_ERROR_MESSAGE;
+  }
+  return DPOP_VERIFICATION_ERROR_MESSAGE;
+}
+
+export function isWorkspaceKeysStaleError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  return parsed?.code === "WKEK_EPOCH_STALE";
+}
+
+export function isRotationRosterBlockedError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  return (
+    parsed?.code === "ROTATION_ROSTER_INCOMPLETE" ||
+    parsed?.code === "CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION"
+  );
+}
+
+export function isRecipientNotInWorkspaceError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  return parsed?.code === "RECIPIENT_NOT_IN_WORKSPACE";
+}
+
+export const UNEXPECTED_IPC_ERROR_MESSAGE =
+  "An unexpected error occurred. Please try again.";
+
 export function formatFriendlyAuthError(
   err: unknown,
   context: "login" | "totp" | "vault" | "refresh",
 ): string {
   const parsed = parseIpcError(err);
   if (!parsed) {
-    return err instanceof Error ? err.message : "Unable to complete request. Please try again.";
+    if (err instanceof Error && typeof err.message === "string") {
+      const trimmed = err.message.trim();
+      if (trimmed.length > 0) {
+        return trimmed.replace(/\bmanifest\b/gi, "workspace");
+      }
+    }
+    return "Unable to complete request. Please try again.";
+  }
+  if (isDpopError(err)) {
+    return formatDpopError(err);
   }
   if (parsed.code === "TOTP_RATE_LIMITED" || parsed.status === 429) {
     const wait = parsed.retry_after_seconds;
@@ -864,6 +1063,8 @@ export function formatIpcError(err: unknown): string {
   const parsed = parseIpcError(err);
   if (parsed) {
     const rawCode =
+      typeof err === "object" &&
+      err !== null &&
       typeof (err as Partial<IpcErrorDto>).code === "string"
         ? ((err as Partial<IpcErrorDto>).code as string)
         : parsed.code;
@@ -872,6 +1073,21 @@ export function formatIpcError(err: unknown): string {
     }
     if (rawCode === "storage_error" || rawCode === "transport_error") {
       return "Unable to reach your cloud storage right now. Check your connection and try again.";
+    }
+    if (rawCode === "WKEK_EPOCH_STALE") {
+      return WORKSPACE_KEYS_STALE_ERROR_MESSAGE;
+    }
+    if (
+      rawCode === "ROTATION_ROSTER_INCOMPLETE" ||
+      rawCode === "CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION"
+    ) {
+      return ROTATION_ROSTER_BLOCKED_ERROR_MESSAGE;
+    }
+    if (rawCode === "RECIPIENT_NOT_IN_WORKSPACE") {
+      return RECIPIENT_NOT_IN_WORKSPACE_ERROR_MESSAGE;
+    }
+    if (isDpopError(err)) {
+      return formatDpopError(err);
     }
     if (rawCode === "storage_conflict") {
       return "This item already exists or was changed elsewhere. Refresh the workspace and try again.";
@@ -929,9 +1145,30 @@ export function formatIpcError(err: unknown): string {
       }
       return "The requested name or action isn't valid. Check the details and try again.";
     }
-    const sanitized = parsed.message.replace(/\bmanifest\b/gi, "workspace");
-    const code = rawCode ? `[${rawCode}] ` : "";
+    const sanitized = parsed.message
+      .replace(/\bmanifest\b/gi, "workspace")
+      .trim();
+    if (sanitized.length === 0) {
+      return UNEXPECTED_IPC_ERROR_MESSAGE;
+    }
+    const trimmedCode = rawCode.trim();
+    const code =
+      trimmedCode.length > 0 && trimmedCode !== "unknown_error"
+        ? `[${trimmedCode}] `
+        : "";
     return `${code}${sanitized}`;
   }
-  return err instanceof Error ? err.message : String(err);
+  if (err instanceof Error && typeof err.message === "string") {
+    const trimmed = err.message.trim();
+    return trimmed.length > 0
+      ? trimmed.replace(/\bmanifest\b/gi, "workspace")
+      : UNEXPECTED_IPC_ERROR_MESSAGE;
+  }
+  if (typeof err === "string") {
+    const trimmed = err.trim();
+    return trimmed.length > 0
+      ? trimmed.replace(/\bmanifest\b/gi, "workspace")
+      : UNEXPECTED_IPC_ERROR_MESSAGE;
+  }
+  return UNEXPECTED_IPC_ERROR_MESSAGE;
 }

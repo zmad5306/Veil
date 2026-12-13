@@ -95,6 +95,7 @@ export interface HubAlertBanner {
     | "sync_error"
     | "sync_conflict"
     | "sync_offline"
+    | "workspace_keys_stale"
     | "session_expiring";
   severity: "warning" | "error";
   message: string;
@@ -103,6 +104,7 @@ export interface HubAlertBanner {
     | "reverify_display"
     | "open_settings"
     | "view_conflicts"
+    | "refresh_workspace_keys"
     | "refresh_session"
     | "reauthenticate";
   isDisplayProtectionBlocked?: boolean;
@@ -116,6 +118,7 @@ export interface ProtectionHealthInputs {
   syncSnapshot: WorkspaceSyncSnapshotDto;
   nowMs: number;
   sessionRefreshFailed?: boolean;
+  activeTree?: WorkspaceTreeDto | null;
 }
 
 export interface ProtectionHealthSummary {
@@ -1110,6 +1113,30 @@ export function evaluateProtectionHealth(
       message:
         "Workspace sync is currently offline. Changes will sync when connectivity returns.",
     });
+  }
+
+  if (
+    inputs.session?.status === "authenticated" &&
+    inputs.activeTree?.wkek_stale === true
+  ) {
+    hasWarning = true;
+    if (inputs.activeTree.caller_can_rotate_wkek === true) {
+      alerts.push({
+        id: "workspace_keys_stale",
+        severity: "warning",
+        message:
+          "A device or team member was recently removed. Refresh workspace encryption keys to resume new uploads and shared edits.",
+        actionLabel: "Refresh Workspace Keys",
+        actionKind: "refresh_workspace_keys",
+      });
+    } else {
+      alerts.push({
+        id: "workspace_keys_stale",
+        severity: "warning",
+        message:
+          "New uploads and shared edits are paused while a workspace admin refreshes encryption keys after a recent security change. You can still view existing files.",
+      });
+    }
   }
 
   const cryptoPosture = describeCryptoPosture(inputs.session, inputs.status);

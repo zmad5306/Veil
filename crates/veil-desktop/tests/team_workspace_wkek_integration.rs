@@ -1442,3 +1442,1302 @@ async fn restricted_save_preserves_device_key_wrapped_and_editor_cannot_promote_
         "non-Admin Editor promoting restricted Wiki leaf MUST fail closed, got: {promote_err:?}"
     );
 }
+
+#[tokio::test]
+async fn desktop_rotate_wkek_and_list_devices_paginate_over_100_devices_and_reject_malicious_pagination()
+ {
+    use std::sync::Mutex;
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::Request as AxumRequest;
+    use axum::response::{IntoResponse as _, Response as AxumResponse};
+    use axum::routing::any;
+    use veil_cli::MAX_DEVICE_KEY_PAGES;
+    use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
+    use veil_crypto::{Ed25519SigningKey, HybridClientKeyPair, MemoryLockPolicy};
+    use veil_desktop::{
+        ListAccountDevicesRequest, RotateWorkspaceWkekRequest, UnlockVaultRequest,
+        list_account_devices_inner, rotate_workspace_wkek_inner,
+    };
+    use veil_server::{
+        DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceTrustPosture,
+        HardwareIsolationPosture, KeyVaultStore as _,
+    };
+
+    #[derive(Clone, Copy)]
+    enum PaginationFault {
+        TruncatedWithoutNext,
+        CyclicOffset,
+        ExceedPageCap,
+    }
+
+    // Spawn linked 3-store InMemory veil-server with max_devices_per_user = 150.
+    let clock = Arc::new(TestClock::new(Utc::now()));
+    let identity_store = Arc::new(InMemoryIdentityStore::new());
+    let policy_store = Arc::new(InMemoryPolicyStore::new());
+    let key_vault = Arc::new(InMemoryKeyVaultStore::with_max_devices_per_user(150));
+    let audit_store = Arc::new(InMemoryAuditStore::new());
+
+    let mut config = ServerConfig::from_lookup(|key| {
+        (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "6b".repeat(32))
+    })
+    .unwrap();
+    config.argon2 = Argon2Config::fast_for_tests();
+    config.totp_encryption_key = SecretBytes32::new([0x6b; 32]);
+    config.using_dev_totp_key = false;
+    config.admin_bootstrap_token = Some(SecretString::new(BOOTSTRAP_SECRET.to_owned()));
+    config.access_token_ttl_secs = 3600;
+    config.refresh_token_ttl_secs = 7200;
+    config.step_up_ttl_secs = 300;
+    config.capability_claim_ttl_secs = 120;
+    config.totp_max_attempts = 40;
+    config.totp_rate_limit_window_secs = 180;
+    config.max_devices_per_user = 150;
+    config.require_pq_hybrid_kem = true;
+    config.require_device_pop = true;
+    assert!(config.enforce_stale_wkek_on_revocation);
+
+    let app_state = AppState::with_stores(
+        Arc::new(config),
+        identity_store,
+        policy_store,
+        Arc::clone(&key_vault) as Arc<dyn veil_server::KeyVaultStore>,
+        audit_store,
+        Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
+    )
+    .unwrap();
+    let router = build_router(app_state);
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let h = M5DesktopHarness {
+        server_url: format!("http://{addr}"),
+        clock,
+        http: Client::new(),
+        sync_root: tempfile::tempdir().unwrap(),
+        work_dir: tempfile::tempdir().unwrap(),
+        _server_handle: server_handle,
+    };
+
+    // Provision Owner Alice and Editor Bob (1 device each via CLI).
+    let alice = h
+        .provision_user(
+            "page_alice",
+            "page_alice@veil.test",
+            "AlicePagePass!2026",
+            "dev_alice_000",
+            "AlicePageVault!2026",
+        )
+        .await;
+    let bob = h
+        .provision_user(
+            "page_bob",
+            "page_bob@veil.test",
+            "BobPagePass!2026",
+            "dev_bob_000",
+            "BobPageVault!2026",
+        )
+        .await;
+
+    // Create workspace as Alice, grant owner role via CLI/admin, mount, and add Bob.
+    let admin_totp = {
+        let resp = h
+            .http
+            .post(h.url("/v1/admin/bootstrap"))
+            .header(BOOTSTRAP_TOKEN_HEADER, BOOTSTRAP_SECRET)
+            .json(&json!({
+                "username": "page_admin@veil.test",
+                "password": "AdminPagePassword!2026"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let admin_cfg = h.work_dir.path().join("cfg_page_admin");
+        fs::create_dir_all(&admin_cfg).unwrap();
+        let mut l_in = ScriptedSecretInput::from_stdin_lines(["AdminPagePassword!2026"]);
+        let _ = h
+            .run_cli(
+                &admin_cfg,
+                &[
+                    "login",
+                    "--email",
+                    "page_admin@veil.test",
+                    "--password-stdin",
+                ],
+                &mut l_in,
+            )
+            .await;
+        let mut t_in = ScriptedSecretInput::from_stdin_lines(["AdminPagePassword!2026"]);
+        let totp = h
+            .run_cli(
+                &admin_cfg,
+                &["totp", "enroll", "--password-stdin"],
+                &mut t_in,
+            )
+            .await["secret_base32"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let code = h.generate_totp_code(&totp);
+        let mut c_in = ScriptedSecretInput::from_stdin_lines([code]);
+        let _ = h
+            .run_cli(&admin_cfg, &["totp", "confirm", "--code-stdin"], &mut c_in)
+            .await;
+        h.advance_totp_window();
+        let mut d_in = ScriptedSecretInput::from_stdin_lines([
+            "AdminPageVault!2026".to_owned(),
+            h.generate_totp_code(&totp),
+        ]);
+        let _ = h
+            .run_cli(
+                &admin_cfg,
+                &[
+                    "device",
+                    "enroll",
+                    "--device-id",
+                    "dev_page_admin_01",
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut d_in,
+            )
+            .await;
+        totp
+    };
+
+    h.advance_totp_window();
+    let mut create_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&alice.totp_secret),
+        alice.passphrase.clone(),
+    ]);
+    let ws_id = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Paginated Team Vault",
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &mut create_in,
+        )
+        .await["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Grant owner role to Alice via admin DPoP client.
+    {
+        let admin_cfg = h.work_dir.path().join("cfg_page_admin");
+        let store = veil_cli::SessionStore::new(admin_cfg);
+        let mut sess = store.load_for_server(&h.server_url).unwrap();
+        let admin_dev = DeviceId::new("dev_page_admin_01").unwrap();
+        let ks = veil_cli::EncryptedDeviceKeystore::load(&store.device_keystore_path(&admin_dev))
+            .unwrap();
+        let reg = veil_crypto::PurgeRegistry::new();
+        let kp_handle = reg.register_secret(
+            ks.unlock(&SecretText::new("AdminPageVault!2026"), &reg)
+                .unwrap(),
+        );
+        let api = veil_cli::VeilApiClient::new(&h.server_url)
+            .unwrap()
+            .with_clock(h.cli_clock())
+            .with_dpop_signer(admin_dev, kp_handle);
+        h.advance_totp_window();
+        let step = api
+            .totp_verify(
+                &sess.access_token,
+                &SecretText::new(h.generate_totp_code(&admin_totp)),
+            )
+            .await
+            .unwrap();
+        sess.step_up_token = Some(step.step_up_token);
+        api.assign_workspace_role(
+            &sess.access_token,
+            sess.step_up_token.as_ref(),
+            &WorkspaceId::new(&ws_id).unwrap(),
+            &UserId::new(&alice.user_id).unwrap(),
+            "owner",
+        )
+        .await
+        .unwrap();
+        sess.purge();
+    }
+
+    h.advance_totp_window();
+    let mut mount_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&alice.totp_secret),
+        alice.passphrase.clone(),
+    ]);
+    let _ = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "workspace",
+                "mount",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &mut mount_in,
+        )
+        .await;
+
+    h.advance_totp_window();
+    let mut add_bob_in = ScriptedSecretInput::from_stdin_lines([
+        alice.passphrase.clone(),
+        h.generate_totp_code(&alice.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "workspace",
+                "add-member",
+                "--workspace-id",
+                &ws_id,
+                "--user-id",
+                &bob.user_id,
+                "--role",
+                "editor",
+                "--device-id",
+                &alice.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut add_bob_in,
+        )
+        .await;
+
+    // Seed 104 extra active PQ-hybrid devices for BOTH Alice and Bob (105 each -> 2 pages each!).
+    let now = h.clock.now();
+    for (uid_str, prefix) in [(&alice.user_id, "dev_alice"), (&bob.user_id, "dev_bob")] {
+        let uid = UserId::new(uid_str).unwrap();
+        for idx in 1..=104_usize {
+            let kp = HybridClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+            let dpop = Ed25519SigningKey::generate(MemoryLockPolicy::NoLock).unwrap();
+            let rec = DevicePublicKeyRecord {
+                device_id: DeviceId::new(format!("{prefix}_{idx:03}")).unwrap(),
+                user_id: uid.clone(),
+                public_key_x25519: *kp.public_key().x25519.as_bytes(),
+                public_key_mlkem768: Some(kp.public_key().ml_kem_768.as_bytes().to_vec()),
+                public_key_ed25519: Some(*dpop.verifying_key().unwrap().as_bytes()),
+                algorithm: DevicePublicKeyAlgorithm::X25519MlKem768,
+                trust_posture: DeviceTrustPosture::Untrusted,
+                hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+                label: None,
+                status: DeviceKeyStatus::Active,
+                enrolled_at: now,
+                revoked_at: None,
+            };
+            key_vault.register_device_key(rec).await.unwrap();
+        }
+    }
+
+    let state_alice = h.desktop_state(&alice.config_dir);
+    let sid_alice = h.login_desktop(&state_alice, &alice).await;
+    let _ = state_alice
+        .unlock_vault(UnlockVaultRequest {
+            passphrase: SecretText::new(alice.passphrase.clone()),
+            device_id: Some(alice.device_id.clone()),
+        })
+        .await
+        .unwrap();
+
+    // 1. Real 2-page `list_account_devices` (105 devices returned; zero silent truncation at 100).
+    let all_alice_devices = list_account_devices_inner(
+        &state_alice,
+        ListAccountDevicesRequest {
+            expected_session_id: Some(sid_alice),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(all_alice_devices.devices.len(), 105);
+    assert_eq!(
+        all_alice_devices.current_device_id.as_deref(),
+        Some(alice.device_id.as_str())
+    );
+    assert_eq!(
+        all_alice_devices
+            .devices
+            .iter()
+            .filter(|d| d.is_current_device)
+            .count(),
+        1
+    );
+    assert!(
+        all_alice_devices
+            .devices
+            .iter()
+            .any(|d| d.device_id == "dev_alice_104")
+    );
+
+    // 2. Real 2-page `rotate_workspace_wkek` across 105 Alice devices + 105 Bob devices = 210!
+    h.refresh_step_up(&state_alice, &alice).await;
+    let rot = rotate_workspace_wkek_inner(
+        &state_alice,
+        RotateWorkspaceWkekRequest {
+            workspace_id: ws_id.clone(),
+            require_pq: true,
+            device_id: Some(alice.device_id.clone()),
+            expected_session_id: Some(sid_alice),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rot.previous_wk_version, 1);
+    assert_eq!(rot.new_wk_version, 2);
+    assert_eq!(rot.wrapped_device_count, 210);
+    assert_eq!(rot.recipient_user_count, 2);
+    assert!(rot.all_pq_hybrid);
+    assert!(!rot.wkek_stale);
+
+    // Verify page-2 device `dev_bob_104` actually received a v2 manifest envelope in key_vault!
+    let page2_envs = key_vault
+        .list_active_envelopes_for_device_version(
+            &WorkspaceId::new(&ws_id).unwrap(),
+            &ResourceId::new(veil_cli::WORKSPACE_MANIFEST_RESOURCE_ID).unwrap(),
+            &UserId::new(&bob.user_id).unwrap(),
+            &DeviceId::new("dev_bob_104").unwrap(),
+            2,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !page2_envs.is_empty(),
+        "page-2 member device dev_bob_104 must have a v2 manifest envelope"
+    );
+
+    // 3. Adversarial malicious pagination proxy:
+    //    - `truncated: true, next_offset: null`
+    //    - cyclic `next_offset: 0`
+    //    - exceeding MAX_DEVICE_KEY_PAGES (17 pages)
+    let active_fault = Arc::new(Mutex::new(PaginationFault::TruncatedWithoutNext));
+    let upstream_url = h.server_url.clone();
+    let proxy_http = Client::new();
+    let fault_for_proxy = Arc::clone(&active_fault);
+
+    let proxy_router = Router::new().fallback(any(move |req: AxumRequest| {
+        let fault = *fault_for_proxy.lock().unwrap();
+        let upstream = upstream_url.clone();
+        let client = proxy_http.clone();
+        async move {
+            let path = req.uri().path().to_owned();
+            let query = req.uri().query().map(str::to_owned);
+            if path == "/v1/devices" {
+                let offset_val: u64 = query
+                    .as_deref()
+                    .and_then(|q| {
+                        q.split('&')
+                            .find_map(|p| p.strip_prefix("offset="))
+                            .and_then(|v| v.parse().ok())
+                    })
+                    .unwrap_or(0);
+                let body = match fault {
+                    PaginationFault::TruncatedWithoutNext => json!({
+                        "devices": [],
+                        "truncated": true,
+                        "next_offset": null
+                    }),
+                    PaginationFault::CyclicOffset => json!({
+                        "devices": [],
+                        "truncated": true,
+                        "next_offset": 0
+                    }),
+                    PaginationFault::ExceedPageCap => json!({
+                        "devices": [],
+                        "truncated": true,
+                        "next_offset": offset_val + 10
+                    }),
+                };
+                return (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body.to_string(),
+                )
+                    .into_response();
+            }
+
+            // Forward everything else verbatim to upstream veil-server.
+            let target_uri = match query {
+                Some(q) => format!("{upstream}{path}?{q}"),
+                None => format!("{upstream}{path}"),
+            };
+            let method = req.method().clone();
+            let headers = req.headers().clone();
+            let body_bytes = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap();
+            let mut fwd = client.request(method, target_uri).body(body_bytes);
+            for (k, v) in &headers {
+                if k != axum::http::header::HOST {
+                    fwd = fwd.header(k, v);
+                }
+            }
+            let resp = fwd.send().await.unwrap();
+            let status = resp.status();
+            let resp_headers = resp.headers().clone();
+            let resp_bytes = resp.bytes().await.unwrap();
+            let mut builder = AxumResponse::builder().status(status);
+            for (k, v) in &resp_headers {
+                builder = builder.header(k, v);
+            }
+            builder.body(Body::from(resp_bytes)).unwrap()
+        }
+    }));
+
+    let proxy_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let _proxy_handle = tokio::spawn(async move {
+        let _ = axum::serve(proxy_listener, proxy_router).await;
+    });
+
+    let proxy_state = Arc::new(
+        DesktopAppState::with_clock(
+            DesktopRuntimeConfig {
+                server_url: format!("http://{proxy_addr}"),
+                nextcloud_url: "http://127.0.0.1:8088".to_owned(),
+                config_dir: alice.config_dir.clone(),
+                sync_root: Some(h.sync_root.path().to_path_buf()),
+                storage_backend: veil_desktop::StorageBackendConfig::NextcloudLocal {
+                    sync_root: None,
+                },
+                sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
+                keystore_memory_lock_policy: MemoryLockPolicy::Required,
+                pinned_capability_key_fingerprint: None,
+                kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+            },
+            h.cli_clock(),
+        )
+        .unwrap(),
+    );
+    let sid_proxy = h.login_desktop(&proxy_state, &alice).await;
+    let _ = proxy_state
+        .unlock_vault(UnlockVaultRequest {
+            passphrase: SecretText::new(alice.passphrase.clone()),
+            device_id: Some(alice.device_id.clone()),
+        })
+        .await
+        .unwrap();
+
+    for (fault, expected_fragment) in [
+        (PaginationFault::TruncatedWithoutNext, "truncated"),
+        (PaginationFault::CyclicOffset, "non-advancing"),
+        (PaginationFault::ExceedPageCap, "pagination limit"),
+    ] {
+        *active_fault.lock().unwrap() = fault;
+        let list_err = list_account_devices_inner(
+            &proxy_state,
+            ListAccountDevicesRequest {
+                expected_session_id: Some(sid_proxy),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(list_err, DesktopError::SecurityPolicyViolation(ref m) if m.contains(expected_fragment)),
+            "list_account_devices must fail closed on `{expected_fragment}`, got: {list_err:?}"
+        );
+
+        h.refresh_step_up(&proxy_state, &alice).await;
+        let rot_err = rotate_workspace_wkek_inner(
+            &proxy_state,
+            RotateWorkspaceWkekRequest {
+                workspace_id: ws_id.clone(),
+                require_pq: false,
+                device_id: Some(alice.device_id.clone()),
+                expected_session_id: Some(sid_proxy),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(rot_err, DesktopError::SecurityPolicyViolation(ref m) if m.contains(expected_fragment)),
+            "rotate_workspace_wkek must fail closed on `{expected_fragment}` (limit {MAX_DEVICE_KEY_PAGES}), got: {rot_err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn desktop_rotate_wkek_handles_409_strict_pq_roster_incomplete_and_5xx_staged_blob_policy() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::Request as AxumRequest;
+    use axum::response::{IntoResponse as _, Response as AxumResponse};
+    use axum::routing::any;
+    use veil_core::{DeviceId, UserId, WorkspaceId};
+    use veil_crypto::{ClientKeyPair, Ed25519SigningKey, HybridClientKeyPair, MemoryLockPolicy};
+    use veil_desktop::{
+        RotateWorkspaceWkekRequest, UnlockVaultRequest, rotate_workspace_wkek_inner,
+    };
+    use veil_server::{
+        DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceTrustPosture,
+        HardwareIsolationPosture, KeyVaultStore as _,
+    };
+    use veil_storage::{
+        BlobAddress, BlobMetadata, BlobObject, BlobStream, BoxFuture, NextcloudSyncBackend,
+        NextcloudSyncConfig, StorageBackend, StorageError, SyncEventStream, VersionToken,
+        WorkspaceId as StorageWsId, WriteCondition,
+    };
+
+    #[derive(Clone)]
+    enum RotateProxyAction {
+        PassThrough,
+        InjectClassicalDevice { user_id: String, device_id: String },
+        InjectPqDevice { user_id: String, device_id: String },
+        Return503,
+    }
+
+    struct CountingSpyBackend {
+        inner: NextcloudSyncBackend,
+        puts: AtomicUsize,
+        deletes: AtomicUsize,
+        deleted_ids: Mutex<Vec<String>>,
+    }
+
+    impl CountingSpyBackend {
+        fn new(sync_root: &Path) -> Self {
+            Self {
+                inner: NextcloudSyncBackend::new(NextcloudSyncConfig::new(
+                    sync_root.join(veil_storage::NEXTCLOUD_VEIL_ROOT_DIR),
+                ))
+                .unwrap(),
+                puts: AtomicUsize::new(0),
+                deletes: AtomicUsize::new(0),
+                deleted_ids: Mutex::new(Vec::new()),
+            }
+        }
+        fn reset(&self) {
+            self.puts.store(0, Ordering::SeqCst);
+            self.deletes.store(0, Ordering::SeqCst);
+            self.deleted_ids.lock().unwrap().clear();
+        }
+        fn put_count(&self) -> usize {
+            self.puts.load(Ordering::SeqCst)
+        }
+        fn delete_count(&self) -> usize {
+            self.deletes.load(Ordering::SeqCst)
+        }
+        fn deleted_ids(&self) -> Vec<String> {
+            self.deleted_ids.lock().unwrap().clone()
+        }
+    }
+
+    impl StorageBackend for CountingSpyBackend {
+        fn mount_workspace<'a>(
+            &'a self,
+            workspace_id: &'a StorageWsId,
+        ) -> BoxFuture<'a, Result<(), StorageError>> {
+            self.inner.mount_workspace(workspace_id)
+        }
+        fn unmount_workspace<'a>(
+            &'a self,
+            workspace_id: &'a StorageWsId,
+        ) -> BoxFuture<'a, Result<(), StorageError>> {
+            self.inner.unmount_workspace(workspace_id)
+        }
+        fn mounted_workspaces(&self) -> BoxFuture<'_, Result<Vec<StorageWsId>, StorageError>> {
+            self.inner.mounted_workspaces()
+        }
+        fn is_workspace_mounted<'a>(
+            &'a self,
+            workspace_id: &'a StorageWsId,
+        ) -> BoxFuture<'a, Result<bool, StorageError>> {
+            self.inner.is_workspace_mounted(workspace_id)
+        }
+        fn get_blob<'a>(
+            &'a self,
+            address: &'a BlobAddress,
+        ) -> BoxFuture<'a, Result<BlobObject, StorageError>> {
+            self.inner.get_blob(address)
+        }
+        fn put_blob_atomic<'a>(
+            &'a self,
+            address: &'a BlobAddress,
+            stream: BlobStream,
+            condition: WriteCondition,
+        ) -> BoxFuture<'a, Result<BlobMetadata, StorageError>> {
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            self.inner.put_blob_atomic(address, stream, condition)
+        }
+        fn delete_blob<'a>(
+            &'a self,
+            address: &'a BlobAddress,
+            expected_version: Option<&'a VersionToken>,
+        ) -> BoxFuture<'a, Result<(), StorageError>> {
+            self.deletes.fetch_add(1, Ordering::SeqCst);
+            self.deleted_ids
+                .lock()
+                .unwrap()
+                .push(address.blob_id.as_str().to_owned());
+            self.inner.delete_blob(address, expected_version)
+        }
+        fn list_blobs<'a>(
+            &'a self,
+            workspace_id: &'a StorageWsId,
+        ) -> BoxFuture<'a, Result<Vec<BlobMetadata>, StorageError>> {
+            self.inner.list_blobs(workspace_id)
+        }
+        fn watch_sync_state<'a>(
+            &'a self,
+            workspace_id: &'a StorageWsId,
+        ) -> BoxFuture<'a, Result<SyncEventStream, StorageError>> {
+            self.inner.watch_sync_state(workspace_id)
+        }
+    }
+
+    // Spawn linked veil-server with `require_pq_hybrid_kem = false`, `require_device_pop = true`,
+    // `enforce_stale_wkek_on_revocation = true`.
+    let clock = Arc::new(TestClock::new(Utc::now()));
+    let identity_store = Arc::new(InMemoryIdentityStore::new());
+    let policy_store = Arc::new(InMemoryPolicyStore::new());
+    let key_vault = Arc::new(InMemoryKeyVaultStore::new());
+    let audit_store = Arc::new(InMemoryAuditStore::new());
+
+    let mut config = ServerConfig::from_lookup(|key| {
+        (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "6b".repeat(32))
+    })
+    .unwrap();
+    config.argon2 = Argon2Config::fast_for_tests();
+    config.totp_encryption_key = SecretBytes32::new([0x6b; 32]);
+    config.using_dev_totp_key = false;
+    config.admin_bootstrap_token = Some(SecretString::new(BOOTSTRAP_SECRET.to_owned()));
+    config.access_token_ttl_secs = 3600;
+    config.refresh_token_ttl_secs = 7200;
+    config.step_up_ttl_secs = 300;
+    config.capability_claim_ttl_secs = 120;
+    config.totp_max_attempts = 40;
+    config.totp_rate_limit_window_secs = 180;
+    config.require_pq_hybrid_kem = false;
+    config.require_device_pop = true;
+    assert!(config.enforce_stale_wkek_on_revocation);
+
+    let app_state = AppState::with_stores(
+        Arc::new(config),
+        identity_store,
+        policy_store,
+        Arc::clone(&key_vault) as Arc<dyn veil_server::KeyVaultStore>,
+        audit_store,
+        Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
+    )
+    .unwrap();
+    let router = build_router(app_state);
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let proxy_action = Arc::new(Mutex::new(RotateProxyAction::PassThrough));
+    let captured_rotate_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let proxy_kv = Arc::clone(&key_vault);
+    let proxy_clock = Arc::clone(&clock);
+    let proxy_action_mw = Arc::clone(&proxy_action);
+    let captured_mw = Arc::clone(&captured_rotate_bodies);
+    let upstream_url = format!("http://{upstream_addr}");
+    let proxy_http = Client::new();
+
+    let proxy_router = Router::new().fallback(any(move |req: AxumRequest| {
+        let upstream = upstream_url.clone();
+        let client = proxy_http.clone();
+        let kv = Arc::clone(&proxy_kv);
+        let clk = Arc::clone(&proxy_clock);
+        let action_lock = Arc::clone(&proxy_action_mw);
+        let captured = Arc::clone(&captured_mw);
+        async move {
+            let path = req.uri().path().to_owned();
+            let query = req.uri().query().map(str::to_owned);
+            let method = req.method().clone();
+            let headers = req.headers().clone();
+            let body_bytes = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap();
+
+            if method == axum::http::Method::POST && path == "/v1/keys/rotate" {
+                if let Ok(val) = serde_json::from_slice::<Value>(&body_bytes) {
+                    captured.lock().unwrap().push(val);
+                }
+                let action = {
+                    let mut guard = action_lock.lock().unwrap();
+                    std::mem::replace(&mut *guard, RotateProxyAction::PassThrough)
+                };
+                match action {
+                    RotateProxyAction::PassThrough => {}
+                    RotateProxyAction::InjectClassicalDevice { user_id, device_id } => {
+                        let kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+                        let rec = DevicePublicKeyRecord {
+                            device_id: DeviceId::new(&device_id).unwrap(),
+                            user_id: UserId::new(&user_id).unwrap(),
+                            public_key_x25519: *kp.public_key().as_bytes(),
+                            public_key_mlkem768: None,
+                            public_key_ed25519: None,
+                            algorithm: DevicePublicKeyAlgorithm::X25519,
+                            trust_posture: DeviceTrustPosture::Untrusted,
+                            hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+                            label: Some("Injected Legacy".to_owned()),
+                            status: DeviceKeyStatus::Active,
+                            enrolled_at: clk.now(),
+                            revoked_at: None,
+                        };
+                        kv.register_device_key(rec).await.unwrap();
+                    }
+                    RotateProxyAction::InjectPqDevice { user_id, device_id } => {
+                        let kp = HybridClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+                        let dpop = Ed25519SigningKey::generate(MemoryLockPolicy::NoLock).unwrap();
+                        let rec = DevicePublicKeyRecord {
+                            device_id: DeviceId::new(&device_id).unwrap(),
+                            user_id: UserId::new(&user_id).unwrap(),
+                            public_key_x25519: *kp.public_key().x25519.as_bytes(),
+                            public_key_mlkem768: Some(
+                                kp.public_key().ml_kem_768.as_bytes().to_vec(),
+                            ),
+                            public_key_ed25519: Some(*dpop.verifying_key().unwrap().as_bytes()),
+                            algorithm: DevicePublicKeyAlgorithm::X25519MlKem768,
+                            trust_posture: DeviceTrustPosture::Untrusted,
+                            hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+                            label: Some("Injected PQ".to_owned()),
+                            status: DeviceKeyStatus::Active,
+                            enrolled_at: clk.now(),
+                            revoked_at: None,
+                        };
+                        kv.register_device_key(rec).await.unwrap();
+                    }
+                    RotateProxyAction::Return503 => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            json!({
+                                "error": {
+                                    "code": "SERVICE_UNAVAILABLE",
+                                    "message": "simulated transient 503 during rotate commit"
+                                }
+                            })
+                            .to_string(),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+
+            let target_uri = match query {
+                Some(q) => format!("{upstream}{path}?{q}"),
+                None => format!("{upstream}{path}"),
+            };
+            let mut fwd = client.request(method, target_uri).body(body_bytes);
+            for (k, v) in &headers {
+                if k != axum::http::header::HOST {
+                    fwd = fwd.header(k, v);
+                }
+            }
+            let resp = fwd.send().await.unwrap();
+            let status = resp.status();
+            let resp_headers = resp.headers().clone();
+            let resp_bytes = resp.bytes().await.unwrap();
+            let mut builder = AxumResponse::builder().status(status);
+            for (k, v) in &resp_headers {
+                builder = builder.header(k, v);
+            }
+            builder.body(Body::from(resp_bytes)).unwrap()
+        }
+    }));
+
+    let proxy_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let _proxy_handle = tokio::spawn(async move {
+        let _ = axum::serve(proxy_listener, proxy_router).await;
+    });
+
+    let h = M5DesktopHarness {
+        server_url: format!("http://{proxy_addr}"),
+        clock,
+        http: Client::new(),
+        sync_root: tempfile::tempdir().unwrap(),
+        work_dir: tempfile::tempdir().unwrap(),
+        _server_handle: server_handle,
+    };
+
+    // Bootstrap admin with DPoP device and provision Alice (Owner) & Bob (Editor).
+    let admin_totp = {
+        let resp = h
+            .http
+            .post(h.url("/v1/admin/bootstrap"))
+            .header(BOOTSTRAP_TOKEN_HEADER, BOOTSTRAP_SECRET)
+            .json(&json!({
+                "username": "rb_admin@veil.test",
+                "password": "AdminRbPassword!2026"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let admin_cfg = h.work_dir.path().join("cfg_rb_admin");
+        fs::create_dir_all(&admin_cfg).unwrap();
+        let mut l_in = ScriptedSecretInput::from_stdin_lines(["AdminRbPassword!2026"]);
+        let _ = h
+            .run_cli(
+                &admin_cfg,
+                &["login", "--email", "rb_admin@veil.test", "--password-stdin"],
+                &mut l_in,
+            )
+            .await;
+        let mut t_in = ScriptedSecretInput::from_stdin_lines(["AdminRbPassword!2026"]);
+        let totp = h
+            .run_cli(
+                &admin_cfg,
+                &["totp", "enroll", "--password-stdin"],
+                &mut t_in,
+            )
+            .await["secret_base32"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let code = h.generate_totp_code(&totp);
+        let mut c_in = ScriptedSecretInput::from_stdin_lines([code]);
+        let _ = h
+            .run_cli(&admin_cfg, &["totp", "confirm", "--code-stdin"], &mut c_in)
+            .await;
+        h.advance_totp_window();
+        let mut d_in = ScriptedSecretInput::from_stdin_lines([
+            "AdminRbVault!2026".to_owned(),
+            h.generate_totp_code(&totp),
+        ]);
+        let _ = h
+            .run_cli(
+                &admin_cfg,
+                &[
+                    "device",
+                    "enroll",
+                    "--device-id",
+                    "dev_rb_admin_01",
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut d_in,
+            )
+            .await;
+        totp
+    };
+
+    let alice = h
+        .provision_user(
+            "rb_alice",
+            "rb_alice@veil.test",
+            "AliceRbPass!2026",
+            "dev_rb_alice_01",
+            "AliceRbVault!2026",
+        )
+        .await;
+    let bob = h
+        .provision_user(
+            "rb_bob",
+            "rb_bob@veil.test",
+            "BobRbPass!2026",
+            "dev_rb_bob_01",
+            "BobRbVault!2026",
+        )
+        .await;
+
+    // Create workspace, assign owner, mount, add Bob, upload a v1 doc.
+    h.advance_totp_window();
+    let mut create_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&alice.totp_secret),
+        alice.passphrase.clone(),
+    ]);
+    let ws_id = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Rollback Test Vault",
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &mut create_in,
+        )
+        .await["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    {
+        let admin_cfg = h.work_dir.path().join("cfg_rb_admin");
+        let store = veil_cli::SessionStore::new(admin_cfg);
+        let mut sess = store.load_for_server(&h.server_url).unwrap();
+        let admin_dev = DeviceId::new("dev_rb_admin_01").unwrap();
+        let ks = veil_cli::EncryptedDeviceKeystore::load(&store.device_keystore_path(&admin_dev))
+            .unwrap();
+        let reg = veil_crypto::PurgeRegistry::new();
+        let kp_handle = reg.register_secret(
+            ks.unlock(&SecretText::new("AdminRbVault!2026"), &reg)
+                .unwrap(),
+        );
+        let api = veil_cli::VeilApiClient::new(&h.server_url)
+            .unwrap()
+            .with_clock(h.cli_clock())
+            .with_dpop_signer(admin_dev, kp_handle);
+        h.advance_totp_window();
+        let step = api
+            .totp_verify(
+                &sess.access_token,
+                &SecretText::new(h.generate_totp_code(&admin_totp)),
+            )
+            .await
+            .unwrap();
+        sess.step_up_token = Some(step.step_up_token);
+        api.assign_workspace_role(
+            &sess.access_token,
+            sess.step_up_token.as_ref(),
+            &WorkspaceId::new(&ws_id).unwrap(),
+            &UserId::new(&alice.user_id).unwrap(),
+            "owner",
+        )
+        .await
+        .unwrap();
+        sess.purge();
+    }
+
+    h.advance_totp_window();
+    let mut mount_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&alice.totp_secret),
+        alice.passphrase.clone(),
+    ]);
+    let _ = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "workspace",
+                "mount",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &mut mount_in,
+        )
+        .await;
+
+    h.advance_totp_window();
+    let mut add_bob_in = ScriptedSecretInput::from_stdin_lines([
+        alice.passphrase.clone(),
+        h.generate_totp_code(&alice.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "workspace",
+                "add-member",
+                "--workspace-id",
+                &ws_id,
+                "--user-id",
+                &bob.user_id,
+                "--role",
+                "editor",
+                "--device-id",
+                &alice.device_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut add_bob_in,
+        )
+        .await;
+
+    let (v1_doc_res_id, _) = h
+        .upload_doc(
+            &alice,
+            &ws_id,
+            "Spec.txt",
+            "/Spec.txt",
+            b"Historical v1 team doc",
+            false,
+        )
+        .await;
+
+    let spy = Arc::new(CountingSpyBackend::new(h.sync_root.path()));
+    let state_alice = Arc::new(
+        DesktopAppState::with_clock(
+            DesktopRuntimeConfig {
+                server_url: h.server_url.clone(),
+                nextcloud_url: "http://127.0.0.1:8088".to_owned(),
+                config_dir: alice.config_dir.clone(),
+                sync_root: Some(h.sync_root.path().to_path_buf()),
+                storage_backend: veil_desktop::StorageBackendConfig::NextcloudLocal {
+                    sync_root: None,
+                },
+                sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
+                keystore_memory_lock_policy: MemoryLockPolicy::Required,
+                pinned_capability_key_fingerprint: None,
+                kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+            },
+            h.cli_clock(),
+        )
+        .unwrap()
+        .with_storage_backend(Arc::clone(&spy) as Arc<dyn StorageBackend>),
+    );
+    let sid_alice = h.login_desktop(&state_alice, &alice).await;
+    let _ = state_alice
+        .unlock_vault(UnlockVaultRequest {
+            passphrase: SecretText::new(alice.passphrase.clone()),
+            device_id: Some(alice.device_id.clone()),
+        })
+        .await
+        .unwrap();
+
+    let initial_listing = state_alice
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: ws_id.clone(),
+            device_id: None,
+            passphrase: None,
+        })
+        .await
+        .unwrap();
+    let orig_manifest_blob_id = initial_listing.manifest_blob_id.clone();
+
+    // Case A: Pre-existing classical device on Bob -> client preflight MUST fail closed BEFORE
+    // staging any manifest blob (`spy.put_count() == 0`) with exact 409 code!
+    let pre_classical_id = DeviceId::new("dev_rb_bob_legacy_pre").unwrap();
+    let pre_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    key_vault
+        .register_device_key(DevicePublicKeyRecord {
+            device_id: pre_classical_id.clone(),
+            user_id: UserId::new(&bob.user_id).unwrap(),
+            public_key_x25519: *pre_kp.public_key().as_bytes(),
+            public_key_mlkem768: None,
+            public_key_ed25519: None,
+            algorithm: DevicePublicKeyAlgorithm::X25519,
+            trust_posture: DeviceTrustPosture::Untrusted,
+            hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+            label: Some("Bob Legacy Pre".to_owned()),
+            status: DeviceKeyStatus::Active,
+            enrolled_at: h.clock.now(),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+    spy.reset();
+    h.refresh_step_up(&state_alice, &alice).await;
+    let preflight_err = rotate_workspace_wkek_inner(
+        &state_alice,
+        RotateWorkspaceWkekRequest {
+            workspace_id: ws_id.clone(),
+            require_pq: true,
+            device_id: None,
+            expected_session_id: Some(sid_alice),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            preflight_err,
+            DesktopError::Server {
+                status: 409,
+                ref code,
+                ..
+            } if code == "CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION"
+        ),
+        "strict-PQ preflight must emit 409 CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION, got: {preflight_err:?}"
+    );
+    assert_eq!(
+        preflight_err.to_ipc_dto().code,
+        "CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION"
+    );
+    assert_eq!(
+        spy.put_count(),
+        0,
+        "preflight must NOT stage any manifest blob"
+    );
+
+    // Revoke Bob's pre-existing classical device (this also leaves workspace clean/stale).
+    key_vault
+        .revoke_device_key(&pre_classical_id, h.clock.now())
+        .await
+        .unwrap();
+
+    // Case B: Concurrent classical device injected mid-rotate with `require_pq: true` ->
+    // wire body has `"require_pq": true`, server returns 409 CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION,
+    // and staged manifest blob is rolled back (`put == 1, delete == 1`, original manifest untouched).
+    spy.reset();
+    captured_rotate_bodies.lock().unwrap().clear();
+    *proxy_action.lock().unwrap() = RotateProxyAction::InjectClassicalDevice {
+        user_id: bob.user_id.clone(),
+        device_id: "dev_rb_bob_legacy_race".to_owned(),
+    };
+    h.refresh_step_up(&state_alice, &alice).await;
+    let race_pq_err = rotate_workspace_wkek_inner(
+        &state_alice,
+        RotateWorkspaceWkekRequest {
+            workspace_id: ws_id.clone(),
+            require_pq: true,
+            device_id: None,
+            expected_session_id: Some(sid_alice),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            race_pq_err,
+            DesktopError::Server {
+                status: 409,
+                ref code,
+                ..
+            } if code == "CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION"
+        ),
+        "concurrent classical device under require_pq=true must hit server 409, got: {race_pq_err:?}"
+    );
+    {
+        let bodies = captured_rotate_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["require_pq"], json!(true));
+    }
+    assert_eq!(spy.put_count(), 1);
+    assert_eq!(spy.delete_count(), 1);
+    assert!(!spy.deleted_ids().contains(&orig_manifest_blob_id));
+
+    // Revoke the race-injected classical device before Case C.
+    key_vault
+        .revoke_device_key(
+            &DeviceId::new("dev_rb_bob_legacy_race").unwrap(),
+            h.clock.now(),
+        )
+        .await
+        .unwrap();
+
+    // Case C: Concurrent PQ device injected mid-rotate with `require_pq: false` ->
+    // wire body omits `require_pq`, server returns 409 ROTATION_ROSTER_INCOMPLETE,
+    // and staged manifest blob is rolled back (`put == 1, delete == 1`).
+    spy.reset();
+    captured_rotate_bodies.lock().unwrap().clear();
+    *proxy_action.lock().unwrap() = RotateProxyAction::InjectPqDevice {
+        user_id: bob.user_id.clone(),
+        device_id: "dev_rb_bob_pq_race".to_owned(),
+    };
+    h.refresh_step_up(&state_alice, &alice).await;
+    let roster_err = rotate_workspace_wkek_inner(
+        &state_alice,
+        RotateWorkspaceWkekRequest {
+            workspace_id: ws_id.clone(),
+            require_pq: false,
+            device_id: None,
+            expected_session_id: Some(sid_alice),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            roster_err,
+            DesktopError::Server {
+                status: 409,
+                ref code,
+                ..
+            } if code == "ROTATION_ROSTER_INCOMPLETE"
+        ),
+        "concurrent new PQ device must hit 409 ROTATION_ROSTER_INCOMPLETE, got: {roster_err:?}"
+    );
+    {
+        let bodies = captured_rotate_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].get("require_pq").is_none() || bodies[0]["require_pq"] == json!(false));
+    }
+    assert_eq!(spy.put_count(), 1);
+    assert_eq!(spy.delete_count(), 1);
+    assert!(!spy.deleted_ids().contains(&orig_manifest_blob_id));
+
+    // Case D: Non-definitive 503 on `POST /v1/keys/rotate` MUST RETAIN staged manifest blob!
+    spy.reset();
+    *proxy_action.lock().unwrap() = RotateProxyAction::Return503;
+    h.refresh_step_up(&state_alice, &alice).await;
+    let err_503 = rotate_workspace_wkek_inner(
+        &state_alice,
+        RotateWorkspaceWkekRequest {
+            workspace_id: ws_id.clone(),
+            require_pq: false,
+            device_id: None,
+            expected_session_id: Some(sid_alice),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err_503, DesktopError::Server { status: 503, .. }),
+        "expected 503 error, got: {err_503:?}"
+    );
+    assert_eq!(spy.put_count(), 1);
+    assert_eq!(
+        spy.delete_count(),
+        0,
+        "non-definitive 5xx error MUST retain staged manifest blob"
+    );
+
+    // Case E: Clean retry succeeds (v1 -> v2, supersedes old manifest blob), and Editor Bob
+    // opens the historical v1 document seamlessly via `manifest.key_chain`.
+    spy.reset();
+    h.refresh_step_up(&state_alice, &alice).await;
+    let ok_rot = rotate_workspace_wkek_inner(
+        &state_alice,
+        RotateWorkspaceWkekRequest {
+            workspace_id: ws_id.clone(),
+            require_pq: true,
+            device_id: None,
+            expected_session_id: Some(sid_alice),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_rot.previous_wk_version, 1);
+    assert_eq!(ok_rot.new_wk_version, 2);
+    assert_eq!(ok_rot.wrapped_device_count, 3); // Alice + Bob primary + Bob race PQ device
+    assert_eq!(ok_rot.recipient_user_count, 2);
+    assert!(ok_rot.all_pq_hybrid);
+    assert!(!ok_rot.wkek_stale);
+    assert_eq!(spy.put_count(), 1);
+    assert!(
+        spy.deleted_ids().contains(&orig_manifest_blob_id),
+        "committed rotation must best-effort delete superseded manifest blob"
+    );
+
+    let state_bob = h.desktop_state(&bob.config_dir);
+    let _sid_bob = h.login_desktop(&state_bob, &bob).await;
+    let _ = state_bob
+        .unlock_vault(UnlockVaultRequest {
+            passphrase: SecretText::new(bob.passphrase.clone()),
+            device_id: Some(bob.device_id.clone()),
+        })
+        .await
+        .unwrap();
+    let bob_open = state_bob
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id,
+            resource_id: v1_doc_res_id,
+            device_id: None,
+            passphrase: None,
+        })
+        .await
+        .expect("Editor Bob must open historical v1 doc after WKEK v1->v2 rotation");
+    let _ = state_bob.close_document_session(bob_open.document_session_id);
+}

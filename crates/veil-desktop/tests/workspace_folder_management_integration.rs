@@ -3153,3 +3153,1558 @@ async fn pr186_m2_nonempty_folder_delete_reports_restricted_file_count() {
     assert_eq!(dto.child_folder_count, Some(0));
     assert_eq!(dto.restricted_file_count, Some(1));
 }
+
+#[tokio::test]
+#[allow(clippy::similar_names)]
+async fn workspace_keys_and_devices_enforce_vault_step_up_continuity_display_protection_and_zero_leakage()
+ {
+    use axum::extract::Request as AxumRequest;
+    use axum::middleware::{self, Next};
+    use axum::response::Response as AxumResponse;
+    use tokio::sync::Notify;
+    use veil_desktop::{
+        ListAccountDevicesRequest, RevokeAccountDeviceRequest, RotateWorkspaceWkekRequest,
+        list_account_devices_inner, revoke_account_device_inner, rotate_workspace_wkek_inner,
+    };
+    use veil_sandbox::display_capture::{
+        DisplayCaptureMode, DisplayCaptureStatus, MockDisplayCaptureProtector,
+    };
+
+    #[derive(Default)]
+    struct PrefixGateInner {
+        prefix: Option<String>,
+        arrived: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[derive(Clone, Default)]
+    struct PrefixGate {
+        inner: Arc<Mutex<PrefixGateInner>>,
+    }
+
+    impl PrefixGate {
+        fn arm_prefix(&self, prefix: &str) -> (Arc<Notify>, Arc<Notify>) {
+            let arrived = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let mut guard = self.inner.lock().unwrap();
+            guard.prefix = Some(prefix.to_owned());
+            guard.arrived = Arc::clone(&arrived);
+            guard.release = Arc::clone(&release);
+            (arrived, release)
+        }
+
+        async fn maybe_pause(&self, path: &str) {
+            let handles = {
+                let mut guard = self.inner.lock().unwrap();
+                if guard.prefix.as_deref().is_some_and(|p| path.starts_with(p)) {
+                    guard.prefix = None;
+                    Some((Arc::clone(&guard.arrived), Arc::clone(&guard.release)))
+                } else {
+                    None
+                }
+            };
+            if let Some((arrived, release)) = handles {
+                arrived.notify_one();
+                release.notified().await;
+            }
+        }
+    }
+
+    // 1. `#[serde(deny_unknown_fields)]` MUST reject inline `passphrase` on all 3 commands.
+    assert!(
+        serde_json::from_str::<RotateWorkspaceWkekRequest>(
+            r#"{"workspace_id":"ws_1","passphrase":"inline-secret"}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<ListAccountDevicesRequest>(r#"{"passphrase":"inline-secret"}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<RevokeAccountDeviceRequest>(
+            r#"{"device_id":"dev_1","passphrase":"inline-secret"}"#
+        )
+        .is_err()
+    );
+
+    // Spawn linked veil-server wrapped with deterministic `PrefixGate` middleware.
+    let clock = Arc::new(TestClock::new(Utc::now()));
+    let identity_store = Arc::new(InMemoryIdentityStore::new());
+    let policy_store = Arc::new(InMemoryPolicyStore::new());
+    let key_vault = Arc::new(InMemoryKeyVaultStore::new());
+    let audit_store = Arc::new(InMemoryAuditStore::new());
+
+    let mut config = ServerConfig::from_lookup(|key| {
+        (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "7a".repeat(32))
+    })
+    .unwrap();
+    config.argon2 = Argon2Config::fast_for_tests();
+    config.totp_encryption_key = SecretBytes32::new([0x7a; 32]);
+    config.using_dev_totp_key = false;
+    config.admin_bootstrap_token = Some(SecretString::new(BOOTSTRAP_SECRET.to_owned()));
+    config.access_token_ttl_secs = 3600;
+    config.refresh_token_ttl_secs = 7200;
+    config.step_up_ttl_secs = 300;
+    config.capability_claim_ttl_secs = 120;
+    config.totp_max_attempts = 40;
+    config.totp_rate_limit_window_secs = 180;
+    config.require_device_pop = true;
+    config.require_pq_hybrid_kem = true;
+
+    let app_state = AppState::with_stores(
+        Arc::new(config),
+        identity_store,
+        policy_store,
+        key_vault,
+        audit_store,
+        Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
+    )
+    .unwrap();
+
+    let gate = PrefixGate::default();
+    let gate_mw = gate.clone();
+    let router =
+        build_router(app_state).layer(middleware::from_fn(move |req: AxumRequest, next: Next| {
+            let gate = gate_mw.clone();
+            async move {
+                let path = req.uri().path().to_owned();
+                gate.maybe_pause(&path).await;
+                let resp: AxumResponse = next.run(req).await;
+                resp
+            }
+        }));
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let harness = Story181Harness {
+        server_url: format!("http://{addr}"),
+        clock,
+        http: Client::new(),
+        sync_root: tempfile::tempdir().unwrap(),
+        work_dir: tempfile::tempdir().unwrap(),
+        _server_handle: server_handle,
+    };
+
+    // Bootstrap admin with DPoP device.
+    let admin_cfg = harness.work_dir.path().join("cfg_sec_admin");
+    fs::create_dir_all(&admin_cfg).unwrap();
+    let resp = harness
+        .http
+        .post(harness.url("/v1/admin/bootstrap"))
+        .header(BOOTSTRAP_TOKEN_HEADER, BOOTSTRAP_SECRET)
+        .json(&json!({
+            "username": "sec_admin@veil.test",
+            "password": "SecAdminPassword!2026"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let mut al_in = ScriptedSecretInput::from_stdin_lines(["SecAdminPassword!2026"]);
+    let _ = harness
+        .run_cli(
+            &admin_cfg,
+            &[
+                "login",
+                "--email",
+                "sec_admin@veil.test",
+                "--password-stdin",
+            ],
+            &mut al_in,
+        )
+        .await;
+    let mut at_in = ScriptedSecretInput::from_stdin_lines(["SecAdminPassword!2026"]);
+    let admin_totp = harness
+        .run_cli(
+            &admin_cfg,
+            &["totp", "enroll", "--password-stdin"],
+            &mut at_in,
+        )
+        .await["secret_base32"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut ac_in =
+        ScriptedSecretInput::from_stdin_lines([harness.generate_totp_code(&admin_totp)]);
+    let _ = harness
+        .run_cli(&admin_cfg, &["totp", "confirm", "--code-stdin"], &mut ac_in)
+        .await;
+    harness.advance_totp_window();
+    let mut ad_in = ScriptedSecretInput::from_stdin_lines([
+        "SecAdminVault!2026".to_owned(),
+        harness.generate_totp_code(&admin_totp),
+    ]);
+    let _ = harness
+        .run_cli(
+            &admin_cfg,
+            &[
+                "device",
+                "enroll",
+                "--device-id",
+                "dev_sec_admin_01",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut ad_in,
+        )
+        .await;
+
+    // Provision Owner Alice (2 devices) + Editor Bob (1 device).
+    let alice_email = "sec_alice@veil.test";
+    let alice_password = "SecAlicePassword!2026";
+    let alice_passphrase = "SecAliceVaultPassphrase!2026";
+    let alice_device = "dev_sec_alice_pri";
+    let alice_sec_device = "dev_sec_alice_sec";
+    let alice_cfg = harness.work_dir.path().join("cfg_sec_alice_secret_dir");
+    fs::create_dir_all(&alice_cfg).unwrap();
+    let mut r_in = ScriptedSecretInput::from_stdin_lines([alice_password]);
+    let alice_uid = harness
+        .run_cli(
+            &alice_cfg,
+            &["register", "--email", alice_email, "--password-stdin"],
+            &mut r_in,
+        )
+        .await["user_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut l_in = ScriptedSecretInput::from_stdin_lines([alice_password]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &["login", "--email", alice_email, "--password-stdin"],
+            &mut l_in,
+        )
+        .await;
+    let mut te_in = ScriptedSecretInput::from_stdin_lines([alice_password]);
+    let alice_totp = harness
+        .run_cli(
+            &alice_cfg,
+            &["totp", "enroll", "--password-stdin"],
+            &mut te_in,
+        )
+        .await["secret_base32"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut tc_in =
+        ScriptedSecretInput::from_stdin_lines([harness.generate_totp_code(&alice_totp)]);
+    let _ = harness
+        .run_cli(&alice_cfg, &["totp", "confirm", "--code-stdin"], &mut tc_in)
+        .await;
+    harness.advance_totp_window();
+    let mut de_in = ScriptedSecretInput::from_stdin_lines([
+        alice_passphrase.to_owned(),
+        harness.generate_totp_code(&alice_totp),
+    ]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "device",
+                "enroll",
+                "--device-id",
+                alice_device,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut de_in,
+        )
+        .await;
+
+    let alice_sec_cfg = harness.work_dir.path().join("cfg_sec_alice_secondary");
+    fs::create_dir_all(&alice_sec_cfg).unwrap();
+    harness.advance_totp_window();
+    let mut sl_in = ScriptedSecretInput::from_stdin_lines([
+        alice_password.to_owned(),
+        harness.generate_totp_code(&alice_totp),
+    ]);
+    let _ = harness
+        .run_cli(
+            &alice_sec_cfg,
+            &[
+                "login",
+                "--email",
+                alice_email,
+                "--password-stdin",
+                "--totp-stdin",
+            ],
+            &mut sl_in,
+        )
+        .await;
+    harness.advance_totp_window();
+    let mut sde_in = ScriptedSecretInput::from_stdin_lines([
+        alice_passphrase.to_owned(),
+        harness.generate_totp_code(&alice_totp),
+    ]);
+    let _ = harness
+        .run_cli(
+            &alice_sec_cfg,
+            &[
+                "device",
+                "enroll",
+                "--device-id",
+                alice_sec_device,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut sde_in,
+        )
+        .await;
+
+    // Create two workspaces (ws1 with sensitive display name, ws2 for switch_workspace continuity).
+    let secret_display_name = "UltraSecretBoardMerger2026";
+    let mut ws_ids = Vec::new();
+    for name in [secret_display_name, "Secondary Switch Target"] {
+        harness.advance_totp_window();
+        let mut cw_in = ScriptedSecretInput::from_stdin_lines([
+            harness.generate_totp_code(&alice_totp),
+            alice_passphrase.to_owned(),
+        ]);
+        let ws = harness
+            .run_cli(
+                &alice_cfg,
+                &[
+                    "workspace",
+                    "create",
+                    "--name",
+                    name,
+                    "--device-id",
+                    alice_device,
+                    "--totp-stdin",
+                    "--passphrase-stdin",
+                ],
+                &mut cw_in,
+            )
+            .await["workspace_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // Assign owner role via admin DPoP client.
+        let store = SessionStore::new(admin_cfg.clone());
+        let mut sess = store.load_for_server(&harness.server_url).unwrap();
+        let admin_dev = veil_core::DeviceId::new("dev_sec_admin_01").unwrap();
+        let ks = EncryptedDeviceKeystore::load(&store.device_keystore_path(&admin_dev)).unwrap();
+        let reg = PurgeRegistry::new();
+        let kp_handle = reg.register_secret(
+            ks.unlock(&SecretText::new("SecAdminVault!2026"), &reg)
+                .unwrap(),
+        );
+        let api = VeilApiClient::new(&harness.server_url)
+            .unwrap()
+            .with_clock(harness.cli_clock())
+            .with_dpop_signer(admin_dev, kp_handle);
+        harness.advance_totp_window();
+        let step = api
+            .totp_verify(
+                &sess.access_token,
+                &SecretText::new(harness.generate_totp_code(&admin_totp)),
+            )
+            .await
+            .unwrap();
+        sess.step_up_token = Some(step.step_up_token);
+        api.assign_workspace_role(
+            &sess.access_token,
+            sess.step_up_token.as_ref(),
+            &veil_core::WorkspaceId::new(&ws).unwrap(),
+            &veil_core::UserId::new(&alice_uid).unwrap(),
+            "owner",
+        )
+        .await
+        .unwrap();
+        sess.purge();
+
+        harness.advance_totp_window();
+        let mut mw_in = ScriptedSecretInput::from_stdin_lines([
+            harness.generate_totp_code(&alice_totp),
+            alice_passphrase.to_owned(),
+        ]);
+        let _ = harness
+            .run_cli(
+                &alice_cfg,
+                &[
+                    "workspace",
+                    "mount",
+                    "--workspace-id",
+                    &ws,
+                    "--device-id",
+                    alice_device,
+                    "--totp-stdin",
+                    "--passphrase-stdin",
+                ],
+                &mut mw_in,
+            )
+            .await;
+        ws_ids.push(ws);
+    }
+    let ws_id = ws_ids[0].clone();
+    let ws2_id = ws_ids[1].clone();
+
+    let spy = Arc::new(SpyStorageBackend::wrap(
+        NextcloudSyncBackend::new(NextcloudSyncConfig::new(
+            harness
+                .sync_root
+                .path()
+                .join(veil_storage::NEXTCLOUD_VEIL_ROOT_DIR),
+        ))
+        .unwrap(),
+    ));
+    let state = Arc::new(
+        DesktopAppState::with_clock(
+            DesktopRuntimeConfig {
+                server_url: harness.server_url.clone(),
+                nextcloud_url: "http://127.0.0.1:8088".to_owned(),
+                config_dir: alice_cfg.clone(),
+                sync_root: Some(harness.sync_root.path().to_path_buf()),
+                storage_backend: veil_desktop::StorageBackendConfig::NextcloudLocal {
+                    sync_root: None,
+                },
+                sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
+                keystore_memory_lock_policy: MemoryLockPolicy::Required,
+                pinned_capability_key_fingerprint: None,
+                kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+            },
+            harness.cli_clock(),
+        )
+        .unwrap()
+        .with_storage_backend(Arc::clone(&spy) as Arc<dyn StorageBackend>),
+    );
+
+    // Attach deterministic MockDisplayCaptureProtector (StrictFailClosed).
+    let mock_protector = Arc::new(MockDisplayCaptureProtector::new_verified());
+    let dp_mgr = Arc::new(
+        DisplayProtectionManager::with_protector(
+            DisplayProtectionConfig {
+                mode: DisplayCaptureMode::MonitorOnly,
+                enforcement: DisplayProtectionEnforcement::StrictFailClosed,
+                host_platform: "windows".to_owned(),
+            },
+            mock_protector.clone(),
+        )
+        .unwrap(),
+    );
+    dp_mgr
+        .protect_synthetic("main", "win32", "window_created", Ok(()))
+        .unwrap();
+    state.attach_display_protection(Arc::clone(&dp_mgr));
+
+    let forbidden_secrets = vec![
+        alice_password.to_owned(),
+        alice_passphrase.to_owned(),
+        alice_totp.clone(),
+        secret_display_name.to_owned(),
+        alice_cfg.display().to_string(),
+        harness.sync_root.path().display().to_string(),
+        ".keystore.json".to_owned(),
+    ];
+    let assert_clean_error = |err: &DesktopError| {
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        let dto_json = serde_json::to_string(&err.to_ipc_dto()).unwrap();
+        for forbidden in &forbidden_secrets {
+            assert!(
+                !display.contains(forbidden),
+                "error Display leaked forbidden `{forbidden}`: {display}"
+            );
+            assert!(
+                !debug.contains(forbidden),
+                "error Debug leaked forbidden `{forbidden}`: {debug}"
+            );
+            assert!(
+                !dto_json.contains(forbidden),
+                "IpcErrorDto leaked forbidden `{forbidden}`: {dto_json}"
+            );
+        }
+    };
+
+    // 2. Pre-flight: Unauthenticated fails closed on all 3 commands.
+    for err in [
+        rotate_workspace_wkek_inner(
+            &state,
+            RotateWorkspaceWkekRequest {
+                workspace_id: ws_id.clone(),
+                require_pq: false,
+                device_id: None,
+                expected_session_id: None,
+            },
+        )
+        .await
+        .unwrap_err(),
+        list_account_devices_inner(&state, ListAccountDevicesRequest::default())
+            .await
+            .unwrap_err(),
+        revoke_account_device_inner(
+            &state,
+            RevokeAccountDeviceRequest {
+                device_id: alice_sec_device.to_owned(),
+                expected_session_id: None,
+            },
+        )
+        .await
+        .unwrap_err(),
+    ] {
+        assert!(matches!(err, DesktopError::NotAuthenticated(_)));
+        assert_clean_error(&err);
+    }
+
+    // Login (without unlocking vault yet).
+    harness.advance_totp_window();
+    let login_dto = state
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_password.to_owned()),
+            totp_code: Some(SecretText::new(harness.generate_totp_code(&alice_totp))),
+        })
+        .await
+        .unwrap();
+    let sid = login_dto.session_id.unwrap();
+
+    // 3. VaultLocked on `rotate_workspace_wkek` & `revoke_account_device`, while
+    //    `list_account_devices` SUCCEEDS while vault is locked!
+    let list_while_locked = list_account_devices_inner(
+        &state,
+        ListAccountDevicesRequest {
+            expected_session_id: Some(sid),
+        },
+    )
+    .await
+    .expect("list_account_devices must succeed while vault is locked");
+    assert_eq!(list_while_locked.devices.len(), 2);
+    let list_json = serde_json::to_string(&list_while_locked).unwrap();
+    for forbidden in &forbidden_secrets {
+        assert!(!list_json.contains(forbidden));
+    }
+
+    // Refresh step-up so we isolate `VaultLocked` cleanly.
+    harness.advance_totp_window();
+    let _ = state
+        .verify_totp(VerifyTotpRequest {
+            code: SecretText::new(harness.generate_totp_code(&alice_totp)),
+        })
+        .await
+        .unwrap();
+
+    let rot_locked = rotate_workspace_wkek_inner(
+        &state,
+        RotateWorkspaceWkekRequest {
+            workspace_id: ws_id.clone(),
+            require_pq: false,
+            device_id: None,
+            expected_session_id: Some(sid),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(rot_locked, DesktopError::VaultLocked(_)));
+    assert_clean_error(&rot_locked);
+
+    let rev_locked = revoke_account_device_inner(
+        &state,
+        RevokeAccountDeviceRequest {
+            device_id: alice_sec_device.to_owned(),
+            expected_session_id: Some(sid),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(rev_locked, DesktopError::VaultLocked(_)));
+    assert_clean_error(&rev_locked);
+
+    // Unlock vault in RAM.
+    let _ = state
+        .unlock_vault(UnlockVaultRequest {
+            passphrase: SecretText::new(alice_passphrase.to_owned()),
+            device_id: Some(alice_device.to_owned()),
+        })
+        .await
+        .unwrap();
+
+    // 4. `expected_session_id` mismatch fails closed with `SessionLocked` on all 3 commands.
+    let wrong_sid = uuid::Uuid::new_v4();
+    for err in [
+        rotate_workspace_wkek_inner(
+            &state,
+            RotateWorkspaceWkekRequest {
+                workspace_id: ws_id.clone(),
+                require_pq: false,
+                device_id: None,
+                expected_session_id: Some(wrong_sid),
+            },
+        )
+        .await
+        .unwrap_err(),
+        list_account_devices_inner(
+            &state,
+            ListAccountDevicesRequest {
+                expected_session_id: Some(wrong_sid),
+            },
+        )
+        .await
+        .unwrap_err(),
+        revoke_account_device_inner(
+            &state,
+            RevokeAccountDeviceRequest {
+                device_id: alice_sec_device.to_owned(),
+                expected_session_id: Some(wrong_sid),
+            },
+        )
+        .await
+        .unwrap_err(),
+    ] {
+        assert!(matches!(err, DesktopError::SessionLocked(_)));
+        assert_clean_error(&err);
+    }
+
+    // 5. Expired TOTP step-up -> `TotpRequired` on rotate & revoke, while `list_account_devices`
+    //    still SUCCEEDS!
+    harness.clock.advance_secs(305);
+    let list_expired_stepup = list_account_devices_inner(
+        &state,
+        ListAccountDevicesRequest {
+            expected_session_id: Some(sid),
+        },
+    )
+    .await
+    .expect("list_account_devices must succeed even after step-up TTL expires");
+    assert_eq!(list_expired_stepup.devices.len(), 2);
+
+    let rot_stepup = rotate_workspace_wkek_inner(
+        &state,
+        RotateWorkspaceWkekRequest {
+            workspace_id: ws_id.clone(),
+            require_pq: false,
+            device_id: None,
+            expected_session_id: Some(sid),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(rot_stepup, DesktopError::TotpRequired(_)));
+    assert_clean_error(&rot_stepup);
+
+    let rev_stepup = revoke_account_device_inner(
+        &state,
+        RevokeAccountDeviceRequest {
+            device_id: alice_sec_device.to_owned(),
+            expected_session_id: Some(sid),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(rev_stepup, DesktopError::TotpRequired(_)));
+    assert_clean_error(&rev_stepup);
+
+    // Refresh step-up for mid-`.await` continuity matrix.
+    harness.advance_totp_window();
+    let _ = state
+        .verify_totp(VerifyTotpRequest {
+            code: SecretText::new(harness.generate_totp_code(&alice_totp)),
+        })
+        .await
+        .unwrap();
+
+    // 6a. Deterministic mid-`.await` `switch_workspace` during `rotate_workspace_wkek` (storage hook).
+    let sync_mgr = Arc::new(WorkspaceSyncManager::new());
+    let state_sw = Arc::clone(&state);
+    let sync_sw = Arc::clone(&sync_mgr);
+    let ws2_sw = ws2_id.clone();
+    spy.reset_counts();
+    spy.set_on_get_blob_hook(move || {
+        let _ = sync_sw.switch_workspace(
+            &state_sw,
+            SwitchWorkspaceRequest {
+                target_workspace_id: Some(ws2_sw),
+            },
+        );
+    });
+    let sw_err = rotate_workspace_wkek_inner(
+        &state,
+        RotateWorkspaceWkekRequest {
+            workspace_id: ws_id.clone(),
+            require_pq: false,
+            device_id: None,
+            expected_session_id: Some(sid),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(sw_err, DesktopError::SessionLocked(_)),
+        "mid-.await workspace switch must abort rotate_workspace_wkek with SessionLocked, got: {sw_err:?}"
+    );
+    assert_eq!(spy.put_count(), 0);
+    assert_clean_error(&sw_err);
+
+    // 6b. Deterministic mid-`.await` ACTIVE display-protection failure during `rotate_workspace_wkek`.
+    spy.reset_counts();
+    let (arrived_dp_active, release_dp_active) = gate.arm_prefix("/v1/policies/");
+    let state_dp_a = Arc::clone(&state);
+    let ws_dp_a = ws_id.clone();
+    let task_dp_a = tokio::spawn(async move {
+        rotate_workspace_wkek_inner(
+            &state_dp_a,
+            RotateWorkspaceWkekRequest {
+                workspace_id: ws_dp_a,
+                require_pq: false,
+                device_id: None,
+                expected_session_id: Some(sid),
+            },
+        )
+        .await
+    });
+    arrived_dp_active.notified().await;
+    mock_protector.queue_query_result(Ok(DisplayCaptureStatus::Unprotected));
+    assert!(
+        dp_mgr
+            .verify_synthetic_query("main", "win32", "periodic_audit")
+            .is_err()
+    );
+    release_dp_active.notify_one();
+    let dp_active_err = task_dp_a.await.unwrap().unwrap_err();
+    assert!(
+        matches!(dp_active_err, DesktopError::SecurityPolicyViolation(_)),
+        "active mid-.await display protection failure must fail closed, got: {dp_active_err:?}"
+    );
+    assert_eq!(spy.put_count(), 0);
+    assert_clean_error(&dp_active_err);
+
+    // Restore protection for 6c.
+    dp_mgr
+        .protect_synthetic("main", "win32", "ipc_verify", Ok(()))
+        .unwrap();
+
+    // 6c. Deterministic mid-`.await` TRANSIENT display-protection failure + immediate recovery
+    //     (`failure_epoch` bumped!) during `rotate_workspace_wkek` -> MUST STILL fail closed!
+    spy.reset_counts();
+    let (arrived_dp_trans, release_dp_trans) = gate.arm_prefix("/v1/policies/");
+    let state_dp_t = Arc::clone(&state);
+    let ws_dp_t = ws_id.clone();
+    let task_dp_t = tokio::spawn(async move {
+        rotate_workspace_wkek_inner(
+            &state_dp_t,
+            RotateWorkspaceWkekRequest {
+                workspace_id: ws_dp_t,
+                require_pq: false,
+                device_id: None,
+                expected_session_id: Some(sid),
+            },
+        )
+        .await
+    });
+    arrived_dp_trans.notified().await;
+    let epoch_before = dp_mgr.failure_epoch();
+    mock_protector.queue_apply_result(Err("transient DWM glitch".to_owned()));
+    assert!(
+        dp_mgr
+            .protect_synthetic("main", "win32", "window_focused", Ok(()))
+            .is_err()
+    );
+    dp_mgr
+        .protect_synthetic("main", "win32", "ipc_verify", Ok(()))
+        .unwrap();
+    assert!(dp_mgr.failure_epoch() > epoch_before);
+    release_dp_trans.notify_one();
+    let dp_trans_err = task_dp_t.await.unwrap().unwrap_err();
+    assert!(
+        matches!(dp_trans_err, DesktopError::SecurityPolicyViolation(_)),
+        "transient display protection failure (failure_epoch bump) must fail closed, got: {dp_trans_err:?}"
+    );
+    assert_eq!(spy.put_count(), 0);
+    assert_clean_error(&dp_trans_err);
+
+    // 6d. Deterministic mid-`.await` transient display-protection failure during `revoke_account_device`.
+    let (arrived_rev_dp, release_rev_dp) = gate.arm_prefix("/v1/devices/");
+    let state_rev_dp = Arc::clone(&state);
+    let task_rev_dp = tokio::spawn(async move {
+        revoke_account_device_inner(
+            &state_rev_dp,
+            RevokeAccountDeviceRequest {
+                device_id: alice_sec_device.to_owned(),
+                expected_session_id: Some(sid),
+            },
+        )
+        .await
+    });
+    arrived_rev_dp.notified().await;
+    mock_protector.queue_apply_result(Err("transient revoke glitch".to_owned()));
+    assert!(
+        dp_mgr
+            .protect_synthetic("main", "win32", "window_focused", Ok(()))
+            .is_err()
+    );
+    dp_mgr
+        .protect_synthetic("main", "win32", "ipc_verify", Ok(()))
+        .unwrap();
+    release_rev_dp.notify_one();
+    let rev_dp_err = task_rev_dp.await.unwrap().unwrap_err();
+    assert!(
+        matches!(rev_dp_err, DesktopError::SecurityPolicyViolation(_)),
+        "transient display protection failure during revoke must fail closed, got: {rev_dp_err:?}"
+    );
+    assert_clean_error(&rev_dp_err);
+
+    // 6e. Deterministic mid-`.await` `lock_session()` during `list_account_devices`.
+    let (arrived_list_lock, release_list_lock) = gate.arm_prefix("/v1/devices");
+    let state_list_lock = Arc::clone(&state);
+    let task_list_lock = tokio::spawn(async move {
+        list_account_devices_inner(
+            &state_list_lock,
+            ListAccountDevicesRequest {
+                expected_session_id: Some(sid),
+            },
+        )
+        .await
+    });
+    arrived_list_lock.notified().await;
+    let _ = state.lock_session();
+    release_list_lock.notify_one();
+    let list_lock_err = task_list_lock.await.unwrap().unwrap_err();
+    assert!(
+        matches!(list_lock_err, DesktopError::SessionLocked(_)),
+        "mid-.await lock_session must abort list_account_devices with SessionLocked, got: {list_lock_err:?}"
+    );
+    assert_clean_error(&list_lock_err);
+}
+
+#[tokio::test]
+#[allow(clippy::similar_names)]
+async fn story_183_iter2_self_revocation_races_and_device_directory_user_id_isolation() {
+    use axum::body::{Body, to_bytes};
+    use axum::extract::Request as AxumRequest;
+    use axum::http::header::CONTENT_LENGTH;
+    use axum::middleware::{self, Next};
+    use axum::response::Response as AxumResponse;
+    use tokio::sync::Notify;
+    use veil_desktop::{
+        ListAccountDevicesRequest, RevokeAccountDeviceRequest, list_account_devices_inner,
+        revoke_account_device_inner,
+    };
+    use veil_sandbox::display_capture::{DisplayCaptureMode, MockDisplayCaptureProtector};
+
+    #[derive(Default)]
+    struct InterceptGateInner {
+        post_response_prefix: Option<String>,
+        arrived: Arc<Notify>,
+        release: Arc<Notify>,
+        inject_foreign_user_id: Option<String>,
+    }
+
+    #[derive(Clone, Default)]
+    struct InterceptGate {
+        inner: Arc<Mutex<InterceptGateInner>>,
+    }
+
+    impl InterceptGate {
+        fn arm_post_response_prefix(&self, prefix: &str) -> (Arc<Notify>, Arc<Notify>) {
+            let arrived = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let mut guard = self.inner.lock().unwrap();
+            guard.post_response_prefix = Some(prefix.to_owned());
+            guard.arrived = Arc::clone(&arrived);
+            guard.release = Arc::clone(&release);
+            (arrived, release)
+        }
+
+        fn arm_foreign_device_injection(&self, foreign_user_id: &str) {
+            let mut guard = self.inner.lock().unwrap();
+            guard.inject_foreign_user_id = Some(foreign_user_id.to_owned());
+        }
+
+        fn take_foreign_device_injection(&self, path: &str) -> Option<String> {
+            let mut guard = self.inner.lock().unwrap();
+            if path == "/v1/devices" {
+                guard.inject_foreign_user_id.take()
+            } else {
+                None
+            }
+        }
+
+        async fn maybe_pause_after_response(&self, path: &str) {
+            let handles = {
+                let mut guard = self.inner.lock().unwrap();
+                if guard
+                    .post_response_prefix
+                    .as_deref()
+                    .is_some_and(|p| path.starts_with(p))
+                {
+                    guard.post_response_prefix = None;
+                    Some((Arc::clone(&guard.arrived), Arc::clone(&guard.release)))
+                } else {
+                    None
+                }
+            };
+            if let Some((arrived, release)) = handles {
+                arrived.notify_one();
+                release.notified().await;
+            }
+        }
+    }
+
+    // Spawn real in-memory veil-server wrapped with post-response pause & response-tamper middleware.
+    let clock = Arc::new(TestClock::new(Utc::now()));
+    let identity_store = Arc::new(InMemoryIdentityStore::new());
+    let policy_store = Arc::new(InMemoryPolicyStore::new());
+    let key_vault = Arc::new(InMemoryKeyVaultStore::new());
+    let audit_store = Arc::new(InMemoryAuditStore::new());
+
+    let mut config = ServerConfig::from_lookup(|key| {
+        (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "7a".repeat(32))
+    })
+    .unwrap();
+    config.argon2 = Argon2Config::fast_for_tests();
+    config.totp_encryption_key = SecretBytes32::new([0x7a; 32]);
+    config.using_dev_totp_key = false;
+    config.admin_bootstrap_token = Some(SecretString::new(BOOTSTRAP_SECRET.to_owned()));
+    config.access_token_ttl_secs = 3600;
+    config.refresh_token_ttl_secs = 7200;
+    config.step_up_ttl_secs = 300;
+    config.capability_claim_ttl_secs = 120;
+    config.totp_max_attempts = 40;
+    config.totp_rate_limit_window_secs = 180;
+    config.require_device_pop = true;
+    config.require_pq_hybrid_kem = true;
+
+    let app_state = AppState::with_stores(
+        Arc::new(config),
+        identity_store,
+        policy_store,
+        key_vault,
+        audit_store,
+        Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
+    )
+    .unwrap();
+
+    let gate = InterceptGate::default();
+    let gate_mw = gate.clone();
+    let router =
+        build_router(app_state).layer(middleware::from_fn(move |req: AxumRequest, next: Next| {
+            let gate = gate_mw.clone();
+            async move {
+                let path = req.uri().path().to_owned();
+                let resp: AxumResponse = next.run(req).await;
+                let resp = if let Some(foreign_uid) = gate.take_foreign_device_injection(&path) {
+                    let (mut parts, body) = resp.into_parts();
+                    let raw = to_bytes(body, 1024 * 1024).await.unwrap();
+                    let mut payload: Value = serde_json::from_slice(&raw).unwrap();
+                    let template = payload["devices"][0].clone();
+                    let mut injected = template;
+                    injected["device_id"] = json!("dev_foreign_injected_999");
+                    injected["user_id"] = json!(foreign_uid);
+                    payload["devices"].as_array_mut().unwrap().push(injected);
+                    let updated = serde_json::to_vec(&payload).unwrap();
+                    parts.headers.remove(CONTENT_LENGTH);
+                    AxumResponse::from_parts(parts, Body::from(updated))
+                } else {
+                    resp
+                };
+                gate.maybe_pause_after_response(&path).await;
+                resp
+            }
+        }));
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let harness = Story181Harness {
+        server_url: format!("http://{addr}"),
+        clock,
+        http: Client::new(),
+        sync_root: tempfile::tempdir().unwrap(),
+        work_dir: tempfile::tempdir().unwrap(),
+        _server_handle: server_handle,
+    };
+
+    // Bootstrap admin & enroll admin DPoP device so we can assign Alice workspace owner role.
+    let admin_cfg = harness.work_dir.path().join("cfg_iter2_admin");
+    fs::create_dir_all(&admin_cfg).unwrap();
+    let resp = harness
+        .http
+        .post(harness.url("/v1/admin/bootstrap"))
+        .header(BOOTSTRAP_TOKEN_HEADER, BOOTSTRAP_SECRET)
+        .json(&json!({
+            "username": "iter2_admin@veil.test",
+            "password": "Iter2AdminPassword!2026"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let mut al_in = ScriptedSecretInput::from_stdin_lines(["Iter2AdminPassword!2026"]);
+    let _ = harness
+        .run_cli(
+            &admin_cfg,
+            &[
+                "login",
+                "--email",
+                "iter2_admin@veil.test",
+                "--password-stdin",
+            ],
+            &mut al_in,
+        )
+        .await;
+    let mut at_in = ScriptedSecretInput::from_stdin_lines(["Iter2AdminPassword!2026"]);
+    let admin_totp = harness
+        .run_cli(
+            &admin_cfg,
+            &["totp", "enroll", "--password-stdin"],
+            &mut at_in,
+        )
+        .await["secret_base32"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut ac_in =
+        ScriptedSecretInput::from_stdin_lines([harness.generate_totp_code(&admin_totp)]);
+    let _ = harness
+        .run_cli(&admin_cfg, &["totp", "confirm", "--code-stdin"], &mut ac_in)
+        .await;
+    harness.advance_totp_window();
+    let mut ad_in = ScriptedSecretInput::from_stdin_lines([
+        "Iter2AdminVault!2026".to_owned(),
+        harness.generate_totp_code(&admin_totp),
+    ]);
+    let _ = harness
+        .run_cli(
+            &admin_cfg,
+            &[
+                "device",
+                "enroll",
+                "--device-id",
+                "dev_iter2_admin_01",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut ad_in,
+        )
+        .await;
+
+    // Provision Alice with 4 enrolled PQ devices in the SAME `alice_cfg` so desktop
+    // `unlock_vault` can switch between them in RAM.
+    let alice_email = "iter2_alice@veil.test";
+    let alice_password = "Iter2AlicePassword!2026";
+    let alice_passphrase = "Iter2AliceVaultPassphrase!2026";
+    let dev_a = "dev_iter2_alice_a";
+    let dev_b = "dev_iter2_alice_b";
+    let dev_c = "dev_iter2_alice_c";
+    let dev_d = "dev_iter2_alice_d";
+    let alice_cfg = harness.work_dir.path().join("cfg_iter2_alice");
+    fs::create_dir_all(&alice_cfg).unwrap();
+
+    let mut r_in = ScriptedSecretInput::from_stdin_lines([alice_password]);
+    let alice_uid = harness
+        .run_cli(
+            &alice_cfg,
+            &["register", "--email", alice_email, "--password-stdin"],
+            &mut r_in,
+        )
+        .await["user_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut l_in = ScriptedSecretInput::from_stdin_lines([alice_password]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &["login", "--email", alice_email, "--password-stdin"],
+            &mut l_in,
+        )
+        .await;
+    let mut te_in = ScriptedSecretInput::from_stdin_lines([alice_password]);
+    let alice_totp = harness
+        .run_cli(
+            &alice_cfg,
+            &["totp", "enroll", "--password-stdin"],
+            &mut te_in,
+        )
+        .await["secret_base32"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut tc_in =
+        ScriptedSecretInput::from_stdin_lines([harness.generate_totp_code(&alice_totp)]);
+    let _ = harness
+        .run_cli(&alice_cfg, &["totp", "confirm", "--code-stdin"], &mut tc_in)
+        .await;
+
+    for (idx, dev_id) in [dev_a, dev_b, dev_c, dev_d].into_iter().enumerate() {
+        if idx > 0 {
+            harness.advance_totp_window();
+            let mut relogin_in = ScriptedSecretInput::from_stdin_lines([
+                alice_password.to_owned(),
+                harness.generate_totp_code(&alice_totp),
+            ]);
+            let _ = harness
+                .run_cli(
+                    &alice_cfg,
+                    &[
+                        "login",
+                        "--email",
+                        alice_email,
+                        "--password-stdin",
+                        "--totp-stdin",
+                    ],
+                    &mut relogin_in,
+                )
+                .await;
+        }
+        harness.advance_totp_window();
+        let mut de_in = ScriptedSecretInput::from_stdin_lines([
+            alice_passphrase.to_owned(),
+            harness.generate_totp_code(&alice_totp),
+        ]);
+        let _ = harness
+            .run_cli(
+                &alice_cfg,
+                &[
+                    "device",
+                    "enroll",
+                    "--device-id",
+                    dev_id,
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut de_in,
+            )
+            .await;
+    }
+
+    // Re-login so the CLI session is unbound before `workspace create --device-id dev_a`.
+    harness.advance_totp_window();
+    let mut cw_login_in = ScriptedSecretInput::from_stdin_lines([
+        alice_password.to_owned(),
+        harness.generate_totp_code(&alice_totp),
+    ]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "login",
+                "--email",
+                alice_email,
+                "--password-stdin",
+                "--totp-stdin",
+            ],
+            &mut cw_login_in,
+        )
+        .await;
+
+    // Create & mount a workspace so Defect 1 also proves active open documents are purged.
+    harness.advance_totp_window();
+    let mut cw_in = ScriptedSecretInput::from_stdin_lines([
+        harness.generate_totp_code(&alice_totp),
+        alice_passphrase.to_owned(),
+    ]);
+    let ws_id = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Iter2 Race Workspace",
+                "--device-id",
+                dev_a,
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &mut cw_in,
+        )
+        .await["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    {
+        let store = SessionStore::new(admin_cfg.clone());
+        let mut sess = store.load_for_server(&harness.server_url).unwrap();
+        let admin_dev = veil_core::DeviceId::new("dev_iter2_admin_01").unwrap();
+        let ks = EncryptedDeviceKeystore::load(&store.device_keystore_path(&admin_dev)).unwrap();
+        let reg = PurgeRegistry::new();
+        let kp_handle = reg.register_secret(
+            ks.unlock(&SecretText::new("Iter2AdminVault!2026"), &reg)
+                .unwrap(),
+        );
+        let api = VeilApiClient::new(&harness.server_url)
+            .unwrap()
+            .with_clock(harness.cli_clock())
+            .with_dpop_signer(admin_dev, kp_handle);
+        harness.advance_totp_window();
+        let step = api
+            .totp_verify(
+                &sess.access_token,
+                &SecretText::new(harness.generate_totp_code(&admin_totp)),
+            )
+            .await
+            .unwrap();
+        sess.step_up_token = Some(step.step_up_token);
+        api.assign_workspace_role(
+            &sess.access_token,
+            sess.step_up_token.as_ref(),
+            &veil_core::WorkspaceId::new(&ws_id).unwrap(),
+            &veil_core::UserId::new(&alice_uid).unwrap(),
+            "owner",
+        )
+        .await
+        .unwrap();
+        sess.purge();
+    }
+    harness.advance_totp_window();
+    let mut mw_in = ScriptedSecretInput::from_stdin_lines([
+        harness.generate_totp_code(&alice_totp),
+        alice_passphrase.to_owned(),
+    ]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "mount",
+                "--workspace-id",
+                &ws_id,
+                "--device-id",
+                dev_a,
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &mut mw_in,
+        )
+        .await;
+
+    let state = Arc::new(
+        DesktopAppState::with_clock(
+            DesktopRuntimeConfig {
+                server_url: harness.server_url.clone(),
+                nextcloud_url: "http://127.0.0.1:8088".to_owned(),
+                config_dir: alice_cfg.clone(),
+                sync_root: Some(harness.sync_root.path().to_path_buf()),
+                storage_backend: veil_desktop::StorageBackendConfig::NextcloudLocal {
+                    sync_root: None,
+                },
+                sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
+                keystore_memory_lock_policy: MemoryLockPolicy::Required,
+                pinned_capability_key_fingerprint: None,
+                kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+            },
+            harness.cli_clock(),
+        )
+        .unwrap(),
+    );
+    let mock_protector = Arc::new(MockDisplayCaptureProtector::new_verified());
+    let dp_mgr = Arc::new(
+        DisplayProtectionManager::with_protector(
+            DisplayProtectionConfig {
+                mode: DisplayCaptureMode::MonitorOnly,
+                enforcement: DisplayProtectionEnforcement::StrictFailClosed,
+                host_platform: "windows".to_owned(),
+            },
+            mock_protector,
+        )
+        .unwrap(),
+    );
+    dp_mgr
+        .protect_synthetic("main", "win32", "window_created", Ok(()))
+        .unwrap();
+    state.attach_display_protection(dp_mgr);
+
+    let editor = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _ed_hook = editor.attach_to_desktop_state(&state);
+    let editor_io = Arc::new(EditorIoService::new());
+    let _io_hook = editor_io.attach_to_desktop_state(&state);
+
+    // Login Alice & unlock `dev_a`.
+    harness.advance_totp_window();
+    let sid1 = state
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_password.to_owned()),
+            totp_code: Some(SecretText::new(harness.generate_totp_code(&alice_totp))),
+        })
+        .await
+        .unwrap()
+        .session_id
+        .unwrap();
+    let _ = state
+        .unlock_vault(UnlockVaultRequest {
+            passphrase: SecretText::new(alice_passphrase.to_owned()),
+            device_id: Some(dev_a.to_owned()),
+        })
+        .await
+        .unwrap();
+
+    // -----------------------------------------------------------------------
+    // Defect 3 Regression: Cross-account device injection in `list_account_devices`
+    // -----------------------------------------------------------------------
+    let clean_devices = list_account_devices_inner(
+        &state,
+        ListAccountDevicesRequest {
+            expected_session_id: Some(sid1),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(clean_devices.devices.len(), 4);
+
+    gate.arm_foreign_device_injection("usr_foreign_account_999");
+    let foreign_err = list_account_devices_inner(
+        &state,
+        ListAccountDevicesRequest {
+            expected_session_id: Some(sid1),
+        },
+    )
+    .await
+    .unwrap_err();
+    match &foreign_err {
+        DesktopError::SecurityPolicyViolation(msg) => {
+            assert!(
+                msg.contains("different account"),
+                "expected cross-account rejection message, got: {msg}"
+            );
+            assert!(
+                !msg.contains("usr_foreign_account_999"),
+                "error message must not echo foreign user_id: {msg}"
+            );
+        }
+        other => {
+            panic!("expected SecurityPolicyViolation on foreign device injection, got: {other:?}")
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Defect 1 Regression: Mid-`.await` `unlock_vault(dev_b)` race during
+    // `revoke_account_device(dev_b)` while `dev_a` was originally unlocked.
+    // -----------------------------------------------------------------------
+    harness.advance_totp_window();
+    let _ = state
+        .verify_totp(VerifyTotpRequest {
+            code: SecretText::new(harness.generate_totp_code(&alice_totp)),
+        })
+        .await
+        .unwrap();
+    let created_page = wiki_create_page_inner(
+        &state,
+        CreateWikiPageRequest {
+            workspace_id: ws_id.clone(),
+            virtual_path: "/RaceGuardNote.md".to_owned(),
+            initial_content: SecretText::new("# Confidential\n".to_owned()),
+            passphrase: None,
+            device_id: Some(dev_a.to_owned()),
+            expected_session_id: Some(sid1),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let _opened = editor_io
+        .open_editable_document(
+            &state,
+            &editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: created_page.resource_id.clone(),
+                device_id: Some(dev_a.to_owned()),
+                passphrase: None,
+                expected_session_id: Some(sid1),
+                close_previous_editor_sessions: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.open_document_session_count(), 1);
+    assert_eq!(editor.active_session_count(), 1);
+
+    // Pause AFTER server commits `POST /v1/devices/dev_b/revoke` with 200 OK.
+    let (arrived_d1, release_d1) =
+        gate.arm_post_response_prefix(&format!("/v1/devices/{dev_b}/revoke"));
+    let state_d1 = Arc::clone(&state);
+    let task_d1 = tokio::spawn(async move {
+        revoke_account_device_inner(
+            &state_d1,
+            RevokeAccountDeviceRequest {
+                device_id: dev_b.to_owned(),
+                expected_session_id: Some(sid1),
+            },
+        )
+        .await
+    });
+    arrived_d1.notified().await;
+
+    // Mid-flight race: install `dev_b` (the target being revoked) as live `unlocked_vault`
+    // and `active_device_id` under the SAME `session_id`!
+    let _ = state
+        .unlock_vault(UnlockVaultRequest {
+            passphrase: SecretText::new(alice_passphrase.to_owned()),
+            device_id: Some(dev_b.to_owned()),
+        })
+        .await
+        .unwrap();
+    let mid_snap = state.session_state();
+    assert_eq!(mid_snap.status, SessionLifecycleStatus::Authenticated);
+    assert!(mid_snap.vault_unlocked);
+    assert_eq!(mid_snap.active_device_id.as_deref(), Some(dev_b));
+
+    // Release 200 OK -> atomic post-await check MUST detect `dev_b` in live slot, purge
+    // RAM vault + active documents, transition to `Unauthenticated`, and report
+    // `revoked_current_device == true`.
+    release_d1.notify_one();
+    let d1_resp = task_d1
+        .await
+        .unwrap()
+        .expect("mid-flight unlock_vault(target) race must succeed and purge revoked device");
+    assert_eq!(d1_resp.device_id, dev_b);
+    assert!(
+        d1_resp.revoked_current_device,
+        "revoked_current_device must be true when target device was unlocked mid-flight"
+    );
+    let after_d1 = state.session_state();
+    assert_eq!(after_d1.status, SessionLifecycleStatus::Unauthenticated);
+    assert!(!after_d1.vault_unlocked);
+    assert!(after_d1.active_device_id.is_none());
+    assert_eq!(state.open_document_session_count(), 0);
+    assert_eq!(editor.active_session_count(), 0);
+
+    // -----------------------------------------------------------------------
+    // Defect 2A Regression: Mid-`.await` access-token expiry during self-revocation
+    // MUST transition to `Unauthenticated` (never stranded in `Locked` with revoked device).
+    // -----------------------------------------------------------------------
+    harness.advance_totp_window();
+    let sid2 = state
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_password.to_owned()),
+            totp_code: Some(SecretText::new(harness.generate_totp_code(&alice_totp))),
+        })
+        .await
+        .unwrap()
+        .session_id
+        .unwrap();
+    let _ = state
+        .unlock_vault(UnlockVaultRequest {
+            passphrase: SecretText::new(alice_passphrase.to_owned()),
+            device_id: Some(dev_c.to_owned()),
+        })
+        .await
+        .unwrap();
+    harness.advance_totp_window();
+    let _ = state
+        .verify_totp(VerifyTotpRequest {
+            code: SecretText::new(harness.generate_totp_code(&alice_totp)),
+        })
+        .await
+        .unwrap();
+
+    let (arrived_d2a, release_d2a) =
+        gate.arm_post_response_prefix(&format!("/v1/devices/{dev_c}/revoke"));
+    let state_d2a = Arc::clone(&state);
+    let task_d2a = tokio::spawn(async move {
+        revoke_account_device_inner(
+            &state_d2a,
+            RevokeAccountDeviceRequest {
+                device_id: dev_c.to_owned(),
+                expected_session_id: Some(sid2),
+            },
+        )
+        .await
+    });
+    arrived_d2a.notified().await;
+    // Server has already committed revocation with 200 OK; advance clock past access_expires_at.
+    harness.clock.advance_secs(3700);
+    release_d2a.notify_one();
+
+    let d2a_err = task_d2a.await.unwrap().unwrap_err();
+    assert!(
+        matches!(d2a_err, DesktopError::SessionLocked(_)),
+        "mid-flight access-token expiry must propagate SessionLocked, got: {d2a_err:?}"
+    );
+    let after_d2a = state.session_state();
+    assert_eq!(
+        after_d2a.status,
+        SessionLifecycleStatus::Unauthenticated,
+        "expired self-revocation must NOT remain stranded in Locked"
+    );
+    assert!(!after_d2a.vault_unlocked);
+    assert!(
+        after_d2a.active_device_id.is_none(),
+        "revoked active_device_id must be cleared after mid-flight expiry"
+    );
+    assert_eq!(state.open_document_session_count(), 0);
+
+    // -----------------------------------------------------------------------
+    // Defect 2B Regression: Concurrent `lock_session()` during self-revocation
+    // MUST transition `Locked { active_device_id: Some(dev_d) }` -> `Unauthenticated`.
+    // -----------------------------------------------------------------------
+    harness.advance_totp_window();
+    let sid3 = state
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_password.to_owned()),
+            totp_code: Some(SecretText::new(harness.generate_totp_code(&alice_totp))),
+        })
+        .await
+        .unwrap()
+        .session_id
+        .unwrap();
+    let _ = state
+        .unlock_vault(UnlockVaultRequest {
+            passphrase: SecretText::new(alice_passphrase.to_owned()),
+            device_id: Some(dev_d.to_owned()),
+        })
+        .await
+        .unwrap();
+    harness.advance_totp_window();
+    let _ = state
+        .verify_totp(VerifyTotpRequest {
+            code: SecretText::new(harness.generate_totp_code(&alice_totp)),
+        })
+        .await
+        .unwrap();
+
+    let (arrived_d2b, release_d2b) =
+        gate.arm_post_response_prefix(&format!("/v1/devices/{dev_d}/revoke"));
+    let state_d2b = Arc::clone(&state);
+    let task_d2b = tokio::spawn(async move {
+        revoke_account_device_inner(
+            &state_d2b,
+            RevokeAccountDeviceRequest {
+                device_id: dev_d.to_owned(),
+                expected_session_id: Some(sid3),
+            },
+        )
+        .await
+    });
+    arrived_d2b.notified().await;
+    // Concurrently lock the session while revocation 200 OK is in flight.
+    let _ = state.lock_session();
+    let locked_mid = state.session_state();
+    assert_eq!(locked_mid.status, SessionLifecycleStatus::Locked);
+    assert_eq!(locked_mid.active_device_id.as_deref(), Some(dev_d));
+    release_d2b.notify_one();
+
+    let d2b_err = task_d2b.await.unwrap().unwrap_err();
+    assert!(
+        matches!(d2b_err, DesktopError::SessionLocked(_)),
+        "concurrent lock_session during self-revocation must propagate SessionLocked, got: {d2b_err:?}"
+    );
+    let after_d2b = state.session_state();
+    assert_eq!(
+        after_d2b.status,
+        SessionLifecycleStatus::Unauthenticated,
+        "concurrent lock_session during self-revocation must clear Locked -> Unauthenticated"
+    );
+    assert!(!after_d2b.vault_unlocked);
+    assert!(
+        after_d2b.active_device_id.is_none(),
+        "revoked active_device_id must be cleared after concurrent lock_session"
+    );
+    assert_eq!(state.open_document_session_count(), 0);
+}

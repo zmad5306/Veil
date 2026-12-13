@@ -8,6 +8,8 @@ import {
   getSecurityPosture,
   isSessionEndedError,
   isSessionRefreshAuthError,
+  isWorkspaceKeysStaleError,
+  listAccountDevices,
   listDocumentAccess,
   lockSession,
   login,
@@ -20,20 +22,26 @@ import {
   openDocumentSession,
   parseIpcError,
   refreshSession,
+  revokeAccountDevice,
   revokeDocumentAccess,
+  rotateWorkspaceWkek,
   sessionState,
   setWindowFullscreen,
   shareDocumentWithUser,
   unlockVault,
   verifyDisplayProtection,
   verifyTotp,
+  WORKSPACE_KEYS_STALE_ERROR_MESSAGE,
   type AppStatusDto,
   type DesktopSecurityPostureDto,
   type DisplayProtectionSnapshotDto,
   type OpenDocumentSessionDto,
+  type RevokeAccountDeviceResponseDto,
+  type SessionPurgeEventDto,
   type SessionStateDto,
   type WorkspaceItemKind,
 } from "./ipc";
+import "./devicesSettingsPanel.css";
 import "./editorSaveControls.css";
 import "./editorViewport.css";
 import "./lokEditor.css";
@@ -44,6 +52,8 @@ import "./tabWorkspace.css";
 import "./viewerPanel.css";
 import "./watermarkOverlay.css";
 import "./workspaceBrowser.css";
+import "./workspaceKeyRefreshModal.css";
+import { DevicesSettingsPanelController } from "./devicesSettingsPanel";
 import {
   MoveModalController,
   type MoveItemTarget,
@@ -52,6 +62,10 @@ import {
   ShareModalController,
   type ShareDocumentTarget,
 } from "./shareModal";
+import {
+  WorkspaceKeyRefreshModalController,
+  type WorkspaceKeyRefreshTarget,
+} from "./workspaceKeyRefreshModal";
 import {
   applyDisplayProtectionPolicySnapshot,
   describeCryptoPosture,
@@ -164,6 +178,8 @@ interface UiState {
   authInlineError: string | null;
   notice: string | null;
   error: string | null;
+  errorActionKind: "refresh_workspace_keys" | null;
+  errorWorkspaceId: string | null;
   busy: boolean;
   sessionRefreshInFlight: boolean;
   sessionRefreshFailed: boolean;
@@ -182,6 +198,8 @@ const state: UiState = {
   authInlineError: null,
   notice: null,
   error: null,
+  errorActionKind: null,
+  errorWorkspaceId: null,
   busy: false,
   sessionRefreshInFlight: false,
   sessionRefreshFailed: false,
@@ -261,6 +279,35 @@ function runWithJitAuth<T>(
   return jitAuth.runWithJitAuth(options, actionFn);
 }
 
+function canRotateWorkspaceKeysById(workspaceId: string | undefined): boolean {
+  if (!workspaceId) {
+    return false;
+  }
+  const tree = workspaceBrowser.getActiveTree();
+  return (
+    tree !== null &&
+    tree.workspace_id === workspaceId &&
+    tree.caller_can_rotate_wkek === true
+  );
+}
+
+function resolveWorkspaceDisplayLabel(workspaceId: string): string {
+  const tree = workspaceBrowser.getActiveTree();
+  if (tree && tree.workspace_id === workspaceId && tree.display_name.trim()) {
+    return tree.display_name.trim();
+  }
+  return formatWorkspaceShortLabel(workspaceId);
+}
+
+function resolveWorkspaceIdForDocumentSession(
+  docId: string,
+): string | undefined {
+  const openDoc = state.session?.open_document_sessions.find(
+    (d) => d.document_session_id === docId,
+  );
+  return openDoc?.workspace_id ?? workspaceBrowser.getActiveWorkspaceId() ?? undefined;
+}
+
 const shareModal = new ShareModalController({
   listDocumentAccess,
   shareDocumentWithUser,
@@ -277,6 +324,11 @@ const shareModal = new ShareModalController({
   },
   cancelJitPrompt: (reason) => {
     jitAuth.cancelActivePrompt(reason);
+  },
+  canRotateWorkspaceKeys: (workspaceId) =>
+    canRotateWorkspaceKeysById(workspaceId),
+  onRefreshWorkspaceKeys: (workspaceId) => {
+    openWorkspaceKeyRefreshModalById(workspaceId);
   },
 });
 
@@ -299,7 +351,106 @@ const moveModal = new MoveModalController({
   cancelJitPrompt: (reason) => {
     jitAuth.cancelActivePrompt(reason);
   },
+  onRefreshWorkspaceKeys: (workspaceId) => {
+    openWorkspaceKeyRefreshModalById(workspaceId);
+  },
 });
+
+const keyRefreshModal = new WorkspaceKeyRefreshModalController({
+  rotateWorkspaceWkek,
+  runWithJitAuth,
+  getDeviceId: () => workspaceBrowser.getActiveDeviceId(),
+  getExpectedSessionId: () => state.session?.session_id,
+  getCryptoPosture: () => describeCryptoPosture(state.session, state.status),
+  isStepUpValid: () => jitAuth.isStepUpValid(),
+  isDisplayProtectionBlocked: () => isDisplayProtectionBlocked(),
+  onStateChanged: () => {
+    render();
+  },
+  onToast: showToast,
+  onRefreshCompleted: async (result) => {
+    devicesSettingsPanel.markWorkspaceKeysRefreshed(result.workspace_id);
+    if (
+      state.errorActionKind === "refresh_workspace_keys" &&
+      (state.errorWorkspaceId === null ||
+        state.errorWorkspaceId === result.workspace_id)
+    ) {
+      setBanner(state.notice, null);
+    }
+    await workspaceBrowser.refreshWorkspaceTreeAfterKeyRefresh(
+      result.workspace_id,
+    );
+    updateAmbientHealthDom();
+    const remaining = devicesSettingsPanel.getAffectedStaleWorkspaceIds();
+    if (remaining.length > 0) {
+      showToast(
+        `${remaining.length} more affected ${remaining.length === 1 ? "workspace still needs" : "workspaces still need"} encryption keys refreshed.`,
+        "warning",
+      );
+    }
+  },
+  onSessionEnded: () => {
+    void refreshSnapshot();
+  },
+  cancelJitPrompt: (reason) => {
+    jitAuth.cancelActivePrompt(reason);
+  },
+});
+
+const devicesSettingsPanel = new DevicesSettingsPanelController({
+  listAccountDevices,
+  revokeAccountDevice,
+  runWithJitAuth,
+  getSession: () => state.session,
+  getDeviceId: () => workspaceBrowser.getActiveDeviceId(),
+  getExpectedSessionId: () => state.session?.session_id,
+  isDisplayProtectionBlocked: () => isDisplayProtectionBlocked(),
+  resolveWorkspaceLabel: (workspaceId) =>
+    resolveWorkspaceDisplayLabel(workspaceId),
+  onStateChanged: () => {
+    render();
+  },
+  onToast: showToast,
+  onSelfDeviceRevoked: async (result) => {
+    await handleSelfDeviceRevoked(result);
+  },
+  onDeviceRevoked: async (result) => {
+    const activeWsId = workspaceBrowser.getActiveWorkspaceId();
+    if (
+      activeWsId &&
+      result.affected_stale_workspace_ids.includes(activeWsId)
+    ) {
+      await workspaceBrowser.refreshWorkspaceTreeAfterKeyRefresh(activeWsId);
+      updateAmbientHealthDom();
+    }
+  },
+  onRefreshAffectedWorkspaces: (workspaceIds, focusWorkspaceId) => {
+    if (!isWorkspaceUnlocked() || isDisplayProtectionBlocked()) {
+      return;
+    }
+    const targetId = focusWorkspaceId ?? workspaceIds[0];
+    if (!targetId) {
+      return;
+    }
+    devicesSettingsPanel.teardown("refresh_affected_workspaces", {
+      preserveAffectedWorkspaces: true,
+    });
+    state.settingsModalOpen = false;
+    clearAuthSecretInputs();
+    openWorkspaceKeyRefreshModalById(targetId);
+  },
+  onSessionEnded: () => {
+    void refreshSnapshot();
+  },
+  cancelJitPrompt: (reason) => {
+    jitAuth.cancelActivePrompt(reason);
+  },
+});
+
+function teardownKeyAndDevicePanels(reason: string): void {
+  keyRefreshModal.close(reason);
+  devicesSettingsPanel.teardown(reason);
+}
 
 const printDlpCoordinator = getSharedPrintAndDlpCoordinator();
 
@@ -422,6 +573,8 @@ async function finalizeApprovedWindowClose(): Promise<void> {
   contextualModal.close();
   shareModal.close();
   moveModal.close();
+  keyRefreshModal.close("window_close");
+  devicesSettingsPanel.teardown("window_close");
   await purgeAllTabsAndExitFocusMode("window_close");
   try {
     await approveWindowClose();
@@ -516,6 +669,16 @@ function renderEditorTabWrapper(entry: Extract<OpenDocumentTabEntry, { kind: "ed
     onRequestCloseTab: (targetDocId) => {
       void tabWorkspace.requestCloseTab(targetDocId);
     },
+    canRefreshWorkspaceKeys: () =>
+      canRotateWorkspaceKeysById(
+        resolveWorkspaceIdForDocumentSession(entry.docId),
+      ),
+    onRefreshWorkspaceKeys: () => {
+      const wsId = resolveWorkspaceIdForDocumentSession(entry.docId);
+      if (wsId) {
+        openWorkspaceKeyRefreshModalById(wsId);
+      }
+    },
   });
   entry.wrapperEl.replaceChildren(card);
   entry.controller.mountWatermark();
@@ -554,6 +717,16 @@ async function saveTabById(tabId: string): Promise<boolean> {
           cleanupClosedTabLocally(docId);
           void refreshSnapshot();
         },
+        canRefreshWorkspaceKeys: () =>
+          canRotateWorkspaceKeysById(
+            resolveWorkspaceIdForDocumentSession(entry.docId),
+          ),
+        onRefreshWorkspaceKeys: () => {
+          const wsId = resolveWorkspaceIdForDocumentSession(entry.docId);
+          if (wsId) {
+            openWorkspaceKeyRefreshModalById(wsId);
+          }
+        },
       },
       false,
     );
@@ -565,9 +738,13 @@ function openShareDocumentModal(target: ShareDocumentTarget): void {
   if (!isWorkspaceUnlocked() || isDisplayProtectionBlocked()) {
     return;
   }
+  devicesSettingsPanel.teardown("share_modal", {
+    preserveAffectedWorkspaces: true,
+  });
   state.settingsModalOpen = false;
   contextualModal.close();
   moveModal.close("share_modal");
+  keyRefreshModal.close("share_modal");
   void shareModal.open({
     workspaceId: target.workspaceId,
     resourceId: target.resourceId,
@@ -580,13 +757,53 @@ function openMoveItemModal(target: MoveItemTarget): void {
   if (!isWorkspaceUnlocked() || isDisplayProtectionBlocked()) {
     return;
   }
+  devicesSettingsPanel.teardown("move_modal", {
+    preserveAffectedWorkspaces: true,
+  });
   state.settingsModalOpen = false;
   contextualModal.close();
   shareModal.close("move_modal");
+  keyRefreshModal.close("move_modal");
   moveModal.open({
     ...target,
     deviceId: target.deviceId ?? workspaceBrowser.getActiveDeviceId(),
   });
+}
+
+function openWorkspaceKeyRefreshModal(target: WorkspaceKeyRefreshTarget): void {
+  if (!isWorkspaceUnlocked() || isDisplayProtectionBlocked()) {
+    return;
+  }
+  devicesSettingsPanel.teardown("key_refresh_modal", {
+    preserveAffectedWorkspaces: true,
+  });
+  state.settingsModalOpen = false;
+  contextualModal.close();
+  shareModal.close("key_refresh_modal");
+  moveModal.close("key_refresh_modal");
+  keyRefreshModal.open({
+    ...target,
+    deviceId: target.deviceId ?? workspaceBrowser.getActiveDeviceId(),
+  });
+}
+
+function openWorkspaceKeyRefreshModalById(workspaceId: string): void {
+  const activeTree = workspaceBrowser.getActiveTree();
+  const isActive = activeTree !== null && activeTree.workspace_id === workspaceId;
+  openWorkspaceKeyRefreshModal({
+    workspaceId,
+    workspaceDisplayName: resolveWorkspaceDisplayLabel(workspaceId),
+    staleReason: isActive ? activeTree.wkek_stale_reason : null,
+    staleSince: isActive ? activeTree.wkek_stale_since : null,
+  });
+}
+
+function openWorkspaceKeyRefreshModalFromActiveTree(): void {
+  const activeTree = workspaceBrowser.getActiveTree();
+  if (!activeTree || activeTree.caller_can_rotate_wkek !== true) {
+    return;
+  }
+  openWorkspaceKeyRefreshModalById(activeTree.workspace_id);
 }
 
 function handleShareDocumentTab(tab: DocumentTabDescriptor): void {
@@ -760,6 +977,14 @@ function createPerTabWikiController(docId: string): MarkdownWikiController {
     },
     runWithJitAuth,
     getDeviceId: () => workspaceBrowser.getActiveDeviceId(),
+    canRefreshWorkspaceKeys: () =>
+      canRotateWorkspaceKeysById(resolveWorkspaceIdForDocumentSession(docId)),
+    onRefreshWorkspaceKeys: () => {
+      const wsId = resolveWorkspaceIdForDocumentSession(docId);
+      if (wsId) {
+        openWorkspaceKeyRefreshModalById(wsId);
+      }
+    },
   });
   ctrl.setWorkspaceTree(workspaceBrowser.getActiveTree());
   return ctrl;
@@ -774,6 +999,14 @@ function createPerTabLokController(docId: string): LokEditorController {
     },
     onError: (message) => {
       setBanner(null, message);
+      render();
+    },
+    onWorkspaceKeysStaleError: (workspaceId) => {
+      setWorkspaceKeysStaleBanner(
+        workspaceId,
+        canRotateWorkspaceKeysById(workspaceId),
+      );
+      showToast(WORKSPACE_KEYS_STALE_ERROR_MESSAGE, "warning");
       render();
     },
     onDocumentClosed: (closedDocId) => {
@@ -1170,6 +1403,7 @@ const workspaceBrowser = new WorkspaceBrowserController({
   openContextualModal: (cfg) => {
     shareModal.close("contextual_modal");
     moveModal.close("contextual_modal");
+    keyRefreshModal.close("contextual_modal");
     contextualModal.open(cfg);
   },
   runWithJitAuth,
@@ -1232,9 +1466,13 @@ const workspaceBrowser = new WorkspaceBrowserController({
   },
   onTreeUpdated: (tree) => {
     wikiController.setWorkspaceTree(tree);
+    updateAmbientHealthDom();
   },
   onSyncSnapshotChanged: () => {
     updateAmbientHealthDom();
+  },
+  onWorkspaceKeysStaleError: (workspaceId, canRotate) => {
+    setWorkspaceKeysStaleBanner(workspaceId, canRotate);
   },
   isDisplayProtectionBlocked: () => isDisplayProtectionBlocked(),
   requestRender: render,
@@ -1260,9 +1498,48 @@ function clearAuthSecretInputs(): void {
   jitAuth.scrubActiveInputs();
 }
 
-function setBanner(notice: string | null, error: string | null): void {
+function setBanner(
+  notice: string | null,
+  error: string | null,
+  options?: {
+    actionKind?: "refresh_workspace_keys";
+    workspaceId?: string;
+  },
+): void {
   state.notice = notice;
   state.error = error;
+  state.errorActionKind =
+    error && options?.actionKind ? options.actionKind : null;
+  state.errorWorkspaceId =
+    error && options?.workspaceId ? options.workspaceId : null;
+}
+
+function setWorkspaceKeysStaleBanner(
+  workspaceId: string | undefined,
+  canRotate: boolean,
+): void {
+  setBanner(
+    null,
+    WORKSPACE_KEYS_STALE_ERROR_MESSAGE,
+    workspaceId
+      ? {
+          actionKind: canRotate ? "refresh_workspace_keys" : undefined,
+          workspaceId,
+        }
+      : undefined,
+  );
+}
+
+function clearWorkspaceScopedStaleErrorBanner(
+  preserveWorkspaceId?: string,
+): void {
+  if (
+    (state.errorActionKind === "refresh_workspace_keys" ||
+      state.error === WORKSPACE_KEYS_STALE_ERROR_MESSAGE) &&
+    (!preserveWorkspaceId || state.errorWorkspaceId !== preserveWorkspaceId)
+  ) {
+    setBanner(state.notice, null);
+  }
 }
 
 interface MountedWatermarkEntry {
@@ -1412,6 +1689,8 @@ const displayProtectionUiDeps: DisplayProtectionUiDeps = {
       contextualModal.close();
       shareModal.close();
       moveModal.close();
+      keyRefreshModal.close("display_protection_blocked");
+      devicesSettingsPanel.teardown("display_protection_blocked");
       clearAuthSecretInputs();
       void purgeAllTabsAndExitFocusMode("display_protection_blocked");
     }
@@ -1432,6 +1711,7 @@ const displayProtectionUiDeps: DisplayProtectionUiDeps = {
     jitAuth.cancelActivePrompt("display_protection_failed");
     shareModal.close();
     moveModal.close();
+    teardownKeyAndDevicePanels("display_protection_failed");
     contextualModal.close();
     if (state.session) {
       state.session = {
@@ -1874,6 +2154,7 @@ function cleanupClosedTabLocally(documentSessionId: string): void {
 function clearLocalActiveSessionState(
   nextStatus: "locked" | "unauthenticated",
 ): void {
+  clearWorkspaceScopedStaleErrorBanner();
   destroyAllWatermarks(true);
   state.sessionRefreshFailed = false;
   detachInFlightSessionRefresh();
@@ -1898,9 +2179,11 @@ async function handleWorkspacePurge(
   preserveWorkspaceId?: string,
 ): Promise<void> {
   if (preserveWorkspaceId === undefined) {
+    clearWorkspaceScopedStaleErrorBanner();
     contextualModal.close();
     shareModal.close(`workspace_purge:${reason}`);
     moveModal.close(`workspace_purge:${reason}`);
+    keyRefreshModal.close(`workspace_purge:${reason}`);
     destroyAllWatermarks(true);
     await purgeAllTabsAndExitFocusMode(reason);
     if (state.session) {
@@ -1913,6 +2196,7 @@ async function handleWorkspacePurge(
     return;
   }
 
+  clearWorkspaceScopedStaleErrorBanner(preserveWorkspaceId);
   contextualModal.close();
   const activeShareWs = shareModal.getActiveWorkspaceId();
   if (activeShareWs !== null && activeShareWs !== preserveWorkspaceId) {
@@ -1921,6 +2205,13 @@ async function handleWorkspacePurge(
   const activeMoveWs = moveModal.getActiveWorkspaceId();
   if (activeMoveWs !== null && activeMoveWs !== preserveWorkspaceId) {
     moveModal.close(`workspace_purge:${reason}`);
+  }
+  const activeKeyRefreshWs = keyRefreshModal.getActiveWorkspaceId();
+  if (
+    activeKeyRefreshWs !== null &&
+    activeKeyRefreshWs !== preserveWorkspaceId
+  ) {
+    keyRefreshModal.close(`workspace_purge:${reason}`);
   }
 
   const currentDocs = state.session?.open_document_sessions ?? [];
@@ -1987,6 +2278,8 @@ async function refreshSnapshot(
     contextualModal.close();
     shareModal.close("session_inactive");
     moveModal.close("session_inactive");
+    keyRefreshModal.close("session_inactive");
+    devicesSettingsPanel.teardown("session_inactive");
     workspaceBrowser.purgeUiState(session.status === "unauthenticated");
     destroyAllWatermarks(true);
     await purgeAllTabsAndExitFocusMode("session_inactive");
@@ -1995,6 +2288,8 @@ async function refreshSnapshot(
       contextualModal.close();
       shareModal.close("session_changed");
       moveModal.close("session_changed");
+      keyRefreshModal.close("session_changed");
+      devicesSettingsPanel.teardown("session_changed");
     }
     const activeIds = new Set(
       session.open_document_sessions.map((d) => d.document_session_id),
@@ -2057,9 +2352,22 @@ function setThemeMode(theme: HubThemeMode): void {
 function openSettingsModal(tab: SettingsTabId = "security"): void {
   shareModal.close();
   moveModal.close();
+  keyRefreshModal.close("settings_modal");
   contextualModal.close();
+  if (
+    state.settingsModalOpen &&
+    state.activeSettingsTab === "devices" &&
+    tab !== "devices"
+  ) {
+    devicesSettingsPanel.teardown("settings_tab_switched", {
+      preserveAffectedWorkspaces: true,
+    });
+  }
   state.activeSettingsTab = tab;
   state.settingsModalOpen = true;
+  if (tab === "devices") {
+    void devicesSettingsPanel.activate();
+  }
   render();
 }
 
@@ -2067,6 +2375,12 @@ function closeSettingsModal(): void {
   if (!state.settingsModalOpen) {
     return;
   }
+  if (devicesSettingsPanel.isBusy()) {
+    return;
+  }
+  devicesSettingsPanel.teardown("settings_closed", {
+    preserveAffectedWorkspaces: true,
+  });
   state.settingsModalOpen = false;
   clearAuthSecretInputs();
   render();
@@ -2081,6 +2395,7 @@ function computeProtectionHealth(): ProtectionHealthSummary {
     syncSnapshot: workspaceBrowser.getSyncSnapshot(),
     nowMs: Date.now(),
     sessionRefreshFailed: state.sessionRefreshFailed,
+    activeTree: workspaceBrowser.getActiveTree(),
   });
 }
 
@@ -2178,6 +2493,8 @@ async function handleReauthenticate(): Promise<void> {
   state.settingsModalOpen = false;
   shareModal.close("reauthenticate");
   moveModal.close("reauthenticate");
+  keyRefreshModal.close("reauthenticate");
+  devicesSettingsPanel.teardown("reauthenticate");
   const dirtyFilenames = getUnsavedDocumentFilenames();
   if (dirtyFilenames.length > 0) {
     contextualModal.open({
@@ -2190,6 +2507,35 @@ async function handleReauthenticate(): Promise<void> {
     return;
   }
   await handleLock();
+}
+
+async function handleSelfDeviceRevoked(
+  result: RevokeAccountDeviceResponseDto,
+): Promise<void> {
+  state.settingsModalOpen = false;
+  state.authInlineError = null;
+  state.sessionRefreshFailed = false;
+  detachInFlightSessionRefresh();
+  lastUserActivityMs = 0;
+  clearAuthSecretInputs();
+  jitAuth.cancelActivePrompt("self_device_revoked");
+  contextualModal.close();
+  shareModal.close("self_device_revoked");
+  moveModal.close("self_device_revoked");
+  keyRefreshModal.close("self_device_revoked");
+  devicesSettingsPanel.teardown("self_device_revoked");
+  toastManager.clearAll();
+  workspaceBrowser.purgeUiState(true);
+  clearLocalActiveSessionState("unauthenticated");
+  const notice =
+    result.affected_stale_workspace_ids.length > 0
+      ? "This device was removed from your account and Veil has been locked. Sign in on another active device to refresh workspace encryption keys."
+      : "This device was removed from your account and Veil has been locked. Sign in on an active device to continue.";
+  setBanner(notice, null);
+  const tabPurgePromise = purgeAllTabsAndExitFocusMode("self_device_revoked");
+  render();
+  await tabPurgePromise;
+  await refreshSnapshot();
 }
 
 function startSessionHealthTimer(): void {
@@ -2257,6 +2603,7 @@ function populateAlertHost(
         : "hub-alert hub-alert-warning",
     );
     banner.setAttribute("role", "alert");
+    banner.setAttribute("data-alert-id", alert.id);
     if (alert.isDisplayProtectionBlocked) {
       banner.setAttribute("data-veil-display-protection-banner", "blocked");
     }
@@ -2285,6 +2632,8 @@ function populateAlertHost(
           openSettingsModal("security");
         } else if (actionKind === "view_conflicts") {
           workspaceBrowser.setConflictsOnly(true);
+        } else if (actionKind === "refresh_workspace_keys") {
+          openWorkspaceKeyRefreshModalFromActiveTree();
         } else if (actionKind === "refresh_session") {
           void handleRefreshSession("manual");
         } else if (actionKind === "reauthenticate") {
@@ -2305,7 +2654,10 @@ function populateAlertHost(
     dismiss.setAttribute("aria-label", "Dismiss notice");
     dismiss.appendChild(createNavIcon("close", "hub-btn-icon"));
     dismiss.addEventListener("click", () => {
-      setBanner(null, state.error);
+      setBanner(null, state.error, {
+        actionKind: state.errorActionKind ?? undefined,
+        workspaceId: state.errorWorkspaceId ?? undefined,
+      });
       updateAmbientHealthDom();
     });
     banner.appendChild(dismiss);
@@ -2316,6 +2668,25 @@ function populateAlertHost(
     const banner = el("div", "hub-alert hub-alert-error");
     banner.setAttribute("role", "alert");
     banner.appendChild(el("span", "hub-alert-text", state.error));
+    if (
+      state.errorActionKind === "refresh_workspace_keys" &&
+      state.errorWorkspaceId &&
+      canRotateWorkspaceKeysById(state.errorWorkspaceId)
+    ) {
+      const targetWsId = state.errorWorkspaceId;
+      const refreshKeysBtn = el(
+        "button",
+        "btn btn-secondary btn-sm",
+        "Refresh Workspace Keys",
+      );
+      refreshKeysBtn.type = "button";
+      refreshKeysBtn.disabled = state.busy;
+      refreshKeysBtn.setAttribute("data-error-action", "refresh_workspace_keys");
+      refreshKeysBtn.addEventListener("click", () => {
+        openWorkspaceKeyRefreshModalById(targetWsId);
+      });
+      banner.appendChild(refreshKeysBtn);
+    }
     const dismiss = el("button", "hub-icon-btn hub-alert-dismiss");
     dismiss.type = "button";
     dismiss.setAttribute("aria-label", "Dismiss error");
@@ -2497,6 +2868,7 @@ function renderSettingsModal(): HTMLElement {
 
   const closeBtn = el("button", "hub-icon-btn");
   closeBtn.type = "button";
+  closeBtn.disabled = devicesSettingsPanel.isBusy();
   closeBtn.setAttribute("aria-label", "Close Security & Settings");
   closeBtn.appendChild(createNavIcon("close", "hub-btn-icon"));
   closeBtn.addEventListener("click", () => {
@@ -2522,14 +2894,34 @@ function renderSettingsModal(): HTMLElement {
       tab.label,
     );
     tabBtn.type = "button";
+    tabBtn.disabled =
+      !active &&
+      state.activeSettingsTab === "devices" &&
+      devicesSettingsPanel.isBusy();
     tabBtn.setAttribute("role", "tab");
     tabBtn.setAttribute("aria-selected", String(active));
     tabBtn.setAttribute("data-settings-tab", tab.id);
     tabBtn.addEventListener("click", () => {
+      if (
+        state.activeSettingsTab === "devices" &&
+        tab.id !== "devices" &&
+        devicesSettingsPanel.isBusy()
+      ) {
+        return;
+      }
       switchSettingsModalTab(tab.id, {
         getCurrentTab: () => state.activeSettingsTab,
         setCurrentTab: (next) => {
+          const prev = state.activeSettingsTab;
+          if (prev === "devices" && next !== "devices") {
+            devicesSettingsPanel.teardown("settings_tab_switched", {
+              preserveAffectedWorkspaces: true,
+            });
+          }
           state.activeSettingsTab = next;
+          if (next === "devices") {
+            void devicesSettingsPanel.activate();
+          }
         },
         clearAuthSecretInputs,
         render,
@@ -2728,6 +3120,10 @@ function renderSettingsModal(): HTMLElement {
     }
     body.appendChild(grid);
 
+    if (sess?.status === "authenticated") {
+      body.appendChild(devicesSettingsPanel.renderPanel());
+    }
+
     if (
       sess &&
       (sess.status === "authenticated" || sess.status === "pending_totp")
@@ -2735,7 +3131,7 @@ function renderSettingsModal(): HTMLElement {
       const signOutRow = el("div", "hub-modal-actions-row");
       const logoutBtn = el("button", "btn btn-danger", "Sign Out");
       logoutBtn.type = "button";
-      logoutBtn.disabled = state.busy;
+      logoutBtn.disabled = state.busy || devicesSettingsPanel.isBusy();
       logoutBtn.addEventListener("click", () => {
         state.settingsModalOpen = false;
         void handleLogout();
@@ -3027,6 +3423,13 @@ function populateModalHost(modalHost: HTMLElement): void {
     modalHost.appendChild(activeMoveModal);
     return;
   }
+  const activeKeyRefreshModal = workspaceUnlocked
+    ? keyRefreshModal.renderModal()
+    : null;
+  if (activeKeyRefreshModal) {
+    modalHost.appendChild(activeKeyRefreshModal);
+    return;
+  }
   if (state.settingsModalOpen) {
     modalHost.appendChild(renderSettingsModal());
   }
@@ -3202,7 +3605,15 @@ async function runAction(fn: () => Promise<void>): Promise<void> {
     await fn();
   } catch (err) {
     if (!isJitAuthCancelledError(err)) {
-      setBanner(null, formatIpcError(err));
+      if (isWorkspaceKeysStaleError(err)) {
+        const activeTree = workspaceBrowser.getActiveTree();
+        setWorkspaceKeysStaleBanner(
+          activeTree?.workspace_id,
+          activeTree?.caller_can_rotate_wkek === true,
+        );
+      } else {
+        setBanner(null, formatIpcError(err));
+      }
       if (isSessionEndedError(err)) {
         shouldRefreshSession = true;
       }
@@ -3233,6 +3644,8 @@ async function handleLogin(email: string, password: string): Promise<void> {
     contextualModal.close();
     shareModal.close();
     moveModal.close();
+    keyRefreshModal.close("login");
+    devicesSettingsPanel.teardown("login");
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState(priorStatus);
     const tabPurgePromise = purgeAllTabsAndExitFocusMode("login");
@@ -3353,6 +3766,8 @@ async function handleLock(): Promise<void> {
     contextualModal.close();
     shareModal.close();
     moveModal.close();
+    keyRefreshModal.close("lock_session");
+    devicesSettingsPanel.teardown("lock_session");
     toastManager.clearAll();
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("locked");
@@ -3374,6 +3789,8 @@ async function handleLogout(): Promise<void> {
     contextualModal.close();
     shareModal.close();
     moveModal.close();
+    keyRefreshModal.close("logout");
+    devicesSettingsPanel.teardown("logout");
     toastManager.clearAll();
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("unauthenticated");
@@ -4675,7 +5092,25 @@ function handleGlobalEscapeKey(): boolean {
     }
     return true;
   }
+  if (keyRefreshModal.isOpen()) {
+    if (!keyRefreshModal.isBusy()) {
+      keyRefreshModal.close("escape");
+    }
+    return true;
+  }
   if (state.settingsModalOpen) {
+    if (
+      state.activeSettingsTab === "devices" &&
+      devicesSettingsPanel.isBusy()
+    ) {
+      return true;
+    }
+    if (
+      state.activeSettingsTab === "devices" &&
+      devicesSettingsPanel.cancelConfirmation()
+    ) {
+      return true;
+    }
     closeSettingsModal();
     return true;
   }
@@ -4722,6 +5157,7 @@ function attachGlobalHubListeners(): void {
         contextualModal.isOpen() ||
         shareModal.isOpen() ||
         moveModal.isOpen() ||
+        keyRefreshModal.isOpen() ||
         tabWorkspace.hasPendingDirtyClosePrompt();
 
       const target = event.target as HTMLElement | null;
@@ -4795,7 +5231,8 @@ function attachGlobalHubListeners(): void {
               jitAuth.isPromptOpen() ||
               contextualModal.isOpen() ||
               shareModal.isOpen() ||
-              moveModal.isOpen(),
+              moveModal.isOpen() ||
+              keyRefreshModal.isOpen(),
             lokCanvasHasFocus: lokCanvasFocused,
             targetTagName: target?.tagName,
             targetIsContentEditable: Boolean(
@@ -4850,7 +5287,8 @@ function attachGlobalHubListeners(): void {
           void saveTabById(focusedTabId);
           return;
         }
-        if (getActiveEditorDocumentId()) {
+        const activeEditorDocId = getActiveEditorDocumentId();
+        if (activeEditorDocId) {
           event.preventDefault();
           event.stopImmediatePropagation?.();
           triggerActiveEditorSave(render, {
@@ -4864,6 +5302,17 @@ function attachGlobalHubListeners(): void {
               destroyWatermarkForDocument(docId);
               showToast("Document closed", "info");
               void refreshSnapshot();
+            },
+            canRefreshWorkspaceKeys: () =>
+              canRotateWorkspaceKeysById(
+                resolveWorkspaceIdForDocumentSession(activeEditorDocId),
+              ),
+            onRefreshWorkspaceKeys: () => {
+              const wsId =
+                resolveWorkspaceIdForDocumentSession(activeEditorDocId);
+              if (wsId) {
+                openWorkspaceKeyRefreshModalById(wsId);
+              }
             },
           });
         }
@@ -4910,6 +5359,42 @@ function attachGlobalHubListeners(): void {
   });
 }
 
+function handleSessionLockedEvent(evt: SessionPurgeEventDto): void {
+  clearAuthSecretInputs();
+  jitAuth.cancelActivePrompt(`session_locked:${evt.reason}`);
+  contextualModal.close();
+  shareModal.close();
+  moveModal.close();
+  teardownKeyAndDevicePanels(`session_locked:${evt.reason}`);
+  toastManager.clearAll();
+  state.settingsModalOpen = false;
+  state.authInlineError = null;
+  state.sessionRefreshFailed = false;
+  detachInFlightSessionRefresh();
+  lastUserActivityMs = 0;
+  workspaceBrowser.purgeUiState(true);
+  clearLocalActiveSessionState("locked");
+  void purgeAllTabsAndExitFocusMode(`session_locked:${evt.reason}`);
+  render();
+  void refreshSnapshot();
+}
+
+function handleSessionPurgedEvent(evt: SessionPurgeEventDto): void {
+  clearAuthSecretInputs();
+  jitAuth.cancelActivePrompt(`session_purged:${evt.reason}`);
+  contextualModal.close();
+  shareModal.close();
+  moveModal.close();
+  teardownKeyAndDevicePanels(`session_purged:${evt.reason}`);
+  toastManager.clearAll();
+  state.settingsModalOpen = false;
+  state.sessionRefreshFailed = false;
+  detachInFlightSessionRefresh();
+  lastUserActivityMs = 0;
+  void purgeAllTabsAndExitFocusMode(`session_purged:${evt.reason}`);
+  handleSessionPurgedPolicyEvent(evt, displayProtectionUiDeps);
+}
+
 async function bootstrap(): Promise<void> {
   attachGlobalHubListeners();
   startSessionHealthTimer();
@@ -4925,38 +5410,8 @@ async function bootstrap(): Promise<void> {
         void finalizeApprovedWindowClose();
       }
     });
-    await onSessionLocked((evt) => {
-      clearAuthSecretInputs();
-      jitAuth.cancelActivePrompt(`session_locked:${evt.reason}`);
-      contextualModal.close();
-      shareModal.close();
-      moveModal.close();
-      toastManager.clearAll();
-      state.settingsModalOpen = false;
-      state.authInlineError = null;
-      state.sessionRefreshFailed = false;
-      detachInFlightSessionRefresh();
-      lastUserActivityMs = 0;
-      workspaceBrowser.purgeUiState(true);
-      clearLocalActiveSessionState("locked");
-      void purgeAllTabsAndExitFocusMode(`session_locked:${evt.reason}`);
-      render();
-      void refreshSnapshot();
-    });
-    await onSessionPurged((evt) => {
-      clearAuthSecretInputs();
-      jitAuth.cancelActivePrompt(`session_purged:${evt.reason}`);
-      contextualModal.close();
-      shareModal.close();
-      moveModal.close();
-      toastManager.clearAll();
-      state.settingsModalOpen = false;
-      state.sessionRefreshFailed = false;
-      detachInFlightSessionRefresh();
-      lastUserActivityMs = 0;
-      void purgeAllTabsAndExitFocusMode(`session_purged:${evt.reason}`);
-      handleSessionPurgedPolicyEvent(evt, displayProtectionUiDeps);
-    });
+    await onSessionLocked(handleSessionLockedEvent);
+    await onSessionPurged(handleSessionPurgedEvent);
     await workspaceBrowser.attachSyncEventListener();
     const initialDisplayProtection = await getDisplayProtectionStatus();
     applyDisplayProtectionSnapshot(initialDisplayProtection, false);

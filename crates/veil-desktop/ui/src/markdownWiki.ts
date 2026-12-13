@@ -204,6 +204,8 @@ export interface MarkdownWikiCallbacks {
   onDirtyChanged?: (documentSessionId: string, dirty: boolean) => void;
   onViewStateChanged?: () => void;
   onRequestCloseTab?: (documentSessionId: string) => void | Promise<void>;
+  canRefreshWorkspaceKeys?: () => boolean;
+  onRefreshWorkspaceKeys?: () => void;
   ipc?: Partial<MarkdownWikiIpcDeps>;
 }
 
@@ -1256,6 +1258,8 @@ export class MarkdownWikiController {
         onClosed: (closedDocId) => {
           this.callbacks.onDocumentClosed?.(closedDocId);
         },
+        canRefreshWorkspaceKeys: this.callbacks.canRefreshWorkspaceKeys,
+        onRefreshWorkspaceKeys: this.callbacks.onRefreshWorkspaceKeys,
         ipc: {
           editorIoSaveDocument: async (req) => {
             await this.flushPendingEdit();
@@ -1322,6 +1326,8 @@ export class MarkdownWikiController {
         this.callbacks.onDocumentClosed?.(docId);
       },
       onRequestCloseTab: this.callbacks.onRequestCloseTab,
+      canRefreshWorkspaceKeys: this.callbacks.canRefreshWorkspaceKeys,
+      onRefreshWorkspaceKeys: this.callbacks.onRefreshWorkspaceKeys,
       ipc: {
         editorIoSaveDocument: async (req) => {
           await this.flushPendingEdit();

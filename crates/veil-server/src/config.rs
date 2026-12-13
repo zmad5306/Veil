@@ -244,6 +244,11 @@ pub struct ServerConfig {
     /// Maximum allowed absolute clock skew in seconds for `DPoP` proofs
     /// (`VEIL_DPOP_MAX_SKEW_SECS`, default `60`, clamped to `15..=300`).
     pub dpop_max_skew_secs: i64,
+    /// When `true` (`VEIL_ENFORCE_STALE_WKEK_ON_REVOCATION`, default `true`), fails closed
+    /// with HTTP `409 WKEK_EPOCH_STALE` on team-pool document creates/rotations and
+    /// manifest `/share` writes while the workspace manifest's `wkek_epoch_status` is
+    /// `'stale'`, while preserving authorized read access so admins can run `rotate-wkek`.
+    pub enforce_stale_wkek_on_revocation: bool,
     /// Memory-hard `Argon2id` parameters for password hashing.
     pub argon2: Argon2Config,
     /// Maximum concurrent `Argon2id` hash/verify operations (`VEIL_ARGON2_MAX_CONCURRENCY`).
@@ -408,6 +413,11 @@ impl ServerConfig {
             MIN_DPOP_MAX_SKEW_SECS,
             MAX_DPOP_MAX_SKEW_SECS,
         )?;
+        let enforce_stale_wkek_on_revocation = parse_bool_flag_with_default(
+            "VEIL_ENFORCE_STALE_WKEK_ON_REVOCATION",
+            lookup("VEIL_ENFORCE_STALE_WKEK_ON_REVOCATION").as_deref(),
+            true,
+        )?;
 
         let argon2_max_concurrency = parse_positive_usize(
             "VEIL_ARGON2_MAX_CONCURRENCY",
@@ -503,6 +513,7 @@ impl ServerConfig {
             require_pq_hybrid_kem,
             require_device_pop,
             dpop_max_skew_secs,
+            enforce_stale_wkek_on_revocation,
             argon2: Argon2Config::default(),
             argon2_max_concurrency,
             argon2_max_queue_waiters,
@@ -557,8 +568,16 @@ fn parse_tls_config(
 }
 
 fn parse_bool_flag(name: &str, raw: Option<&str>) -> Result<bool, CoreError> {
+    parse_bool_flag_with_default(name, raw, false)
+}
+
+fn parse_bool_flag_with_default(
+    name: &str,
+    raw: Option<&str>,
+    default: bool,
+) -> Result<bool, CoreError> {
     let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
-        return Ok(false);
+        return Ok(default);
     };
     match value.to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" => Ok(true),
@@ -747,6 +766,10 @@ impl fmt::Debug for ServerConfig {
             .field("require_pq_hybrid_kem", &self.require_pq_hybrid_kem)
             .field("require_device_pop", &self.require_device_pop)
             .field("dpop_max_skew_secs", &self.dpop_max_skew_secs)
+            .field(
+                "enforce_stale_wkek_on_revocation",
+                &self.enforce_stale_wkek_on_revocation,
+            )
             .field("argon2", &self.argon2)
             .field("argon2_max_concurrency", &self.argon2_max_concurrency)
             .field("argon2_max_queue_waiters", &self.argon2_max_queue_waiters)
@@ -1033,6 +1056,54 @@ mod tests {
             assert!(
                 matches!(err, CoreError::InvalidConfig(_)),
                 "{env_key}={bad_val} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn enforce_stale_wkek_on_revocation_defaults_true_and_parses_explicit_values() {
+        let default_cfg = from_lookup_with_test_key(|_| None).unwrap();
+        assert!(default_cfg.enforce_stale_wkek_on_revocation);
+        assert!(format!("{default_cfg:?}").contains("enforce_stale_wkek_on_revocation: true"));
+
+        let blank_cfg = from_lookup_with_test_key(|key| {
+            (key == "VEIL_ENFORCE_STALE_WKEK_ON_REVOCATION").then(|| "   ".to_owned())
+        })
+        .unwrap();
+        assert!(blank_cfg.enforce_stale_wkek_on_revocation);
+
+        for disabled_val in ["false", "0", "no", "FALSE", "No"] {
+            let cfg = from_lookup_with_test_key(|key| {
+                (key == "VEIL_ENFORCE_STALE_WKEK_ON_REVOCATION").then(|| disabled_val.to_owned())
+            })
+            .unwrap();
+            assert!(
+                !cfg.enforce_stale_wkek_on_revocation,
+                "expected `{disabled_val}` to disable enforcement"
+            );
+            assert!(format!("{cfg:?}").contains("enforce_stale_wkek_on_revocation: false"));
+        }
+
+        for enabled_val in ["true", "1", "yes", "TRUE", "Yes"] {
+            let cfg = from_lookup_with_test_key(|key| {
+                (key == "VEIL_ENFORCE_STALE_WKEK_ON_REVOCATION").then(|| enabled_val.to_owned())
+            })
+            .unwrap();
+            assert!(
+                cfg.enforce_stale_wkek_on_revocation,
+                "expected `{enabled_val}` to enable enforcement"
+            );
+            assert!(format!("{cfg:?}").contains("enforce_stale_wkek_on_revocation: true"));
+        }
+
+        for bad_val in ["maybe", "2", "off", "on", "invalid"] {
+            let err = from_lookup_with_test_key(|key| {
+                (key == "VEIL_ENFORCE_STALE_WKEK_ON_REVOCATION").then(|| bad_val.to_owned())
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, CoreError::InvalidConfig(_)),
+                "invalid VEIL_ENFORCE_STALE_WKEK_ON_REVOCATION=`{bad_val}` must fail closed"
             );
         }
     }
