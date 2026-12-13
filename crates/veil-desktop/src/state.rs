@@ -6859,6 +6859,12 @@ impl DesktopAppState {
             "restricted_device_envelopes".to_owned()
         });
         doc.summary.wk_version = commit.wrapped_wk_version;
+        doc.summary
+            .virtual_path
+            .clone_from(&commit.metadata.virtual_path);
+        doc.summary
+            .original_filename
+            .clone_from(&commit.metadata.original_filename);
         doc.summary.document_version = commit.metadata.version;
         doc.summary.plaintext_bytes = commit.plaintext_bytes;
         doc.summary.plaintext_sha256 = commit.plaintext_sha256;

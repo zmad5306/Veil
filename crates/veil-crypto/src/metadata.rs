@@ -1495,14 +1495,15 @@ impl WorkspaceManifest {
         for folder_path in &self.folders {
             validate_folder_path(folder_path)?;
             let folder_lower = folder_path.to_ascii_lowercase();
-            if folders_ci
-                .insert(folder_lower.clone(), folder_path.as_str())
-                .is_some()
-            {
-                return Err(CryptoError::InvalidMetadata(
-                    "workspace manifest contains duplicate folders differing only by ASCII case"
-                        .to_owned(),
-                ));
+            if let Some(existing) = folders_ci.get(&folder_lower) {
+                if *existing != folder_path.as_str() {
+                    return Err(CryptoError::InvalidMetadata(
+                        "workspace manifest contains duplicate folders differing only by ASCII case"
+                            .to_owned(),
+                    ));
+                }
+            } else {
+                folders_ci.insert(folder_lower.clone(), folder_path.as_str());
             }
             if entries_ci.contains(&folder_lower) {
                 return Err(CryptoError::InvalidMetadata(
@@ -1511,11 +1512,22 @@ impl WorkspaceManifest {
                 ));
             }
             for ancestor in strict_ancestors(folder_path) {
-                if entries_ci.contains(&ancestor.to_ascii_lowercase()) {
+                let ancestor_lower = ancestor.to_ascii_lowercase();
+                if entries_ci.contains(&ancestor_lower) {
                     return Err(CryptoError::InvalidMetadata(
                         "workspace manifest contains a file path acting as a folder ancestor"
                             .to_owned(),
                     ));
+                }
+                if let Some(existing) = folders_ci.get(&ancestor_lower) {
+                    if *existing != ancestor {
+                        return Err(CryptoError::InvalidMetadata(
+                            "workspace manifest contains folder ancestors differing only by ASCII case"
+                                .to_owned(),
+                        ));
+                    }
+                } else {
+                    folders_ci.insert(ancestor_lower, ancestor);
                 }
             }
         }
@@ -1580,7 +1592,6 @@ impl WorkspaceManifest {
             }
         }
         for ancestor in strict_ancestors(&path) {
-            let ancestor_lower = ancestor.to_ascii_lowercase();
             if self
                 .entries
                 .keys()
@@ -1590,17 +1601,18 @@ impl WorkspaceManifest {
                     "workspace manifest entry ancestor collides with an existing file".to_owned(),
                 ));
             }
-            if self
-                .folders
-                .iter()
-                .any(|folder| folder.eq_ignore_ascii_case(ancestor) && folder != ancestor)
-            {
-                return Err(CryptoError::InvalidMetadata(
-                    "workspace manifest entry ancestor collides by ASCII case with an explicit folder"
-                        .to_owned(),
-                ));
+            for folder in &self.folders {
+                if (folder.eq_ignore_ascii_case(ancestor) && folder != ancestor)
+                    || strict_ancestors(folder)
+                        .into_iter()
+                        .any(|fa| fa.eq_ignore_ascii_case(ancestor) && fa != ancestor)
+                {
+                    return Err(CryptoError::InvalidMetadata(
+                        "workspace manifest entry ancestor collides by ASCII case with an explicit folder"
+                            .to_owned(),
+                    ));
+                }
             }
-            let _ = ancestor_lower;
         }
         self.entries.insert(path, blob_name);
         Ok(())
@@ -6496,5 +6508,58 @@ mod tests {
                 .record_entry("/docs/FILE.MD/child.md", blob_b)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pr186_review_folder_ancestor_case_collisions() {
+        let ws_id = WorkspaceId::random();
+        let now = Utc::now();
+        let blob_a = OpaqueBlobName::random();
+
+        for folders in [
+            vec!["/Reports", "/reports/Q4"],
+            vec!["/Reports/Q4", "/reports/Q3"],
+        ] {
+            let json = serde_json::json!({
+                "workspace_id": ws_id.as_str(),
+                "display_name": "Team",
+                "revision": 1,
+                "created_at": now,
+                "modified_at": now,
+                "entries": {},
+                "folders": folders
+            })
+            .to_string();
+            assert!(serde_json::from_str::<WorkspaceManifest>(&json).is_err());
+        }
+
+        let entry_vs_folder_anc = serde_json::json!({
+            "workspace_id": ws_id.as_str(),
+            "display_name": "Team",
+            "revision": 1,
+            "created_at": now,
+            "modified_at": now,
+            "entries": { "/reports/a.md": blob_a.as_str() },
+            "folders": ["/Reports/Q4"]
+        })
+        .to_string();
+        assert!(serde_json::from_str::<WorkspaceManifest>(&entry_vs_folder_anc).is_err());
+
+        let valid_nested = serde_json::json!({
+            "workspace_id": ws_id.as_str(),
+            "display_name": "Team",
+            "revision": 1,
+            "created_at": now,
+            "modified_at": now,
+            "entries": {},
+            "folders": ["/Reports", "/Reports/Q4"]
+        })
+        .to_string();
+        assert!(serde_json::from_str::<WorkspaceManifest>(&valid_nested).is_ok());
+
+        let mut rec_m = WorkspaceManifest::new(ws_id, "Record", 1, now, now).unwrap();
+        rec_m.folders.insert("/Reports/Q4".to_owned());
+        assert!(rec_m.record_entry("/reports/a.md", blob_a.clone()).is_err());
+        rec_m.record_entry("/Reports/a.md", blob_a).unwrap();
     }
 }
