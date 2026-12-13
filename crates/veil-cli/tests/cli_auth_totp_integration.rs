@@ -1223,24 +1223,21 @@ async fn human_readable_flow_and_device_revoke_leaks_zero_secrets() {
         .await
         .unwrap();
     assert!(revoke_out.stdout.contains("Revoked device `dev_eve_01`"));
+    assert!(revoke_out.stdout.contains("Local CLI session cleared"));
+    assert!(!revoke_out.stdout.contains("rotate-wkek"));
     non_enroll_stdout.push_str(&revoke_out.stdout);
 
     let status_out = harness.run(&["status"], &mut empty_in).await.unwrap();
     assert!(status_out.stdout.contains("aes-256-gcm"));
     non_enroll_stdout.push_str(&status_out.stdout);
 
-    // Revoking the device bound to the active session cascade-revokes that server session
-    // (ADR-005 §3.4.2), so subsequent `veil logout` cleanly clears the local session file.
-    let logout_out = harness.run(&["logout"], &mut empty_in).await.unwrap();
+    // M-5: Revoking the active v3/DPoP-bound device already cleared the local persisted session
+    // file (matching `veil auth logout`), so a subsequent `veil logout` reports NotAuthenticated.
+    let logout_err = harness.run(&["logout"], &mut empty_in).await.unwrap_err();
     assert!(
-        logout_out.stdout.contains("Logged out")
-            || logout_out
-                .stdout
-                .contains("Signed out locally (local session cleared)"),
-        "unexpected logout output after device revocation: {}",
-        logout_out.stdout
+        matches!(logout_err, CliError::NotAuthenticated(_)),
+        "expected NotAuthenticated after v3 self-revocation cleared local session, got: {logout_err:?}"
     );
-    non_enroll_stdout.push_str(&logout_out.stdout);
 
     assert_no_secrets_present(
         "human-readable stdout",

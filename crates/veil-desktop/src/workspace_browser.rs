@@ -487,6 +487,24 @@ pub struct WorkspaceTreeDto {
     /// Collectives-compatible in-memory Markdown wiki tree derived from decrypted entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wiki_tree: Option<crate::markdown_wiki::WorkspaceWikiTreeDto>,
+    /// Current server-side workspace key (WKEK) version for this workspace manifest.
+    #[serde(default)]
+    pub wk_version: u32,
+    /// `true` when the workspace manifest's WKEK epoch is stale after a revocation.
+    #[serde(default)]
+    pub wkek_stale: bool,
+    /// Optional server-reported stale reason (`DEVICE_REVOKED`, `ACCOUNT_REVOKED`,
+    /// `MEMBER_ROLE_REVOKED`, or `ENVELOPE_REVOKED`), serialized explicitly as `null` when absent.
+    #[serde(default)]
+    pub wkek_stale_reason: Option<String>,
+    /// Optional UTC timestamp when the workspace transitioned to stale, serialized explicitly as
+    /// `null` when absent.
+    #[serde(default)]
+    pub wkek_stale_since: Option<DateTime<Utc>>,
+    /// `true` when the authenticated caller holds sufficient permissions (Owner/Admin) to rotate
+    /// workspace keys.
+    #[serde(default)]
+    pub caller_can_rotate_wkek: bool,
 }
 
 /// Request payload for `browse_workspace_tree` (`Deserialize` ONLY — NEVER `Serialize`).
@@ -878,6 +896,11 @@ pub fn try_build_workspace_tree_with_limits(
         sync_snapshot,
         purged_previous_document_sessions,
         wiki_tree,
+        wk_version: listing.wk_version,
+        wkek_stale: listing.wkek_stale,
+        wkek_stale_reason: listing.wkek_stale_reason.clone(),
+        wkek_stale_since: listing.wkek_stale_since,
+        caller_can_rotate_wkek: listing.caller_can_rotate_wkek,
     })
 }
 
@@ -983,6 +1006,11 @@ pub fn build_workspace_tree(
         sync_snapshot,
         purged_previous_document_sessions,
         wiki_tree,
+        wk_version: listing.wk_version,
+        wkek_stale: listing.wkek_stale,
+        wkek_stale_reason: listing.wkek_stale_reason.clone(),
+        wkek_stale_since: listing.wkek_stale_since,
+        caller_can_rotate_wkek: listing.caller_can_rotate_wkek,
     }
 }
 
@@ -2224,6 +2252,11 @@ mod tests {
             ],
             folders: Vec::new(),
             unindexed_blobs: Vec::new(),
+            wk_version: 1,
+            wkek_stale: false,
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
+            caller_can_rotate_wkek: false,
         };
 
         let tree = build_workspace_tree(
@@ -2366,6 +2399,11 @@ mod tests {
             }],
             folders: Vec::new(),
             unindexed_blobs: Vec::new(),
+            wk_version: 1,
+            wkek_stale: false,
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
+            caller_can_rotate_wkek: false,
         };
 
         let tree = build_workspace_tree(&listing, WorkspaceSyncSnapshotDto::default(), 0);
@@ -2420,6 +2458,11 @@ mod tests {
             }],
             folders: Vec::new(),
             unindexed_blobs: Vec::new(),
+            wk_version: 1,
+            wkek_stale: false,
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
+            caller_can_rotate_wkek: false,
         };
 
         let listing_json = serde_json::to_value(&listing).unwrap();
@@ -2480,6 +2523,11 @@ mod tests {
                 .collect(),
             folders: Vec::new(),
             unindexed_blobs: Vec::new(),
+            wk_version: 1,
+            wkek_stale: false,
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
+            caller_can_rotate_wkek: false,
         };
         let err = try_build_workspace_tree_with_limits(
             &node_bomb_listing,
@@ -2549,6 +2597,11 @@ mod tests {
                 "/./..".to_owned(),
             ],
             unindexed_blobs: Vec::new(),
+            wk_version: 1,
+            wkek_stale: false,
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
+            caller_can_rotate_wkek: false,
         };
 
         let tree_strict =
@@ -2659,6 +2712,11 @@ mod tests {
             entries: Vec::new(),
             folders: vec![deep_folder],
             unindexed_blobs: Vec::new(),
+            wk_version: 1,
+            wkek_stale: false,
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
+            caller_can_rotate_wkek: false,
         };
         let deep_tree =
             try_build_workspace_tree(&deep_listing, WorkspaceSyncSnapshotDto::default(), 0)
@@ -2685,6 +2743,11 @@ mod tests {
                 })
                 .collect(),
             unindexed_blobs: Vec::new(),
+            wk_version: 1,
+            wkek_stale: false,
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
+            caller_can_rotate_wkek: false,
         };
         let err_nodes = try_build_workspace_tree_with_limits(
             &folder_bomb,
@@ -2713,6 +2776,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn workspace_tree_skips_malformed_backslash_control_bidi_folders_and_bounds_dos_and_phantoms() {
         // 1. Malformed explicit folders containing backslashes, control chars, or Bidi chars
         //    must NEVER be materialized into UI folder nodes.
@@ -2732,6 +2796,11 @@ mod tests {
                 "/Bad\u{FEFF}Bom".to_owned(),
             ],
             unindexed_blobs: Vec::new(),
+            wk_version: 1,
+            wkek_stale: false,
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
+            caller_can_rotate_wkek: false,
         };
         let clean_tree =
             try_build_workspace_tree(&malformed_listing, WorkspaceSyncSnapshotDto::default(), 0)
@@ -2758,6 +2827,11 @@ mod tests {
             entries: Vec::new(),
             folders: vec!["/".to_owned(); 101],
             unindexed_blobs: Vec::new(),
+            wk_version: 1,
+            wkek_stale: false,
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
+            caller_can_rotate_wkek: false,
         };
         let dos_err = try_build_workspace_tree_with_limits(
             &dup_dos_listing,
@@ -2806,6 +2880,11 @@ mod tests {
             entries,
             folders: vec!["/EmptyPhantom1/EmptyPhantom2".to_owned()],
             unindexed_blobs: Vec::new(),
+            wk_version: 1,
+            wkek_stale: false,
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
+            caller_can_rotate_wkek: false,
         };
         let bounded =
             build_workspace_tree(&phantom_listing, WorkspaceSyncSnapshotDto::default(), 0);
@@ -2813,6 +2892,78 @@ mod tests {
         assert_eq!(
             bounded.total_folders, 0,
             "atomic budget pre-charge must not leave phantom empty folders on truncation"
+        );
+    }
+
+    #[test]
+    fn workspace_tree_propagates_wkek_epoch_posture_and_rotation_eligibility() {
+        let stale_since = DateTime::<Utc>::from_timestamp(1_797_169_800, 0).unwrap();
+        let stale_listing = WorkspaceEntriesDto {
+            workspace_id: "ws_stale_prop".to_owned(),
+            display_name: "Stale Workspace".to_owned(),
+            manifest_revision: 7,
+            manifest_blob_id: "blob_manifest_stale".to_owned(),
+            access_mode: CapabilityAccessMode::Editable,
+            entries: Vec::new(),
+            folders: Vec::new(),
+            unindexed_blobs: Vec::new(),
+            wk_version: 3,
+            wkek_stale: true,
+            wkek_stale_reason: Some("DEVICE_REVOKED".to_owned()),
+            wkek_stale_since: Some(stale_since),
+            caller_can_rotate_wkek: true,
+        };
+
+        let strict_tree =
+            try_build_workspace_tree(&stale_listing, WorkspaceSyncSnapshotDto::default(), 0)
+                .unwrap();
+        let bounded_tree =
+            build_workspace_tree(&stale_listing, WorkspaceSyncSnapshotDto::default(), 0);
+        assert_eq!(strict_tree, bounded_tree);
+        assert_eq!(strict_tree.wk_version, 3);
+        assert!(strict_tree.wkek_stale);
+        assert_eq!(
+            strict_tree.wkek_stale_reason.as_deref(),
+            Some("DEVICE_REVOKED")
+        );
+        assert_eq!(strict_tree.wkek_stale_since, Some(stale_since));
+        assert!(strict_tree.caller_can_rotate_wkek);
+
+        let stale_json = serde_json::to_value(&strict_tree).unwrap();
+        assert_eq!(stale_json["wk_version"], serde_json::json!(3));
+        assert_eq!(stale_json["wkek_stale"], serde_json::json!(true));
+        assert_eq!(
+            stale_json["wkek_stale_reason"],
+            serde_json::json!("DEVICE_REVOKED")
+        );
+        assert_eq!(
+            stale_json["wkek_stale_since"],
+            serde_json::json!(stale_since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        );
+        assert_eq!(
+            stale_json["caller_can_rotate_wkek"],
+            serde_json::json!(true)
+        );
+
+        let active_listing = WorkspaceEntriesDto {
+            wk_version: 4,
+            wkek_stale: false,
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
+            caller_can_rotate_wkek: false,
+            ..stale_listing
+        };
+        let active_tree =
+            try_build_workspace_tree(&active_listing, WorkspaceSyncSnapshotDto::default(), 0)
+                .unwrap();
+        let active_json = serde_json::to_value(&active_tree).unwrap();
+        assert_eq!(active_json["wk_version"], serde_json::json!(4));
+        assert_eq!(active_json["wkek_stale"], serde_json::json!(false));
+        assert_eq!(active_json["wkek_stale_reason"], serde_json::Value::Null);
+        assert_eq!(active_json["wkek_stale_since"], serde_json::Value::Null);
+        assert_eq!(
+            active_json["caller_can_rotate_wkek"],
+            serde_json::json!(false)
         );
     }
 }

@@ -60,6 +60,91 @@ pub const MAX_CLASSIFICATION_TAG_LEN: usize = 64;
 /// Maximum number of opaque classification tags attached to a single resource.
 pub const MAX_CLASSIFICATION_TAGS: usize = 32;
 
+/// Canonical `wkek_stale_reason` recorded when a device key is revoked.
+pub const WKEK_STALE_REASON_DEVICE_REVOKED: &str = "DEVICE_REVOKED";
+
+/// Canonical `wkek_stale_reason` recorded when a user account and all its keys are revoked.
+pub const WKEK_STALE_REASON_ACCOUNT_REVOKED: &str = "ACCOUNT_REVOKED";
+
+/// Canonical `wkek_stale_reason` recorded when a workspace-level member role (`resource_id = ''`) is revoked.
+pub const WKEK_STALE_REASON_MEMBER_ROLE_REVOKED: &str = "MEMBER_ROLE_REVOKED";
+
+/// Canonical `wkek_stale_reason` recorded when active workspace manifest envelopes are directly revoked.
+pub const WKEK_STALE_REASON_ENVELOPE_REVOKED: &str = "ENVELOPE_REVOKED";
+
+/// Workspace key (`WKEK`) epoch lifecycle state persisted on `opaque_resources` (ADR-005 §3.4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WkekEpochStatus {
+    /// Workspace key epoch is active and eligible for team-pool writes and manifest sharing.
+    #[default]
+    Active,
+    /// Workspace key epoch is stale after a device, account, member-role, or manifest-envelope
+    /// revocation; team-pool writes and manifest sharing fail closed until `rotate-wkek` succeeds.
+    Stale,
+}
+
+impl WkekEpochStatus {
+    /// Returns the canonical wire / database `snake_case` string (`"active"` or `"stale"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Stale => "stale",
+        }
+    }
+
+    /// Serializes the status to its canonical database text value.
+    #[must_use]
+    pub const fn as_db_str(self) -> &'static str {
+        self.as_str()
+    }
+
+    /// Parses a database status string into [`WkekEpochStatus`].
+    pub fn from_db_str(raw: &str) -> Result<Self, ServerError> {
+        match raw {
+            "active" => Ok(Self::Active),
+            "stale" => Ok(Self::Stale),
+            other => Err(ServerError::Internal(format!(
+                "unknown wkek_epoch_status in database: `{other}`"
+            ))),
+        }
+    }
+
+    /// Returns `true` iff this epoch is stale.
+    #[must_use]
+    pub const fn is_stale(self) -> bool {
+        matches!(self, Self::Stale)
+    }
+}
+
+impl fmt::Display for WkekEpochStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Atomic snapshot of a workspace manifest's WKEK version and stale-epoch posture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceWkekEpochState {
+    /// Current workspace manifest key version (`wk_version >= 1`).
+    pub wk_version: u32,
+    /// Current WKEK epoch status (`active` or `stale`).
+    pub status: WkekEpochStatus,
+    /// Earliest revocation reason that marked this epoch stale (`None` when `Active`).
+    pub stale_reason: Option<String>,
+    /// Earliest timestamp when this epoch transitioned to `Stale` (`None` when `Active`).
+    pub stale_since: Option<DateTime<Utc>>,
+}
+
+impl WorkspaceWkekEpochState {
+    /// Returns `true` iff the workspace WKEK epoch is currently `Stale`.
+    #[must_use]
+    pub const fn is_stale(&self) -> bool {
+        self.status.is_stale()
+    }
+}
+
 /// Known canonical Curve25519 low-order u-coordinates (RFC 7748 / `SafeCurves`).
 const CURVE25519_LOW_ORDER_POINTS: [[u8; 32]; 7] = [
     // 0 (order 4 / identity)
@@ -447,6 +532,77 @@ pub struct OpaqueResourceRecord {
     pub created_at: DateTime<Utc>,
     /// Last modification timestamp.
     pub updated_at: DateTime<Utc>,
+    /// WKEK epoch status (`Active` for newly created resources and non-manifest docs;
+    /// transitions `Active -> Stale` on revocations and `Stale -> Active` on manifest rotation).
+    pub wkek_epoch_status: WkekEpochStatus,
+    /// Earliest stale reason (present iff `wkek_epoch_status == WkekEpochStatus::Stale`).
+    pub wkek_stale_reason: Option<String>,
+    /// Earliest stale transition timestamp (present iff `wkek_epoch_status == WkekEpochStatus::Stale`).
+    pub wkek_stale_since: Option<DateTime<Utc>>,
+}
+
+impl OpaqueResourceRecord {
+    /// Projects this resource record's current WKEK version and stale-epoch posture.
+    #[must_use]
+    pub fn wkek_epoch_state(&self) -> WorkspaceWkekEpochState {
+        WorkspaceWkekEpochState {
+            wk_version: self.current_key_version,
+            status: self.wkek_epoch_status,
+            stale_reason: self.wkek_stale_reason.clone(),
+            stale_since: self.wkek_stale_since,
+        }
+    }
+}
+
+/// Returns `true` if `reason` is one of the four canonical ADR-005 `wkek_stale_reason` constants.
+#[must_use]
+pub fn is_canonical_wkek_stale_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        WKEK_STALE_REASON_DEVICE_REVOKED
+            | WKEK_STALE_REASON_ACCOUNT_REVOKED
+            | WKEK_STALE_REASON_MEMBER_ROLE_REVOKED
+            | WKEK_STALE_REASON_ENVELOPE_REVOKED
+    )
+}
+
+/// Validates that an [`OpaqueResourceRecord`]'s `wkek_epoch_status`, `wkek_stale_reason`, and
+/// `wkek_stale_since` satisfy `chk_opaque_resources_wkek_stale_consistency` (Migration `0011`),
+/// use a canonical ADR-005 reason constant, and never mark non-manifest resources as `stale`.
+pub fn validate_opaque_resource_wkek_state(
+    resource: &OpaqueResourceRecord,
+) -> Result<(), ServerError> {
+    match resource.wkek_epoch_status {
+        WkekEpochStatus::Active => {
+            if resource.wkek_stale_reason.is_some() || resource.wkek_stale_since.is_some() {
+                return Err(ServerError::BadRequest {
+                    code: "INVALID_WKEK_EPOCH_STATE",
+                    message: "active wkek_epoch_status must have null wkek_stale_reason and wkek_stale_since".to_owned(),
+                });
+            }
+        }
+        WkekEpochStatus::Stale => {
+            if !is_workspace_manifest_resource_id(resource.resource_id.as_str()) {
+                return Err(ServerError::BadRequest {
+                    code: "INVALID_WKEK_EPOCH_STATE",
+                    message:
+                        "stale wkek_epoch_status is only permitted on workspace manifest resources"
+                            .to_owned(),
+                });
+            }
+            let reason_valid = resource
+                .wkek_stale_reason
+                .as_deref()
+                .is_some_and(is_canonical_wkek_stale_reason);
+            if !reason_valid || resource.wkek_stale_since.is_none() {
+                return Err(ServerError::BadRequest {
+                    code: "INVALID_WKEK_EPOCH_STATE",
+                    message: "stale wkek_epoch_status requires a canonical wkek_stale_reason and wkek_stale_since".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Per-recipient wrapped document key envelope stored in `wrapped_key_envelopes`.
@@ -585,15 +741,37 @@ pub struct DeviceRevocationResult {
     pub revoked_at: DateTime<Utc>,
     /// Number of active wrapped key envelopes cascade-revoked for this device.
     pub revoked_envelopes: u64,
+    /// Sorted, deduplicated workspace IDs whose active manifest epoch was marked `stale`
+    /// because this device held a manifest envelope at `current_key_version`.
+    pub affected_stale_workspace_ids: Vec<WorkspaceId>,
 }
 
 /// Result of cascade-revoking all active devices and envelopes for a revoked user account.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserKeyRevocationResult {
     /// Number of active devices revoked.
     pub revoked_devices: u64,
     /// Number of active wrapped key envelopes revoked.
     pub revoked_envelopes: u64,
+    /// Sorted, deduplicated workspace IDs whose active manifest epoch was marked `stale`
+    /// because this user held a manifest envelope at `current_key_version`.
+    pub affected_stale_workspace_ids: Vec<WorkspaceId>,
+}
+
+/// Result of atomically revoking a user account (`accounts.status = 'revoked'`),
+/// its active sessions and step-up assertions, all active devices and envelopes,
+/// and transitioning affected workspace manifests to `stale` in a single transaction (M-2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRevocationResult {
+    /// Number of active sessions revoked.
+    pub revoked_sessions: u64,
+    /// Number of active devices revoked.
+    pub revoked_devices: u64,
+    /// Number of active wrapped key envelopes revoked.
+    pub revoked_envelopes: u64,
+    /// Sorted, deduplicated workspace IDs whose active manifest epoch was marked `stale`
+    /// because this user held a manifest envelope at `current_key_version`.
+    pub affected_stale_workspace_ids: Vec<WorkspaceId>,
 }
 
 /// Result of atomically rotating a resource's key version and wrapped envelopes / wrapped DEK.

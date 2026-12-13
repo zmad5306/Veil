@@ -84,6 +84,25 @@
   color: var(--muted);
 }
 
+.lok-stale-key-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  padding: 0.55rem 0.75rem;
+  border-radius: 0.45rem;
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  font-size: 0.84rem;
+}
+
+.lok-stale-key-text {
+  flex: 1 1 260px;
+  line-height: 1.4;
+}
+
 .lok-fallback-banner {
   display: flex;
   align-items: center;
@@ -454,6 +473,7 @@
 /* Mandatory DLP Print Suppression */
 @media print {
   .lok-card,
+  .lok-stale-key-banner,
   .lok-stage-frame,
   .lok-stage-content,
   .lok-tile-canvas,

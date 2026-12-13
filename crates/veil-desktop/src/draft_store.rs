@@ -925,6 +925,25 @@ impl EncryptedDraftStore {
     /// remove, and fails closed at the end (prioritizing [`DesktopError::SecurityPolicyViolation`])
     /// if any removal failed or if the directory scan hit the bounded scan cap.
     pub fn delete_all_for_user(&self, user_id: &UserId) -> Result<usize, DesktopError> {
+        self.delete_all_matching_user_and_device(user_id, None)
+    }
+
+    /// Securely overwrites and deletes ALL encrypted drafts (and orphaned `.vdraft.tmp` files)
+    /// belonging to `(user_id, device_id)` under `<config_dir>/drafts`, leaving other users'
+    /// and other devices' drafts completely untouched (H-3).
+    pub fn delete_all_for_user_device(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<usize, DesktopError> {
+        self.delete_all_matching_user_and_device(user_id, Some(device_id))
+    }
+
+    fn delete_all_matching_user_and_device(
+        &self,
+        user_id: &UserId,
+        device_id: Option<&DeviceId>,
+    ) -> Result<usize, DesktopError> {
         let _guard = self
             .io_lock
             .lock()
@@ -941,7 +960,10 @@ impl EncryptedDraftStore {
 
         for (draft_id, path) in scan.vdraft_entries {
             match read_draft_header_nofollow(&path, self.config.max_draft_file_bytes()) {
-                Ok(Some(header)) if header.user_id == user_id.as_str() => {
+                Ok(Some(header))
+                    if header.user_id == user_id.as_str()
+                        && device_id.is_none_or(|d| header.device_id == d.as_str()) =>
+                {
                     match secure_remove_regular_file_in_anchored_dir(&anchored, &path) {
                         Ok(true) => deleted_count = deleted_count.saturating_add(1),
                         Ok(false) => {}
@@ -985,10 +1007,11 @@ impl EncryptedDraftStore {
         }
 
         // Scrub any orphaned `.vdraft.tmp` files (e.g. power loss during initial put_draft)
-        // whose outer header matches `user_id`.
-        self.wipe_orphaned_tmp_entries_for_user(
+        // whose outer header matches `user_id` (and optional `device_id`).
+        self.wipe_orphaned_tmp_entries_for_user_and_device(
             &anchored,
             user_id,
+            device_id,
             scan.tmp_entries,
             &handled_tmp_ids,
             &mut deleted_count,
@@ -1007,9 +1030,10 @@ impl EncryptedDraftStore {
 
         tracing::debug!(
             user_id = %user_id,
+            device_scoped = device_id.is_some(),
             deleted_count,
             had_error = retained_err.is_some(),
-            "completed local encrypted draft wipe for user"
+            "completed local encrypted draft wipe"
         );
 
         if let Some(err) = retained_err {
@@ -1019,10 +1043,12 @@ impl EncryptedDraftStore {
         Ok(deleted_count)
     }
 
-    fn wipe_orphaned_tmp_entries_for_user(
+    #[allow(clippy::too_many_arguments)]
+    fn wipe_orphaned_tmp_entries_for_user_and_device(
         &self,
         anchored: &AnchoredDraftsDir,
         user_id: &UserId,
+        device_id: Option<&DeviceId>,
         tmp_entries: Vec<(String, PathBuf)>,
         handled_tmp_ids: &HashSet<String>,
         deleted_count: &mut usize,
@@ -1033,7 +1059,10 @@ impl EncryptedDraftStore {
                 continue;
             }
             match read_draft_header_nofollow(&tmp_path, self.config.max_draft_file_bytes()) {
-                Ok(Some(header)) if header.user_id == user_id.as_str() => {
+                Ok(Some(header))
+                    if header.user_id == user_id.as_str()
+                        && device_id.is_none_or(|d| header.device_id == d.as_str()) =>
+                {
                     match secure_remove_regular_file_in_anchored_dir(anchored, &tmp_path) {
                         Ok(true) => *deleted_count = deleted_count.saturating_add(1),
                         Ok(false) => {}

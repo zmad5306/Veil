@@ -11,14 +11,20 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
+use reqwest::header::{AUTHORIZATION, HeaderValue};
+use reqwest::{Client, Method, StatusCode, Url};
 use serde::Serialize;
 use veil_core::{DeviceId, ResourceId, WorkspaceId};
 use veil_crypto::{KdfParams, PurgeRegistry, SharedSecretHandle};
 use veil_storage::{
-    BlobId, BlobMetadata, NextcloudSyncBackend, NextcloudSyncConfig, NextcloudWebDavBackend,
-    StorageBackend,
+    BlobAddress, BlobId, BlobMetadata, NEXTCLOUD_VEIL_ROOT_DIR, NextcloudSyncBackend,
+    NextcloudSyncConfig, NextcloudWebDavAuth, NextcloudWebDavBackend, NextcloudWebDavConfig,
+    StorageBackend, StorageError,
 };
+use zeroize::Zeroizing;
 
 use crate::CliStorageConfig;
 use crate::capability::CapabilityAccessMode;
@@ -84,6 +90,17 @@ pub fn sanitize_terminal_text(raw: &str) -> Cow<'_, str> {
         }
     }
     Cow::Owned(escaped)
+}
+
+/// Returns `true` when `raw` is a syntactically valid Veil workspace identifier safe to
+/// interpolate into copy-pasteable CLI commands (`veil workspace rotate-wkek --workspace-id <WS>`).
+///
+/// Rejects leading-hyphen option-injection tokens (`--remove-member`, `-h`, etc.), requires the
+/// canonical `ws_` prefix, and validates full [`WorkspaceId`] syntax (no whitespace, control
+/// characters, or shell metacharacters).
+#[must_use]
+pub(crate) fn is_safe_copy_paste_workspace_id(raw: &str) -> bool {
+    !raw.starts_with('-') && raw.starts_with("ws_") && WorkspaceId::new(raw).is_ok()
 }
 
 /// Execution context shared across all CLI subcommands.
@@ -421,6 +438,306 @@ pub(crate) async fn open_mounted_storage(
     }
 }
 
+/// Inspects `path` via `lstat`/`symlink_metadata` without following symlinks and without creating
+/// any directories on disk.
+///
+/// Returns:
+/// - `Ok(true)` when `path` exists as a non-symlink directory.
+/// - `Ok(false)` when `path` does not exist (`io::ErrorKind::NotFound`).
+/// - `Err(CliError::Storage(..))` when `path` is a symlink/non-directory or inaccessible due to
+///   permissions or other OS errors (fail closed).
+fn probe_existing_non_symlink_dir(path: &Path, label: &str) -> Result<bool, CliError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CliError::Storage(StorageError::Io(format!(
+                    "refusing to inspect symlinked or non-directory {label} `{}`",
+                    path.display()
+                ))));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CliError::Storage(StorageError::Offline(format!(
+            "{label} `{}` is not accessible: {err}",
+            path.display()
+        )))),
+    }
+}
+
+/// Opens a local blind storage workspace strictly read-only without creating any missing
+/// directories on disk.
+///
+/// Returns `Ok(None)` when `<sync_root>`, `<sync_root>/Veil`, or `<sync_root>/Veil/<ws_id>` does
+/// not exist yet (succeeding cleanly even on `0o500` read-only sync roots). All symlink,
+/// non-directory, and permission/I/O security checks remain strictly fail-closed.
+pub(crate) async fn open_mounted_storage_read_only(
+    ctx: &CommandContext<'_>,
+    workspace_id: &WorkspaceId,
+) -> Result<Option<MountedCliStorage>, CliError> {
+    let storage_ws = workspace_id.to_storage_id()?;
+    match &ctx.storage {
+        CliStorageConfig::NextcloudLocal { sync_root } => {
+            if !probe_existing_non_symlink_dir(sync_root, "Nextcloud sync root")? {
+                return Ok(None);
+            }
+            let veil_root = sync_root.join(NEXTCLOUD_VEIL_ROOT_DIR);
+            if !probe_existing_non_symlink_dir(&veil_root, "Nextcloud Veil root")? {
+                return Ok(None);
+            }
+            let ws_dir = veil_root.join(storage_ws.as_str());
+            match std::fs::symlink_metadata(&ws_dir) {
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => {
+                    return Err(CliError::Storage(StorageError::Offline(format!(
+                        "workspace directory `{}` is not accessible: {err}",
+                        ws_dir.display()
+                    ))));
+                }
+            }
+
+            let config = NextcloudSyncConfig::from_nextcloud_root(sync_root.clone())
+                .with_create_missing_dirs(false);
+            let local = Arc::new(NextcloudSyncBackend::new(config)?);
+            let backend: Arc<dyn StorageBackend> = Arc::clone(&local) as Arc<dyn StorageBackend>;
+            match backend.mount_workspace(&storage_ws).await {
+                Ok(()) => Ok(Some(MountedCliStorage {
+                    backend,
+                    local: Some(local),
+                    webdav: None,
+                })),
+                Err(StorageError::Offline(_))
+                    if matches!(
+                        std::fs::symlink_metadata(&ws_dir),
+                        Err(ref e) if e.kind() == io::ErrorKind::NotFound
+                    ) =>
+                {
+                    Ok(None)
+                }
+                Err(err) => Err(CliError::Storage(err)),
+            }
+        }
+        CliStorageConfig::NextcloudWebDav(_) | CliStorageConfig::Unconfigured => Ok(None),
+    }
+}
+
+/// Builds an HTTP `Authorization` header for a read-only Nextcloud `WebDAV` `GET` request using
+/// zeroizing buffers marked sensitive so credentials are never printed in diagnostics.
+async fn build_webdav_auth_header(
+    config: &NextcloudWebDavConfig,
+    force_bearer_refresh: bool,
+) -> Result<HeaderValue, CliError> {
+    match &config.auth {
+        NextcloudWebDavAuth::AppPassword { app_password } => {
+            let raw = Zeroizing::new(format!(
+                "{}:{}",
+                config.username,
+                app_password.expose_secret()
+            ));
+            let encoded = Zeroizing::new(BASE64_STANDARD.encode(raw.as_bytes()));
+            let value = Zeroizing::new(format!("Basic {}", encoded.as_str()));
+            let mut header = HeaderValue::from_str(value.as_str()).map_err(|_| {
+                CliError::Storage(StorageError::BackendUnavailable(
+                    "invalid Nextcloud WebDAV Basic authorization header".to_owned(),
+                ))
+            })?;
+            header.set_sensitive(true);
+            Ok(header)
+        }
+        NextcloudWebDavAuth::BearerToken { token_provider } => {
+            let token = if force_bearer_refresh {
+                token_provider.refresh_token().await?
+            } else {
+                token_provider.access_token().await?
+            };
+            let value = Zeroizing::new(format!("Bearer {}", token.expose_secret()));
+            let mut header = HeaderValue::from_str(value.as_str()).map_err(|_| {
+                CliError::Storage(StorageError::BackendUnavailable(
+                    "invalid Nextcloud WebDAV Bearer authorization header".to_owned(),
+                ))
+            })?;
+            header.set_sensitive(true);
+            Ok(header)
+        }
+    }
+}
+
+/// Builds a hardened `reqwest::Client` mirroring [`NextcloudWebDavBackend::new`]'s HTTPS-only,
+/// no-redirect, custom-CA, and timeout invariants for read-only `WebDAV` `GET` requests.
+fn build_read_only_webdav_client(config: &NextcloudWebDavConfig) -> Result<Client, CliError> {
+    let mut builder = Client::builder()
+        .connect_timeout(config.connect_timeout)
+        .read_timeout(config.request_timeout)
+        .timeout(config.request_timeout)
+        .https_only(!config.allow_insecure_http)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("veil-storage/0.1");
+    if let Some(ref pem) = config.custom_ca_pem {
+        let cert = reqwest::Certificate::from_pem(pem).map_err(|err| {
+            CliError::Storage(StorageError::BackendUnavailable(format!(
+                "invalid custom Nextcloud CA PEM certificate: {err}"
+            )))
+        })?;
+        builder = builder.add_root_certificate(cert);
+    }
+    builder.build().map_err(|err| {
+        CliError::Storage(StorageError::BackendUnavailable(format!(
+            "failed to initialize Nextcloud WebDAV HTTP client: {}",
+            err.without_url()
+        )))
+    })
+}
+
+/// Fetches a single opaque blob over Nextcloud `WebDAV` using strictly read-only `GET` (ZERO
+/// `MKCOL` collection mutations), enforcing identical HTTPS-only, no-redirect, same-origin,
+/// custom-CA, single-refresh Bearer auth, and hard byte-ceiling invariants as
+/// [`NextcloudWebDavBackend`].
+async fn read_webdav_blob_bounded_read_only(
+    config: &NextcloudWebDavConfig,
+    storage_ws: &veil_storage::WorkspaceId,
+    blob_id: &BlobId,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, CliError> {
+    // Delegate full URL, HTTPS/loopback, CA PEM, username, root path, and auth validation to
+    // the canonical frozen `veil-storage` constructor.
+    let webdav = NextcloudWebDavBackend::new(config.clone())?;
+    let blob_url = format!(
+        "{}/{}",
+        webdav.workspace_collection_url(storage_ws),
+        blob_id.as_str()
+    );
+    let parsed_blob = Url::parse(&blob_url).map_err(|_| {
+        CliError::Storage(StorageError::BackendUnavailable(
+            "failed to construct Nextcloud WebDAV blob URL".to_owned(),
+        ))
+    })?;
+    let parsed_base = Url::parse(&config.base_url).map_err(|_| {
+        CliError::Storage(StorageError::BackendUnavailable(
+            "invalid Nextcloud WebDAV base URL".to_owned(),
+        ))
+    })?;
+    if parsed_blob.origin() != parsed_base.origin() {
+        return Err(CliError::Storage(StorageError::BackendUnavailable(
+            "refusing to send Nextcloud WebDAV credentials to cross-origin URL".to_owned(),
+        )));
+    }
+
+    let client = build_read_only_webdav_client(config)?;
+
+    let mut auth_header = build_webdav_auth_header(config, false).await?;
+    let mut refreshed_once = false;
+    let mut resp = loop {
+        let candidate = client
+            .request(Method::GET, parsed_blob.clone())
+            .header(AUTHORIZATION, auth_header.clone())
+            .send()
+            .await
+            .map_err(|err| {
+                CliError::Storage(StorageError::Offline(format!(
+                    "Nextcloud WebDAV GET failed: {}",
+                    err.without_url()
+                )))
+            })?;
+        let status = candidate.status();
+        if status.is_redirection() {
+            return Err(CliError::Storage(StorageError::BackendUnavailable(
+                format!(
+                    "Nextcloud WebDAV server returned unexpected HTTP redirect ({}); redirects are disabled for security",
+                    status.as_u16()
+                ),
+            )));
+        }
+        if status == StatusCode::UNAUTHORIZED
+            && !refreshed_once
+            && matches!(config.auth, NextcloudWebDavAuth::BearerToken { .. })
+        {
+            auth_header = build_webdav_auth_header(config, true).await?;
+            refreshed_once = true;
+            continue;
+        }
+        break candidate;
+    };
+
+    let status = resp.status();
+    if status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(CliError::Storage(StorageError::BackendUnavailable(
+            "Nextcloud WebDAV authentication failed (HTTP 401)".to_owned(),
+        )));
+    }
+    if status != StatusCode::OK {
+        return Err(CliError::Storage(StorageError::BackendUnavailable(
+            format!(
+                "Nextcloud WebDAV GET failed with unexpected HTTP status {}",
+                status.as_u16()
+            ),
+        )));
+    }
+
+    if let Some(content_len) = resp.content_length()
+        && !usize::try_from(content_len).is_ok_and(|len| len <= max_bytes)
+    {
+        return Err(CliError::Storage(StorageError::StreamError(format!(
+            "opaque byte stream exceeded maximum allowed size of {max_bytes} byte(s)"
+        ))));
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        CliError::Storage(StorageError::StreamError(format!(
+            "Nextcloud WebDAV stream read failed: {}",
+            err.without_url()
+        )))
+    })? {
+        let remaining = max_bytes.saturating_sub(bytes.len());
+        if chunk.len() > remaining {
+            return Err(CliError::Storage(StorageError::StreamError(format!(
+                "opaque byte stream exceeded maximum allowed size of {max_bytes} byte(s)"
+            ))));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(bytes))
+}
+
+/// Reads an opaque ciphertext blob up to `max_bytes` strictly read-only without mutating local
+/// directories (`NextcloudLocal`) or remote collections (`NextcloudWebDav`, zero `MKCOL`).
+///
+/// Returns `Ok(None)` when storage is unconfigured or when the workspace folder/collection or
+/// target blob does not exist. All symlink, permission, transport, and size-limit violations
+/// fail closed.
+pub(crate) async fn read_blob_bounded_read_only(
+    ctx: &CommandContext<'_>,
+    workspace_id: &WorkspaceId,
+    blob_id: &BlobId,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, CliError> {
+    let storage_ws = workspace_id.to_storage_id()?;
+    match &ctx.storage {
+        CliStorageConfig::NextcloudLocal { .. } => {
+            let Some(mounted) = open_mounted_storage_read_only(ctx, workspace_id).await? else {
+                return Ok(None);
+            };
+            let addr = BlobAddress::new(storage_ws, blob_id.clone());
+            match mounted.as_dyn().get_blob(&addr).await {
+                Ok(blob) => {
+                    let (bytes, _meta) = blob.into_bytes_bounded(max_bytes).await?;
+                    Ok(Some(bytes))
+                }
+                Err(StorageError::NotFound { .. }) => Ok(None),
+                Err(err) => Err(CliError::Storage(err)),
+            }
+        }
+        CliStorageConfig::NextcloudWebDav(config) => {
+            read_webdav_blob_bounded_read_only(config, &storage_ws, blob_id, max_bytes).await
+        }
+        CliStorageConfig::Unconfigured => Ok(None),
+    }
+}
+
 /// Executes the full ephemeral key-retrieval handshake against `veil-server` and
 /// offline-verifies the returned Ed25519 [`crate::capability::SignedCapabilityClaimDto`]
 /// signature, key ID, validity window, resource/version bindings, and single-use nonce.
@@ -546,5 +863,38 @@ mod tests {
         assert!(out.contains(
             "\\u{202e}fdp.exe\\u{2066}iso\\u{2069}\\u{061c}\\u{200e}\\u{200f}\\u{2028}\\u{2029}"
         ));
+    }
+
+    #[test]
+    fn is_safe_copy_paste_workspace_id_rejects_leading_hyphen_and_non_ws_prefix() {
+        for valid in [
+            "ws_alpha_1",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "ws_0123456789abcdef",
+        ] {
+            assert!(
+                is_safe_copy_paste_workspace_id(valid),
+                "expected valid workspace ID `{valid}` to be accepted"
+            );
+        }
+
+        for rejected in [
+            "--remove-member",
+            "-h",
+            "-x",
+            "-ws_leading_dash",
+            "alpha_1",
+            "not_ws_prefix",
+            "",
+            "ws_bad; rm -rf /",
+            "ws_bad$(whoami)",
+            "ws_ansi\x1b[31mred",
+            "ws_space 1",
+        ] {
+            assert!(
+                !is_safe_copy_paste_workspace_id(rejected),
+                "expected hostile/invalid workspace ID `{rejected:?}` to be rejected"
+            );
+        }
     }
 }

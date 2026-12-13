@@ -95,6 +95,18 @@
   color: var(--danger-text);
 }
 
+.editor-save-banner-actionable {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.editor-save-banner-text {
+  flex: 1 1 200px;
+}
+
 @media print {
   .editor-save-controls,
   .editor-save-pill,

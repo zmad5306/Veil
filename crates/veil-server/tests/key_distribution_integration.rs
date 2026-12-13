@@ -51,8 +51,8 @@ use veil_server::{
     InMemoryKeyVaultStore, InMemoryPolicyStore, IpCidr, KeyRotationResult, KeyVaultStore,
     OpaqueResourceRecord, PolicyStore as _, STEP_UP_HEADER, SecretBytes32, SecretString,
     ServerConfig, ServerError, SignedCapabilityClaim, TestClock, UserKeyRevocationResult,
-    WorkspaceRole, WorkspaceRoleAssignment, WorkspaceWrappedDekRecord, WrappedKeyEnvelopeRecord,
-    build_router, verify_audit_chain,
+    WkekEpochStatus, WorkspaceRole, WorkspaceRoleAssignment, WorkspaceWkekEpochState,
+    WorkspaceWrappedDekRecord, WrappedKeyEnvelopeRecord, build_router, verify_audit_chain,
 };
 
 /// Spy wrapper around [`InMemoryKeyVaultStore`] that counts every invocation of
@@ -237,6 +237,7 @@ impl KeyVaultStore for SpyKeyVaultStore {
         new_key_version: u32,
         expected_current_key_version: Option<u32>,
         new_envelopes: Vec<WrappedKeyEnvelopeRecord>,
+        strict_pq: bool,
         now: DateTime<Utc>,
     ) -> Result<KeyRotationResult, ServerError> {
         self.inner
@@ -247,6 +248,7 @@ impl KeyVaultStore for SpyKeyVaultStore {
                 new_key_version,
                 expected_current_key_version,
                 new_envelopes,
+                strict_pq,
                 now,
             )
             .await
@@ -344,9 +346,10 @@ impl KeyVaultStore for SpyKeyVaultStore {
         workspace_id: &WorkspaceId,
         resource_id: &ResourceId,
         envelopes: Vec<WrappedKeyEnvelopeRecord>,
+        enforce_stale_wkek: bool,
     ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError> {
         self.inner
-            .store_wrapped_envelopes_batch(workspace_id, resource_id, envelopes)
+            .store_wrapped_envelopes_batch(workspace_id, resource_id, envelopes, enforce_stale_wkek)
             .await
     }
 
@@ -391,6 +394,14 @@ impl KeyVaultStore for SpyKeyVaultStore {
         self.inner.revoke_all_user_keys(user_id, now).await
     }
 
+    async fn revoke_account_and_all_keys(
+        &self,
+        user_id: &UserId,
+        now: DateTime<Utc>,
+    ) -> Result<veil_server::AccountRevocationResult, ServerError> {
+        self.inner.revoke_account_and_all_keys(user_id, now).await
+    }
+
     async fn find_workspace_current_wk_version(
         &self,
         workspace_id: &WorkspaceId,
@@ -400,17 +411,28 @@ impl KeyVaultStore for SpyKeyVaultStore {
             .await
     }
 
+    async fn find_workspace_wkek_epoch_state(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Option<WorkspaceWkekEpochState>, ServerError> {
+        self.inner
+            .find_workspace_wkek_epoch_state(workspace_id)
+            .await
+    }
+
     async fn create_resource_with_workspace_wrapped_dek(
         &self,
         resource: OpaqueResourceRecord,
         wrapped_dek: WorkspaceWrappedDekRecord,
         require_pq_hybrid_wkek: bool,
+        enforce_stale_wkek: bool,
     ) -> Result<(OpaqueResourceRecord, WorkspaceWrappedDekRecord), ServerError> {
         self.inner
             .create_resource_with_workspace_wrapped_dek(
                 resource,
                 wrapped_dek,
                 require_pq_hybrid_wkek,
+                enforce_stale_wkek,
             )
             .await
     }
@@ -424,6 +446,7 @@ impl KeyVaultStore for SpyKeyVaultStore {
         expected_current_key_version: Option<u32>,
         require_existing_team_pool: bool,
         require_pq_hybrid_wkek: bool,
+        enforce_stale_wkek: bool,
         new_wrapped_dek: WorkspaceWrappedDekRecord,
         now: DateTime<Utc>,
     ) -> Result<KeyRotationResult, ServerError> {
@@ -436,6 +459,7 @@ impl KeyVaultStore for SpyKeyVaultStore {
                 expected_current_key_version,
                 require_existing_team_pool,
                 require_pq_hybrid_wkek,
+                enforce_stale_wkek,
                 new_wrapped_dek,
                 now,
             )
@@ -493,22 +517,38 @@ impl KeyDistTestServer {
     }
 
     async fn spawn_with_pq_policy(behind_tls_proxy: bool, require_pq_hybrid_kem: bool) -> Self {
-        Self::spawn_with_full_options(behind_tls_proxy, None, None, require_pq_hybrid_kem).await
+        Self::spawn_with_full_options(behind_tls_proxy, None, None, require_pq_hybrid_kem, true)
+            .await
+    }
+
+    async fn spawn_with_stale_wkek_policy(
+        enforce_stale_wkek: bool,
+        require_pq_hybrid_kem: bool,
+    ) -> Self {
+        Self::spawn_with_full_options(false, None, None, require_pq_hybrid_kem, enforce_stale_wkek)
+            .await
     }
 
     async fn spawn_with_exchange_capacity(
         behind_tls_proxy: bool,
         max_exchange_sessions: Option<usize>,
     ) -> Self {
-        Self::spawn_with_full_options(behind_tls_proxy, max_exchange_sessions, None, false).await
+        Self::spawn_with_full_options(behind_tls_proxy, max_exchange_sessions, None, false, true)
+            .await
     }
 
     async fn spawn_with_trusted_proxies(
         behind_tls_proxy: bool,
         trusted_proxy_cidrs: Vec<IpCidr>,
     ) -> Self {
-        Self::spawn_with_full_options(behind_tls_proxy, None, Some(trusted_proxy_cidrs), false)
-            .await
+        Self::spawn_with_full_options(
+            behind_tls_proxy,
+            None,
+            Some(trusted_proxy_cidrs),
+            false,
+            true,
+        )
+        .await
     }
 
     async fn spawn_with_full_options(
@@ -516,6 +556,7 @@ impl KeyDistTestServer {
         max_exchange_sessions: Option<usize>,
         trusted_proxy_cidrs: Option<Vec<IpCidr>>,
         require_pq_hybrid_kem: bool,
+        enforce_stale_wkek_on_revocation: bool,
     ) -> Self {
         // 2026-06-03 14:00:00 UTC is a Wednesday during business hours.
         let initial_time = Utc.with_ymd_and_hms(2026, 6, 3, 14, 0, 0).single().unwrap();
@@ -546,6 +587,7 @@ impl KeyDistTestServer {
         config.admin_bootstrap_token = Some(SecretString::new(bootstrap_token.clone()));
         config.behind_tls_proxy = behind_tls_proxy;
         config.require_pq_hybrid_kem = require_pq_hybrid_kem;
+        config.enforce_stale_wkek_on_revocation = enforce_stale_wkek_on_revocation;
         if let Some(cidrs) = trusted_proxy_cidrs {
             config.trusted_proxy_cidrs = cidrs;
         }
@@ -1776,6 +1818,48 @@ async fn openapi_3_1_contract_stays_in_sync_with_build_router_and_live_responses
             "live response missing OpenAPI required field `{field}`"
         );
     }
+
+    // 4. Verify Story #183 (ADR-005 Story 2) OpenAPI 3.1 schema additions.
+    assert_eq!(
+        schemas["WkekEpochStatus"]["enum"],
+        json!(["active", "stale"])
+    );
+    assert!(
+        schemas["DeviceRevokeResponse"]["properties"]["affected_stale_workspace_ids"].is_object()
+    );
+    assert!(
+        schemas["DeviceRevokeResponse"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "affected_stale_workspace_ids")
+    );
+    assert!(
+        schemas["AccountStatusResponse"]["properties"]["affected_stale_workspace_ids"].is_object()
+    );
+    let access_props = schemas["KeyEnvelopeAccessResponse"]["properties"]
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        access_props["wkek_epoch_status"]["$ref"],
+        "#/components/schemas/WkekEpochStatus"
+    );
+    assert!(access_props.contains_key("wkek_stale_reason"));
+    assert!(access_props.contains_key("wkek_stale_since"));
+    assert_eq!(
+        schemas["KeyRotateRequest"]["properties"]["require_pq"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        spec["paths"]["/v1/devices/{device_id}/revoke"]["post"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["$ref"],
+        "#/components/schemas/DeviceRevokeResponse"
+    );
+    assert_eq!(
+        spec["paths"]["/v1/admin/accounts/{user_id}/revoke"]["post"]["responses"]["200"]["content"]
+            ["application/json"]["schema"]["$ref"],
+        "#/components/schemas/AccountStatusResponse"
+    );
 }
 
 #[tokio::test]
@@ -4146,7 +4230,7 @@ async fn team_pool_rotation_policy_before_vault_stale_wk_409_and_manifest_member
         .unwrap();
     assert_eq!(create_restricted_doc.status(), StatusCode::CREATED);
 
-    // Rotate manifest WKEK v1 -> v2 cleanly for workspace-level members.
+    // Rotate manifest WKEK v1 -> v2 cleanly covering 100% of active workspace-level member devices.
     let rotate_manifest_ok = srv
         .client
         .post(srv.url("/v1/keys/rotate"))
@@ -4165,6 +4249,9 @@ async fn team_pool_rotation_policy_before_vault_stale_wk_409_and_manifest_member
                 ).0,
                 build_real_wrapped_envelope_json(
                     &editor.user_id, "dev_sec_editor", editor_kp.public_key(), &wkek_v2, 2, b"wkek-v2"
+                ).0,
+                build_real_wrapped_envelope_json(
+                    &viewer.user_id, "dev_sec_viewer", viewer_kp.public_key(), &wkek_v2, 2, b"wkek-v2"
                 ).0,
             ],
         }))
@@ -5740,6 +5827,9 @@ async fn require_pq_hybrid_kem_rejects_workspace_wrapped_dek_writes_until_wkek_r
                 created_by: alice_uid.clone(),
                 created_at: now,
                 updated_at: now,
+                wkek_epoch_status: WkekEpochStatus::Active,
+                wkek_stale_reason: None,
+                wkek_stale_since: None,
             },
             vec![
                 WrappedKeyEnvelopeRecord {
@@ -5796,6 +5886,9 @@ async fn require_pq_hybrid_kem_rejects_workspace_wrapped_dek_writes_until_wkek_r
                 created_by: alice_uid.clone(),
                 created_at: now,
                 updated_at: now,
+                wkek_epoch_status: WkekEpochStatus::Active,
+                wkek_stale_reason: None,
+                wkek_stale_since: None,
             },
             WorkspaceWrappedDekRecord {
                 wrapped_dek_id: uuid::Uuid::new_v4(),
@@ -5814,6 +5907,7 @@ async fn require_pq_hybrid_kem_rejects_workspace_wrapped_dek_writes_until_wkek_r
                 revoked_at: None,
             },
             false,
+            true,
         )
         .await
         .unwrap();
@@ -5994,6 +6088,9 @@ async fn require_pq_hybrid_kem_rejects_workspace_wrapped_dek_writes_until_wkek_r
             created_by: alice_uid.clone(),
             created_at: now,
             updated_at: now,
+            wkek_epoch_status: WkekEpochStatus::Active,
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
         })
         .await
         .unwrap();
@@ -6008,6 +6105,9 @@ async fn require_pq_hybrid_kem_rejects_workspace_wrapped_dek_writes_until_wkek_r
                 created_by: alice_uid.clone(),
                 created_at: now,
                 updated_at: now,
+                wkek_epoch_status: WkekEpochStatus::Active,
+                wkek_stale_reason: None,
+                wkek_stale_since: None,
             },
             WorkspaceWrappedDekRecord {
                 wrapped_dek_id: uuid::Uuid::new_v4(),
@@ -6026,6 +6126,7 @@ async fn require_pq_hybrid_kem_rejects_workspace_wrapped_dek_writes_until_wkek_r
                 revoked_at: None,
             },
             false,
+            true,
         )
         .await
         .unwrap();
@@ -7935,27 +8036,6 @@ async fn manifest_open_queries_only_active_epoch_without_historical_fanout_or_un
     let viewer_pq_kp = HybridClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
     let outsider_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
 
-    for (actor, dev_id, kp) in [
-        (&owner, "dev_owner_pq_epoch", &owner_pq_kp),
-        (&viewer, "dev_viewer_pq_epoch", &viewer_pq_kp),
-    ] {
-        let resp = srv
-            .client
-            .post(srv.url("/v1/devices/enroll"))
-            .bearer_auth(&actor.access_token)
-            .header(STEP_UP_HEADER, &actor.step_up_token)
-            .json(&json!({
-                "device_id": dev_id,
-                "algorithm": "x25519-mlkem768",
-                "public_key_b64": BASE64_STANDARD.encode(kp.public_key().x25519.as_bytes()),
-                "public_key_mlkem768_b64": BASE64_STANDARD.encode(kp.public_key().ml_kem_768.as_bytes()),
-                "label": dev_id,
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-    }
     let owner_classic_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
     let viewer_classic_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
     srv.enroll_device(&owner, "dev_owner_classic_epoch", &owner_classic_kp)
@@ -7965,7 +8045,7 @@ async fn manifest_open_queries_only_active_epoch_without_historical_fanout_or_un
     srv.enroll_device(&outsider, "dev_outsider_epoch", &outsider_kp)
         .await;
 
-    // Epoch v1 (classical) -> v2 (classical) -> v3 (pure PQ-hybrid).
+    // Epoch v1 (classical) -> v2 (classical) -> enroll PQ & revoke classical -> v3 (pure PQ-hybrid).
     let wkek1 = generate_symmetric_key(MemoryLockPolicy::NoLock).unwrap();
     let (o_v1, _) = build_real_wrapped_envelope_json(
         &owner.user_id,
@@ -8011,6 +8091,14 @@ async fn manifest_open_queries_only_active_epoch_without_historical_fanout_or_un
         2,
         format!("{ws_id}:res_workspace_manifest:dev_owner_classic_epoch:v2").as_bytes(),
     );
+    let (v_v2, _) = build_real_wrapped_envelope_json(
+        &viewer.user_id,
+        "dev_viewer_classic_epoch",
+        viewer_classic_kp.public_key(),
+        &wkek2,
+        2,
+        format!("{ws_id}:res_workspace_manifest:dev_viewer_classic_epoch:v2").as_bytes(),
+    );
     let r2 = srv
         .client
         .post(srv.url("/v1/keys/rotate"))
@@ -8023,14 +8111,51 @@ async fn manifest_open_queries_only_active_epoch_without_historical_fanout_or_un
             "new_key_version": 2,
             "expected_current_key_version": 1,
             "device_id": "dev_owner_classic_epoch",
-            "envelopes": [o_v2],
+            "envelopes": [o_v2, v_v2],
         }))
         .send()
         .await
         .unwrap();
     assert_eq!(r2.status(), StatusCode::OK);
 
-    // v3: pure PQ-hybrid wraps for owner & viewer.
+    // Upgrade both members to PQ-hybrid devices and retire legacy classical devices before v3.
+    for (actor, dev_id, kp) in [
+        (&owner, "dev_owner_pq_epoch", &owner_pq_kp),
+        (&viewer, "dev_viewer_pq_epoch", &viewer_pq_kp),
+    ] {
+        let resp = srv
+            .client
+            .post(srv.url("/v1/devices/enroll"))
+            .bearer_auth(&actor.access_token)
+            .header(STEP_UP_HEADER, &actor.step_up_token)
+            .json(&json!({
+                "device_id": dev_id,
+                "algorithm": "x25519-mlkem768",
+                "public_key_b64": BASE64_STANDARD.encode(kp.public_key().x25519.as_bytes()),
+                "public_key_mlkem768_b64": BASE64_STANDARD.encode(kp.public_key().ml_kem_768.as_bytes()),
+                "label": dev_id,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    for (actor, dev_id) in [
+        (&owner, "dev_owner_classic_epoch"),
+        (&viewer, "dev_viewer_classic_epoch"),
+    ] {
+        let rev = srv
+            .client
+            .post(srv.url(&format!("/v1/devices/{dev_id}/revoke")))
+            .bearer_auth(&actor.access_token)
+            .header(STEP_UP_HEADER, &actor.step_up_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rev.status(), StatusCode::OK);
+    }
+
+    // v3: pure PQ-hybrid wraps covering 100% of remaining active devices for owner & viewer.
     let wkek3 = generate_symmetric_key(MemoryLockPolicy::NoLock).unwrap();
     let make_pq_env = |uid: &str, dev_id: &str, kp: &HybridClientKeyPair| {
         let aad = format!("{ws_id}:res_workspace_manifest:{dev_id}:v3");
@@ -8473,4 +8598,1461 @@ async fn workspace_admin_cannot_assign_or_revoke_resource_role_on_workspace_owne
     assert_eq!(owner_get_doc.status(), StatusCode::OK);
     let doc_body: Value = owner_get_doc.json().await.unwrap();
     assert_eq!(doc_body["envelopes"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn stale_wkek_all_four_revocation_paths_gate_writes_preserve_reads_and_recover_on_rotate() {
+    let srv = KeyDistTestServer::spawn_with_stale_wkek_policy(true, false).await;
+    let admin = srv
+        .provision_actor("admin_s183_paths@veil.test", "AdminS183!2026", true)
+        .await;
+    let owner = srv
+        .provision_actor("owner_s183_paths@veil.test", "OwnerS183!2026", false)
+        .await;
+    let editor = srv
+        .provision_actor("editor_s183_paths@veil.test", "EditorS183!2026", false)
+        .await;
+    let member_b = srv
+        .provision_actor("memberb_s183_paths@veil.test", "MemberBS183!2026", false)
+        .await;
+    let member_c = srv
+        .provision_actor("memberc_s183_paths@veil.test", "MemberCS183!2026", false)
+        .await;
+    let guest = srv
+        .provision_actor("guest_s183_paths@veil.test", "GuestS183!2026", false)
+        .await;
+
+    let owner_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let editor_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let editor_kp2 = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let bob_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let carol_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let guest_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+
+    srv.enroll_device(&owner, "dev_s183_owner", &owner_kp).await;
+    srv.enroll_device(&editor, "dev_s183_editor_1", &editor_kp)
+        .await;
+    srv.enroll_device(&editor, "dev_s183_editor_2", &editor_kp2)
+        .await;
+    srv.enroll_device(&member_b, "dev_s183_member_b", &bob_kp)
+        .await;
+    srv.enroll_device(&member_c, "dev_s183_member_c", &carol_kp)
+        .await;
+    srv.enroll_device(&guest, "dev_s183_guest", &guest_kp).await;
+
+    // 4 workspaces: ws_dev (canonical manifest), ws_acct (legacy manifest), ws_role, ws_env
+    let ws_dev = "ws_s183_dev_revoke";
+    let ws_acct = "ws_s183_acct_revoke";
+    let ws_role = "ws_s183_role_revoke";
+    let ws_env = "ws_s183_env_revoke";
+
+    for ws in [ws_dev, ws_acct, ws_role, ws_env] {
+        srv.assign_role(&admin, ws, &owner.user_id, "owner").await;
+        srv.assign_role(&admin, ws, &editor.user_id, "editor").await;
+        srv.assign_role(&admin, ws, &member_b.user_id, "viewer")
+            .await;
+        srv.assign_role(&admin, ws, &member_c.user_id, "viewer")
+            .await;
+    }
+
+    // Grant guest ONLY a resource-scoped role in ws_dev & ws_role (NO workspace-level role).
+    for ws in [ws_dev, ws_role] {
+        let r = srv
+            .client
+            .post(srv.url(&format!("/v1/policies/{ws}/roles")))
+            .bearer_auth(&owner.access_token)
+            .header(STEP_UP_HEADER, &owner.step_up_token)
+            .json(&json!({
+                "user_id": guest.user_id,
+                "role": "viewer",
+                "resource_id": "res_guest_restricted",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+    }
+
+    let wkek_v1 = generate_symmetric_key(MemoryLockPolicy::NoLock).unwrap();
+    let dek_v1 = generate_symmetric_key(MemoryLockPolicy::NoLock).unwrap();
+
+    // Initialize manifests (ws_acct uses legacy `__workspace_manifest__` alias!).
+    for (ws, manifest_res) in [
+        (ws_dev, WORKSPACE_MANIFEST_RESOURCE_ID),
+        (ws_acct, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID),
+        (ws_role, WORKSPACE_MANIFEST_RESOURCE_ID),
+        (ws_env, WORKSPACE_MANIFEST_RESOURCE_ID),
+    ] {
+        let create_m = srv
+            .client
+            .post(srv.url(&format!("/v1/workspaces/{ws}/resources/{manifest_res}/envelopes")))
+            .bearer_auth(&owner.access_token)
+            .header(STEP_UP_HEADER, &owner.step_up_token)
+            .json(&json!({
+                "current_blob_id": format!("blob_{ws}_m_v1"),
+                "key_version": 1,
+                "device_id": "dev_s183_owner",
+                "envelopes": [
+                    build_real_wrapped_envelope_json(&owner.user_id, "dev_s183_owner", owner_kp.public_key(), &wkek_v1, 1, b"m-v1").0,
+                    build_real_wrapped_envelope_json(&editor.user_id, "dev_s183_editor_1", editor_kp.public_key(), &wkek_v1, 1, b"m-v1").0,
+                    build_real_wrapped_envelope_json(&member_b.user_id, "dev_s183_member_b", bob_kp.public_key(), &wkek_v1, 1, b"m-v1").0,
+                    build_real_wrapped_envelope_json(&member_c.user_id, "dev_s183_member_c", carol_kp.public_key(), &wkek_v1, 1, b"m-v1").0,
+                ],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_m.status(), StatusCode::CREATED);
+    }
+
+    // Create a team-pool doc and a restricted guest doc in ws_dev while active.
+    let create_team = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_dev}/resources/res_team_doc_1/envelopes"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_team_doc_1_v1",
+            "key_version": 1,
+            "device_id": "dev_s183_owner",
+            "workspace_wrapped_dek": {
+                "key_version": 1,
+                "wk_version": 1,
+                "wrap_algorithm": "aes-256-gcm",
+                "payload_cipher_suite": "aes-256-gcm",
+                "nonce_b64": BASE64_STANDARD.encode([0x11u8; 12]),
+                "wrapped_dek_ciphertext_b64": BASE64_STANDARD.encode([0x22u8; 32]),
+                "integrity_tag_b64": BASE64_STANDARD.encode([0x33u8; 16]),
+                "aad_context_b64": BASE64_STANDARD.encode(b"team-doc-1-v1"),
+            },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_team.status(), StatusCode::CREATED);
+
+    let create_guest_doc = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_dev}/resources/res_guest_restricted/envelopes"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_guest_doc_v1",
+            "key_version": 1,
+            "device_id": "dev_s183_owner",
+            "envelopes": [
+                build_real_wrapped_envelope_json(&owner.user_id, "dev_s183_owner", owner_kp.public_key(), &dek_v1, 1, b"guest-v1").0,
+                build_real_wrapped_envelope_json(&guest.user_id, "dev_s183_guest", guest_kp.public_key(), &dek_v1, 1, b"guest-v1").0,
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_guest_doc.status(), StatusCode::CREATED);
+
+    // Path 1: DEVICE_REVOKED via POST /v1/devices/{device_id}/revoke.
+    let dev_rev_resp = srv
+        .client
+        .post(srv.url("/v1/devices/dev_s183_editor_1/revoke"))
+        .bearer_auth(&editor.access_token)
+        .header(STEP_UP_HEADER, &editor.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dev_rev_resp.status(), StatusCode::OK);
+    let dev_rev_body: Value = dev_rev_resp.json().await.unwrap();
+    assert_eq!(
+        dev_rev_body["affected_stale_workspace_ids"],
+        json!([ws_acct, ws_dev, ws_env, ws_role])
+    );
+
+    // Verify audit log recorded affected_stale_workspace_ids on device_revoke.
+    let audit_entries = srv.audit_store.list_audit_entries(None).await.unwrap();
+    assert!(audit_entries.iter().any(|e| {
+        e.action == "device_revoke"
+            && e.metadata_json["affected_stale_workspace_ids"]
+                == json!([ws_acct, ws_dev, ws_env, ws_role])
+    }));
+
+    // Verify ws_dev is stale with DEVICE_REVOKED and blocks:
+    // (a) team-pool create -> 409 WKEK_EPOCH_STALE
+    let blocked_create = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_dev}/resources/res_team_doc_2/envelopes"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_team_doc_2_v1",
+            "key_version": 1,
+            "device_id": "dev_s183_owner",
+            "workspace_wrapped_dek": {
+                "key_version": 1,
+                "wk_version": 1,
+                "wrap_algorithm": "aes-256-gcm",
+                "payload_cipher_suite": "aes-256-gcm",
+                "nonce_b64": BASE64_STANDARD.encode([0x12u8; 12]),
+                "wrapped_dek_ciphertext_b64": BASE64_STANDARD.encode([0x23u8; 32]),
+                "integrity_tag_b64": BASE64_STANDARD.encode([0x34u8; 16]),
+                "aad_context_b64": BASE64_STANDARD.encode(b"team-doc-2-v1"),
+            },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_create.status(), StatusCode::CONFLICT);
+    let blocked_create_body: Value = blocked_create.json().await.unwrap();
+    assert_eq!(blocked_create_body["error"]["code"], "WKEK_EPOCH_STALE");
+    assert!(
+        blocked_create_body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("veil workspace rotate-wkek")
+    );
+
+    // (b) team-pool rotate -> 409 WKEK_EPOCH_STALE
+    let blocked_rotate = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "workspace_id": ws_dev,
+            "resource_id": "res_team_doc_1",
+            "new_blob_id": "blob_team_doc_1_v2",
+            "new_key_version": 2,
+            "expected_current_key_version": 1,
+            "device_id": "dev_s183_owner",
+            "workspace_wrapped_dek": {
+                "key_version": 2,
+                "wk_version": 1,
+                "wrap_algorithm": "aes-256-gcm",
+                "payload_cipher_suite": "aes-256-gcm",
+                "nonce_b64": BASE64_STANDARD.encode([0x13u8; 12]),
+                "wrapped_dek_ciphertext_b64": BASE64_STANDARD.encode([0x24u8; 32]),
+                "integrity_tag_b64": BASE64_STANDARD.encode([0x35u8; 16]),
+                "aad_context_b64": BASE64_STANDARD.encode(b"team-doc-1-v2"),
+            },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_rotate.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        blocked_rotate.json::<Value>().await.unwrap()["error"]["code"],
+        "WKEK_EPOCH_STALE"
+    );
+
+    // (c) manifest /share -> 409 WKEK_EPOCH_STALE
+    let blocked_share = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_dev}/resources/res_workspace_manifest/share"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "device_id": "dev_s183_owner",
+            "envelopes": [
+                build_real_wrapped_envelope_json(&editor.user_id, "dev_s183_editor_2", editor_kp2.public_key(), &wkek_v1, 1, b"m-share").0,
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_share.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        blocked_share.json::<Value>().await.unwrap()["error"]["code"],
+        "WKEK_EPOCH_STALE"
+    );
+
+    // (d) Preserved reads while stale:
+    //     - Owner manifest GET & POST /retrieve return wkek_epoch_status="stale", reason="DEVICE_REVOKED", stale_since
+    let m_get = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/res_workspace_manifest?workspace_id={ws_dev}&device_id=dev_s183_owner"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(m_get.status(), StatusCode::OK);
+    let m_get_body: Value = m_get.json().await.unwrap();
+    assert_eq!(m_get_body["wkek_epoch_status"], "stale");
+    assert_eq!(m_get_body["wkek_stale_reason"], "DEVICE_REVOKED");
+    assert!(m_get_body["wkek_stale_since"].is_string());
+
+    //     - Member non-manifest team-pool GET & POST /retrieve return stale telemetry
+    let team_get = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/res_team_doc_1?workspace_id={ws_dev}&device_id=dev_s183_owner"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(team_get.status(), StatusCode::OK);
+    let team_get_body: Value = team_get.json().await.unwrap();
+    assert_eq!(team_get_body["wkek_epoch_status"], "stale");
+    assert_eq!(team_get_body["wkek_stale_reason"], "DEVICE_REVOKED");
+    assert!(team_get_body["wkek_stale_since"].is_string());
+
+    let exch_resp: Value = srv
+        .client
+        .post(srv.url("/v1/keys/exchange/session"))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "workspace_id": ws_dev,
+            "resource_id": "res_team_doc_1",
+            "device_id": "dev_s183_owner",
+            "client_ephemeral_public_key_b64": BASE64_STANDARD.encode(owner_kp.public_key().as_bytes()),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let team_retrieve = srv
+        .client
+        .post(srv.url("/v1/keys/envelopes/retrieve"))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "workspace_id": ws_dev,
+            "resource_id": "res_team_doc_1",
+            "device_id": "dev_s183_owner",
+            "exchange_session_id": exch_resp["exchange_session_id"],
+            "retrieval_nonce": exch_resp["retrieval_nonce"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(team_retrieve.status(), StatusCode::OK);
+    let team_retrieve_body: Value = team_retrieve.json().await.unwrap();
+    assert_eq!(team_retrieve_body["wkek_epoch_status"], "stale");
+    assert_eq!(team_retrieve_body["wkek_stale_reason"], "DEVICE_REVOKED");
+
+    //     - Resource-only guest GET & POST /retrieve: 200 OK with ZERO stale fields leaked!
+    let guest_get = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/res_guest_restricted?workspace_id={ws_dev}&device_id=dev_s183_guest"
+        )))
+        .bearer_auth(&guest.access_token)
+        .header(STEP_UP_HEADER, &guest.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_get.status(), StatusCode::OK);
+    let guest_body: Value = guest_get.json().await.unwrap();
+    assert!(guest_body.get("wkek_epoch_status").is_none());
+    assert!(guest_body.get("wkek_stale_reason").is_none());
+    assert!(guest_body.get("wkek_stale_since").is_none());
+    assert!(guest_body.get("current_wk_version").is_none());
+
+    // Recover all 4 workspaces to active via manifest rotation v1 -> v2 covering all remaining active devices.
+    let wkek_v2 = generate_symmetric_key(MemoryLockPolicy::NoLock).unwrap();
+    for (ws, manifest_res) in [
+        (ws_dev, WORKSPACE_MANIFEST_RESOURCE_ID),
+        (ws_acct, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID),
+        (ws_role, WORKSPACE_MANIFEST_RESOURCE_ID),
+        (ws_env, WORKSPACE_MANIFEST_RESOURCE_ID),
+    ] {
+        let rot = srv
+            .client
+            .post(srv.url("/v1/keys/rotate"))
+            .bearer_auth(&owner.access_token)
+            .header(STEP_UP_HEADER, &owner.step_up_token)
+            .json(&json!({
+                "workspace_id": ws,
+                "resource_id": manifest_res,
+                "new_blob_id": format!("blob_{ws}_m_v2"),
+                "new_key_version": 2,
+                "expected_current_key_version": 1,
+                "device_id": "dev_s183_owner",
+                "envelopes": [
+                    build_real_wrapped_envelope_json(&owner.user_id, "dev_s183_owner", owner_kp.public_key(), &wkek_v2, 2, b"m-v2").0,
+                    build_real_wrapped_envelope_json(&editor.user_id, "dev_s183_editor_2", editor_kp2.public_key(), &wkek_v2, 2, b"m-v2").0,
+                    build_real_wrapped_envelope_json(&member_b.user_id, "dev_s183_member_b", bob_kp.public_key(), &wkek_v2, 2, b"m-v2").0,
+                    build_real_wrapped_envelope_json(&member_c.user_id, "dev_s183_member_c", carol_kp.public_key(), &wkek_v2, 2, b"m-v2").0,
+                ],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rot.status(), StatusCode::OK);
+    }
+
+    // Verify ws_dev recovered to active and team-pool create/rotate now succeed!
+    let m_after_rot: Value = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/res_workspace_manifest?workspace_id={ws_dev}&device_id=dev_s183_owner"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(m_after_rot["wkek_epoch_status"], "active");
+    assert!(m_after_rot.get("wkek_stale_reason").is_none());
+    assert!(m_after_rot.get("wkek_stale_since").is_none());
+
+    let unblocked_create = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_dev}/resources/res_team_doc_2/envelopes"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_team_doc_2_v1",
+            "key_version": 1,
+            "device_id": "dev_s183_owner",
+            "workspace_wrapped_dek": {
+                "key_version": 1,
+                "wk_version": 2,
+                "wrap_algorithm": "aes-256-gcm",
+                "payload_cipher_suite": "aes-256-gcm",
+                "nonce_b64": BASE64_STANDARD.encode([0x14u8; 12]),
+                "wrapped_dek_ciphertext_b64": BASE64_STANDARD.encode([0x25u8; 32]),
+                "integrity_tag_b64": BASE64_STANDARD.encode([0x36u8; 16]),
+                "aad_context_b64": BASE64_STANDARD.encode(b"team-doc-2-v1"),
+            },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unblocked_create.status(), StatusCode::CREATED);
+
+    // Path 4: ENVELOPE_REVOKED via POST /v1/workspaces/{ws_env}/resources/res_workspace_manifest/revoke.
+    // First, revoking with 0 matching envelopes (historical key_version=1 already revoked) keeps ws_env active.
+    let zero_rev = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_env}/resources/res_workspace_manifest/revoke"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "device_id": "dev_s183_owner",
+            "key_version": 1,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(zero_rev.status(), StatusCode::OK);
+    assert_eq!(
+        zero_rev.json::<Value>().await.unwrap()["revoked_envelopes"],
+        0
+    );
+    let ws_env_check1: Value = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/res_workspace_manifest?workspace_id={ws_env}&device_id=dev_s183_owner"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_env_check1["wkek_epoch_status"], "active");
+
+    // Revoking an active envelope on a non-manifest doc does NOT stale ws_dev.
+    let non_manifest_rev = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_dev}/resources/res_guest_restricted/revoke"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "device_id": "dev_s183_owner",
+            "recipient_user_id": guest.user_id,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_manifest_rev.status(), StatusCode::OK);
+    let ws_dev_check: Value = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/res_workspace_manifest?workspace_id={ws_dev}&device_id=dev_s183_owner"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_dev_check["wkek_epoch_status"], "active");
+
+    // Revoking an active manifest envelope transitions ws_env -> stale with ENVELOPE_REVOKED!
+    let env_rev = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_env}/resources/res_workspace_manifest/revoke"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "device_id": "dev_s183_owner",
+            "recipient_user_id": member_c.user_id,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(env_rev.status(), StatusCode::OK);
+    assert_eq!(
+        env_rev.json::<Value>().await.unwrap()["revoked_envelopes"],
+        1
+    );
+    let ws_env_stale: Value = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/res_workspace_manifest?workspace_id={ws_env}&device_id=dev_s183_owner"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_env_stale["wkek_epoch_status"], "stale");
+    assert_eq!(ws_env_stale["wkek_stale_reason"], "ENVELOPE_REVOKED");
+
+    // Path 3: MEMBER_ROLE_REVOKED via DELETE /v1/policies/{ws}/roles/{uid}.
+    // First prove revoking resource-only guest role (even cascade DELETE with resource_id=None)
+    // does NOT falsely stale ws_role!
+    let guest_role_del = srv
+        .client
+        .delete(srv.url(&format!("/v1/policies/{ws_role}/roles/{}", guest.user_id)))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_role_del.status(), StatusCode::OK);
+    let ws_role_still_active: Value = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/res_workspace_manifest?workspace_id={ws_role}&device_id=dev_s183_owner"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_role_still_active["wkek_epoch_status"], "active");
+
+    // Now revoke workspace-level member_c role -> MEMBER_ROLE_REVOKED!
+    let member_role_del = srv
+        .client
+        .delete(srv.url(&format!(
+            "/v1/policies/{ws_role}/roles/{}",
+            member_c.user_id
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(member_role_del.status(), StatusCode::OK);
+    let ws_role_stale: Value = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/res_workspace_manifest?workspace_id={ws_role}&device_id=dev_s183_owner"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_role_stale["wkek_epoch_status"], "stale");
+    assert_eq!(ws_role_stale["wkek_stale_reason"], "MEMBER_ROLE_REVOKED");
+
+    // Path 2: ACCOUNT_REVOKED via POST /v1/admin/accounts/{user_id}/revoke (includes legacy manifest ws_acct!).
+    let acct_rev = srv
+        .client
+        .post(srv.url(&format!("/v1/admin/accounts/{}/revoke", member_b.user_id)))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(acct_rev.status(), StatusCode::OK);
+    let acct_rev_body: Value = acct_rev.json().await.unwrap();
+    assert_eq!(
+        acct_rev_body["affected_stale_workspace_ids"],
+        json!([ws_acct, ws_dev, ws_env, ws_role])
+    );
+
+    let ws_acct_stale: Value = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/{LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID}?workspace_id={ws_acct}&device_id=dev_s183_owner"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_acct_stale["wkek_epoch_status"], "stale");
+    assert_eq!(ws_acct_stale["wkek_stale_reason"], "ACCOUNT_REVOKED");
+
+    // Also prove: revoking a device whose manifest envelope was ALREADY previously revoked in
+    // current_key_version still reports the workspace in affected_stale_workspace_ids!
+    let dev_c_rev = srv
+        .client
+        .post(srv.url("/v1/devices/dev_s183_member_c/revoke"))
+        .bearer_auth(&member_c.access_token)
+        .header(STEP_UP_HEADER, &member_c.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dev_c_rev.status(), StatusCode::OK);
+    let dev_c_body: Value = dev_c_rev.json().await.unwrap();
+    assert_eq!(
+        dev_c_body["affected_stale_workspace_ids"],
+        json!([ws_acct, ws_dev, ws_env, ws_role]),
+        "previously revoked manifest envelopes at current_key_version must still match on device revoke"
+    );
+}
+
+#[tokio::test]
+async fn stale_wkek_coalesce_preserves_earliest_reason_and_opt_out_flag_disables_gating() {
+    // Part A: COALESCE preserves earliest reason & stale_since across cascading revocations.
+    let srv = KeyDistTestServer::spawn_with_stale_wkek_policy(true, false).await;
+    let admin = srv
+        .provision_actor("admin_s183_coal@veil.test", "AdminCoal!2026", true)
+        .await;
+    let owner = srv
+        .provision_actor("owner_s183_coal@veil.test", "OwnerCoal!2026", false)
+        .await;
+    let bob = srv
+        .provision_actor("bob_s183_coal@veil.test", "BobCoal!2026", false)
+        .await;
+    let carol = srv
+        .provision_actor("carol_s183_coal@veil.test", "CarolCoal!2026", false)
+        .await;
+
+    let owner_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let bob_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let carol_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    srv.enroll_device(&owner, "dev_coal_owner", &owner_kp).await;
+    srv.enroll_device(&bob, "dev_coal_bob", &bob_kp).await;
+    srv.enroll_device(&carol, "dev_coal_carol", &carol_kp).await;
+
+    let ws = "ws_s183_coalesce";
+    srv.assign_role(&admin, ws, &owner.user_id, "owner").await;
+    srv.assign_role(&admin, ws, &bob.user_id, "editor").await;
+    srv.assign_role(&admin, ws, &carol.user_id, "viewer").await;
+
+    let wkek = generate_symmetric_key(MemoryLockPolicy::NoLock).unwrap();
+    let create_m = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws}/resources/res_workspace_manifest/envelopes"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_coal_m_v1",
+            "key_version": 1,
+            "device_id": "dev_coal_owner",
+            "envelopes": [
+                build_real_wrapped_envelope_json(&owner.user_id, "dev_coal_owner", owner_kp.public_key(), &wkek, 1, b"c-v1").0,
+                build_real_wrapped_envelope_json(&bob.user_id, "dev_coal_bob", bob_kp.public_key(), &wkek, 1, b"c-v1").0,
+                build_real_wrapped_envelope_json(&carol.user_id, "dev_coal_carol", carol_kp.public_key(), &wkek, 1, b"c-v1").0,
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_m.status(), StatusCode::CREATED);
+
+    // T1: DEVICE_REVOKED
+    srv.clock.advance_secs(10);
+    let t1 = srv.clock.now();
+    assert_eq!(
+        srv.client
+            .post(srv.url("/v1/devices/dev_coal_bob/revoke"))
+            .bearer_auth(&bob.access_token)
+            .header(STEP_UP_HEADER, &bob.step_up_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // T2: MEMBER_ROLE_REVOKED
+    srv.clock.advance_secs(20);
+    assert_eq!(
+        srv.client
+            .delete(srv.url(&format!("/v1/policies/{ws}/roles/{}", carol.user_id)))
+            .bearer_auth(&owner.access_token)
+            .header(STEP_UP_HEADER, &owner.step_up_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // T3: ENVELOPE_REVOKED
+    srv.clock.advance_secs(30);
+    assert_eq!(
+        srv.client
+            .post(srv.url(&format!(
+                "/v1/workspaces/{ws}/resources/res_workspace_manifest/revoke"
+            )))
+            .bearer_auth(&owner.access_token)
+            .header(STEP_UP_HEADER, &owner.step_up_token)
+            .json(&json!({
+                "device_id": "dev_coal_owner",
+                "recipient_user_id": owner.user_id,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let manifest_rec = srv
+        .key_vault
+        .find_opaque_resource(
+            &WorkspaceId::new(ws).unwrap(),
+            &ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest_rec.wkek_epoch_status, WkekEpochStatus::Stale);
+    assert_eq!(
+        manifest_rec.wkek_stale_reason.as_deref(),
+        Some("DEVICE_REVOKED")
+    );
+    assert_eq!(manifest_rec.wkek_stale_since, Some(t1));
+
+    // Part B: Opt-out flag (`VEIL_ENFORCE_STALE_WKEK_ON_REVOCATION=false`) still marks stale
+    // in telemetry, but allows team-pool create/rotate and manifest /share to proceed.
+    let srv_opt = KeyDistTestServer::spawn_with_stale_wkek_policy(false, false).await;
+    let admin2 = srv_opt
+        .provision_actor("admin_s183_opt@veil.test", "AdminOptPass!2026", true)
+        .await;
+    let owner2 = srv_opt
+        .provision_actor("owner_s183_opt@veil.test", "OwnerOptPass!2026", false)
+        .await;
+    let bob2 = srv_opt
+        .provision_actor("bob_s183_opt@veil.test", "BobOptPass!2026", false)
+        .await;
+    let carol2 = srv_opt
+        .provision_actor("carol_s183_opt@veil.test", "CarolOptPass!2026", false)
+        .await;
+
+    let o2_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let b2_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let c2_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    srv_opt
+        .enroll_device(&owner2, "dev_opt_owner", &o2_kp)
+        .await;
+    srv_opt.enroll_device(&bob2, "dev_opt_bob", &b2_kp).await;
+    srv_opt
+        .enroll_device(&carol2, "dev_opt_carol", &c2_kp)
+        .await;
+
+    let ws2 = "ws_s183_opt_out";
+    srv_opt
+        .assign_role(&admin2, ws2, &owner2.user_id, "owner")
+        .await;
+    srv_opt
+        .assign_role(&admin2, ws2, &bob2.user_id, "editor")
+        .await;
+    srv_opt
+        .assign_role(&admin2, ws2, &carol2.user_id, "viewer")
+        .await;
+
+    assert_eq!(
+        srv_opt
+            .client
+            .post(srv_opt.url(&format!(
+                "/v1/workspaces/{ws2}/resources/res_workspace_manifest/envelopes"
+            )))
+            .bearer_auth(&owner2.access_token)
+            .header(STEP_UP_HEADER, &owner2.step_up_token)
+            .json(&json!({
+                "current_blob_id": "blob_opt_m_v1",
+                "key_version": 1,
+                "device_id": "dev_opt_owner",
+                "envelopes": [
+                    build_real_wrapped_envelope_json(&owner2.user_id, "dev_opt_owner", o2_kp.public_key(), &wkek, 1, b"opt-v1").0,
+                    build_real_wrapped_envelope_json(&bob2.user_id, "dev_opt_bob", b2_kp.public_key(), &wkek, 1, b"opt-v1").0,
+                ],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        srv_opt
+            .client
+            .post(srv_opt.url("/v1/devices/dev_opt_bob/revoke"))
+            .bearer_auth(&bob2.access_token)
+            .header(STEP_UP_HEADER, &bob2.step_up_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Telemetry still reports stale!
+    let opt_manifest: Value = srv_opt
+        .client
+        .get(srv_opt.url(&format!(
+            "/v1/keys/envelopes/res_workspace_manifest?workspace_id={ws2}&device_id=dev_opt_owner"
+        )))
+        .bearer_auth(&owner2.access_token)
+        .header(STEP_UP_HEADER, &owner2.step_up_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(opt_manifest["wkek_epoch_status"], "stale");
+    assert_eq!(opt_manifest["wkek_stale_reason"], "DEVICE_REVOKED");
+
+    // Team-pool create, team-pool rotate, and manifest share all succeed when opt-out is false!
+    assert_eq!(
+        srv_opt
+            .client
+            .post(srv_opt.url(&format!(
+                "/v1/workspaces/{ws2}/resources/res_opt_doc/envelopes"
+            )))
+            .bearer_auth(&owner2.access_token)
+            .header(STEP_UP_HEADER, &owner2.step_up_token)
+            .json(&json!({
+                "current_blob_id": "blob_opt_doc_v1",
+                "key_version": 1,
+                "device_id": "dev_opt_owner",
+                "workspace_wrapped_dek": {
+                    "key_version": 1,
+                    "wk_version": 1,
+                    "wrap_algorithm": "aes-256-gcm",
+                    "payload_cipher_suite": "aes-256-gcm",
+                    "nonce_b64": BASE64_STANDARD.encode([0x61u8; 12]),
+                    "wrapped_dek_ciphertext_b64": BASE64_STANDARD.encode([0x62u8; 32]),
+                    "integrity_tag_b64": BASE64_STANDARD.encode([0x63u8; 16]),
+                    "aad_context_b64": BASE64_STANDARD.encode(b"opt-doc-v1"),
+                },
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        srv_opt
+            .client
+            .post(srv_opt.url("/v1/keys/rotate"))
+            .bearer_auth(&owner2.access_token)
+            .header(STEP_UP_HEADER, &owner2.step_up_token)
+            .json(&json!({
+                "workspace_id": ws2,
+                "resource_id": "res_opt_doc",
+                "new_blob_id": "blob_opt_doc_v2",
+                "new_key_version": 2,
+                "expected_current_key_version": 1,
+                "device_id": "dev_opt_owner",
+                "workspace_wrapped_dek": {
+                    "key_version": 2,
+                    "wk_version": 1,
+                    "wrap_algorithm": "aes-256-gcm",
+                    "payload_cipher_suite": "aes-256-gcm",
+                    "nonce_b64": BASE64_STANDARD.encode([0x64u8; 12]),
+                    "wrapped_dek_ciphertext_b64": BASE64_STANDARD.encode([0x65u8; 32]),
+                    "integrity_tag_b64": BASE64_STANDARD.encode([0x66u8; 16]),
+                    "aad_context_b64": BASE64_STANDARD.encode(b"opt-doc-v2"),
+                },
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        srv_opt
+            .client
+            .post(srv_opt.url(&format!(
+                "/v1/workspaces/{ws2}/resources/res_workspace_manifest/share"
+            )))
+            .bearer_auth(&owner2.access_token)
+            .header(STEP_UP_HEADER, &owner2.step_up_token)
+            .json(&json!({
+                "device_id": "dev_opt_owner",
+                "envelopes": [
+                    build_real_wrapped_envelope_json(&carol2.user_id, "dev_opt_carol", c2_kp.public_key(), &wkek, 1, b"opt-share").0,
+                ],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::similar_names)]
+async fn atomic_manifest_rotation_enforces_roster_completeness_strict_pq_membership_and_uniqueness()
+{
+    use veil_core::crypto::{HybridClientKeyPair, wrap_key_hybrid_with_options};
+
+    let srv = KeyDistTestServer::spawn_with_stale_wkek_policy(true, false).await;
+    let admin = srv
+        .provision_actor("admin_s183_rot@veil.test", "AdminRot!2026", true)
+        .await;
+    let owner = srv
+        .provision_actor("owner_s183_rot@veil.test", "OwnerRot!2026", false)
+        .await;
+    let editor = srv
+        .provision_actor("editor_s183_rot@veil.test", "EditorRot!2026", false)
+        .await;
+    let viewer = srv
+        .provision_actor("viewer_s183_rot@veil.test", "ViewerRot!2026", false)
+        .await;
+    let guest = srv
+        .provision_actor("guest_s183_rot@veil.test", "GuestRot!2026", false)
+        .await;
+    let suspended = srv
+        .provision_actor("susp_s183_rot@veil.test", "SuspRot!2026", false)
+        .await;
+
+    let dev_o_pq = HybridClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let dev_e_pq1 = HybridClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let dev_e_pq2 = HybridClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let dev_v_classic = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let dev_v_pq = HybridClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let dev_g_pq = HybridClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let dev_s_pq = HybridClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+
+    for (actor, dev_id, kp) in [
+        (&owner, "dev_rot_o_pq", &dev_o_pq),
+        (&editor, "dev_rot_e_pq1", &dev_e_pq1),
+        (&editor, "dev_rot_e_pq2", &dev_e_pq2),
+        (&guest, "dev_rot_g_pq", &dev_g_pq),
+        (&suspended, "dev_rot_s_pq", &dev_s_pq),
+    ] {
+        let resp = srv
+            .client
+            .post(srv.url("/v1/devices/enroll"))
+            .bearer_auth(&actor.access_token)
+            .header(STEP_UP_HEADER, &actor.step_up_token)
+            .json(&json!({
+                "device_id": dev_id,
+                "algorithm": "x25519-mlkem768",
+                "public_key_b64": BASE64_STANDARD.encode(kp.public_key().x25519.as_bytes()),
+                "public_key_mlkem768_b64": BASE64_STANDARD.encode(kp.public_key().ml_kem_768.as_bytes()),
+                "label": dev_id,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    srv.enroll_device(&viewer, "dev_rot_v_classic", &dev_v_classic)
+        .await;
+
+    let ws = "ws_s183_atomic_rot";
+    srv.assign_role(&admin, ws, &owner.user_id, "owner").await;
+    srv.assign_role(&admin, ws, &editor.user_id, "editor").await;
+    srv.assign_role(&admin, ws, &viewer.user_id, "viewer").await;
+    srv.assign_role(&admin, ws, &suspended.user_id, "viewer")
+        .await;
+    // Resource-only guest role (not workspace-level).
+    assert_eq!(
+        srv.client
+            .post(srv.url(&format!("/v1/policies/{ws}/roles")))
+            .bearer_auth(&owner.access_token)
+            .header(STEP_UP_HEADER, &owner.step_up_token)
+            .json(&json!({
+                "user_id": guest.user_id,
+                "role": "viewer",
+                "resource_id": "res_guest_only_rot",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    // Suspend `suspended` account.
+    assert_eq!(
+        srv.client
+            .post(srv.url(&format!("/v1/admin/accounts/{}/suspend", suspended.user_id)))
+            .bearer_auth(&admin.access_token)
+            .header(STEP_UP_HEADER, &admin.step_up_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let make_pq =
+        |uid: &str, dev_id: &str, kp: &HybridClientKeyPair, ver: u32, key: &SecretBuffer| {
+            let aad = format!("{ws}:res_workspace_manifest:{dev_id}:v{ver}");
+            let w = wrap_key_hybrid_with_options(
+                key,
+                kp.public_key(),
+                WrapOptions {
+                    algorithm: KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+                    scope: EnvelopeScope::Workspace,
+                    key_version: ver,
+                    aad: aad.as_bytes(),
+                    lock_policy: Some(MemoryLockPolicy::NoLock),
+                },
+            )
+            .unwrap();
+            let (ct, tag) = w.wrapped_key_ciphertext.split_at(32);
+            json!({
+                "recipient_user_id": uid,
+                "recipient_device_id": dev_id,
+                "key_version": ver,
+                "wrap_algorithm": "x25519-mlkem768-hkdf-sha256-aes-256-gcm",
+                "payload_cipher_suite": "aes-256-gcm",
+                "ephemeral_public_key_b64": BASE64_STANDARD.encode(&w.ephemeral_public_key),
+                "kem_ciphertext_b64": BASE64_STANDARD.encode(w.kem_ciphertext.as_ref().unwrap()),
+                "nonce_b64": BASE64_STANDARD.encode(&w.nonce),
+                "wrapped_key_ciphertext_b64": BASE64_STANDARD.encode(ct),
+                "integrity_tag_b64": BASE64_STANDARD.encode(tag),
+                "aad_context_b64": BASE64_STANDARD.encode(aad.as_bytes()),
+            })
+        };
+
+    let wkek1 = generate_symmetric_key(MemoryLockPolicy::NoLock).unwrap();
+    assert_eq!(
+        srv.client
+            .post(srv.url(&format!(
+                "/v1/workspaces/{ws}/resources/res_workspace_manifest/envelopes"
+            )))
+            .bearer_auth(&owner.access_token)
+            .header(STEP_UP_HEADER, &owner.step_up_token)
+            .json(&json!({
+                "current_blob_id": "blob_rot_m_v1",
+                "key_version": 1,
+                "device_id": "dev_rot_o_pq",
+                "envelopes": [
+                    make_pq(&owner.user_id, "dev_rot_o_pq", &dev_o_pq, 1, &wkek1),
+                    make_pq(&editor.user_id, "dev_rot_e_pq1", &dev_e_pq1, 1, &wkek1),
+                    make_pq(&editor.user_id, "dev_rot_e_pq2", &dev_e_pq2, 1, &wkek1),
+                    build_real_wrapped_envelope_json(&viewer.user_id, "dev_rot_v_classic", dev_v_classic.public_key(), &wkek1, 1, b"v1-c").0,
+                ],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    let wkek2 = generate_symmetric_key(MemoryLockPolicy::NoLock).unwrap();
+
+    // 1. Including resource-only Guest -> 409 RECIPIENT_NOT_IN_WORKSPACE
+    let guest_rot = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "workspace_id": ws,
+            "resource_id": "res_workspace_manifest",
+            "new_blob_id": "blob_rot_m_v2_guest",
+            "new_key_version": 2,
+            "expected_current_key_version": 1,
+            "device_id": "dev_rot_o_pq",
+            "envelopes": [
+                make_pq(&owner.user_id, "dev_rot_o_pq", &dev_o_pq, 2, &wkek2),
+                make_pq(&editor.user_id, "dev_rot_e_pq1", &dev_e_pq1, 2, &wkek2),
+                make_pq(&editor.user_id, "dev_rot_e_pq2", &dev_e_pq2, 2, &wkek2),
+                build_real_wrapped_envelope_json(&viewer.user_id, "dev_rot_v_classic", dev_v_classic.public_key(), &wkek2, 2, b"v2-c").0,
+                make_pq(&guest.user_id, "dev_rot_g_pq", &dev_g_pq, 2, &wkek2),
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_rot.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        guest_rot.json::<Value>().await.unwrap()["error"]["code"],
+        "RECIPIENT_NOT_IN_WORKSPACE"
+    );
+
+    // 2. Including Suspended member -> 409 RECIPIENT_NOT_IN_WORKSPACE
+    let susp_rot = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "workspace_id": ws,
+            "resource_id": "res_workspace_manifest",
+            "new_blob_id": "blob_rot_m_v2_susp",
+            "new_key_version": 2,
+            "expected_current_key_version": 1,
+            "device_id": "dev_rot_o_pq",
+            "envelopes": [
+                make_pq(&owner.user_id, "dev_rot_o_pq", &dev_o_pq, 2, &wkek2),
+                make_pq(&editor.user_id, "dev_rot_e_pq1", &dev_e_pq1, 2, &wkek2),
+                make_pq(&editor.user_id, "dev_rot_e_pq2", &dev_e_pq2, 2, &wkek2),
+                build_real_wrapped_envelope_json(&viewer.user_id, "dev_rot_v_classic", dev_v_classic.public_key(), &wkek2, 2, b"v2-c").0,
+                make_pq(&suspended.user_id, "dev_rot_s_pq", &dev_s_pq, 2, &wkek2),
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(susp_rot.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        susp_rot.json::<Value>().await.unwrap()["error"]["code"],
+        "RECIPIENT_NOT_IN_WORKSPACE"
+    );
+
+    // 3. Duplicate recipient_device_id -> 409 ENVELOPE_VERSION_CONFLICT
+    let dup_rot = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "workspace_id": ws,
+            "resource_id": "res_workspace_manifest",
+            "new_blob_id": "blob_rot_m_v2_dup",
+            "new_key_version": 2,
+            "expected_current_key_version": 1,
+            "device_id": "dev_rot_o_pq",
+            "envelopes": [
+                make_pq(&owner.user_id, "dev_rot_o_pq", &dev_o_pq, 2, &wkek2),
+                make_pq(&owner.user_id, "dev_rot_o_pq", &dev_o_pq, 2, &wkek2),
+                make_pq(&editor.user_id, "dev_rot_e_pq1", &dev_e_pq1, 2, &wkek2),
+                make_pq(&editor.user_id, "dev_rot_e_pq2", &dev_e_pq2, 2, &wkek2),
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_rot.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        dup_rot.json::<Value>().await.unwrap()["error"]["code"],
+        "ENVELOPE_VERSION_CONFLICT"
+    );
+
+    // 4. Missing dev_rot_e_pq2 -> 409 ROTATION_ROSTER_INCOMPLETE
+    let incomplete_rot = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "workspace_id": ws,
+            "resource_id": "res_workspace_manifest",
+            "new_blob_id": "blob_rot_m_v2_inc",
+            "new_key_version": 2,
+            "expected_current_key_version": 1,
+            "device_id": "dev_rot_o_pq",
+            "envelopes": [
+                make_pq(&owner.user_id, "dev_rot_o_pq", &dev_o_pq, 2, &wkek2),
+                make_pq(&editor.user_id, "dev_rot_e_pq1", &dev_e_pq1, 2, &wkek2),
+                build_real_wrapped_envelope_json(&viewer.user_id, "dev_rot_v_classic", dev_v_classic.public_key(), &wkek2, 2, b"v2-c").0,
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(incomplete_rot.status(), StatusCode::CONFLICT);
+    let incomplete_body: Value = incomplete_rot.json().await.unwrap();
+    assert_eq!(
+        incomplete_body["error"]["code"],
+        "ROTATION_ROSTER_INCOMPLETE"
+    );
+    assert!(
+        incomplete_body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("dev_rot_e_pq2")
+    );
+
+    // 5. require_pq=true (while server require_pq_hybrid_kem=false) with active classical device ->
+    //    409 CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION listing viewer user_id & dev_rot_v_classic!
+    let strict_pq_blocked = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "workspace_id": ws,
+            "resource_id": "res_workspace_manifest",
+            "new_blob_id": "blob_rot_m_v2_pq_block",
+            "new_key_version": 2,
+            "expected_current_key_version": 1,
+            "device_id": "dev_rot_o_pq",
+            "require_pq": true,
+            "envelopes": [
+                make_pq(&owner.user_id, "dev_rot_o_pq", &dev_o_pq, 2, &wkek2),
+                make_pq(&editor.user_id, "dev_rot_e_pq1", &dev_e_pq1, 2, &wkek2),
+                make_pq(&editor.user_id, "dev_rot_e_pq2", &dev_e_pq2, 2, &wkek2),
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(strict_pq_blocked.status(), StatusCode::CONFLICT);
+    let pq_block_body: Value = strict_pq_blocked.json().await.unwrap();
+    assert_eq!(
+        pq_block_body["error"]["code"],
+        "CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION"
+    );
+    let pq_block_msg = pq_block_body["error"]["message"].as_str().unwrap();
+    assert!(pq_block_msg.contains(&viewer.user_id));
+    assert!(pq_block_msg.contains("dev_rot_v_classic"));
+
+    // 6. Complete non-strict rotation covering all 4 active devices (excluding suspended member) -> 200 OK!
+    let ok_v2 = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "workspace_id": ws,
+            "resource_id": "res_workspace_manifest",
+            "new_blob_id": "blob_rot_m_v2",
+            "new_key_version": 2,
+            "expected_current_key_version": 1,
+            "device_id": "dev_rot_o_pq",
+            "envelopes": [
+                make_pq(&owner.user_id, "dev_rot_o_pq", &dev_o_pq, 2, &wkek2),
+                make_pq(&editor.user_id, "dev_rot_e_pq1", &dev_e_pq1, 2, &wkek2),
+                make_pq(&editor.user_id, "dev_rot_e_pq2", &dev_e_pq2, 2, &wkek2),
+                build_real_wrapped_envelope_json(&viewer.user_id, "dev_rot_v_classic", dev_v_classic.public_key(), &wkek2, 2, b"v2-c").0,
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_v2.status(), StatusCode::OK);
+
+    // 7. Revoke dev_rot_v_classic, enroll dev_rot_v_pq, rotate v2 -> v3 with require_pq=true -> 200 OK!
+    assert_eq!(
+        srv.client
+            .post(srv.url("/v1/devices/dev_rot_v_classic/revoke"))
+            .bearer_auth(&viewer.access_token)
+            .header(STEP_UP_HEADER, &viewer.step_up_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        srv.client
+            .post(srv.url("/v1/devices/enroll"))
+            .bearer_auth(&viewer.access_token)
+            .header(STEP_UP_HEADER, &viewer.step_up_token)
+            .json(&json!({
+                "device_id": "dev_rot_v_pq",
+                "algorithm": "x25519-mlkem768",
+                "public_key_b64": BASE64_STANDARD.encode(dev_v_pq.public_key().x25519.as_bytes()),
+                "public_key_mlkem768_b64": BASE64_STANDARD.encode(dev_v_pq.public_key().ml_kem_768.as_bytes()),
+                "label": "dev_rot_v_pq",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let wkek3 = generate_symmetric_key(MemoryLockPolicy::NoLock).unwrap();
+    let ok_v3 = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "workspace_id": ws,
+            "resource_id": "res_workspace_manifest",
+            "new_blob_id": "blob_rot_m_v3",
+            "new_key_version": 3,
+            "expected_current_key_version": 2,
+            "device_id": "dev_rot_o_pq",
+            "require_pq": true,
+            "envelopes": [
+                make_pq(&owner.user_id, "dev_rot_o_pq", &dev_o_pq, 3, &wkek3),
+                make_pq(&editor.user_id, "dev_rot_e_pq1", &dev_e_pq1, 3, &wkek3),
+                make_pq(&editor.user_id, "dev_rot_e_pq2", &dev_e_pq2, 3, &wkek3),
+                make_pq(&viewer.user_id, "dev_rot_v_pq", &dev_v_pq, 3, &wkek3),
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_v3.status(), StatusCode::OK);
+
+    let v3_manifest: Value = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/res_workspace_manifest?workspace_id={ws}&device_id=dev_rot_o_pq"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v3_manifest["current_key_version"], 3);
+    assert_eq!(v3_manifest["wkek_epoch_status"], "active");
+    assert_eq!(v3_manifest["all_active_envelopes_pq_hybrid"], true);
+
+    // 8. Also verify server-wide require_pq_hybrid_kem=true blocks classical roster even when req.require_pq is omitted!
+    let srv_pq = KeyDistTestServer::spawn_with_stale_wkek_policy(true, true).await;
+    let admin_pq = srv_pq
+        .provision_actor("admin_s183_srvpq@veil.test", "AdminSrvPq!2026", true)
+        .await;
+    let owner_pq = srv_pq
+        .provision_actor("owner_s183_srvpq@veil.test", "OwnerSrvPq!2026", false)
+        .await;
+    let legacy_member = srv_pq
+        .provision_actor("legacy_s183_srvpq@veil.test", "LegacySrvPq!2026", false)
+        .await;
+    let ws_pq = "ws_s183_server_pq";
+    srv_pq
+        .assign_role(&admin_pq, ws_pq, &owner_pq.user_id, "owner")
+        .await;
+    srv_pq
+        .assign_role(&admin_pq, ws_pq, &legacy_member.user_id, "viewer")
+        .await;
+    assert_eq!(
+        srv_pq
+            .client
+            .post(srv_pq.url("/v1/devices/enroll"))
+            .bearer_auth(&owner_pq.access_token)
+            .header(STEP_UP_HEADER, &owner_pq.step_up_token)
+            .json(&json!({
+                "device_id": "dev_srvpq_owner",
+                "algorithm": "x25519-mlkem768",
+                "public_key_b64": BASE64_STANDARD.encode(dev_o_pq.public_key().x25519.as_bytes()),
+                "public_key_mlkem768_b64": BASE64_STANDARD.encode(dev_o_pq.public_key().ml_kem_768.as_bytes()),
+                "label": "dev_srvpq_owner",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    // Pre-existing legacy classical device registered directly before server flag enabled.
+    let now = srv_pq.clock.now();
+    srv_pq
+        .key_vault
+        .register_device_key(DevicePublicKeyRecord {
+            device_id: DeviceId::new("dev_srvpq_legacy").unwrap(),
+            user_id: UserId::new(&legacy_member.user_id).unwrap(),
+            public_key_x25519: *dev_v_classic.public_key().as_bytes(),
+            public_key_mlkem768: None,
+            public_key_ed25519: None,
+            algorithm: veil_server::DevicePublicKeyAlgorithm::X25519,
+            trust_posture: DeviceTrustPosture::Trusted,
+            hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+            label: None,
+            status: veil_server::DeviceKeyStatus::Active,
+            enrolled_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        srv_pq
+            .client
+            .post(srv_pq.url(&format!(
+                "/v1/workspaces/{ws_pq}/resources/res_workspace_manifest/envelopes"
+            )))
+            .bearer_auth(&owner_pq.access_token)
+            .header(STEP_UP_HEADER, &owner_pq.step_up_token)
+            .json(&json!({
+                "current_blob_id": "blob_srvpq_v1",
+                "key_version": 1,
+                "device_id": "dev_srvpq_owner",
+                "envelopes": [
+                    make_pq(&owner_pq.user_id, "dev_srvpq_owner", &dev_o_pq, 1, &wkek1),
+                ],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    let srv_pq_rot = srv_pq
+        .client
+        .post(srv_pq.url("/v1/keys/rotate"))
+        .bearer_auth(&owner_pq.access_token)
+        .header(STEP_UP_HEADER, &owner_pq.step_up_token)
+        .json(&json!({
+            "workspace_id": ws_pq,
+            "resource_id": "res_workspace_manifest",
+            "new_blob_id": "blob_srvpq_v2",
+            "new_key_version": 2,
+            "expected_current_key_version": 1,
+            "device_id": "dev_srvpq_owner",
+            "envelopes": [
+                make_pq(&owner_pq.user_id, "dev_srvpq_owner", &dev_o_pq, 2, &wkek2),
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(srv_pq_rot.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        srv_pq_rot.json::<Value>().await.unwrap()["error"]["code"],
+        "CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION"
+    );
 }

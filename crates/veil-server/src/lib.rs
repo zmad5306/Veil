@@ -48,16 +48,20 @@ pub use error::{ErrorBody, ErrorEnvelope, ServerError};
 pub use health::HealthStatus;
 pub use http::{API_ROUTES, AppState, BOOTSTRAP_TOKEN_HEADER, STEP_UP_HEADER, build_router};
 pub use keys::{
-    DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceRevocationResult,
-    DeviceTrustPosture, ED25519_PUBLIC_KEY_LEN, EpochWrapPosture, HardwareIsolationPosture,
-    KeyRotationResult, MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_KEY_LEN, OpaqueResourceRecord,
-    RegisteredDeviceKey, UserKeyRevocationResult, WorkspaceWrappedDekRecord, WrappedEnvelopeStatus,
+    AccountRevocationResult, DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord,
+    DeviceRevocationResult, DeviceTrustPosture, ED25519_PUBLIC_KEY_LEN, EpochWrapPosture,
+    HardwareIsolationPosture, KeyRotationResult, MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_KEY_LEN,
+    OpaqueResourceRecord, RegisteredDeviceKey, UserKeyRevocationResult,
+    WKEK_STALE_REASON_ACCOUNT_REVOKED, WKEK_STALE_REASON_DEVICE_REVOKED,
+    WKEK_STALE_REASON_ENVELOPE_REVOKED, WKEK_STALE_REASON_MEMBER_ROLE_REVOKED, WkekEpochStatus,
+    WorkspaceWkekEpochState, WorkspaceWrappedDekRecord, WrappedEnvelopeStatus,
     WrappedKeyEnvelopeRecord, decode_and_validate_ed25519_b64,
     decode_and_validate_kem_ciphertext_b64, decode_and_validate_mlkem768_b64,
-    decode_and_validate_x25519_b64, parse_cipher_suite_input, parse_device_algorithm_input,
-    parse_symmetric_wrap_algorithm_input, parse_wrap_algorithm_input, public_key_fingerprint_hex,
-    validate_classification_tags, validate_device_record, validate_ed25519_public_key,
-    validate_envelope_device_algorithm_compatibility, validate_mlkem768_public_key,
+    decode_and_validate_x25519_b64, is_canonical_wkek_stale_reason, parse_cipher_suite_input,
+    parse_device_algorithm_input, parse_symmetric_wrap_algorithm_input, parse_wrap_algorithm_input,
+    public_key_fingerprint_hex, validate_classification_tags, validate_device_record,
+    validate_ed25519_public_key, validate_envelope_device_algorithm_compatibility,
+    validate_mlkem768_public_key, validate_opaque_resource_wkek_state,
     validate_workspace_wrapped_dek, validate_wrapped_envelope, validate_x25519_public_key,
 };
 pub use policy::{

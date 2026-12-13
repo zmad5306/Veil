@@ -433,6 +433,24 @@ pub struct WorkspaceEntriesDto {
     /// Opaque blobs on storage not indexed in the workspace manifest.
     #[serde(default)]
     pub unindexed_blobs: Vec<String>,
+    /// Current server-side workspace key (WKEK) version for this workspace manifest.
+    #[serde(default)]
+    pub wk_version: u32,
+    /// `true` when the workspace manifest's WKEK epoch is stale after a revocation.
+    #[serde(default)]
+    pub wkek_stale: bool,
+    /// Optional server-reported stale reason (`DEVICE_REVOKED`, `ACCOUNT_REVOKED`,
+    /// `MEMBER_ROLE_REVOKED`, or `ENVELOPE_REVOKED`), serialized explicitly as `null` when absent.
+    #[serde(default)]
+    pub wkek_stale_reason: Option<String>,
+    /// Optional UTC timestamp when the workspace transitioned to stale, serialized explicitly as
+    /// `null` when absent.
+    #[serde(default)]
+    pub wkek_stale_since: Option<DateTime<Utc>>,
+    /// `true` when the authenticated caller holds sufficient permissions (Owner/Admin) to rotate
+    /// workspace keys.
+    #[serde(default)]
+    pub caller_can_rotate_wkek: bool,
 }
 
 /// Non-secret summary returned by `close_document_session`.
@@ -1126,5 +1144,214 @@ mod tests {
         let revoke_roundtrip: RevokeDocumentAccessResponseDto =
             serde_json::from_value(revoke_with_json).expect("roundtrip revoke resp");
         assert_eq!(revoke_roundtrip, revoke_with_inherited);
+    }
+
+    #[test]
+    fn story_183_request_dtos_reject_passphrase_and_unknown_fields() {
+        use crate::workspace_keys::{
+            ListAccountDevicesRequest, RevokeAccountDeviceRequest, RotateWorkspaceWkekRequest,
+        };
+
+        // Minimal + full valid payloads deserialize cleanly.
+        let min_rot: RotateWorkspaceWkekRequest =
+            serde_json::from_str(r#"{"workspace_id":"ws_alpha"}"#).expect("minimal rotate");
+        assert_eq!(min_rot.workspace_id, "ws_alpha");
+        assert!(!min_rot.require_pq);
+        assert!(min_rot.device_id.is_none());
+        assert!(min_rot.expected_session_id.is_none());
+
+        let sid = Uuid::new_v4();
+        let full_rot: RotateWorkspaceWkekRequest = serde_json::from_str(&format!(
+            r#"{{"workspace_id":"ws_alpha","require_pq":true,"device_id":"dev_01","expected_session_id":"{sid}"}}"#
+        ))
+        .expect("full rotate");
+        assert!(full_rot.require_pq);
+        assert_eq!(full_rot.device_id.as_deref(), Some("dev_01"));
+        assert_eq!(full_rot.expected_session_id, Some(sid));
+
+        let null_rot: RotateWorkspaceWkekRequest = serde_json::from_str(
+            r#"{"workspace_id":"ws_alpha","device_id":null,"expected_session_id":null}"#,
+        )
+        .expect("null optionals rotate");
+        assert!(null_rot.device_id.is_none());
+        assert!(null_rot.expected_session_id.is_none());
+
+        let empty_list: ListAccountDevicesRequest = serde_json::from_str("{}").expect("empty list");
+        assert!(empty_list.expected_session_id.is_none());
+        let null_list: ListAccountDevicesRequest =
+            serde_json::from_str(r#"{"expected_session_id":null}"#).expect("null list");
+        assert!(null_list.expected_session_id.is_none());
+        let sid_list: ListAccountDevicesRequest =
+            serde_json::from_str(&format!(r#"{{"expected_session_id":"{sid}"}}"#))
+                .expect("sid list");
+        assert_eq!(sid_list.expected_session_id, Some(sid));
+
+        let min_rev: RevokeAccountDeviceRequest =
+            serde_json::from_str(r#"{"device_id":"dev_01"}"#).expect("minimal revoke");
+        assert_eq!(min_rev.device_id, "dev_01");
+        assert!(min_rev.expected_session_id.is_none());
+
+        // `deny_unknown_fields` MUST reject inline `passphrase` and arbitrary unknown keys.
+        assert!(
+            serde_json::from_str::<RotateWorkspaceWkekRequest>(
+                r#"{"workspace_id":"ws_alpha","passphrase":"secret"}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<RotateWorkspaceWkekRequest>(
+                r#"{"workspace_id":"ws_alpha","extra":1}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ListAccountDevicesRequest>(r#"{"passphrase":"secret"}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<ListAccountDevicesRequest>(r#"{"unknown":true}"#).is_err());
+        assert!(
+            serde_json::from_str::<RevokeAccountDeviceRequest>(
+                r#"{"device_id":"dev_01","passphrase":"secret"}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<RevokeAccountDeviceRequest>(
+                r#"{"device_id":"dev_01","unknown":1}"#,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn story_183_response_dtos_match_ts_contract_and_contain_no_secrets() {
+        use std::collections::BTreeSet;
+
+        use crate::workspace_keys::{
+            AccountDeviceSummaryDto, AccountDevicesDto, RevokeAccountDeviceResponseDto,
+            RotateWorkspaceWkekResponseDto,
+        };
+
+        let ts = DateTime::<Utc>::from_timestamp(1_797_169_800, 0).expect("ts");
+
+        // WorkspaceEntriesDto explicit nullability for F13 fields.
+        let entries_dto = WorkspaceEntriesDto {
+            workspace_id: "ws_1".to_owned(),
+            display_name: "Alpha".to_owned(),
+            manifest_revision: 2,
+            manifest_blob_id: "blob_1".to_owned(),
+            access_mode: CapabilityAccessMode::Editable,
+            entries: Vec::new(),
+            folders: Vec::new(),
+            unindexed_blobs: Vec::new(),
+            wk_version: 2,
+            wkek_stale: false,
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
+            caller_can_rotate_wkek: true,
+        };
+        let entries_val = serde_json::to_value(&entries_dto).expect("serialize entries");
+        assert_eq!(entries_val["wk_version"], serde_json::json!(2));
+        assert_eq!(entries_val["wkek_stale"], serde_json::json!(false));
+        assert_eq!(entries_val["wkek_stale_reason"], serde_json::Value::Null);
+        assert_eq!(entries_val["wkek_stale_since"], serde_json::Value::Null);
+        assert_eq!(
+            entries_val["caller_can_rotate_wkek"],
+            serde_json::json!(true)
+        );
+
+        // RotateWorkspaceWkekResponseDto exact keys.
+        let rot_resp = RotateWorkspaceWkekResponseDto {
+            workspace_id: "ws_1".to_owned(),
+            previous_wk_version: 1,
+            new_wk_version: 2,
+            wrapped_device_count: 3,
+            recipient_user_count: 2,
+            all_pq_hybrid: true,
+            wkek_stale: false,
+            superseded_manifest_conflict: false,
+        };
+        let rot_val = serde_json::to_value(&rot_resp).expect("serialize rotate resp");
+        let rot_keys: BTreeSet<&str> = rot_val
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            rot_keys,
+            BTreeSet::from([
+                "all_pq_hybrid",
+                "new_wk_version",
+                "previous_wk_version",
+                "recipient_user_count",
+                "wkek_stale",
+                "workspace_id",
+                "wrapped_device_count",
+            ])
+        );
+
+        // AccountDevicesDto & AccountDeviceSummaryDto exact non-secret keys + explicit nulls.
+        let dev_resp = AccountDevicesDto {
+            current_device_id: None,
+            devices: vec![AccountDeviceSummaryDto {
+                device_id: "dev_1".to_owned(),
+                label: None,
+                algorithm: "x25519-mlkem768".to_owned(),
+                is_post_quantum: true,
+                status: "active".to_owned(),
+                is_current_device: false,
+                enrolled_at: ts,
+                revoked_at: None,
+            }],
+        };
+        let dev_val = serde_json::to_value(&dev_resp).expect("serialize devices");
+        assert_eq!(dev_val["current_device_id"], serde_json::Value::Null);
+        let item_obj = dev_val["devices"][0].as_object().expect("item object");
+        let item_keys: BTreeSet<&str> = item_obj.keys().map(String::as_str).collect();
+        assert_eq!(
+            item_keys,
+            BTreeSet::from([
+                "algorithm",
+                "device_id",
+                "enrolled_at",
+                "is_current_device",
+                "is_post_quantum",
+                "label",
+                "revoked_at",
+                "status",
+            ])
+        );
+        assert_eq!(item_obj["label"], serde_json::Value::Null);
+        assert_eq!(item_obj["revoked_at"], serde_json::Value::Null);
+
+        // RevokeAccountDeviceResponseDto exact keys.
+        let rev_resp = RevokeAccountDeviceResponseDto {
+            device_id: "dev_1".to_owned(),
+            status: "revoked".to_owned(),
+            revoked_at: ts,
+            revoked_envelopes: 4,
+            affected_stale_workspace_ids: vec!["ws_1".to_owned()],
+            revoked_current_device: true,
+        };
+        let rev_val = serde_json::to_value(&rev_resp).expect("serialize revoke resp");
+        let rev_keys: BTreeSet<&str> = rev_val
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            rev_keys,
+            BTreeSet::from([
+                "affected_stale_workspace_ids",
+                "device_id",
+                "revoked_at",
+                "revoked_current_device",
+                "revoked_envelopes",
+                "status",
+            ])
+        );
     }
 }

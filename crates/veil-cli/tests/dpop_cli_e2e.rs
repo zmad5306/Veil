@@ -207,6 +207,39 @@ impl DpopCliHarness {
         })
     }
 
+    async fn run_cli_without_storage(
+        &self,
+        config_dir: &Path,
+        subargs: &[&str],
+        input: &mut ScriptedSecretInput,
+    ) -> Result<CliRunOutput, CliError> {
+        let mut argv = vec![
+            "veil".to_owned(),
+            "--json".to_owned(),
+            "--server-url".to_owned(),
+            self.server_url.clone(),
+            "--config-dir".to_owned(),
+            config_dir.display().to_string(),
+        ];
+        argv.extend(subargs.iter().map(|s| (*s).to_owned()));
+
+        let cli = Cli::parse_from(argv);
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        run_cli_with_io_and_clock(
+            cli,
+            KdfParams::new(1024, 1, 1).unwrap(),
+            self.cli_clock(),
+            input,
+            &mut stdout_buf,
+            &mut stderr_buf,
+        )
+        .await?;
+        Ok(CliRunOutput {
+            stdout: String::from_utf8(stdout_buf).unwrap(),
+        })
+    }
+
     async fn bootstrap_admin(&self) -> AdminActor {
         let email = "admin@veil.test";
         let password = "AdminBootstrapPassword!2026";
@@ -945,6 +978,7 @@ async fn cli_v3_dpop_enforced_full_lifecycle_stolen_bearer_replay_and_pinning_re
         .unwrap()
         .json();
     assert_eq!(rev_json["status"], "revoked");
+    assert_eq!(rev_json["affected_stale_workspace_ids"], json!([ws_id]));
 
     let post_revoke_api = VeilApiClient::new(&h.server_url)
         .unwrap()
@@ -1166,4 +1200,231 @@ async fn cli_dpop_clock_skew_auto_calibrates_single_retry_and_date_header_fallba
     mock_handle.abort();
     alice_sess.purge();
     let _ = reg.on_file_close();
+}
+
+#[tokio::test]
+async fn cli_dpop_enforced_workspace_status_and_stale_recovery_lifecycle() {
+    let h = DpopCliHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let alice = h
+        .enroll_user(
+            "dpop_s183_alice",
+            "dpop_s183_alice@veil.test",
+            "AliceDpop183!2026",
+            "dev_dpop_s183_alice",
+            "AliceDpopDev183!1",
+        )
+        .await;
+    let bob = h
+        .enroll_user(
+            "dpop_s183_bob",
+            "dpop_s183_bob@veil.test",
+            "BobDpop183!2026",
+            "dev_dpop_s183_bob",
+            "BobDpopDev183!1",
+        )
+        .await;
+
+    let ws_id = "ws_00000000-0000-4000-8000-00000000183d";
+    h.admin_dpop_enroll_and_assign_role(&mut admin, ws_id, &alice.user_id, "owner")
+        .await;
+
+    h.advance_totp_window();
+    let mut create_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&alice.totp_secret),
+        alice.passphrase.clone(),
+    ]);
+    h.run_cli(
+        &alice.config_dir,
+        &[
+            "workspace",
+            "create",
+            "--name",
+            "Strict DPoP Status Vault",
+            "--workspace-id",
+            ws_id,
+            "--require-pq",
+            "--totp-stdin",
+            "--passphrase-stdin",
+        ],
+        &mut create_in,
+    )
+    .await
+    .unwrap();
+
+    h.advance_totp_window();
+    let mut add_bob_in = ScriptedSecretInput::from_stdin_lines([
+        alice.passphrase.clone(),
+        h.generate_totp_code(&alice.totp_secret),
+    ]);
+    h.run_cli(
+        &alice.config_dir,
+        &[
+            "workspace",
+            "add-member",
+            "--workspace-id",
+            ws_id,
+            "--user-id",
+            &bob.user_id,
+            "--role",
+            "editor",
+            "--require-pq",
+            "--passphrase-stdin",
+            "--totp-stdin",
+        ],
+        &mut add_bob_in,
+    )
+    .await
+    .unwrap();
+
+    // 1. Active `workspace status` WITH and WITHOUT storage succeeds under strict DPoP!
+    h.advance_totp_window();
+    let mut st_with_storage_in = ScriptedSecretInput::from_stdin_lines([
+        alice.passphrase.clone(),
+        h.generate_totp_code(&alice.totp_secret),
+    ]);
+    let st_with = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut st_with_storage_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(st_with["wk_version"], 1);
+    assert_eq!(st_with["wkek_epoch_status"], "active");
+    assert_eq!(st_with["manifest_revision"], 1);
+
+    h.advance_totp_window();
+    let mut st_no_storage_in = ScriptedSecretInput::from_stdin_lines([
+        alice.passphrase.clone(),
+        h.generate_totp_code(&alice.totp_secret),
+    ]);
+    let st_without = h
+        .run_cli_without_storage(
+            &alice.config_dir,
+            &[
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut st_no_storage_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(st_without["wk_version"], 1);
+    assert_eq!(st_without["wkek_epoch_status"], "active");
+    assert!(st_without.get("manifest_revision").is_none());
+
+    // 2. Bob revokes his own v3 device under strict DPoP -> ws_id transitions to stale!
+    h.advance_totp_window();
+    let mut bob_rev_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&bob.totp_secret),
+        bob.passphrase.clone(),
+    ]);
+    let bob_rev = h
+        .run_cli(
+            &bob.config_dir,
+            &[
+                "device",
+                "revoke",
+                "--device-id",
+                &bob.device_id,
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &mut bob_rev_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(bob_rev["affected_stale_workspace_ids"], json!([ws_id]));
+
+    // 3. Alice sees stale status under strict DPoP, rotates WKEK with --require-pq, and verifies active recovery!
+    h.advance_totp_window();
+    let mut st_stale_in = ScriptedSecretInput::from_stdin_lines([
+        alice.passphrase.clone(),
+        h.generate_totp_code(&alice.totp_secret),
+    ]);
+    let st_stale = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut st_stale_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(st_stale["wkek_epoch_status"], "stale");
+    assert_eq!(st_stale["wkek_stale_reason"], "DEVICE_REVOKED");
+
+    h.advance_totp_window();
+    let mut rot_in = ScriptedSecretInput::from_stdin_lines([
+        alice.passphrase.clone(),
+        h.generate_totp_code(&alice.totp_secret),
+    ]);
+    let rot_json = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "workspace",
+                "rotate-wkek",
+                "--workspace-id",
+                ws_id,
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rot_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(rot_json["new_wk_version"], 2);
+    assert_eq!(rot_json["wkek_epoch_status"], "active");
+
+    h.advance_totp_window();
+    let mut st_recovered_in = ScriptedSecretInput::from_stdin_lines([
+        alice.passphrase.clone(),
+        h.generate_totp_code(&alice.totp_secret),
+    ]);
+    let st_recovered = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "workspace",
+                "status",
+                "--workspace-id",
+                ws_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut st_recovered_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(st_recovered["wk_version"], 2);
+    assert_eq!(st_recovered["wkek_epoch_status"], "active");
+    assert!(st_recovered["wkek_stale_reason"].is_null());
 }

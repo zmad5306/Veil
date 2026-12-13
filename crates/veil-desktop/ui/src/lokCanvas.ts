@@ -19,7 +19,12 @@
  *   false tamper alarms while pinning `.veil-watermark-layer` over the entire Office stage.
  */
 
-import { formatIpcError, type OpenDocumentSessionDto } from "./ipc.ts";
+import {
+  formatIpcError,
+  isWorkspaceKeysStaleError,
+  WORKSPACE_KEYS_STALE_ERROR_MESSAGE,
+  type OpenDocumentSessionDto,
+} from "./ipc.ts";
 import { validateWatermarkSpecForOpen } from "./desktopSecurityGuards.ts";
 import {
   clearCanvas2d,
@@ -102,6 +107,9 @@ export interface LokEditorControllerOptions {
   ipc?: Partial<LokIpcDeps>;
   onStatusNotice?: (message: string) => void;
   onError?: (message: string) => void;
+  onWorkspaceKeysStaleError?: (workspaceId: string) => void;
+  canRefreshWorkspaceKeys?: () => boolean;
+  onRefreshWorkspaceKeys?: (workspaceId: string) => void;
   onDocumentClosed?: (documentSessionId: string) => void;
   onDocumentSaved?: (response: EditorSaveDocumentResponseDto) => void;
   onViewportOpen?: (documentSessionId: string) => void;
@@ -179,6 +187,7 @@ export class LokEditorController {
   private readonly saveStatusEl: HTMLElement;
   private readonly draftStatusPillEl: HTMLElement;
   private readonly conflictBannerEl: HTMLElement;
+  private readonly staleKeyBannerEl: HTMLElement;
 
   // Fallback notice & DLP alert banners
   private readonly fallbackBannerEl: HTMLElement;
@@ -368,8 +377,15 @@ export class LokEditorController {
       "banner banner-error lok-conflict-banner lok-hidden",
       "",
     );
+    this.staleKeyBannerEl = el(
+      "div",
+      "banner banner-warning lok-stale-key-banner lok-hidden",
+    );
+    this.staleKeyBannerEl.setAttribute("role", "alert");
+    this.staleKeyBannerEl.setAttribute("data-lok-stale-key-banner", "true");
     this.saveControlsEl.appendChild(saveRow);
     this.saveControlsEl.appendChild(this.conflictBannerEl);
+    this.saveControlsEl.appendChild(this.staleKeyBannerEl);
     this.cardEl.appendChild(this.saveControlsEl);
 
     // --- Graceful LibreOffice-Not-Installed Fallback Banner ---
@@ -853,6 +869,8 @@ export class LokEditorController {
       setHidden(this.ribbon.ribbonEl, false);
       setHidden(this.stageFrameEl, false);
       setHidden(this.conflictBannerEl, true);
+      this.staleKeyBannerEl.replaceChildren();
+      setHidden(this.staleKeyBannerEl, true);
       setHidden(this.dlpAlertEl, true);
 
       this.titleEl.textContent = doc.original_filename || doc.virtual_path;
@@ -1005,6 +1023,8 @@ export class LokEditorController {
     this.setDraftStatus(null);
     this.conflictBannerEl.textContent = "";
     setHidden(this.conflictBannerEl, true);
+    this.staleKeyBannerEl.replaceChildren();
+    setHidden(this.staleKeyBannerEl, true);
     setHidden(this.dlpAlertEl, true);
     setHidden(this.fallbackBannerEl, true);
 
@@ -1559,6 +1579,38 @@ export class LokEditorController {
     return this.handleSave(rotateKey);
   }
 
+  public clearStaleKeyError(): void {
+    this.staleKeyBannerEl.replaceChildren();
+    setHidden(this.staleKeyBannerEl, true);
+    if (this.saveStatusEl.textContent === "Save failed") {
+      this.saveStatusEl.textContent = "";
+    }
+  }
+
+  private showInlineStaleKeyBanner(workspaceId: string): void {
+    this.staleKeyBannerEl.replaceChildren();
+    this.staleKeyBannerEl.appendChild(
+      el("span", "lok-stale-key-text", WORKSPACE_KEYS_STALE_ERROR_MESSAGE),
+    );
+    if (
+      this.opts.canRefreshWorkspaceKeys?.() === true &&
+      typeof this.opts.onRefreshWorkspaceKeys === "function"
+    ) {
+      const refreshBtn = el(
+        "button",
+        "btn btn-secondary btn-sm",
+        "Refresh Workspace Keys",
+      );
+      refreshBtn.type = "button";
+      refreshBtn.setAttribute("data-lok-action", "refresh-workspace-keys");
+      refreshBtn.addEventListener("click", () => {
+        this.opts.onRefreshWorkspaceKeys?.(workspaceId);
+      });
+      this.staleKeyBannerEl.appendChild(refreshBtn);
+    }
+    setHidden(this.staleKeyBannerEl, false);
+  }
+
   private async handleSave(rotateKey: boolean): Promise<boolean> {
     if (this.saveBusy || !this.activeDocument || !this.isWatermarkGatePassing()) {
       return false;
@@ -1570,6 +1622,8 @@ export class LokEditorController {
     this.saveBusy = true;
     this.setSaveControlsDisabled(true);
     setHidden(this.conflictBannerEl, true);
+    this.staleKeyBannerEl.replaceChildren();
+    setHidden(this.staleKeyBannerEl, true);
     this.saveStatusEl.textContent = rotateKey
       ? "Rotating key and saving…"
       : "Encrypting and saving…";
@@ -1625,7 +1679,10 @@ export class LokEditorController {
       }
       const msg = formatIpcError(err);
       this.saveStatusEl.textContent = "Save failed";
-      if (msg.toLowerCase().includes("conflict")) {
+      if (isWorkspaceKeysStaleError(err)) {
+        this.showInlineStaleKeyBanner(this.activeDocument.workspace_id);
+        this.opts.onWorkspaceKeysStaleError?.(this.activeDocument.workspace_id);
+      } else if (msg.toLowerCase().includes("conflict")) {
         this.conflictBannerEl.textContent = `Sync conflict: ${msg}`;
         setHidden(this.conflictBannerEl, false);
       } else {

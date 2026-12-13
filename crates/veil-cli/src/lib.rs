@@ -48,10 +48,14 @@ pub use crate::client::{
     AccountSummaryDto, CreateExchangeSessionResponseDto, CreateResourceEnvelopesResponseDto,
     DEVICE_ID_HEADER, DPOP_HEADER, DeviceKeyDto, DeviceListDto, DeviceRevokeDto,
     DeviceSelfPopProof, IssuedSessionDto, KeyEnvelopeAccessResponseDto, KeyRotateResponseDto,
-    RoleRevokeResponseDto, STEP_UP_HEADER, SessionProfileDto, ShareResourceEnvelopesResponseDto,
-    StepUpAssertionDto, TotpEnrollmentDto, UserDevicePublicKeyDto, UserDevicePublicKeysResponseDto,
-    VeilApiClient, WorkspaceRoleAssignmentDto, WorkspaceRolesListDto, WorkspaceWrappedDekDto,
-    WorkspaceWrappedDekInputDto, WrappedEnvelopeInputDto, WrappedKeyEnvelopeDto,
+    MAX_DEVICE_KEY_PAGES, RoleRevokeResponseDto, STEP_UP_HEADER, SessionProfileDto,
+    ShareResourceEnvelopesResponseDto, StepUpAssertionDto, TotpEnrollmentDto,
+    UserDevicePublicKeyDto, UserDevicePublicKeysResponseDto, VeilApiClient,
+    WKEK_EPOCH_STATUS_ACTIVE, WKEK_EPOCH_STATUS_STALE, WKEK_STALE_REASON_ACCOUNT_REVOKED,
+    WKEK_STALE_REASON_DEVICE_REVOKED, WKEK_STALE_REASON_ENVELOPE_REVOKED,
+    WKEK_STALE_REASON_MEMBER_ROLE_REVOKED, WorkspaceRoleAssignmentDto, WorkspaceRolesListDto,
+    WorkspaceWrappedDekDto, WorkspaceWrappedDekInputDto, WrappedEnvelopeInputDto,
+    WrappedKeyEnvelopeDto,
 };
 pub use crate::commands::{CliClock, CommandContext};
 pub use crate::envelope_codec::{
@@ -499,6 +503,9 @@ pub enum WorkspaceCommand {
     /// Mount an existing authorized opaque workspace in the configured storage backend.
     Mount(WorkspaceMountArgs),
 
+    /// Display workspace WKEK epoch status (`active`/`stale`), version, PQ posture, and optional manifest revision.
+    Status(WorkspaceStatusArgs),
+
     /// Onboard a teammate to a workspace with O(1) WKEK wrapping (one wrap per active device).
     AddMember(WorkspaceAddMemberArgs),
 
@@ -564,6 +571,26 @@ pub struct WorkspaceMountArgs {
     pub passphrase_stdin: bool,
 
     /// Read a fresh TOTP code from stdin to obtain a step-up assertion if syncing pending envelopes.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
+/// Arguments for `veil workspace status`.
+#[derive(Debug, Args)]
+pub struct WorkspaceStatusArgs {
+    /// Opaque workspace identifier (`ws_<uuid-v4>` or `ws_<64-hex>`).
+    #[arg(long)]
+    pub workspace_id: String,
+
+    /// Override the active local device identifier.
+    #[arg(long)]
+    pub device_id: Option<String>,
+
+    /// Read the local device keystore passphrase from stdin instead of a hidden interactive prompt.
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
+    /// Read a fresh TOTP code from stdin to obtain a step-up assertion.
     #[arg(long, default_value_t = false)]
     pub totp_stdin: bool,
 }
@@ -1124,7 +1151,14 @@ fn command_requires_storage(command: &Commands) -> bool {
 }
 
 fn command_may_use_storage(command: &Commands) -> bool {
-    command_requires_storage(command) || matches!(command, Commands::Share(_))
+    command_requires_storage(command)
+        || matches!(
+            command,
+            Commands::Share(_)
+                | Commands::Workspace(WorkspaceArgs {
+                    command: WorkspaceCommand::Status(_),
+                })
+        )
 }
 
 struct ResolvedStoragePlan {
@@ -1807,6 +1841,9 @@ where
             WorkspaceCommand::Mount(mount_args) => {
                 let _ = commands::workspace::mount(&mut ctx, mount_args).await?;
             }
+            WorkspaceCommand::Status(status_args) => {
+                let _ = commands::workspace::status(&mut ctx, status_args).await?;
+            }
             WorkspaceCommand::AddMember(add_member_args) => {
                 let _ = commands::workspace::add_member(&mut ctx, add_member_args).await?;
             }
@@ -2222,20 +2259,82 @@ mod tests {
             })
         ));
 
-        // Security invariant: new workspace subcommands must never accept --passphrase / --password.
-        for subcmd in ["add-member", "add-device", "rotate-wkek", "rotate-all"] {
-            assert!(
-                Cli::try_parse_from([
-                    "veil",
-                    "workspace",
-                    subcmd,
-                    "--workspace-id",
-                    "ws_00000000-0000-4000-8000-000000000001",
-                    "--passphrase",
-                    "leak",
-                ])
-                .is_err()
-            );
+        let ws_status = Cli::try_parse_from([
+            "veil",
+            "workspace",
+            "status",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--device-id",
+            "dev_laptop_2",
+            "--passphrase-stdin",
+            "--totp-stdin",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ws_status.command,
+            Commands::Workspace(WorkspaceArgs {
+                command: WorkspaceCommand::Status(WorkspaceStatusArgs {
+                    ref workspace_id,
+                    ref device_id,
+                    passphrase_stdin: true,
+                    totp_stdin: true,
+                })
+            }) if workspace_id == "ws_00000000-0000-4000-8000-000000000001"
+                && device_id.as_deref() == Some("dev_laptop_2")
+        ));
+        assert!(!command_requires_storage(&ws_status.command));
+        assert!(command_may_use_storage(&ws_status.command));
+
+        let env_cfg = ClientEnvironmentConfig::default();
+        let no_env = |_: &str| -> Option<OsString> { None };
+        let plan_unconfigured = resolve_storage_plan(&ws_status, &no_env, &env_cfg, None).unwrap();
+        assert!(matches!(
+            plan_unconfigured.storage,
+            CliStorageConfig::Unconfigured
+        ));
+
+        let ws_status_local = Cli::try_parse_from([
+            "veil",
+            "--storage-backend",
+            "nextcloud-local",
+            "--sync-root",
+            "/tmp/veil-sync-status-test",
+            "workspace",
+            "status",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        let plan_local = resolve_storage_plan(&ws_status_local, &no_env, &env_cfg, None).unwrap();
+        assert!(matches!(
+            plan_local.storage,
+            CliStorageConfig::NextcloudLocal { .. }
+        ));
+
+        // Security invariant: new workspace subcommands must never accept --passphrase / --password / --totp.
+        for subcmd in [
+            "status",
+            "add-member",
+            "add-device",
+            "rotate-wkek",
+            "rotate-all",
+        ] {
+            for forbidden in ["--passphrase", "--password", "--totp"] {
+                assert!(
+                    Cli::try_parse_from([
+                        "veil",
+                        "workspace",
+                        subcmd,
+                        "--workspace-id",
+                        "ws_00000000-0000-4000-8000-000000000001",
+                        forbidden,
+                        "leak",
+                    ])
+                    .is_err(),
+                    "subcommand `{subcmd}` must reject `{forbidden}` on argv"
+                );
+            }
         }
     }
 

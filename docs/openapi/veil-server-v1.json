@@ -431,6 +431,50 @@
           }
         }
       },
+      "WkekEpochStatus": {
+        "type": "string",
+        "enum": ["active", "stale"],
+        "description": "Workspace WKEK epoch freshness state. Transitions active -> stale atomically on device, account, workspace-member role, or manifest-envelope revocation, and resets stale -> active on atomic roster-complete manifest rotation."
+      },
+      "DeviceRevokeResponse": {
+        "type": "object",
+        "required": [
+          "device_id",
+          "user_id",
+          "status",
+          "revoked_at",
+          "revoked_envelopes",
+          "affected_stale_workspace_ids"
+        ],
+        "properties": {
+          "device_id": { "type": "string" },
+          "user_id": { "type": "string" },
+          "status": { "type": "string", "enum": ["revoked"] },
+          "revoked_at": { "type": "string", "format": "date-time" },
+          "revoked_envelopes": { "type": "integer", "minimum": 0 },
+          "affected_stale_workspace_ids": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Sorted, deduplicated workspace IDs whose active WKEK manifest epoch was atomically marked stale because this device held a manifest envelope at current_key_version."
+          }
+        }
+      },
+      "AccountStatusResponse": {
+        "type": "object",
+        "required": ["user_id", "status", "revoked_sessions"],
+        "properties": {
+          "user_id": { "type": "string" },
+          "status": { "type": "string", "enum": ["active", "suspended", "revoked"] },
+          "revoked_sessions": { "type": "integer", "minimum": 0 },
+          "revoked_devices": { "type": "integer", "minimum": 0 },
+          "revoked_envelopes": { "type": "integer", "minimum": 0 },
+          "affected_stale_workspace_ids": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Sorted, deduplicated workspace IDs whose active WKEK manifest epoch was atomically marked stale upon account revocation (omitted when empty)."
+          }
+        }
+      },
       "KeyEnvelopeAccessResponse": {
         "type": "object",
         "required": [
@@ -460,6 +504,25 @@
           },
           "workspace_wrapped_dek": { "$ref": "#/components/schemas/WorkspaceWrappedDekResponse" },
           "current_wk_version": { "type": "integer", "minimum": 1 },
+          "wkek_epoch_status": {
+            "$ref": "#/components/schemas/WkekEpochStatus",
+            "description": "Emitted on workspace manifest retrievals and member non-manifest retrievals; omitted for non-member resource-only guests."
+          },
+          "wkek_stale_reason": {
+            "type": "string",
+            "enum": [
+              "DEVICE_REVOKED",
+              "ACCOUNT_REVOKED",
+              "MEMBER_ROLE_REVOKED",
+              "ENVELOPE_REVOKED"
+            ],
+            "description": "Earliest revocation reason that transitioned the workspace WKEK epoch to stale (present iff wkek_epoch_status is stale)."
+          },
+          "wkek_stale_since": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp of the earliest revocation that marked the workspace WKEK epoch stale (present iff wkek_epoch_status is stale)."
+          },
           "capability_claim": { "$ref": "#/components/schemas/SignedCapabilityClaim" },
           "active_recipient_user_ids": {
             "type": "array",
@@ -523,7 +586,12 @@
             "type": "array",
             "items": { "$ref": "#/components/schemas/WrappedEnvelopeInput" }
           },
-          "workspace_wrapped_dek": { "$ref": "#/components/schemas/WorkspaceWrappedDekInput" }
+          "workspace_wrapped_dek": { "$ref": "#/components/schemas/WorkspaceWrappedDekInput" },
+          "require_pq": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true (or when VEIL_REQUIRE_PQ_HYBRID_KEM=true), atomically rejects manifest rotation with 409 CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION if any active workspace member holds an active classical x25519 device, rejects non-hybrid envelopes or non-PQ workspace WKEKs on workspace_wrapped_dek rotation with 400 PQ_HYBRID_KEM_REQUIRED."
+          }
         }
       },
       "KeyRotateResponse": {
@@ -1001,15 +1069,23 @@
     },
     "/v1/devices/{device_id}/revoke": {
       "post": {
-        "summary": "Atomically revoke a device public key and cascade-revoke its active wrapped envelopes",
+        "summary": "Atomically revoke a device public key, cascade-revoke its active wrapped envelopes and bound sessions, and mark affected workspace WKEK epochs stale",
         "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "device_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
         "responses": {
-          "200": { "description": "Device and active envelopes revoked" },
+          "200": {
+            "description": "Device, bound sessions, and active envelopes revoked; affected workspace WKEKs marked stale",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeviceRevokeResponse" }
+              }
+            }
+          },
           "403": { "description": "Missing or expired TOTP step-up" },
-          "404": { "description": "Device not found (returned uniformly to non-admin callers for foreign device IDs)" }
+          "404": { "description": "Device not found (returned uniformly to non-admin callers for foreign device IDs)" },
+          "409": { "description": "Concurrent workspace manifest churn retry limit exceeded (CONCURRENT_WORKSPACE_CHURN)" }
         }
       }
     },
@@ -1123,7 +1199,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Authorized wrapped key envelope(s) and signed capability claim",
+            "description": "Authorized wrapped key envelope(s), WKEK stale-epoch telemetry for members/manifests, and signed capability claim (reads remain permitted while wkek_epoch_status is stale)",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/KeyEnvelopeAccessResponse" }
@@ -1156,7 +1232,7 @@
         },
         "responses": {
           "200": {
-            "description": "Authorized wrapped key envelope(s) and nonce-bound signed capability claim",
+            "description": "Authorized wrapped key envelope(s), WKEK stale-epoch telemetry for members/manifests, and nonce-bound signed capability claim (reads remain permitted while wkek_epoch_status is stale)",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/KeyEnvelopeAccessResponse" }
@@ -1201,9 +1277,9 @@
               }
             }
           },
-          "400": { "description": "Invalid opaque ID, key_version, or envelope structure" },
+          "400": { "description": "Invalid opaque ID, key_version, envelope structure, or PQ_HYBRID_KEM_REQUIRED under strict PQ policy" },
           "403": { "description": "Policy denied KeyWrapCreate or missing TOTP step-up" },
-          "409": { "description": "Resource exists, revoked/mismatched device, or key version conflict" }
+          "409": { "description": "Resource exists, revoked/mismatched device, inactive recipient account, non-member manifest recipient (RECIPIENT_NOT_IN_WORKSPACE), key version conflict, or workspace WKEK epoch stale (WKEK_EPOCH_STALE)" }
         }
       }
     },
@@ -1235,13 +1311,13 @@
           "400": { "description": "Invalid wrapped envelope payload" },
           "403": { "description": "Policy denied KeyShare or missing TOTP step-up" },
           "404": { "description": "Resource or recipient device/account not found" },
-          "409": { "description": "Key version mismatch/rollback, revoked device, or duplicate slot" }
+          "409": { "description": "Key version mismatch/rollback, revoked device, duplicate slot, non-member recipient (RECIPIENT_NOT_IN_WORKSPACE), or stale workspace WKEK epoch on manifest share (WKEK_EPOCH_STALE)" }
         }
       }
     },
     "/v1/keys/rotate": {
       "post": {
-        "summary": "Atomically advance resource key_version, store re-wrapped envelopes for active devices, and revoke superseded versions",
+        "summary": "Atomically advance resource key_version, store re-wrapped envelopes for active devices, revoke superseded versions, and on manifest rotation validate 100% roster coverage and reset stale WKEK epoch to active",
         "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "requestBody": {
           "required": true,
@@ -1253,23 +1329,23 @@
         },
         "responses": {
           "200": {
-            "description": "Key version rotated and superseded envelopes revoked",
+            "description": "Key version rotated, superseded envelopes revoked, and workspace manifest WKEK epoch atomically reset to active",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/KeyRotateResponse" }
               }
             }
           },
-          "400": { "description": "Invalid key_version or envelope payload" },
+          "400": { "description": "Invalid key_version, PQ_HYBRID_KEM_REQUIRED, or invalid envelope payload" },
           "403": { "description": "Policy denied KeyRotate or missing TOTP step-up" },
           "404": { "description": "Opaque resource not found" },
-          "409": { "description": "Key version rollback/duplicate or revoked recipient device" }
+          "409": { "description": "Key version rollback/duplicate, revoked recipient device, stale team-pool WKEK (WKEK_EPOCH_STALE), non-member recipient (RECIPIENT_NOT_IN_WORKSPACE), active classical device blocking strict PQ rotation (CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION), or incomplete active roster (ROTATION_ROSTER_INCOMPLETE)" }
         }
       }
     },
     "/v1/workspaces/{workspace_id}/resources/{resource_id}/revoke": {
       "post": {
-        "summary": "Revoke specific recipient user/device envelopes or all envelopes for a resource version",
+        "summary": "Revoke specific recipient user/device envelopes or all envelopes for a resource version (atomically marking workspace WKEK stale when manifest envelopes are revoked)",
         "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } },
@@ -1285,7 +1361,7 @@
         },
         "responses": {
           "200": {
-            "description": "Matching active wrapped envelopes revoked",
+            "description": "Matching active wrapped envelopes revoked (and workspace manifest marked stale with ENVELOPE_REVOKED if >= 1 manifest envelope was revoked)",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/RevokeResourceEnvelopesResponse" }
@@ -1328,17 +1404,38 @@
         "parameters": [
           { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
-        "responses": { "200": { "description": "Account suspended" } }
+        "responses": {
+          "200": {
+            "description": "Account suspended",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AccountStatusResponse" }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/admin/accounts/{user_id}/revoke": {
       "post": {
-        "summary": "Admin: permanently revoke an account, sessions, devices, and wrapped envelopes",
+        "summary": "Admin: permanently revoke an account, sessions, devices, and wrapped envelopes, and mark affected workspace WKEKs stale",
         "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
-        "responses": { "200": { "description": "Account permanently revoked" } }
+        "responses": {
+          "200": {
+            "description": "Account permanently revoked and affected workspace WKEKs marked stale",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AccountStatusResponse" }
+              }
+            }
+          },
+          "403": { "description": "Admin role and fresh TOTP step-up required" },
+          "404": { "description": "Target account not found" },
+          "409": { "description": "Concurrent workspace manifest churn retry limit exceeded (CONCURRENT_WORKSPACE_CHURN)" }
+        }
       }
     },
     "/v1/admin/accounts/{user_id}/activate": {
@@ -1349,7 +1446,14 @@
           { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
         "responses": {
-          "200": { "description": "Account reactivated" },
+          "200": {
+            "description": "Account reactivated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AccountStatusResponse" }
+              }
+            }
+          },
           "409": { "description": "Permanently revoked accounts cannot be reactivated" }
         }
       }
@@ -1441,23 +1545,23 @@
     },
     "/v1/policies/{workspace_id}/roles/revoke": {
       "post": {
-        "summary": "Admin: revoke a workspace/resource RBAC role and cascade-revoke envelopes",
+        "summary": "Admin: revoke a workspace/resource RBAC role, cascade-revoke envelopes, and atomically mark workspace WKEK stale on workspace-level role revocation",
         "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
-        "responses": { "200": { "description": "Role revoked" } }
+        "responses": { "200": { "description": "Role revoked (workspace WKEK marked stale with MEMBER_ROLE_REVOKED when a workspace-level role was revoked)" } }
       }
     },
     "/v1/policies/{workspace_id}/roles/{user_id}": {
       "delete": {
-        "summary": "Admin: revoke a user's workspace/resource RBAC role and cascade-revoke envelopes",
+        "summary": "Admin: revoke a user's workspace/resource RBAC role, cascade-revoke envelopes, and atomically mark workspace WKEK stale on workspace-level role revocation",
         "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
-        "responses": { "200": { "description": "Role revoked" } }
+        "responses": { "200": { "description": "Role revoked (workspace WKEK marked stale with MEMBER_ROLE_REVOKED when a workspace-level role was revoked)" } }
       }
     },
     "/v1/policies/{workspace_id}/rules": {

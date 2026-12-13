@@ -12,7 +12,12 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
-import { formatIpcError, type IpcErrorDto, type OpenDocumentSessionDto } from "./ipc.ts";
+import {
+  formatIpcError,
+  isWorkspaceKeysStaleError,
+  type IpcErrorDto,
+  type OpenDocumentSessionDto,
+} from "./ipc.ts";
 import {
   formatDraftAutosaveStatusLabel,
   type DraftAutosaveStatusSnapshot,
@@ -148,6 +153,8 @@ export interface EditorSaveControlsCallbacks {
   onBeforeClose?: (documentSessionId: string) => void;
   onClosed?: (documentSessionId: string, response?: EditorIoCloseResponseDto) => void;
   onRequestCloseTab?: (documentSessionId: string) => void | Promise<void>;
+  canRefreshWorkspaceKeys?: () => boolean;
+  onRefreshWorkspaceKeys?: () => void;
   runWithJitAuth?: <T>(
     options: JitAuthActionOptions,
     actionFn: () => Promise<T>,
@@ -164,6 +171,7 @@ interface SaveControlsState {
   notice: string | null;
   conflict: string | null;
   error: string | null;
+  errorRequiresKeyRefresh: boolean;
 }
 
 export class EditorSaveControlsController {
@@ -176,6 +184,7 @@ export class EditorSaveControlsController {
     notice: null,
     conflict: null,
     error: null,
+    errorRequiresKeyRefresh: false,
   };
   private generation = 0;
 
@@ -193,6 +202,7 @@ export class EditorSaveControlsController {
     this.state.notice = null;
     this.state.conflict = null;
     this.state.error = null;
+    this.state.errorRequiresKeyRefresh = false;
   }
 
   /**
@@ -220,6 +230,7 @@ export class EditorSaveControlsController {
       this.state.notice = null;
       this.state.conflict = null;
       this.state.error = null;
+      this.state.errorRequiresKeyRefresh = false;
     }
   }
 
@@ -232,6 +243,18 @@ export class EditorSaveControlsController {
       return;
     }
     this.state.draftStatus = { ...snapshot };
+  }
+
+  /**
+   * Clears a stale workspace-key save error banner once the workspace keys have been refreshed (M-7).
+   */
+  clearStaleKeyError(onRender?: () => void): void {
+    if (!this.state.errorRequiresKeyRefresh) {
+      return;
+    }
+    this.state.error = null;
+    this.state.errorRequiresKeyRefresh = false;
+    onRender?.();
   }
 
   /**
@@ -265,6 +288,7 @@ export class EditorSaveControlsController {
     this.syncDocument(documentSessionId);
     if (passphrase !== undefined && passphrase.length === 0) {
       this.state.error = "Vault passphrase must not be empty.";
+      this.state.errorRequiresKeyRefresh = false;
       this.state.conflict = null;
       this.state.notice = null;
       callbacks.onRender();
@@ -278,6 +302,7 @@ export class EditorSaveControlsController {
     const generation = this.generation;
     this.state.busy = true;
     this.state.error = null;
+    this.state.errorRequiresKeyRefresh = false;
     this.state.conflict = null;
     this.state.notice = rotateKey
       ? "Encrypting and rotating document key…"
@@ -319,6 +344,7 @@ export class EditorSaveControlsController {
       this.state.lastSave = response;
       this.state.draftStatus = null;
       this.state.error = null;
+      this.state.errorRequiresKeyRefresh = false;
       this.state.conflict = null;
       this.state.notice = response.rotated
         ? `Saved and rotated encryption key (v${response.document_version}).`
@@ -336,14 +362,17 @@ export class EditorSaveControlsController {
       if (isJitAuthCancelledError(err)) {
         this.state.conflict = null;
         this.state.error = null;
+        this.state.errorRequiresKeyRefresh = false;
         return null;
       }
       if (isStorageConflictError(err)) {
         this.state.conflict = `Sync conflict: this document was updated elsewhere (${formatIpcError(err)}). Your local changes have been preserved.`;
         this.state.error = null;
+        this.state.errorRequiresKeyRefresh = false;
       } else {
         this.state.conflict = null;
         this.state.error = formatIpcError(err);
+        this.state.errorRequiresKeyRefresh = isWorkspaceKeysStaleError(err);
       }
       return null;
     } finally {
@@ -565,13 +594,45 @@ export class EditorSaveControlsController {
     }
 
     if (this.state.error) {
-      const errEl = createEl(
-        "div",
-        "editor-save-banner editor-save-banner-error",
-        this.state.error,
-      );
-      errEl.setAttribute("data-editor-save-error", "true");
-      wrapper.appendChild(errEl);
+      const canShowRefreshCta =
+        this.state.errorRequiresKeyRefresh &&
+        effectiveCallbacks.canRefreshWorkspaceKeys?.() === true &&
+        typeof effectiveCallbacks.onRefreshWorkspaceKeys === "function";
+      if (canShowRefreshCta) {
+        const errEl = createEl(
+          "div",
+          "editor-save-banner editor-save-banner-error editor-save-banner-actionable",
+        );
+        errEl.setAttribute("role", "alert");
+        errEl.setAttribute("data-editor-save-error", "true");
+        errEl.appendChild(
+          createEl("span", "editor-save-banner-text", this.state.error),
+        );
+        const refreshKeysBtn = createEl(
+          "button",
+          "btn btn-secondary btn-sm",
+          "Refresh Workspace Keys",
+        );
+        refreshKeysBtn.type = "button";
+        refreshKeysBtn.disabled = disabled;
+        refreshKeysBtn.setAttribute(
+          "data-editor-action",
+          "refresh-workspace-keys",
+        );
+        refreshKeysBtn.addEventListener("click", () => {
+          effectiveCallbacks.onRefreshWorkspaceKeys?.();
+        });
+        errEl.appendChild(refreshKeysBtn);
+        wrapper.appendChild(errEl);
+      } else {
+        const errEl = createEl(
+          "div",
+          "editor-save-banner editor-save-banner-error",
+          this.state.error,
+        );
+        errEl.setAttribute("data-editor-save-error", "true");
+        wrapper.appendChild(errEl);
+      }
     }
 
     return wrapper;

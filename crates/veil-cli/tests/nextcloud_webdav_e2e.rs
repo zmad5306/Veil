@@ -1814,3 +1814,671 @@ async fn cli_explicit_nextcloud_local_sync_root_regression_and_output_guard() {
         "nextcloud-local mode must send zero HTTP requests to WebDAV"
     );
 }
+
+// ============================================================================
+// Test 6: `veil workspace status` over Nextcloud WebDAV is Strictly Read-Only
+//         (ZERO `MKCOL` mutations, both with existing and missing remote blobs)
+// ============================================================================
+
+#[tokio::test]
+async fn cli_webdav_workspace_status_is_strictly_read_only_with_zero_mkcol() {
+    let h = WebDavE2eHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+    let alice = h
+        .provision_user("alice_ro_dav", "alice-ro-dav@veil.test", "dev_alice_ro_dav")
+        .await;
+
+    let dav_args = [
+        "--storage-backend",
+        "nextcloud",
+        "--nextcloud-url",
+        &h.dav.base_url,
+        "--nextcloud-user",
+        WEBDAV_USER,
+        "--nextcloud-allow-insecure-http",
+    ];
+    let dav_env = [("VEIL_NEXTCLOUD_APP_PASSWORD", WEBDAV_APP_PASSWORD)];
+
+    // 1. Create workspace over WebDAV and grant Alice owner role.
+    h.advance_totp_window();
+    let totp = h.generate_totp_code(&alice.totp_secret);
+    let mut create_in =
+        ScriptedSecretInput::from_stdin_lines([totp.as_str(), alice.passphrase.as_str()]);
+    let ws = h
+        .run_cli_raw(
+            &alice.config_dir,
+            &dav_args,
+            &[
+                "--json",
+                "workspace",
+                "create",
+                "--name",
+                "WebDAV ReadOnly Status Vault",
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &dav_env,
+            &mut create_in,
+        )
+        .await
+        .unwrap();
+    let ws_id = ws.json()["workspace_id"].as_str().unwrap().to_owned();
+    h.admin_assign_role(&mut admin, &ws_id, &alice.user_id, "owner")
+        .await;
+
+    // Sync pending manifest envelope via workspace mount so server has the manifest metadata.
+    h.advance_totp_window();
+    let totp = h.generate_totp_code(&alice.totp_secret);
+    let mut mount_in =
+        ScriptedSecretInput::from_stdin_lines([totp.as_str(), alice.passphrase.as_str()]);
+    h.run_cli_raw(
+        &alice.config_dir,
+        &dav_args,
+        &[
+            "--json",
+            "workspace",
+            "mount",
+            "--workspace-id",
+            &ws_id,
+            "--totp-stdin",
+            "--passphrase-stdin",
+        ],
+        &dav_env,
+        &mut mount_in,
+    )
+    .await
+    .unwrap();
+
+    // 2. Clear recorded WebDAV traffic and run `veil workspace status` while manifest exists.
+    h.dav.lock().recorded.clear();
+    h.advance_totp_window();
+    let totp = h.generate_totp_code(&alice.totp_secret);
+    let mut status_ok_in =
+        ScriptedSecretInput::from_stdin_lines([alice.passphrase.as_str(), totp.as_str()]);
+    let status_ok = h
+        .run_cli_raw(
+            &alice.config_dir,
+            &dav_args,
+            &[
+                "--json",
+                "workspace",
+                "status",
+                "--workspace-id",
+                &ws_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &dav_env,
+            &mut status_ok_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(status_ok["wkek_epoch_status"], "active");
+    assert_eq!(status_ok["manifest_revision"], 1);
+    {
+        let dav = h.dav.lock();
+        let methods: Vec<&str> = dav.recorded.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(
+            methods,
+            vec!["GET"],
+            "read-only `workspace status` over WebDAV must issue ONLY GET (zero MKCOL), saw: {methods:?}"
+        );
+    }
+
+    // 3. Remove remote Veil collections & blobs, then re-run `veil workspace status`:
+    //    MUST issue ONLY GET (zero MKCOL), leave remote collections empty, and degrade cleanly to
+    //    `manifest_revision: None`.
+    {
+        let mut dav = h.dav.lock();
+        dav.blobs.clear();
+        dav.collections.retain(|c| !c.contains("/Veil"));
+        dav.recorded.clear();
+    }
+    h.advance_totp_window();
+    let totp = h.generate_totp_code(&alice.totp_secret);
+    let mut status_missing_in =
+        ScriptedSecretInput::from_stdin_lines([alice.passphrase.as_str(), totp.as_str()]);
+    let status_missing = h
+        .run_cli_raw(
+            &alice.config_dir,
+            &dav_args,
+            &[
+                "--json",
+                "workspace",
+                "status",
+                "--workspace-id",
+                &ws_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &dav_env,
+            &mut status_missing_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(status_missing["wkek_epoch_status"], "active");
+    assert!(
+        status_missing.get("manifest_revision").is_none()
+            || status_missing["manifest_revision"].is_null(),
+        "missing remote WebDAV manifest must degrade to manifest_revision: None, got: {status_missing}"
+    );
+    {
+        let dav = h.dav.lock();
+        let methods: Vec<&str> = dav.recorded.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(
+            methods,
+            vec!["GET"],
+            "read-only `workspace status` on missing WebDAV collection must issue ONLY GET (zero MKCOL), saw: {methods:?}"
+        );
+        assert!(
+            !dav.collections.iter().any(|c| c.contains("/Veil")),
+            "read-only `workspace status` must NOT create remote Veil WebDAV collections"
+        );
+    }
+}
+
+// ============================================================================
+// Tier 5 — Hostile WebDAV Server Adversarial Tests for `veil workspace status`
+//          (302 Redirect Credential Exfiltration, 401/403/500 Fail-Closed,
+//           Oversized Content-Length, Oversized Chunked Stream, Tampered AEAD)
+// ============================================================================
+
+#[derive(Clone)]
+enum HostileDavMode {
+    Redirect302 { location: String },
+    HttpError { status: u16, reason: &'static str },
+    OversizedContentLength { claimed_len: usize },
+    OversizedChunked { total_bytes: usize },
+    TamperedCiphertext { bytes: Vec<u8> },
+}
+
+struct HostileDavServer {
+    base_url: String,
+    mode: Arc<Mutex<HostileDavMode>>,
+    recorded_methods: Arc<Mutex<Vec<String>>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for HostileDavServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl HostileDavServer {
+    async fn start(initial_mode: HostileDavMode) -> Self {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mode = Arc::new(Mutex::new(initial_mode));
+        let recorded_methods = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+        let mode_task = Arc::clone(&mode);
+        let methods_task = Arc::clone(&recorded_methods);
+        tokio::spawn(async move {
+            loop {
+                let accept_res = tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut stream, _)) = accept_res else {
+                    break;
+                };
+                let current_mode = mode_task
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                let methods_ref = Arc::clone(&methods_task);
+                tokio::spawn(async move {
+                    // Read HTTP request head until `\r\n\r\n` so we can record the exact method.
+                    let mut req_buf = Vec::with_capacity(1024);
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                    || req_buf.len() > 16 * 1024
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let req_head = String::from_utf8_lossy(&req_buf);
+                    if let Some(method) = req_head
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().next())
+                    {
+                        methods_ref
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(method.to_owned());
+                    }
+
+                    match current_mode {
+                        HostileDavMode::Redirect302 { location } => {
+                            let resp = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        HostileDavMode::HttpError { status, reason } => {
+                            let resp = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        HostileDavMode::OversizedContentLength { claimed_len } => {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {claimed_len}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            // Wait briefly so the client inspects Content-Length and aborts cleanly.
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        }
+                        HostileDavMode::OversizedChunked { total_bytes } => {
+                            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                            if stream.write_all(head.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            let chunk_buf = vec![0x42u8; 64 * 1024];
+                            let mut sent = 0usize;
+                            while sent < total_bytes {
+                                let to_send = (total_bytes - sent).min(chunk_buf.len());
+                                let chunk_hdr = format!("{to_send:x}\r\n");
+                                if stream.write_all(chunk_hdr.as_bytes()).await.is_err()
+                                    || stream.write_all(&chunk_buf[..to_send]).await.is_err()
+                                    || stream.write_all(b"\r\n").await.is_err()
+                                {
+                                    // Client aborted mid-stream once byte ceiling was breached.
+                                    return;
+                                }
+                                sent += to_send;
+                            }
+                            let _ = stream.write_all(b"0\r\n\r\n").await;
+                        }
+                        HostileDavMode::TamperedCiphertext { bytes } => {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                bytes.len()
+                            );
+                            if stream.write_all(head.as_bytes()).await.is_ok() {
+                                let _ = stream.write_all(&bytes).await;
+                            }
+                        }
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            mode,
+            recorded_methods,
+            shutdown_tx: Some(shutdown_tx),
+        }
+    }
+
+    fn set_mode(&self, next: HostileDavMode) {
+        *self.mode.lock().unwrap_or_else(PoisonError::into_inner) = next;
+    }
+
+    fn take_recorded_methods(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .recorded_methods
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+}
+
+#[tokio::test]
+async fn cli_webdav_workspace_status_fails_closed_on_redirect_oversized_http_errors_and_tampered_manifest()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let h = WebDavE2eHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+    let alice = h
+        .provision_user(
+            "alice_hostile_dav",
+            "alice-hostile-dav@veil.test",
+            "dev_alice_hostile_dav",
+        )
+        .await;
+
+    let dav_args = [
+        "--storage-backend",
+        "nextcloud",
+        "--nextcloud-url",
+        &h.dav.base_url,
+        "--nextcloud-user",
+        WEBDAV_USER,
+        "--nextcloud-allow-insecure-http",
+    ];
+    let dav_env = [("VEIL_NEXTCLOUD_APP_PASSWORD", WEBDAV_APP_PASSWORD)];
+
+    // 1. Create and mount workspace against the honest mock WebDAV server to obtain valid
+    //    `ws_id` and valid encrypted manifest ciphertext bytes.
+    h.advance_totp_window();
+    let totp = h.generate_totp_code(&alice.totp_secret);
+    let mut create_in =
+        ScriptedSecretInput::from_stdin_lines([totp.as_str(), alice.passphrase.as_str()]);
+    let ws = h
+        .run_cli_raw(
+            &alice.config_dir,
+            &dav_args,
+            &[
+                "--json",
+                "workspace",
+                "create",
+                "--name",
+                "Hostile WebDAV Security Vault",
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
+            &dav_env,
+            &mut create_in,
+        )
+        .await
+        .unwrap();
+    let ws_id = ws.json()["workspace_id"].as_str().unwrap().to_owned();
+    h.admin_assign_role(&mut admin, &ws_id, &alice.user_id, "owner")
+        .await;
+
+    h.advance_totp_window();
+    let totp = h.generate_totp_code(&alice.totp_secret);
+    let mut mount_in =
+        ScriptedSecretInput::from_stdin_lines([totp.as_str(), alice.passphrase.as_str()]);
+    h.run_cli_raw(
+        &alice.config_dir,
+        &dav_args,
+        &[
+            "--json",
+            "workspace",
+            "mount",
+            "--workspace-id",
+            &ws_id,
+            "--totp-stdin",
+            "--passphrase-stdin",
+        ],
+        &dav_env,
+        &mut mount_in,
+    )
+    .await
+    .unwrap();
+
+    // Capture valid encrypted manifest ciphertext bytes from honest WebDAV store and flip bits
+    // in the trailing AEAD tag so decryption fails closed with `CliError::Crypto(_)`.
+    let valid_manifest_bytes = {
+        let dav = h.dav.lock();
+        assert_eq!(
+            dav.blobs.len(),
+            1,
+            "expected exactly one manifest blob stored on WebDAV"
+        );
+        dav.blobs.values().next().unwrap().bytes.clone()
+    };
+    let mut tampered_manifest_bytes = valid_manifest_bytes.clone();
+    let last_idx = tampered_manifest_bytes.len() - 1;
+    tampered_manifest_bytes[last_idx] ^= 0xFF;
+
+    // Extract persisted session tokens (if any) so we can verify zero token leakage across all errors.
+    let session_json_raw =
+        fs::read_to_string(alice.config_dir.join("session.json")).unwrap_or_default();
+    let session_val: Value = serde_json::from_str(&session_json_raw).unwrap_or(Value::Null);
+    let access_token = session_val["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let refresh_token = session_val["refresh_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+
+    // 2. Spawn a second loopback Axum redirect-canary listener that counts EVERY incoming request.
+    let canary_hits = Arc::new(AtomicUsize::new(0));
+    let canary_hits_router = Arc::clone(&canary_hits);
+    let canary_app = Router::new().fallback(move || {
+        let hits = Arc::clone(&canary_hits_router);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            StatusCode::OK
+        }
+    });
+    let canary_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let canary_addr = canary_listener.local_addr().unwrap();
+    let (canary_shutdown_tx, canary_shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(canary_listener, canary_app)
+            .with_graceful_shutdown(async {
+                let _ = canary_shutdown_rx.await;
+            })
+            .await;
+    });
+
+    // 3. Spawn the mode-switched hostile WebDAV server.
+    let hostile = HostileDavServer::start(HostileDavMode::Redirect302 {
+        location: format!("http://{canary_addr}/steal"),
+    })
+    .await;
+
+    // Helper that invokes `veil workspace status` against the hostile server and returns
+    // `(CliError, stdout, stderr)` so we can verify error type, zero mutating methods, and zero secret leaks.
+    let run_hostile_status = |totp_code: String| {
+        let config_dir = alice.config_dir.clone();
+        let server_url = h.server_url.clone();
+        let hostile_url = hostile.base_url.clone();
+        let ws_id_owned = ws_id.clone();
+        let passphrase = alice.passphrase.clone();
+        let clock = h.cli_clock();
+        async move {
+            let mut argv = vec![
+                OsString::from("veil"),
+                OsString::from("--server-url"),
+                OsString::from(server_url),
+                OsString::from("--config-dir"),
+                config_dir.into_os_string(),
+                OsString::from("--storage-backend"),
+                OsString::from("nextcloud"),
+                OsString::from("--nextcloud-url"),
+                OsString::from(hostile_url),
+                OsString::from("--nextcloud-user"),
+                OsString::from(WEBDAV_USER),
+                OsString::from("--nextcloud-allow-insecure-http"),
+                OsString::from("--json"),
+                OsString::from("workspace"),
+                OsString::from("status"),
+                OsString::from("--workspace-id"),
+                OsString::from(ws_id_owned),
+                OsString::from("--passphrase-stdin"),
+                OsString::from("--totp-stdin"),
+            ];
+            let cli = Cli::try_parse_from(argv.drain(..)).unwrap();
+            let mut input =
+                ScriptedSecretInput::from_stdin_lines([passphrase.as_str(), totp_code.as_str()]);
+            let mut stdout_buf = Vec::new();
+            let mut stderr_buf = Vec::new();
+            let fast_kdf = KdfParams::new(8 * 1024, 1, 1).unwrap();
+            let res = run_cli_with_io_clock_and_env(
+                cli,
+                fast_kdf,
+                clock,
+                &mut input,
+                &mut stdout_buf,
+                &mut stderr_buf,
+                |k| {
+                    if k == "VEIL_NEXTCLOUD_APP_PASSWORD" {
+                        Some(OsString::from(WEBDAV_APP_PASSWORD))
+                    } else {
+                        None
+                    }
+                },
+            )
+            .await;
+            (
+                res,
+                String::from_utf8(stdout_buf).unwrap(),
+                String::from_utf8(stderr_buf).unwrap(),
+            )
+        }
+    };
+
+    let assert_zero_secret_leak = |case_label: &str, err: &CliError, stdout: &str, stderr: &str| {
+        let err_str = err.to_string();
+        let logs = log_snapshot();
+        let mut forbidden: Vec<(&str, &str)> = vec![
+            ("WEBDAV_APP_PASSWORD", WEBDAV_APP_PASSWORD),
+            ("passphrase", alice.passphrase.as_str()),
+            ("password", alice.account_password.as_str()),
+            ("totp_secret", alice.totp_secret.as_str()),
+        ];
+        if !access_token.is_empty() {
+            forbidden.push(("access_token", access_token.as_str()));
+        }
+        if !refresh_token.is_empty() {
+            forbidden.push(("refresh_token", refresh_token.as_str()));
+        }
+        for (secret_name, secret_val) in forbidden {
+            assert!(
+                !err_str.contains(secret_val),
+                "{case_label}: error string leaked {secret_name}"
+            );
+            assert!(
+                !stdout.contains(secret_val),
+                "{case_label}: stdout leaked {secret_name}"
+            );
+            assert!(
+                !stderr.contains(secret_val),
+                "{case_label}: stderr leaked {secret_name}"
+            );
+            assert!(
+                !logs.contains(secret_val),
+                "{case_label}: tracing logs leaked {secret_name}"
+            );
+        }
+    };
+
+    let assert_read_only_methods = |case_label: &str, methods: &[String]| {
+        assert_eq!(
+            methods,
+            &["GET".to_owned()],
+            "{case_label}: hostile WebDAV status must issue ONLY GET (zero MKCOL/PUT/DELETE), saw: {methods:?}"
+        );
+    };
+
+    // --- Mode (a): 302 Found redirect to canary listener ---
+    hostile.set_mode(HostileDavMode::Redirect302 {
+        location: format!("http://{canary_addr}/steal"),
+    });
+    h.advance_totp_window();
+    let (res_a, out_a, err_a) = run_hostile_status(h.generate_totp_code(&alice.totp_secret)).await;
+    let cli_err_a = res_a.expect_err("302 redirect must fail closed");
+    assert!(
+        matches!(
+            cli_err_a,
+            CliError::Storage(StorageError::BackendUnavailable(_))
+        ),
+        "302 redirect must return BackendUnavailable, got: {cli_err_a:?}"
+    );
+    assert_eq!(
+        canary_hits.load(Ordering::SeqCst),
+        0,
+        "redirect canary MUST NOT be contacted (zero Authorization header exfiltration)"
+    );
+    assert_read_only_methods("mode_a_302_redirect", &hostile.take_recorded_methods());
+    assert_zero_secret_leak("mode_a_302_redirect", &cli_err_a, &out_a, &err_a);
+
+    // --- Mode (b): 401 Unauthorized, 403 Forbidden, and 500 Internal Server Error ---
+    for (status, reason, label) in [
+        (401u16, "Unauthorized", "mode_b_401"),
+        (403u16, "Forbidden", "mode_b_403"),
+        (500u16, "Internal Server Error", "mode_b_500"),
+    ] {
+        hostile.set_mode(HostileDavMode::HttpError { status, reason });
+        h.advance_totp_window();
+        let (res_b, out_b, err_b) =
+            run_hostile_status(h.generate_totp_code(&alice.totp_secret)).await;
+        let cli_err_b = res_b.expect_err(
+            "non-404 HTTP error must fail closed (never degrade to manifest_revision: None)",
+        );
+        assert!(
+            matches!(
+                cli_err_b,
+                CliError::Storage(StorageError::BackendUnavailable(_))
+            ),
+            "{label}: expected BackendUnavailable, got: {cli_err_b:?}"
+        );
+        assert_read_only_methods(label, &hostile.take_recorded_methods());
+        assert_zero_secret_leak(label, &cli_err_b, &out_b, &err_b);
+    }
+
+    // --- Mode (c): Oversized Content-Length (MAX_MANIFEST_BLOB_BYTES + 1) ---
+    let oversized_len = veil_cli::commands::MAX_MANIFEST_BLOB_BYTES + 1;
+    hostile.set_mode(HostileDavMode::OversizedContentLength {
+        claimed_len: oversized_len,
+    });
+    h.advance_totp_window();
+    let (res_c, out_c, err_c) = run_hostile_status(h.generate_totp_code(&alice.totp_secret)).await;
+    let cli_err_c = res_c.expect_err("oversized Content-Length must fail closed");
+    assert!(
+        matches!(cli_err_c, CliError::Storage(StorageError::StreamError(_))),
+        "oversized Content-Length must return StreamError, got: {cli_err_c:?}"
+    );
+    assert_read_only_methods(
+        "mode_c_oversized_content_length",
+        &hostile.take_recorded_methods(),
+    );
+    assert_zero_secret_leak(
+        "mode_c_oversized_content_length",
+        &cli_err_c,
+        &out_c,
+        &err_c,
+    );
+
+    // --- Mode (d): Oversized chunked streaming response without Content-Length ---
+    hostile.set_mode(HostileDavMode::OversizedChunked {
+        total_bytes: oversized_len + 64 * 1024,
+    });
+    h.advance_totp_window();
+    let (res_d, out_d, err_d) = run_hostile_status(h.generate_totp_code(&alice.totp_secret)).await;
+    let cli_err_d = res_d.expect_err("oversized chunked stream must abort and fail closed");
+    assert!(
+        matches!(cli_err_d, CliError::Storage(StorageError::StreamError(_))),
+        "oversized chunked stream must return StreamError, got: {cli_err_d:?}"
+    );
+    assert_read_only_methods("mode_d_oversized_chunked", &hostile.take_recorded_methods());
+    assert_zero_secret_leak("mode_d_oversized_chunked", &cli_err_d, &out_d, &err_d);
+
+    // --- Mode (e): 200 OK returning bit-flipped/tampered encrypted manifest ciphertext ---
+    hostile.set_mode(HostileDavMode::TamperedCiphertext {
+        bytes: tampered_manifest_bytes,
+    });
+    h.advance_totp_window();
+    let (res_e, out_e, err_e) = run_hostile_status(h.generate_totp_code(&alice.totp_secret)).await;
+    let cli_err_e = res_e.expect_err("tampered manifest ciphertext must fail AEAD verification");
+    assert!(
+        matches!(cli_err_e, CliError::Crypto(_)),
+        "tampered manifest ciphertext must return CliError::Crypto(_), got: {cli_err_e:?}"
+    );
+    assert_read_only_methods("mode_e_tampered_manifest", &hostile.take_recorded_methods());
+    assert_zero_secret_leak("mode_e_tampered_manifest", &cli_err_e, &out_e, &err_e);
+
+    let _ = canary_shutdown_tx.send(());
+}

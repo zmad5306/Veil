@@ -12,11 +12,20 @@
 
 import { createFileTypeIcon, createNavIcon } from "./icons.ts";
 import {
+  formatDpopError,
+  isDpopDeviceRevokedError,
+  isDpopError,
   isForbiddenError,
+  isRecipientNotInWorkspaceError,
+  isRotationRosterBlockedError,
   isSessionEndedError,
   isTotpStepUpError,
   isVaultLockedError,
+  isWorkspaceKeysStaleError,
   parseIpcError,
+  RECIPIENT_NOT_IN_WORKSPACE_ERROR_MESSAGE,
+  ROTATION_ROSTER_BLOCKED_ERROR_MESSAGE,
+  WORKSPACE_KEYS_STALE_ERROR_MESSAGE,
   type MoveWorkspaceItemRequest,
   type MoveWorkspaceItemResponseDto,
   type WorkspaceItemKind,
@@ -63,6 +72,7 @@ export interface MoveModalDeps {
   ) => void | Promise<void>;
   onSessionEnded?: () => void;
   cancelJitPrompt?: (reason: string) => void;
+  onRefreshWorkspaceKeys?: (workspaceId: string) => void;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -109,8 +119,20 @@ export function formatFriendlyMoveError(
   itemKind: WorkspaceItemKind,
 ): string {
   const itemLabel = itemKind === "folder" ? "folder" : "file";
+  if (isDpopError(err)) {
+    return formatDpopError(err);
+  }
   if (isForbiddenError(err)) {
     return "This workspace is view only. Moving items requires edit access.";
+  }
+  if (isWorkspaceKeysStaleError(err)) {
+    return WORKSPACE_KEYS_STALE_ERROR_MESSAGE;
+  }
+  if (isRotationRosterBlockedError(err)) {
+    return ROTATION_ROSTER_BLOCKED_ERROR_MESSAGE;
+  }
+  if (isRecipientNotInWorkspaceError(err)) {
+    return RECIPIENT_NOT_IN_WORKSPACE_ERROR_MESSAGE;
   }
   const parsed = parseIpcError(err);
   if (parsed) {
@@ -221,6 +243,7 @@ export class MoveModalController {
   private submitting = false;
   private permissionDenied = false;
   private actionError: string | null = null;
+  private actionErrorRequiresKeyRefresh = false;
   private pendingInitialFocus = false;
   private pendingFocusDestinationPath: string | null = null;
   private modalGeneration = 0;
@@ -283,6 +306,7 @@ export class MoveModalController {
     this.submitting = false;
     this.permissionDenied = false;
     this.actionError = null;
+    this.actionErrorRequiresKeyRefresh = false;
     this.pendingInitialFocus = true;
     this.pendingFocusDestinationPath = null;
     this.deps.onStateChanged();
@@ -305,6 +329,7 @@ export class MoveModalController {
     this.submitting = false;
     this.permissionDenied = false;
     this.actionError = null;
+    this.actionErrorRequiresKeyRefresh = false;
     this.pendingInitialFocus = false;
     this.pendingFocusDestinationPath = null;
     this.deps.onStateChanged();
@@ -336,6 +361,7 @@ export class MoveModalController {
     }
     this.selectedDestinationPath = normalized;
     this.actionError = null;
+    this.actionErrorRequiresKeyRefresh = false;
     this.pendingFocusDestinationPath = normalized;
     this.deps.onStateChanged();
     return true;
@@ -347,6 +373,7 @@ export class MoveModalController {
       return false;
     }
     if (activeTarget.tree.access_mode !== "editable") {
+      this.actionErrorRequiresKeyRefresh = false;
       this.actionError =
         "This workspace is view only. Moving items requires edit access.";
       this.pendingFocusDestinationPath = this.selectedDestinationPath;
@@ -355,6 +382,7 @@ export class MoveModalController {
       return false;
     }
     if (!this.selectedDestinationPath) {
+      this.actionErrorRequiresKeyRefresh = false;
       this.actionError = "Select a destination folder to continue.";
       this.pendingFocusDestinationPath = this.selectedDestinationPath;
       this.pendingInitialFocus = true;
@@ -372,6 +400,7 @@ export class MoveModalController {
       !hasFolderInHierarchy(this.hierarchy, destinationFolderPath) ||
       !classification.allowed
     ) {
+      this.actionErrorRequiresKeyRefresh = false;
       this.actionError = "Choose a different destination folder.";
       this.pendingFocusDestinationPath = null;
       this.pendingInitialFocus = true;
@@ -389,6 +418,7 @@ export class MoveModalController {
 
     this.submitting = true;
     this.actionError = null;
+    this.actionErrorRequiresKeyRefresh = false;
     this.deps.onStateChanged();
 
     try {
@@ -449,8 +479,8 @@ export class MoveModalController {
         this.deps.onStateChanged();
         return false;
       }
-      if (isSessionEndedError(err)) {
-        this.close("session_ended");
+      if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
+        this.close(isDpopDeviceRevokedError(err) ? "dpop_device_revoked" : "session_ended");
         this.deps.onSessionEnded?.();
         return false;
       }
@@ -458,6 +488,7 @@ export class MoveModalController {
         this.permissionDenied = true;
       }
       this.actionError = formatFriendlyMoveError(err, activeTarget.itemKind);
+      this.actionErrorRequiresKeyRefresh = isWorkspaceKeysStaleError(err);
       this.pendingFocusDestinationPath = this.selectedDestinationPath;
       this.pendingInitialFocus = true;
       this.deps.onStateChanged();
@@ -710,10 +741,40 @@ export class MoveModalController {
     }
 
     if (this.actionError) {
-      const alertEl = el("div", "jit-inline-error move-action-error");
+      const canShowRefreshCta =
+        this.actionErrorRequiresKeyRefresh &&
+        activeTarget.tree.caller_can_rotate_wkek === true &&
+        typeof this.deps.onRefreshWorkspaceKeys === "function";
+      const alertEl = el(
+        "div",
+        canShowRefreshCta
+          ? "jit-inline-error move-action-error move-action-error-with-cta"
+          : "jit-inline-error move-action-error",
+      );
       alertEl.setAttribute("role", "alert");
       alertEl.setAttribute("data-move-error", "true");
-      alertEl.textContent = this.actionError;
+      if (canShowRefreshCta) {
+        alertEl.appendChild(el("span", "move-error-text", this.actionError));
+        const refreshKeysBtn = el(
+          "button",
+          "btn btn-secondary btn-sm",
+          "Refresh Workspace Keys",
+        );
+        refreshKeysBtn.type = "button";
+        refreshKeysBtn.disabled = this.isBusy();
+        refreshKeysBtn.setAttribute(
+          "data-move-action",
+          "refresh-workspace-keys",
+        );
+        refreshKeysBtn.addEventListener("click", () => {
+          const workspaceId = activeTarget.workspaceId;
+          this.close("refresh_workspace_keys");
+          this.deps.onRefreshWorkspaceKeys?.(workspaceId);
+        });
+        alertEl.appendChild(refreshKeysBtn);
+      } else {
+        alertEl.textContent = this.actionError;
+      }
       form.appendChild(alertEl);
     }
 

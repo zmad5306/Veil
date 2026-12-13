@@ -487,3 +487,427 @@ async fn cli_update_retains_staged_blob_on_ambiguous_502_deletes_on_409_and_esca
     proxy_task.abort();
     backend_task.abort();
 }
+
+#[tokio::test]
+async fn cli_workspace_status_and_device_revoke_escape_ansi_bidi_and_block_shell_injection() {
+    use std::sync::atomic::AtomicBool;
+
+    struct HostileRewriteProxy {
+        upstream: String,
+        http: reqwest::Client,
+        rewrite_retrieve: Arc<AtomicBool>,
+        rewrite_revoke: Arc<AtomicBool>,
+    }
+
+    async fn rewrite_handler(
+        State(state): State<Arc<HostileRewriteProxy>>,
+        req: Request<Body>,
+    ) -> Response {
+        let method = req.method().clone();
+        let uri = req.uri().clone();
+        let path_and_query = uri
+            .path_and_query()
+            .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned());
+        let headers = req.headers().clone();
+        let body_bytes = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
+
+        let mut out_req = state.http.request(
+            reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap(),
+            format!("{}{}", state.upstream, path_and_query),
+        );
+        for (name, val) in &headers {
+            if name != axum::http::header::HOST {
+                out_req = out_req.header(name.as_str(), val.as_bytes());
+            }
+        }
+        let upstream_resp = out_req.body(body_bytes.to_vec()).send().await.unwrap();
+        let status = StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap();
+        let resp_headers = upstream_resp.headers().clone();
+        let mut resp_bytes = upstream_resp.bytes().await.unwrap_or_default().to_vec();
+
+        if status.is_success() {
+            if method == axum::http::Method::POST
+                && uri.path() == "/v1/keys/envelopes/retrieve"
+                && state.rewrite_retrieve.load(Ordering::SeqCst)
+                && let Ok(mut parsed) = serde_json::from_slice::<Value>(&resp_bytes)
+                && let Some(obj) = parsed.as_object_mut()
+            {
+                obj.insert("wkek_epoch_status".to_owned(), json!("stale"));
+                obj.insert(
+                    "wkek_stale_reason".to_owned(),
+                    json!("DEVICE_REVOKED\x1b[31m\u{202e}spoof"),
+                );
+                obj.insert("wkek_stale_since".to_owned(), json!("2026-12-13T13:50:00Z"));
+                resp_bytes = serde_json::to_vec(&parsed).unwrap();
+            } else if method == axum::http::Method::POST
+                && uri.path().starts_with("/v1/devices/")
+                && uri.path().ends_with("/revoke")
+                && state.rewrite_revoke.load(Ordering::SeqCst)
+                && let Ok(mut parsed) = serde_json::from_slice::<Value>(&resp_bytes)
+                && let Some(obj) = parsed.as_object_mut()
+            {
+                obj.insert(
+                    "affected_stale_workspace_ids".to_owned(),
+                    json!([
+                        "ws_valid_1",
+                        "ws_evil; rm -rf /",
+                        "ws_ansi\x1b[31m\u{202e}x",
+                        "--remove-member",
+                        "-h"
+                    ]),
+                );
+                resp_bytes = serde_json::to_vec(&parsed).unwrap();
+            }
+        }
+
+        let mut builder = Response::builder().status(status);
+        for (name, val) in &resp_headers {
+            if name != axum::http::header::CONTENT_LENGTH
+                && let Ok(v) = axum::http::HeaderValue::from_bytes(val.as_bytes())
+            {
+                builder = builder.header(name.as_str(), v);
+            }
+        }
+        builder.body(Body::from(resp_bytes)).unwrap()
+    }
+
+    let test_clock = Arc::new(TestClock::new(Utc::now()));
+    let mut config = ServerConfig::from_lookup(|key| match key {
+        "VEIL_TOTP_ENCRYPTION_KEY" => Some("43".repeat(32)),
+        _ => None,
+    })
+    .unwrap();
+    config.argon2 = Argon2Config::fast_for_tests();
+    config.totp_encryption_key = SecretBytes32::new([0x43u8; 32]);
+    config.using_dev_totp_key = false;
+    config.admin_bootstrap_token = Some(SecretString::new("bootstrap-test-only".to_owned()));
+    config.access_token_ttl_secs = 3600;
+    config.refresh_token_ttl_secs = 7200;
+    config.step_up_ttl_secs = 300;
+    config.capability_claim_ttl_secs = 120;
+    config.totp_max_attempts = 10;
+    config.totp_rate_limit_window_secs = 180;
+
+    let app_state = AppState::with_stores(
+        Arc::new(config),
+        Arc::new(InMemoryIdentityStore::new()),
+        Arc::new(InMemoryPolicyStore::new()),
+        Arc::new(InMemoryKeyVaultStore::new()),
+        Arc::new(InMemoryAuditStore::new()),
+        Arc::clone(&test_clock) as Arc<dyn veil_server::Clock>,
+    )
+    .expect("valid app state");
+
+    let backend_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let backend_task = tokio::spawn(async move {
+        let _ = axum::serve(backend_listener, build_router(app_state)).await;
+    });
+
+    let rewrite_retrieve = Arc::new(AtomicBool::new(false));
+    let rewrite_revoke = Arc::new(AtomicBool::new(false));
+    let proxy_state = Arc::new(HostileRewriteProxy {
+        upstream: format!("http://{backend_addr}"),
+        http: reqwest::Client::new(),
+        rewrite_retrieve: Arc::clone(&rewrite_retrieve),
+        rewrite_revoke: Arc::clone(&rewrite_revoke),
+    });
+    let proxy_router = Router::new()
+        .fallback(rewrite_handler)
+        .with_state(proxy_state);
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        let _ = axum::serve(proxy_listener, proxy_router).await;
+    });
+
+    let server_url = format!("http://{proxy_addr}");
+    let tmp = TempDir::new().unwrap();
+    let config_dir = tmp.path().join("cfg");
+    let sync_root = tmp.path().join("sync");
+    fs::create_dir_all(&sync_root).unwrap();
+
+    let clock_clone = Arc::clone(&test_clock);
+    let cli_clock: CliClock = Arc::new(move || clock_clone.now());
+    let now_secs = u64::try_from(test_clock.now().timestamp()).unwrap();
+
+    let boot_resp = reqwest::Client::new()
+        .post(format!("{server_url}/v1/admin/bootstrap"))
+        .header(BOOTSTRAP_TOKEN_HEADER, "bootstrap-test-only")
+        .json(&json!({
+            "username": "s183_hardening@veil.test",
+            "password": "CorrectHorseBatteryStaple!2026"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(boot_resp.status(), reqwest::StatusCode::CREATED);
+
+    let _ = run_cmd(
+        &server_url,
+        &config_dir,
+        &sync_root,
+        true,
+        &[
+            "login",
+            "--email",
+            "s183_hardening@veil.test",
+            "--password-stdin",
+        ],
+        vec!["CorrectHorseBatteryStaple!2026"],
+        Arc::clone(&cli_clock),
+    )
+    .await
+    .unwrap();
+
+    let totp_out = run_cmd(
+        &server_url,
+        &config_dir,
+        &sync_root,
+        true,
+        &["totp", "enroll", "--password-stdin"],
+        vec!["CorrectHorseBatteryStaple!2026"],
+        Arc::clone(&cli_clock),
+    )
+    .await
+    .unwrap();
+    let totp_secret = serde_json::from_str::<Value>(&totp_out).unwrap()["secret_base32"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let code = totp_now(&totp_secret, now_secs);
+
+    let _ = run_cmd(
+        &server_url,
+        &config_dir,
+        &sync_root,
+        true,
+        &["totp", "confirm", "--totp-stdin"],
+        vec![code.as_str()],
+        Arc::clone(&cli_clock),
+    )
+    .await
+    .unwrap();
+
+    let _ = run_cmd(
+        &server_url,
+        &config_dir,
+        &sync_root,
+        true,
+        &[
+            "device",
+            "enroll",
+            "--device-id",
+            "dev_hardening_1",
+            "--passphrase-stdin",
+        ],
+        vec!["DevicePassphrase!2026"],
+        Arc::clone(&cli_clock),
+    )
+    .await
+    .unwrap();
+
+    for (idx, dev_id) in ["dev_hardening_2", "dev_hardening_3"]
+        .into_iter()
+        .enumerate()
+    {
+        let extra_cfg = tmp.path().join(format!("cfg_extra_{idx}"));
+        test_clock.advance_secs(31);
+        let login_code = totp_now(
+            &totp_secret,
+            u64::try_from(test_clock.now().timestamp()).unwrap(),
+        );
+        let _ = run_cmd(
+            &server_url,
+            &extra_cfg,
+            &sync_root,
+            true,
+            &[
+                "login",
+                "--email",
+                "s183_hardening@veil.test",
+                "--password-stdin",
+                "--totp-stdin",
+            ],
+            vec!["CorrectHorseBatteryStaple!2026", login_code.as_str()],
+            Arc::clone(&cli_clock),
+        )
+        .await
+        .unwrap();
+        test_clock.advance_secs(31);
+        let enroll_code = totp_now(
+            &totp_secret,
+            u64::try_from(test_clock.now().timestamp()).unwrap(),
+        );
+        let _ = run_cmd(
+            &server_url,
+            &extra_cfg,
+            &sync_root,
+            true,
+            &[
+                "device",
+                "enroll",
+                "--device-id",
+                dev_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            vec!["DevicePassphrase!2026", enroll_code.as_str()],
+            Arc::clone(&cli_clock),
+        )
+        .await
+        .unwrap();
+    }
+
+    let ws_out = run_cmd(
+        &server_url,
+        &config_dir,
+        &sync_root,
+        true,
+        &[
+            "workspace",
+            "create",
+            "--name",
+            "Sanitization Vault",
+            "--device-id",
+            "dev_hardening_1",
+            "--passphrase-stdin",
+        ],
+        vec!["DevicePassphrase!2026"],
+        Arc::clone(&cli_clock),
+    )
+    .await
+    .unwrap();
+    let workspace_id = serde_json::from_str::<Value>(&ws_out).unwrap()["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Inject hostile ANSI/BiDi sequences into `wkek_stale_reason` on `workspace status`.
+    rewrite_retrieve.store(true, Ordering::SeqCst);
+    let status_text = run_cmd(
+        &server_url,
+        &config_dir,
+        &sync_root,
+        false,
+        &[
+            "workspace",
+            "status",
+            "--workspace-id",
+            &workspace_id,
+            "--device-id",
+            "dev_hardening_1",
+            "--passphrase-stdin",
+        ],
+        vec!["DevicePassphrase!2026"],
+        Arc::clone(&cli_clock),
+    )
+    .await
+    .unwrap();
+    assert!(!status_text.contains('\x1b'));
+    assert!(!status_text.contains('\u{202e}'));
+    assert!(status_text.contains("\\x1b[31m\\u{202e}spoof"));
+
+    let status_json_raw = run_cmd(
+        &server_url,
+        &config_dir,
+        &sync_root,
+        true,
+        &[
+            "workspace",
+            "status",
+            "--workspace-id",
+            &workspace_id,
+            "--device-id",
+            "dev_hardening_1",
+            "--passphrase-stdin",
+        ],
+        vec!["DevicePassphrase!2026"],
+        Arc::clone(&cli_clock),
+    )
+    .await
+    .unwrap();
+    let status_json: Value = serde_json::from_str(&status_json_raw).unwrap();
+    assert_eq!(
+        status_json["wkek_stale_reason"],
+        "DEVICE_REVOKED\x1b[31m\u{202e}spoof"
+    );
+    rewrite_retrieve.store(false, Ordering::SeqCst);
+
+    // 2. Inject hostile shell-injection + ANSI/BiDi workspace IDs on `device revoke`.
+    rewrite_revoke.store(true, Ordering::SeqCst);
+    let revoke_text = run_cmd(
+        &server_url,
+        &config_dir,
+        &sync_root,
+        false,
+        &[
+            "device",
+            "revoke",
+            "--device-id",
+            "dev_hardening_2",
+            "--caller-device-id",
+            "dev_hardening_1",
+            "--passphrase-stdin",
+        ],
+        vec!["DevicePassphrase!2026"],
+        Arc::clone(&cli_clock),
+    )
+    .await
+    .unwrap();
+    assert!(!revoke_text.contains('\x1b'));
+    assert!(!revoke_text.contains('\u{202e}'));
+    assert!(revoke_text.contains("ws_ansi\\x1b[31m\\u{202e}x"));
+    assert!(
+        revoke_text
+            .contains("  - --remove-member (invalid workspace_id; recovery command omitted)")
+    );
+    assert!(revoke_text.contains("  - -h (invalid workspace_id; recovery command omitted)"));
+    assert!(revoke_text.contains("  veil workspace rotate-wkek --workspace-id ws_valid_1\n"));
+    for line in revoke_text.lines() {
+        if line.contains("veil workspace rotate-wkek --workspace-id") {
+            assert_eq!(
+                line, "  veil workspace rotate-wkek --workspace-id ws_valid_1",
+                "hostile or option-like workspace ID must never appear in a rotate-wkek command"
+            );
+        }
+    }
+
+    let revoke_json_raw = run_cmd(
+        &server_url,
+        &config_dir,
+        &sync_root,
+        true,
+        &[
+            "device",
+            "revoke",
+            "--device-id",
+            "dev_hardening_3",
+            "--caller-device-id",
+            "dev_hardening_1",
+            "--passphrase-stdin",
+        ],
+        vec!["DevicePassphrase!2026"],
+        Arc::clone(&cli_clock),
+    )
+    .await
+    .unwrap();
+    let revoke_json: Value = serde_json::from_str(&revoke_json_raw).unwrap();
+    assert_eq!(
+        revoke_json["affected_stale_workspace_ids"],
+        json!([
+            "ws_valid_1",
+            "ws_evil; rm -rf /",
+            "ws_ansi\x1b[31m\u{202e}x",
+            "--remove-member",
+            "-h"
+        ])
+    );
+
+    proxy_task.abort();
+    backend_task.abort();
+}

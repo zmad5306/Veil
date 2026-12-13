@@ -3688,6 +3688,11 @@ async fn t2_tree_builder_dos_budgets_for_explicit_folders() {
         entries: Vec::<WorkspaceEntryDto>::new(),
         folders: (0..20).map(|i| format!("/Dir{i}/Sub{i}")).collect(),
         unindexed_blobs: Vec::new(),
+        wk_version: 1,
+        wkek_stale: false,
+        wkek_stale_reason: None,
+        wkek_stale_since: None,
+        caller_can_rotate_wkek: false,
     };
 
     // Fits comfortably when budget is 100 nodes / 64 KiB.

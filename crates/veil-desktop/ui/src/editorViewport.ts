@@ -57,6 +57,8 @@ export interface EditorViewportSaveOptions {
   ) => void;
   onDirtyChanged?: (documentSessionId: string, dirty: boolean) => void;
   onRequestCloseTab?: (documentSessionId: string) => void | Promise<void>;
+  canRefreshWorkspaceKeys?: () => boolean;
+  onRefreshWorkspaceKeys?: () => void;
   runWithJitAuth?: <T>(
     options: JitAuthActionOptions,
     actionFn: () => Promise<T>,
@@ -348,6 +350,18 @@ export class EditorViewportController {
     onRender?.();
   }
 
+  clearStaleKeyError(): void {
+    this.saveControls.clearStaleKeyError(() => {
+      if (
+        this.saveControlsHostEl &&
+        this.lastSaveBarContext &&
+        this.state.activeBuffer
+      ) {
+        this.renderSaveControlsIntoHost();
+      }
+    });
+  }
+
   private clearSaveControlsHost(): void {
     this.saveControlsHostEl?.replaceChildren();
     this.saveControlsHostEl = null;
@@ -403,6 +417,8 @@ export class EditorViewportController {
           saveOptions?.onDocumentClosed?.(docId, res);
         },
         onRequestCloseTab: saveOptions?.onRequestCloseTab,
+        canRefreshWorkspaceKeys: saveOptions?.canRefreshWorkspaceKeys,
+        onRefreshWorkspaceKeys: saveOptions?.onRefreshWorkspaceKeys,
       }),
     );
   }
@@ -2181,6 +2197,8 @@ export class EditorViewportController {
           }
           saveOptions?.onDocumentClosed?.(docId, closeRes);
         },
+        canRefreshWorkspaceKeys: saveOptions?.canRefreshWorkspaceKeys,
+        onRefreshWorkspaceKeys: saveOptions?.onRefreshWorkspaceKeys,
       },
     );
     return res !== null;
