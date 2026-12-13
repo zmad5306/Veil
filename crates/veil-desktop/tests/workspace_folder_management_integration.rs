@@ -571,14 +571,27 @@ impl Story181Harness {
         (user_id, totp_secret)
     }
 
-    async fn create_workspace(&self, cli_cfg: &Path, totp_secret: &str, name: &str) -> String {
+    async fn create_workspace(
+        &self,
+        cli_cfg: &Path,
+        totp_secret: &str,
+        passphrase: &str,
+        name: &str,
+    ) -> String {
         self.advance_totp_window();
         let code = self.generate_totp_code(totp_secret);
-        let mut input = ScriptedSecretInput::from_stdin_lines([code]);
+        let mut input = ScriptedSecretInput::from_stdin_lines([code, passphrase.to_owned()]);
         let out = self
             .run_cli(
                 cli_cfg,
-                &["workspace", "create", "--name", name, "--totp-stdin"],
+                &[
+                    "workspace",
+                    "create",
+                    "--name",
+                    name,
+                    "--totp-stdin",
+                    "--passphrase-stdin",
+                ],
                 &mut input,
             )
             .await;
@@ -773,7 +786,7 @@ async fn setup_single_editor_workspace() -> (
         .await;
 
     let ws_id = harness
-        .create_workspace(alice_cfg.path(), &alice_totp, "Story 181 Vault")
+        .create_workspace(alice_cfg.path(), &alice_totp, passphrase, "Story 181 Vault")
         .await;
     harness
         .assign_role(&mut admin, &ws_id, &alice_uid, "owner")
@@ -1827,7 +1840,11 @@ async fn shared_blob_is_preserved_until_last_referencing_entry_is_deleted() {
             MemoryLockPolicy::BestEffort,
         )
         .unwrap();
-    let api_client = VeilApiClient::new(&harness.server_url).unwrap();
+    let kp_handle = op_registry.register_secret(keypair);
+    let api_client = VeilApiClient::new(&harness.server_url)
+        .unwrap()
+        .with_clock(harness.cli_clock())
+        .with_dpop_signer(dev_id.clone(), kp_handle.clone());
     let resp = ephemeral_retrieve_verified(
         &api_client,
         &store,
@@ -1847,15 +1864,18 @@ async fn shared_blob_is_preserved_until_last_referencing_entry_is_deleted() {
         resp.current_key_version,
     )
     .unwrap();
-    let (wkek_buf, cipher) = veil_cli::envelope_codec::unwrap_workspace_key_from_server(
-        env,
-        &keypair,
-        &ws_id,
-        &device_id,
-        resp.current_key_version,
-        MemoryLockPolicy::BestEffort,
-    )
-    .unwrap();
+    let (wkek_buf, cipher) = kp_handle
+        .with_lock(|kp| {
+            veil_cli::envelope_codec::unwrap_workspace_key_from_server(
+                env,
+                kp,
+                &ws_id,
+                &device_id,
+                resp.current_key_version,
+                MemoryLockPolicy::BestEffort,
+            )
+        })
+        .unwrap();
     let wkek = veil_crypto::PayloadKey::from_secret_buffer(wkek_buf).unwrap();
     let crypto_ws_id = CryptoWsId::parse(&ws_id).unwrap();
     let enc = EncryptedWorkspaceManifest::from_bytes(&raw_manifest).unwrap();
@@ -2019,7 +2039,12 @@ async fn security_invariants_enforce_view_only_vault_step_up_passphrase_and_cont
         .await;
 
     let ws_id = harness
-        .create_workspace(owner_cfg.path(), &owner_totp, "Secured Vault")
+        .create_workspace(
+            owner_cfg.path(),
+            &owner_totp,
+            "OwnerVaultPass!2026",
+            "Secured Vault",
+        )
         .await;
     harness
         .assign_role(&mut admin, &ws_id, &owner_uid, "owner")
