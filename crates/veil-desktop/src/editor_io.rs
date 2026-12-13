@@ -1596,6 +1596,9 @@ impl EditorIoService {
         let crypto_ws_id = veil_crypto::WorkspaceId::parse(&save_ctx.summary.workspace_id)?;
         let core_ws_id = WorkspaceId::new(crypto_ws_id.as_str())?;
         let resource_id = ResourceId::new(&save_ctx.summary.resource_id)?;
+        let owner_user_id = save_ctx
+            .session_handle
+            .with_lock(|s| UserId::new(&s.user_id).ok());
 
         // Step 1: When saving from the in-process embedded editor, stream bytes back
         // (`child -> parent`) across the active OS anonymous `MemoryPipePair`. For LOK saves,
@@ -2396,6 +2399,14 @@ impl EditorIoService {
                                 );
                             }
                         }
+                        if let Some(ref uid) = owner_user_id {
+                            let _ = state.delete_local_draft_best_effort(
+                                uid,
+                                &device_id,
+                                &core_ws_id,
+                                &resource_id,
+                            );
+                        }
                         tracing::warn!(
                             workspace_id = %core_ws_id,
                             resource_id = %resource_id,
@@ -2516,6 +2527,14 @@ impl EditorIoService {
             if let Ok(doc_close) = state.close_document_session(doc_id) {
                 purged_targets = purged_targets.saturating_add(doc_close.purged_targets);
             }
+            if let Some(ref uid) = owner_user_id {
+                let _ = state.delete_local_draft_best_effort(
+                    uid,
+                    &device_id,
+                    &core_ws_id,
+                    &resource_id,
+                );
+            }
             continuity_res?;
         } else {
             let next_meta = save_ctx.metadata_handle.with_lock(|m| m.clone());
@@ -2546,6 +2565,14 @@ impl EditorIoService {
                     saved_editor_revision,
                     updated_modified_at,
                 )?;
+            }
+            if let Some(ref uid) = owner_user_id {
+                let _ = state.delete_local_draft_best_effort(
+                    uid,
+                    &device_id,
+                    &core_ws_id,
+                    &resource_id,
+                );
             }
         }
 

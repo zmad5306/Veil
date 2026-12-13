@@ -24,7 +24,9 @@ use crate::display_protection::{
     self, DISPLAY_PROTECTION_MAIN_THREAD_TIMEOUT, DisplayProtectionManager,
     EVENT_DISPLAY_PROTECTION_STATUS,
 };
+use crate::editor_runtime::EditorRuntimeManager;
 use crate::error::DesktopError;
+use crate::lok_bridge::LokBridgeManager;
 use crate::state::{DesktopAppState, SessionLifecycleStatus};
 
 /// Non-secret Tauri event emitted when the session transitions to locked and
@@ -605,15 +607,24 @@ pub async fn logout(
     Ok(resp)
 }
 
-/// Immediately purges all open document sessions and in-memory tokens and locks the desktop session.
+/// Performs a strictly bounded best-effort pre-lock encrypted draft flush for dirty sessions
+/// (when vault keys are live and display protection is compliant) and unconditionally purges
+/// all open document sessions and in-memory tokens before locking the desktop session.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn lock_session(
+pub async fn lock_session(
     app: AppHandle,
     state: State<'_, Arc<DesktopAppState>>,
+    editor: State<'_, Arc<EditorRuntimeManager>>,
+    lok_bridge: State<'_, Arc<LokBridgeManager>>,
 ) -> Result<LockSessionResponseDto, DesktopError> {
     exit_main_window_fullscreen_best_effort(&app);
-    let resp = state.lock_session();
+    let resp = crate::draft_ipc::lock_session_with_bounded_draft_flush(
+        state.inner(),
+        editor.inner(),
+        lok_bridge.inner(),
+    )
+    .await;
     let _ = app.emit(
         EVENT_SESSION_LOCKED,
         SessionPurgeEventDto {

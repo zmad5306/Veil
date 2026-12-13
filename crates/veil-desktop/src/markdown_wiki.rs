@@ -37,7 +37,7 @@ use crate::editor_io::{
 };
 use crate::editor_runtime::{
     DEFAULT_MAX_EDITOR_DOCUMENT_BYTES, EditableDocumentContent, EditableDocumentFormat,
-    EditorRuntimeManager,
+    EditorApplyEditRequest, EditorDraftSnapshot, EditorEditOperation, EditorRuntimeManager,
 };
 use crate::error::DesktopError;
 use crate::state::DesktopAppState;
@@ -5123,6 +5123,96 @@ pub fn wiki_parse_active_document_inner(
         }
         Err(err) => Err(err),
     }
+}
+
+/// Captures dirty Markdown Wiki bytes into a swap-pinned [`SecretBuffer`] registered in
+/// `registry` for local encrypted draft persistence (`#189`).
+///
+/// - When `markdown_content` is `None`: performs zero-IPC host-side capture directly from
+///   `EditorRuntimeManager`.
+/// - When `markdown_content` is `Some`: strictly requires an active `Editable`
+///   [`EditableDocumentFormat::Markdown`] session (rejecting Basic & LOK sessions fail-closed),
+///   validates NUL-free size bounds, synchronizes the host `EditorRuntimeManager` buffer
+///   (`dirty = true` so `wiki_parse_active_document_inner` reflects the latest content),
+///   immediately purges the incoming `SecretText`, and returns the `SecretBuffer` snapshot.
+pub(crate) fn sync_and_capture_wiki_draft(
+    state: &DesktopAppState,
+    editor: &EditorRuntimeManager,
+    document_session_id: Uuid,
+    expected_session_id: Option<Uuid>,
+    markdown_content: Option<SecretText>,
+    registry: &PurgeRegistry,
+) -> Result<EditorDraftSnapshot, DesktopError> {
+    state.ensure_sandbox_allowed()?;
+    state.ensure_display_capture_protection_for_document_access()?;
+
+    if let Some(secret_text) = markdown_content {
+        let secret_handle = registry.register_secret(secret_text);
+        if editor.session_format(document_session_id) != Some(EditableDocumentFormat::Markdown) {
+            secret_handle.purge_now();
+            return Err(DesktopError::InvalidInput(
+                "markdown_content is only permitted for active editable Markdown Wiki sessions"
+                    .to_owned(),
+            ));
+        }
+        let max_bytes = editor.config().max_document_bytes;
+        let validated_res = secret_handle.with_lock(|st| {
+            let raw = st.expose_secret();
+            if raw.len() > max_bytes {
+                return Err(DesktopError::InvalidInput(format!(
+                    "markdown draft content exceeds maximum editable size of {max_bytes} bytes"
+                )));
+            }
+            if raw.as_bytes().contains(&0) {
+                return Err(DesktopError::InvalidInput(
+                    "markdown draft content must not contain NUL bytes".to_owned(),
+                ));
+            }
+            Ok::<Zeroizing<String>, DesktopError>(Zeroizing::new(raw.to_owned()))
+        });
+        secret_handle.purge_now();
+        let mut validated_text = validated_res?;
+
+        if let Some(expected) = expected_session_id {
+            state.verify_authenticated_session_continuity(expected, Some(document_session_id))?;
+        }
+
+        // Compare against active session buffer bytes BEFORE applying an edit so an
+        // unchanged `markdown_content` tick never dirties a clean Markdown session or
+        // triggers a redundant `.vdraft` encryption/write.
+        let current_snap = editor.export_draft_secret_buffer(
+            state,
+            document_session_id,
+            expected_session_id,
+            registry,
+        )?;
+        if current_snap.format != EditableDocumentFormat::Markdown {
+            current_snap.plaintext_handle.purge_now();
+            return Err(DesktopError::InvalidInput(
+                "markdown_content is only permitted for active editable Markdown Wiki sessions"
+                    .to_owned(),
+            ));
+        }
+        let unchanged = current_snap.plaintext_handle.with_lock(|cur_buf| {
+            let cur_slice = cur_buf.try_as_slice().map_err(DesktopError::from)?;
+            Ok::<bool, DesktopError>(cur_slice == validated_text.as_bytes())
+        })?;
+        if unchanged {
+            return Ok(current_snap);
+        }
+        current_snap.plaintext_handle.purge_now();
+
+        let text = std::mem::take(&mut *validated_text);
+        let _updated = editor.apply_edit(
+            state,
+            EditorApplyEditRequest {
+                document_session_id,
+                operation: EditorEditOperation::ReplaceText { text },
+            },
+        )?;
+    }
+
+    editor.export_draft_secret_buffer(state, document_session_id, expected_session_id, registry)
 }
 
 /// Tauri IPC command: creates a new encrypted Markdown wiki page in an `Editable` workspace.

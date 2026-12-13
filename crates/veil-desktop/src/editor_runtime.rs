@@ -45,6 +45,7 @@ use veil_sandbox::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::draft_store::DraftEditorKind;
 use crate::error::DesktopError;
 use crate::ooxml::{
     self, MAX_DOCX_PARAGRAPHS, MAX_PPTX_SLIDES, MAX_XLSX_COLS, MAX_XLSX_ROWS, MAX_XLSX_SHEETS,
@@ -2679,6 +2680,28 @@ pub struct EditorTeardownSummary {
 // Active Editor Session & Manager State
 // ---------------------------------------------------------------------------
 
+/// Host-side zero-IPC snapshot of an active Basic or Markdown Wiki editor buffer
+/// captured into a swap-pinned [`SecretBuffer`] registered in the caller's [`PurgeRegistry`].
+pub(crate) struct EditorDraftSnapshot {
+    pub(crate) plaintext_handle: SharedSecretHandle<SecretBuffer>,
+    pub(crate) editor_kind: DraftEditorKind,
+    pub(crate) dirty: bool,
+    pub(crate) revision: u64,
+    pub(crate) format: EditableDocumentFormat,
+}
+
+impl fmt::Debug for EditorDraftSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EditorDraftSnapshot")
+            .field("editor_kind", &self.editor_kind)
+            .field("dirty", &self.dirty)
+            .field("revision", &self.revision)
+            .field("format", &self.format)
+            .field("plaintext", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
 struct ActiveEditorSession {
     document_session_id: Uuid,
     owner_session_id: Uuid,
@@ -3841,6 +3864,282 @@ impl EditorRuntimeManager {
         lock_unpoisoned(&self.inner)
             .sessions
             .contains_key(&document_session_id)
+    }
+
+    /// Returns `true` if `document_session_id` has an open editor session with unsaved edits.
+    #[must_use]
+    pub(crate) fn is_session_dirty(&self, document_session_id: Uuid) -> bool {
+        lock_unpoisoned(&self.inner)
+            .sessions
+            .get(&document_session_id)
+            .is_some_and(|session| session.dirty)
+    }
+
+    /// Returns the [`EditableDocumentFormat`] of an open editor session, if present.
+    #[must_use]
+    pub(crate) fn session_format(
+        &self,
+        document_session_id: Uuid,
+    ) -> Option<EditableDocumentFormat> {
+        lock_unpoisoned(&self.inner)
+            .sessions
+            .get(&document_session_id)
+            .map(|session| session.format)
+    }
+
+    /// Exports the current in-RAM Basic / Markdown Wiki editor buffer strictly inside Rust
+    /// memory into a swap-pinned [`SecretBuffer`] registered in `registry` (zero IPC crossing).
+    ///
+    /// Enforces persistence hardening, display-capture protection, OS sandbox posture, `#44`
+    /// watermark fail-closed latch & verification, `expected_session_id`, and authenticated
+    /// session continuity.
+    pub(crate) fn export_draft_secret_buffer(
+        &self,
+        state: &DesktopAppState,
+        document_session_id: Uuid,
+        expected_session_id: Option<Uuid>,
+        registry: &PurgeRegistry,
+    ) -> Result<EditorDraftSnapshot, DesktopError> {
+        self.config.validate()?;
+        state.ensure_display_capture_protection_for_document_access()?;
+        state.ensure_sandbox_allowed()?;
+
+        if let Some(reason) = state
+            .watermark_state()
+            .fail_closed_reason(document_session_id)
+        {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "watermark fail-closed tripped for document: {reason}"
+            )));
+        }
+
+        let owner_session_id = {
+            let guard = lock_unpoisoned(&self.inner);
+            let Some(session) = guard.sessions.get(&document_session_id) else {
+                return Err(DesktopError::DocumentSessionNotFound(document_session_id));
+            };
+            session.owner_session_id
+        };
+
+        if let Some(expected) = expected_session_id
+            && expected != owner_session_id
+        {
+            return Err(DesktopError::SessionLocked(
+                "editor session ownership does not match expected_session_id".to_owned(),
+            ));
+        }
+
+        state
+            .verify_authenticated_session_continuity(owner_session_id, Some(document_session_id))?;
+
+        state.watermark_state().ensure_document_watermark_verified(
+            state,
+            document_session_id,
+            Some(owner_session_id),
+            false,
+        )?;
+
+        let guard = lock_unpoisoned(&self.inner);
+        let Some(session) = guard.sessions.get(&document_session_id) else {
+            return Err(DesktopError::DocumentSessionNotFound(document_session_id));
+        };
+        if session.owner_session_id != owner_session_id {
+            return Err(DesktopError::SessionLocked(
+                "editor session ownership changed before draft export".to_owned(),
+            ));
+        }
+
+        let editor_kind = match session.format {
+            EditableDocumentFormat::Markdown => DraftEditorKind::MarkdownWiki,
+            EditableDocumentFormat::Txt
+            | EditableDocumentFormat::Docx
+            | EditableDocumentFormat::Xlsx
+            | EditableDocumentFormat::Pptx => DraftEditorKind::Basic,
+        };
+        let dirty = session.dirty;
+        let revision = session.revision;
+        let format = session.format;
+
+        let secret_buf = session.plaintext_handle.with_lock(|buf| {
+            let slice = buf.try_as_slice().map_err(DesktopError::from)?;
+            if slice.len() > self.config.max_document_bytes {
+                return Err(DesktopError::InvalidInput(format!(
+                    "editor buffer exceeds maximum editable size of {} bytes",
+                    self.config.max_document_bytes
+                )));
+            }
+            SecretBuffer::with_policy(slice, MemoryLockPolicy::BestEffort)
+                .map_err(DesktopError::from)
+        })?;
+        let plaintext_handle = registry.register_secret(secret_buf);
+
+        Ok(EditorDraftSnapshot {
+            plaintext_handle,
+            editor_kind,
+            dirty,
+            revision,
+            format,
+        })
+    }
+
+    /// Loads decrypted draft bytes strictly inside Rust memory into an active Basic or Markdown
+    /// Wiki editor session marked `dirty = true` (requiring explicit user Save to publish).
+    ///
+    /// Supports both post-crash opening (installing a new `ActiveEditorSession` bound to
+    /// `document_session_id`) and in-place reload of an already-open editor session.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn load_recovered_draft_buffer(
+        self: &Arc<Self>,
+        state: &DesktopAppState,
+        document_session_id: Uuid,
+        expected_session_id: Option<Uuid>,
+        recovered_plaintext: &SecretBuffer,
+    ) -> Result<EditorBufferDto, DesktopError> {
+        self.config.validate()?;
+        let start_epoch = lock_unpoisoned(&self.inner).teardown_epoch;
+        state.ensure_display_capture_protection_for_document_access()?;
+        state.ensure_sandbox_allowed()?;
+
+        if let Some(reason) = state
+            .watermark_state()
+            .fail_closed_reason(document_session_id)
+        {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "watermark fail-closed tripped for document: {reason}"
+            )));
+        }
+
+        let recovered_slice = recovered_plaintext.try_as_slice()?;
+        if recovered_slice.len() > self.config.max_document_bytes {
+            return Err(DesktopError::InvalidInput(format!(
+                "recovered draft exceeds maximum editable size of {} bytes",
+                self.config.max_document_bytes
+            )));
+        }
+
+        let (summary, owner_session_id, doc_registry, format) = state
+            .with_editable_document_plaintext(
+                document_session_id,
+                expected_session_id,
+                |summary, _| {
+                    let format = EditableDocumentFormat::detect(
+                        &summary.original_filename,
+                        &summary.mime_hint,
+                    )?;
+                    Ok(format)
+                },
+            )?;
+
+        state.watermark_state().ensure_document_watermark_verified(
+            state,
+            document_session_id,
+            Some(owner_session_id),
+            true,
+        )?;
+
+        let (content, canonical_bytes) = parse_and_canonicalize_with_limit(
+            format,
+            recovered_slice,
+            self.config.max_document_bytes,
+        )?;
+
+        if canonical_bytes.len() > self.config.max_document_bytes {
+            return Err(DesktopError::InvalidInput(format!(
+                "canonicalized recovered draft exceeds maximum editable size of {} bytes",
+                self.config.max_document_bytes
+            )));
+        }
+
+        let runtime_health = self.ensure_healthy_internal(start_epoch, Some(owner_session_id))?;
+
+        let next_bytes = canonical_bytes.len();
+        let next_sha256 = hex::encode(Sha256::digest(&canonical_bytes));
+        let now = Utc::now();
+
+        let doc_purge_registry = PurgeRegistry::new();
+        let secret_buf = SecretBuffer::with_policy(&canonical_bytes, MemoryLockPolicy::NoLock)?;
+        let plaintext_handle = doc_purge_registry.register_secret(secret_buf);
+        drop(canonical_bytes);
+
+        let mut candidate_session = ActiveEditorSession {
+            document_session_id: summary.document_session_id,
+            owner_session_id,
+            workspace_id: summary.workspace_id,
+            resource_id: summary.resource_id,
+            original_filename: summary.original_filename,
+            virtual_path: summary.virtual_path,
+            format,
+            revision: 2,
+            dirty: true,
+            opened_at: now,
+            modified_at: now,
+            plaintext_bytes: next_bytes,
+            plaintext_sha256: next_sha256,
+            doc_purge_registry,
+            plaintext_handle,
+            content,
+        };
+
+        let doc_hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_fired_flag = Arc::clone(&doc_hook_fired);
+        let weak_mgr = Arc::downgrade(self);
+        let doc_id = summary.document_session_id;
+        doc_registry.register_hook(move |_reason| {
+            hook_fired_flag.store(true, Ordering::SeqCst);
+            if let Some(mgr) = weak_mgr.upgrade() {
+                let _ = mgr.close_session(doc_id);
+            }
+        });
+
+        if let Err(err) = state
+            .ensure_display_capture_protection_for_document_access()
+            .and_then(|()| {
+                state.verify_authenticated_session_continuity(owner_session_id, Some(doc_id))
+            })
+            .and_then(|()| {
+                state.watermark_state().ensure_document_watermark_verified(
+                    state,
+                    doc_id,
+                    Some(owner_session_id),
+                    true,
+                )
+            })
+        {
+            let _ = candidate_session.purge_and_zeroize();
+            return Err(err);
+        }
+
+        let dto = {
+            let mut guard = lock_unpoisoned(&self.inner);
+            if guard.teardown_epoch != start_epoch {
+                drop(guard);
+                let _ = candidate_session.purge_and_zeroize();
+                return Err(DesktopError::SessionLocked(
+                    "editor runtime was torn down before recovered draft could be committed"
+                        .to_owned(),
+                ));
+            }
+            if doc_hook_fired.load(Ordering::SeqCst) {
+                drop(guard);
+                let _ = candidate_session.purge_and_zeroize();
+                return Err(DesktopError::DocumentSessionNotFound(doc_id));
+            }
+            if let Some(mut existing) = guard.sessions.remove(&doc_id) {
+                candidate_session.revision = existing.revision.saturating_add(1).max(2);
+                candidate_session.opened_at = existing.opened_at;
+                let _ = existing.purge_and_zeroize();
+            }
+            guard.sessions.insert(doc_id, candidate_session);
+            let mut updated_health = runtime_health;
+            updated_health.active_editor_sessions = guard.sessions.len();
+            guard
+                .sessions
+                .get(&doc_id)
+                .map(|s| s.to_dto(updated_health))
+                .ok_or(DesktopError::DocumentSessionNotFound(doc_id))?
+        };
+
+        Ok(dto)
     }
 
     /// Returns all currently open editor session identifiers.

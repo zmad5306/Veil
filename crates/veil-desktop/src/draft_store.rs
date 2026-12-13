@@ -803,6 +803,93 @@ impl EncryptedDraftStore {
         }
     }
 
+    /// Reads and structurally verifies the opaque outer [`DraftHeader`] for
+    /// `(user_id, device_id, workspace_id, resource_id)` without decrypting payload bytes.
+    ///
+    /// Returns `Ok(None)` if no draft exists or if the persisted draft has expired.
+    /// Fails closed on symlinks, hardlinks, non-regular files, or mismatched outer scope.
+    pub fn read_draft_header(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+    ) -> Result<Option<DraftHeader>, DesktopError> {
+        let scope = DraftScope::new(
+            user_id.as_str(),
+            device_id.as_str(),
+            workspace_id.as_str(),
+            resource_id.as_str(),
+        )?;
+        let now = (self.clock)();
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let Some(anchored) = anchor_existing_drafts_dir(&self.config.config_dir)? else {
+            return Ok(None);
+        };
+
+        let target_path = draft_file_path(&anchored.canonical_dir, &scope.draft_id);
+        let Some(header) =
+            read_draft_header_nofollow(&target_path, self.config.max_draft_file_bytes())?
+        else {
+            return Ok(None);
+        };
+        if header.draft_id != scope.draft_id
+            || header.user_id != scope.user_id
+            || header.device_id != scope.device_id
+            || header.workspace_id != scope.workspace_id
+            || header.resource_id != scope.resource_id
+        {
+            return Err(DesktopError::SecurityPolicyViolation(
+                "encrypted draft outer header does not match requested scope".to_owned(),
+            ));
+        }
+        if is_expired(header.updated_at, now, self.config.ttl) {
+            return Ok(None);
+        }
+        Ok(Some(header))
+    }
+
+    /// Returns `true` iff a non-expired, structurally valid encrypted draft exists on disk
+    /// for `(user_id, device_id, workspace_id, resource_id)` without decrypting it.
+    pub fn has_draft(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+    ) -> Result<bool, DesktopError> {
+        Ok(self
+            .read_draft_header(user_id, device_id, workspace_id, resource_id)?
+            .is_some())
+    }
+
+    /// Scans `<config_dir>/drafts` and securely removes expired encrypted drafts (and
+    /// expired orphaned `.vdraft.tmp` files) scoped strictly to `(user_id, device_id)`.
+    ///
+    /// Scoped pruning prevents policy-rejected files belonging to other users from causing
+    /// cross-user denial of service when listing or autosaving drafts for the active user.
+    pub fn prune_expired_for_user_device(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<usize, DesktopError> {
+        let now = (self.clock)();
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let Some(anchored) = anchor_existing_drafts_dir(&self.config.config_dir)? else {
+            return Ok(0);
+        };
+
+        self.prune_expired_locked(&anchored, now, Some((user_id, device_id)))
+    }
+
     /// Scans `<config_dir>/drafts` and securely removes every encrypted draft (and orphaned
     /// crash `.vdraft.tmp` file) whose timestamp has reached or exceeded the configured TTL
     /// (or exceeds the forward clock-skew tolerance).
