@@ -1292,3 +1292,437 @@ fn linux_proc_mem_verifies_scenario_8_ed25519_signing_and_packed_v3_scrubbing() 
         assert_eq!(count_sentinel_in_process_memory(s), 0);
     }
 }
+
+#[test]
+fn scenario_9_sealed_draft_scrubs_cleanly_under_purge_registry() {
+    use veil_crypto::{
+        DraftDeviceKeyPair, DraftEditorKind, DraftMetadata, DraftRecipientPublicKey, DraftScope,
+        HybridClientKeyPair, SealedDraft,
+    };
+
+    let policy = MemoryLockPolicy::BestEffort;
+    let kp = HybridClientKeyPair::generate(policy).unwrap();
+    let registry = PurgeRegistry::new();
+    let scope = DraftScope::new(
+        "usr_draft_scrub",
+        "dev_draft_scrub",
+        "ws_draft_scrub",
+        "res_draft_scrub",
+    )
+    .unwrap();
+    let now = Utc::now();
+    let plaintext = SecretBuffer::with_policy(
+        b"confidential local draft content",
+        MemoryLockPolicy::NoLock,
+    )
+    .unwrap();
+    let metadata = DraftMetadata::for_plaintext(
+        "/Projects/Confidential/Budget.xlsx",
+        "Budget.xlsx",
+        DraftEditorKind::RichOffice,
+        Some("blob_base_99".to_owned()),
+        5,
+        2,
+        now,
+        &plaintext,
+    )
+    .unwrap();
+
+    let draft = SealedDraft::seal(
+        &scope,
+        &metadata,
+        &plaintext,
+        DraftRecipientPublicKey::Hybrid(kp.public_key()),
+        CipherSuite::ChaCha20Poly1305,
+        now,
+        policy,
+        &registry,
+    )
+    .unwrap();
+    let wire = draft.to_bytes().unwrap();
+    let decoded = SealedDraft::from_bytes(&wire).unwrap();
+    let opened = decoded
+        .open(&scope, DraftDeviceKeyPair::Hybrid(&kp), &registry)
+        .unwrap();
+    assert_eq!(opened.plaintext.as_slice(), plaintext.as_slice());
+    assert_eq!(opened.metadata, metadata);
+
+    let h_kp = registry.register_secret(kp);
+    let h_opened = registry.register_secret(opened);
+    let report = registry.on_file_close();
+    assert_eq!(report.purged_targets, 2);
+    assert!(h_kp.is_purged());
+    assert!(h_opened.is_purged());
+    assert_eq!(
+        h_opened.with_lock(|d| d.plaintext.try_as_slice().map(<[u8]>::len)),
+        Err(CryptoError::SecretPurged)
+    );
+
+    // Keystore v3 packed 128-byte SecretBuffer zero-copy open & purge verification.
+    let mut packed_v3 =
+        SecretBuffer::zeroed(veil_crypto::PACKED_V3_KEYSTORE_PLAINTEXT_LEN, policy).unwrap();
+    for (idx, b) in packed_v3.as_mut_slice().iter_mut().enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *b = ((idx * 41) ^ 0x3C) as u8;
+        }
+    }
+    let v3_pk = veil_crypto::derive_hybrid_public_key_from_packed_v3(&packed_v3).unwrap();
+    let v3_draft = SealedDraft::seal(
+        &scope,
+        &metadata,
+        &plaintext,
+        DraftRecipientPublicKey::Hybrid(&v3_pk),
+        CipherSuite::Aes256Gcm,
+        now,
+        policy,
+        &registry,
+    )
+    .unwrap();
+    let v3_opened = v3_draft
+        .open(
+            &scope,
+            DraftDeviceKeyPair::HybridPackedV3(&packed_v3),
+            &registry,
+        )
+        .unwrap();
+    assert_eq!(v3_opened.plaintext.as_slice(), plaintext.as_slice());
+    assert_eq!(v3_opened.metadata, metadata);
+
+    let reg_v3 = PurgeRegistry::new();
+    let h_packed = reg_v3.register_secret(packed_v3);
+    let h_v3_opened = reg_v3.register_secret(v3_opened);
+    assert_eq!(reg_v3.on_file_close().purged_targets, 2);
+    assert!(h_packed.is_purged());
+    assert!(h_v3_opened.is_purged());
+    assert_eq!(
+        h_packed.with_lock(|buf| v3_draft
+            .open(&scope, DraftDeviceKeyPair::HybridPackedV3(buf), &reg_v3)
+            .map(|_| ())),
+        Err(CryptoError::SecretPurged)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn linux_proc_mem_scan_proves_zero_residual_sealed_draft_sentinels_after_close_and_drop() {
+    use std::fs::{self, File};
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    use sha2::{Digest as _, Sha256};
+    use veil_crypto::{
+        DraftDeviceKeyPair, DraftEditorKind, DraftMetadata, DraftRecipientPublicKey, DraftScope,
+        HybridClientKeyPair, MlKem768SecretSeed, SealedDraft, X25519SecretKey,
+        unwrap_key_hybrid_with_policy,
+    };
+    use zeroize::Zeroize as _;
+
+    struct MaskedPattern {
+        mask: u8,
+        bytes: Vec<u8>,
+    }
+
+    impl MaskedPattern {
+        fn binary_32(domain: &[u8], mask: u8) -> Self {
+            let digest: [u8; 32] = Sha256::digest(domain).into();
+            Self {
+                mask,
+                bytes: digest.iter().map(|&b| b ^ mask).collect(),
+            }
+        }
+
+        fn from_raw(raw: &[u8], mask: u8) -> Self {
+            Self {
+                mask,
+                bytes: raw.iter().map(|&b| b ^ mask).collect(),
+            }
+        }
+
+        fn ascii_token(domain: &[u8], prefix: &str, suffix: &str, mask: u8) -> Self {
+            let digest: [u8; 32] = Sha256::digest(domain).into();
+            let hex_part = hex::encode(&digest[..16]);
+            let bytes = prefix
+                .bytes()
+                .chain(hex_part.bytes())
+                .chain(suffix.bytes())
+                .map(|b| b ^ mask)
+                .collect();
+            Self { mask, bytes }
+        }
+
+        fn to_secret(&self, policy: MemoryLockPolicy) -> SecretBuffer {
+            let mut buf = SecretBuffer::zeroed(self.bytes.len(), policy).unwrap();
+            for (dst, &m) in buf.as_mut_slice().iter_mut().zip(self.bytes.iter()) {
+                *dst = m ^ self.mask;
+            }
+            buf
+        }
+
+        fn to_tiled_secret(&self, total_len: usize, policy: MemoryLockPolicy) -> SecretBuffer {
+            let mut buf = SecretBuffer::zeroed(total_len, policy).unwrap();
+            let n = self.bytes.len();
+            for (idx, dst) in buf.as_mut_slice().iter_mut().enumerate() {
+                *dst = self.bytes[idx % n] ^ self.mask;
+            }
+            buf
+        }
+
+        fn to_pair_secret(first: &Self, second: &Self, policy: MemoryLockPolicy) -> SecretBuffer {
+            let mut buf =
+                SecretBuffer::zeroed(first.bytes.len() + second.bytes.len(), policy).unwrap();
+            let slice = buf.as_mut_slice();
+            for (dst, &m) in slice[..first.bytes.len()]
+                .iter_mut()
+                .zip(first.bytes.iter())
+            {
+                *dst = m ^ first.mask;
+            }
+            for (dst, &m) in slice[first.bytes.len()..]
+                .iter_mut()
+                .zip(second.bytes.iter())
+            {
+                *dst = m ^ second.mask;
+            }
+            buf
+        }
+
+        fn materialize_string(&self) -> String {
+            let bytes: Vec<u8> = self.bytes.iter().map(|&m| m ^ self.mask).collect();
+            String::from_utf8(bytes).unwrap()
+        }
+    }
+
+    fn count_pattern_in_process_memory(needle: &MaskedPattern) -> usize {
+        let n = needle.bytes.len();
+        assert!(n >= 2);
+        let stack_anchor: u8 = 0;
+        let current_stack_addr = core::ptr::from_ref(&stack_anchor) as usize;
+        let maps = fs::read_to_string("/proc/self/maps").unwrap();
+        let mut mem = File::open("/proc/self/mem").unwrap();
+        let mut read_buf =
+            SecretBuffer::zeroed(64 * 1024 + n, MemoryLockPolicy::BestEffort).unwrap();
+        let self_start = read_buf.as_slice().as_ptr() as usize;
+        let self_end = self_start + read_buf.len();
+        let first = needle.bytes[0] ^ needle.mask;
+        let last = needle.bytes[n - 1] ^ needle.mask;
+        let mut total_hits = 0usize;
+
+        let mut scan_range = |start: usize, end: usize| {
+            let mut pos = start;
+            let mut carry = 0usize;
+            while pos < end {
+                let to_read = (end - pos).min(64 * 1024);
+                if mem.seek(SeekFrom::Start(pos as u64)).is_err() {
+                    break;
+                }
+                let Ok(read_n) = mem.read(&mut read_buf.as_mut_slice()[carry..carry + to_read])
+                else {
+                    carry = 0;
+                    pos = pos.saturating_add(4096);
+                    continue;
+                };
+                if read_n == 0 {
+                    break;
+                }
+                let valid = carry + read_n;
+                {
+                    let slice = &read_buf.as_slice()[..valid];
+                    if valid >= n {
+                        let mut i = 0usize;
+                        while i <= valid - n {
+                            if slice[i] == first && slice[i + n - 1] == last {
+                                let matched = (1..n - 1)
+                                    .all(|j| (slice[i + j] ^ needle.mask) == needle.bytes[j]);
+                                if matched {
+                                    total_hits += 1;
+                                    i += n;
+                                    continue;
+                                }
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                let overlap = n - 1;
+                if valid > overlap {
+                    read_buf
+                        .as_mut_slice()
+                        .copy_within(valid - overlap..valid, 0);
+                    carry = overlap;
+                } else {
+                    carry = valid;
+                }
+                read_buf.as_mut_slice()[carry..].zeroize();
+                pos = pos.saturating_add(read_n);
+            }
+            read_buf.as_mut_slice().zeroize();
+        };
+
+        for line in maps.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(range), Some(perms)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let _ = (parts.next(), parts.next(), parts.next());
+            let path = parts.next().unwrap_or("");
+            if !perms.starts_with("rw") || !perms.ends_with('p') {
+                continue;
+            }
+            if matches!(path, "[stack]" | "[vvar]" | "[vdso]" | "[vsyscall]") {
+                continue;
+            }
+            let Some((s, e)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(start), Ok(end)) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
+            else {
+                continue;
+            };
+            if end <= start || (start <= current_stack_addr && current_stack_addr < end) {
+                continue;
+            }
+            if end <= self_start || start >= self_end {
+                scan_range(start, end);
+            } else {
+                if start < self_start {
+                    scan_range(start, self_start);
+                }
+                if self_end < end {
+                    scan_range(self_end, end);
+                }
+            }
+        }
+
+        read_buf.purge();
+        total_hits
+    }
+
+    let _proc_mem_guard = PROC_MEM_SCAN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let policy = MemoryLockPolicy::BestEffort;
+
+    let d_sentinel = MaskedPattern::binary_32(b"veil-integ-draft-mlkem-d-v1", 0x31);
+    let z_sentinel = MaskedPattern::binary_32(b"veil-integ-draft-mlkem-z-v1", 0x42);
+    let x25519_sentinel = MaskedPattern::binary_32(b"veil-integ-draft-x25519-sk-v1", 0x53);
+    let pt_sentinel = MaskedPattern::binary_32(b"veil-integ-draft-plaintext-v1", 0x64);
+    let fname_sentinel =
+        MaskedPattern::ascii_token(b"veil-integ-draft-fname-v1", "draft_file_", ".md", 0x75);
+    let vpath_sentinel = MaskedPattern::ascii_token(
+        b"veil-integ-draft-vpath-v1",
+        "/Private/Notes/draft_",
+        ".md",
+        0x86,
+    );
+
+    let scope = DraftScope::new(
+        "usr_proc_draft",
+        "dev_proc_draft",
+        "ws_proc_draft",
+        "res_proc_draft",
+    )
+    .unwrap();
+    let now = Utc::now();
+
+    let (wire_bytes, dek_sentinel) = {
+        let seal_registry = PurgeRegistry::new();
+        let seed_buf = MaskedPattern::to_pair_secret(&d_sentinel, &z_sentinel, policy);
+        let x25519_buf = x25519_sentinel.to_secret(policy);
+        let kp = HybridClientKeyPair::from_secret_keys(
+            X25519SecretKey::from_secret_buffer(x25519_buf).unwrap(),
+            MlKem768SecretSeed::from_secret_buffer(seed_buf).unwrap(),
+        )
+        .unwrap();
+        let pt = pt_sentinel.to_tiled_secret(32 * 1024, MemoryLockPolicy::NoLock);
+        let meta = DraftMetadata::for_plaintext(
+            vpath_sentinel.materialize_string(),
+            fname_sentinel.materialize_string(),
+            DraftEditorKind::MarkdownWiki,
+            Some("blob_proc_01".to_owned()),
+            2,
+            1,
+            now,
+            &pt,
+        )
+        .unwrap();
+        let sealed = SealedDraft::seal(
+            &scope,
+            &meta,
+            &pt,
+            DraftRecipientPublicKey::Hybrid(kp.public_key()),
+            CipherSuite::Aes256Gcm,
+            now,
+            policy,
+            &seal_registry,
+        )
+        .unwrap();
+        let dek_sentinel = {
+            let dek_raw = unwrap_key_hybrid_with_policy(
+                sealed.wrapped_dek(),
+                &kp,
+                &sealed.dek_wrap_aad(),
+                policy,
+            )
+            .unwrap();
+            MaskedPattern::from_raw(dek_raw.as_slice(), 0x97)
+        };
+        (sealed.to_bytes().unwrap(), dek_sentinel)
+    };
+
+    // Post-seal: 0 residual bytes of plaintext, metadata, private keys, or random DEK.
+    for s in [
+        &d_sentinel,
+        &z_sentinel,
+        &x25519_sentinel,
+        &pt_sentinel,
+        &fname_sentinel,
+        &vpath_sentinel,
+        &dek_sentinel,
+    ] {
+        assert_eq!(count_pattern_in_process_memory(s), 0);
+    }
+
+    let registry = PurgeRegistry::new();
+    {
+        let seed_buf = MaskedPattern::to_pair_secret(&d_sentinel, &z_sentinel, policy);
+        let x25519_buf = x25519_sentinel.to_secret(policy);
+        let kp = HybridClientKeyPair::from_secret_keys(
+            X25519SecretKey::from_secret_buffer(x25519_buf).unwrap(),
+            MlKem768SecretSeed::from_secret_buffer(seed_buf).unwrap(),
+        )
+        .unwrap();
+        let decoded = SealedDraft::from_bytes(&wire_bytes).unwrap();
+        let opened = decoded
+            .open(&scope, DraftDeviceKeyPair::Hybrid(&kp), &registry)
+            .unwrap();
+
+        let _h_kp = registry.register_secret(kp);
+        let _h_opened = registry.register_secret(opened);
+
+        // Positive controls while open; ephemeral DEK must already be scrubbed!
+        assert!(count_pattern_in_process_memory(&d_sentinel) >= 1);
+        assert!(count_pattern_in_process_memory(&z_sentinel) >= 1);
+        assert!(count_pattern_in_process_memory(&x25519_sentinel) >= 1);
+        assert!(count_pattern_in_process_memory(&pt_sentinel) >= 1);
+        assert!(count_pattern_in_process_memory(&fname_sentinel) >= 1);
+        assert!(count_pattern_in_process_memory(&vpath_sentinel) >= 1);
+        assert_eq!(count_pattern_in_process_memory(&dek_sentinel), 0);
+
+        let report = registry.on_file_close();
+        assert_eq!(report.purged_targets, 2);
+    }
+
+    std::hint::black_box(&wire_bytes);
+    for s in [
+        &d_sentinel,
+        &z_sentinel,
+        &x25519_sentinel,
+        &pt_sentinel,
+        &fname_sentinel,
+        &vpath_sentinel,
+        &dek_sentinel,
+    ] {
+        assert_eq!(count_pattern_in_process_memory(s), 0);
+    }
+}

@@ -7,6 +7,8 @@
 //! `// SAFETY:` proofs enforced by `clippy::undocumented_unsafe_blocks`.
 
 pub mod aead;
+#[forbid(unsafe_code)]
+pub mod draft;
 pub mod envelope;
 pub mod error;
 pub mod memory;
@@ -21,6 +23,13 @@ pub use aead::{
     encrypt_bytes, encrypt_bytes_chunked, encrypt_bytes_pinned, encrypt_bytes_with_policy,
     encrypt_stream, generate_nonce, inspect_header, reencrypt_with_nonce_rotation,
     rotate_payload_key, rotate_stream,
+};
+pub use draft::{
+    DRAFT_AAD_DOMAIN, DraftDeviceKeyPair, DraftEditorKind, DraftHeader, DraftMetadata,
+    DraftRecipientPublicKey, DraftScope, MAX_DRAFT_HEADER_WIRE_BYTES, MAX_DRAFT_OPAQUE_ID_LEN,
+    MAX_DRAFT_PLAINTEXT_BYTES, MAX_ENCRYPTED_DRAFT_BODY_LEN, MAX_ENCRYPTED_DRAFT_METADATA_LEN,
+    MAX_SEALED_DRAFT_WIRE_BYTES, OPAQUE_DRAFT_ID_PREFIX, OpenedDraft, SEALED_DRAFT_VERSION,
+    SealedDraft, VEIL_DRAFT_MAGIC, derive_opaque_draft_id, is_valid_opaque_draft_id,
 };
 pub use envelope::{
     ClientKeyPair, EnvelopeScope, FileKeyEnvelope, HybridClientKeyPair, HybridPublicKey,

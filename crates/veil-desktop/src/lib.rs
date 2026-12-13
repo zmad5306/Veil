@@ -21,6 +21,7 @@
 
 pub mod display_protection;
 pub mod document_create;
+pub mod draft_store;
 pub mod editor_io;
 pub mod editor_runtime;
 pub mod error;
@@ -56,6 +57,15 @@ pub use crate::document_create::{
     normalize_office_filename, normalize_target_folder_path,
     upload_workspace_files_from_paths_inner, upload_workspace_files_from_paths_with_limit_inner,
     upload_workspace_files_with_picker_inner, validate_document_filename,
+};
+pub use crate::draft_store::{
+    DEFAULT_DRAFT_TTL_SECONDS, DEFAULT_MAX_DRAFT_PLAINTEXT_BYTES,
+    DEFAULT_MAX_DRAFTS_PER_USER_DEVICE, DRAFT_FILE_EXTENSION, DRAFT_FRAMING_OVERHEAD_BYTES,
+    DRAFT_TMP_SUFFIX, DRAFTS_SUBDIR, DraftDeviceKeyPair, DraftEditorKind, DraftHeader,
+    DraftMetadata, DraftRecipientPublicKey, DraftScope, DraftStoreConfig, EncryptedDraftStore,
+    MAX_DRAFT_DIR_SCAN_ENTRIES, MAX_DRAFT_FUTURE_CLOCK_SKEW_SECONDS, MAX_DRAFT_HEADER_SCAN_BYTES,
+    OPAQUE_DRAFT_ID_PREFIX, OpenedDraft, SealedDraft, derive_opaque_draft_id,
+    is_valid_opaque_draft_id, recipient_public_key_for_device,
 };
 pub use crate::editor_io::{
     ChannelPurgeObserver, DEFAULT_ANONYMOUS_PIPE_TIMEOUT, EditorIoChannelMetricsDto,
