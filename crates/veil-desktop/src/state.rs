@@ -2763,11 +2763,11 @@ impl DesktopAppState {
             return Ok(self.session_state());
         };
 
-        let refresh_api = match refresh_vault {
+        let (refresh_api, dpop_attached) = match refresh_vault {
             Some((ref dev_id, ref handle)) if !handle.is_purged() => {
-                self.api_client_for_keypair(dev_id, handle)
+                (self.api_client_for_keypair(dev_id, handle), true)
             }
-            _ => self.api.with_clock(Arc::clone(&self.clock)),
+            _ => (self.api.with_clock(Arc::clone(&self.clock)), false),
         };
 
         let mut token_snapshot = refresh_token_handle.with_lock(|t| t.clone());
@@ -2780,12 +2780,29 @@ impl DesktopAppState {
                 if matches!(
                     &err,
                     CliError::Server { status: 401, code, .. } if code == "DPOP_PROOF_MISSING"
-                ) && refresh_vault.is_none()
+                ) && !dpop_attached
                 {
                     drop(refresh_guard);
                     return Err(DesktopError::VaultLocked(
                         "session is bound to a device; unlock Veil to refresh session".to_owned(),
                     ));
+                }
+                if matches!(&err, CliError::Crypto(CryptoError::SecretPurged)) {
+                    let still_authenticated = {
+                        let slot = lock_unpoisoned(&self.session);
+                        matches!(
+                            &*slot,
+                            SessionSlot::Authenticated { session_id, .. }
+                                if *session_id == expected_session_id
+                        )
+                    };
+                    if still_authenticated {
+                        drop(refresh_guard);
+                        return Err(DesktopError::VaultLocked(
+                            "local vault keypair was purged; unlock Veil to refresh session"
+                                .to_owned(),
+                        ));
+                    }
                 }
                 let desktop_err = DesktopError::from(err);
                 let force_purge = Self::is_authoritative_refresh_revocation(&desktop_err);
@@ -2834,6 +2851,8 @@ impl DesktopAppState {
             DesktopError::Server { code, .. }
                 if code.eq_ignore_ascii_case("SESSION_REVOKED")
                     || code.eq_ignore_ascii_case("ACCOUNT_INACTIVE")
+                    || code.eq_ignore_ascii_case("DPOP_DEVICE_REVOKED")
+                    || code.eq_ignore_ascii_case("DPOP_SESSION_DEVICE_MISMATCH")
         )
     }
 
@@ -7045,6 +7064,9 @@ fn map_dpop_missing_to_vault_locked(err: CliError) -> DesktopError {
             status: 401, code, ..
         } if code == "DPOP_PROOF_MISSING" => DesktopError::VaultLocked(
             "server requires device proof-of-possession; unlock Veil to continue".to_owned(),
+        ),
+        CliError::Crypto(CryptoError::SecretPurged) => DesktopError::VaultLocked(
+            "local vault keypair was purged; unlock Veil to continue".to_owned(),
         ),
         _ => DesktopError::from(err),
     }
@@ -12752,5 +12774,38 @@ mod tests {
             "in-flight refresh observing Unauthenticated must best-effort revoke newly rotated token; got: {logouts:?}"
         );
         harness.server_handle.abort();
+    }
+
+    #[test]
+    fn dpop_secret_purged_and_authoritative_refresh_revocation_codes() {
+        let purged_err =
+            map_dpop_missing_to_vault_locked(CliError::Crypto(CryptoError::SecretPurged));
+        assert!(matches!(purged_err, DesktopError::VaultLocked(_)));
+
+        let missing_err = map_dpop_missing_to_vault_locked(CliError::Server {
+            status: 401,
+            code: "DPOP_PROOF_MISSING".to_owned(),
+            message: "missing".to_owned(),
+            retry_after_seconds: None,
+        });
+        assert!(matches!(missing_err, DesktopError::VaultLocked(_)));
+
+        for code in [
+            "SESSION_REVOKED",
+            "ACCOUNT_INACTIVE",
+            "DPOP_DEVICE_REVOKED",
+            "DPOP_SESSION_DEVICE_MISMATCH",
+        ] {
+            let err = DesktopError::Server {
+                status: 403,
+                code: code.to_owned(),
+                message: "revoked".to_owned(),
+                retry_after_seconds: None,
+            };
+            assert!(
+                DesktopAppState::is_authoritative_refresh_revocation(&err),
+                "expected {code} to trigger authoritative refresh revocation"
+            );
+        }
     }
 }

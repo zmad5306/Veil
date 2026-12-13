@@ -21,15 +21,19 @@ use veil_core::dpop::{
 };
 use veil_core::{DeviceId, UserId};
 
-use crate::auth::SessionClaims;
+use crate::auth::{AccountRole, SessionClaims};
 use crate::error::ServerError;
 use crate::http::{AppState, STEP_UP_HEADER, trim_http_ows};
 use crate::keys::{DeviceKeyStatus, DevicePublicKeyRecord};
 
 pub use veil_core::dpop::{DEVICE_ID_HEADER, DPOP_HEADER};
 
-/// Default bounded capacity of [`InMemoryDpopNonceStore`] before failing closed.
+/// Default bounded global capacity of [`InMemoryDpopNonceStore`] before failing closed.
 pub const DEFAULT_MAX_DPOP_NONCES: usize = 65_536;
+
+/// Default bounded per-device capacity of [`InMemoryDpopNonceStore`] so a single abusive
+/// device/account cannot globally exhaust the in-memory replay cache for other tenants.
+pub const DEFAULT_MAX_DPOP_NONCES_PER_DEVICE: usize = 4_096;
 
 /// Maximum buffered request body size read by [`require_device_pop`] (matches Axum's 2 MiB default).
 pub const DEFAULT_DPOP_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -66,16 +70,18 @@ type NonceExpiryEntry = (DateTime<Utc>, String, [u8; 32]);
 #[derive(Debug, Default)]
 struct InMemoryNonceState {
     entries: HashMap<(String, [u8; 32]), DateTime<Utc>>,
+    per_device_counts: HashMap<String, usize>,
     expirations: BinaryHeap<Reverse<NonceExpiryEntry>>,
 }
 
 /// Bounded, fail-closed in-memory [`DpopNonceStore`] with exact parity to `PostgresDpopNonceStore`.
 ///
-/// Never evicts unexpired nonces: if capacity is reached after pruning expired entries,
-/// it fails closed with HTTP `429 DPOP_NONCE_STORE_SATURATED`.
+/// Never evicts unexpired nonces: if either the per-device or global capacity is reached
+/// after pruning expired entries, it fails closed with HTTP `429 DPOP_NONCE_STORE_SATURATED`.
 #[derive(Debug)]
 pub struct InMemoryDpopNonceStore {
     max_entries: usize,
+    max_entries_per_device: usize,
     inner: Mutex<InMemoryNonceState>,
 }
 
@@ -86,17 +92,30 @@ impl Default for InMemoryDpopNonceStore {
 }
 
 impl InMemoryDpopNonceStore {
-    /// Creates an in-memory nonce store with [`DEFAULT_MAX_DPOP_NONCES`] capacity.
+    /// Creates an in-memory nonce store with [`DEFAULT_MAX_DPOP_NONCES`] global capacity
+    /// and [`DEFAULT_MAX_DPOP_NONCES_PER_DEVICE`] per-device capacity.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_max_entries(DEFAULT_MAX_DPOP_NONCES)
+        Self::with_limits(DEFAULT_MAX_DPOP_NONCES, DEFAULT_MAX_DPOP_NONCES_PER_DEVICE)
     }
 
-    /// Creates an in-memory nonce store with an explicit bounded capacity (`>= 1`).
+    /// Creates an in-memory nonce store with an explicit bounded global capacity (`>= 1`)
+    /// and a per-device cap bounded by `min(max_entries, DEFAULT_MAX_DPOP_NONCES_PER_DEVICE)`.
     #[must_use]
     pub fn with_max_entries(max_entries: usize) -> Self {
+        let clamped_global = max_entries.max(1);
+        let per_device = clamped_global.clamp(1, DEFAULT_MAX_DPOP_NONCES_PER_DEVICE);
+        Self::with_limits(clamped_global, per_device)
+    }
+
+    /// Creates an in-memory nonce store with explicit global and per-device caps (each `>= 1`).
+    #[must_use]
+    pub fn with_limits(max_entries: usize, max_entries_per_device: usize) -> Self {
+        let clamped_global = max_entries.max(1);
+        let clamped_per_device = max_entries_per_device.clamp(1, clamped_global);
         Self {
-            max_entries: max_entries.max(1),
+            max_entries: clamped_global,
+            max_entries_per_device: clamped_per_device,
             inner: Mutex::new(InMemoryNonceState::default()),
         }
     }
@@ -117,6 +136,15 @@ impl InMemoryDpopNonceStore {
         self.len() == 0
     }
 
+    fn decrement_device_count(state: &mut InMemoryNonceState, dev: &str) {
+        if let Some(count) = state.per_device_counts.get_mut(dev) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.per_device_counts.remove(dev);
+            }
+        }
+    }
+
     fn prune_expired(state: &mut InMemoryNonceState, now: DateTime<Utc>) {
         while let Some(Reverse((exp, _, _))) = state.expirations.peek() {
             if *exp > now {
@@ -126,6 +154,7 @@ impl InMemoryDpopNonceStore {
                 let key = (dev, hash);
                 if state.entries.get(&key) == Some(&popped_exp) {
                     state.entries.remove(&key);
+                    Self::decrement_device_count(state, &key.0);
                 }
             }
         }
@@ -150,6 +179,31 @@ impl DpopNonceStore for InMemoryDpopNonceStore {
                 return Err(ServerError::DpopReplayDetected);
             }
             guard.entries.remove(&key);
+            Self::decrement_device_count(&mut guard, &key.0);
+        }
+
+        let device_count = guard
+            .per_device_counts
+            .get(device_id.as_str())
+            .copied()
+            .unwrap_or(0);
+        if device_count >= self.max_entries_per_device {
+            let earliest_device_exp = guard
+                .entries
+                .iter()
+                .filter(|((dev, _), _)| dev == device_id.as_str())
+                .map(|(_, exp)| *exp)
+                .min();
+            let retry_after_secs = earliest_device_exp.map_or(1, |exp| {
+                let secs = (exp - now).num_seconds();
+                u64::try_from(secs.max(1)).unwrap_or(1)
+            });
+            return Err(ServerError::TooManyRequests {
+                code: "DPOP_NONCE_STORE_SATURATED",
+                message: "DPoP replay cache per-device capacity saturated; retry shortly"
+                    .to_owned(),
+                retry_after_secs,
+            });
         }
 
         if guard.entries.len() >= self.max_entries {
@@ -165,6 +219,7 @@ impl DpopNonceStore for InMemoryDpopNonceStore {
         }
 
         guard.entries.insert(key.clone(), expires_at);
+        *guard.per_device_counts.entry(key.0.clone()).or_insert(0) += 1;
         guard.expirations.push(Reverse((expires_at, key.0, key.1)));
         Ok(())
     }
@@ -551,12 +606,13 @@ pub async fn require_device_pop(
                 return Err(ServerError::DpopProofMissing);
             }
 
-            let admin_posture_target = extract_admin_device_posture_path_id(parts.uri.path());
+            let path_device_target = extract_path_device_id(parts.uri.path());
             for ref_device_id in extract_referenced_device_ids(&parts.uri, &body_bytes) {
                 if let Some(device) = state.key_vault.find_device_key(&ref_device_id).await?
                     && device.public_key_ed25519.is_some()
                     && (device.user_id == claims.user_id
-                        || admin_posture_target.as_ref() == Some(&ref_device_id))
+                        || (claims.role == AccountRole::Admin
+                            && path_device_target.as_ref() == Some(&ref_device_id)))
                 {
                     return Err(ServerError::DpopProofMissing);
                 }
@@ -723,5 +779,55 @@ mod tests {
             extract_admin_device_posture_path_id(hw_uri.path()),
             Some(DeviceId::new("dev_hw_v3").unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn in_memory_dpop_nonce_store_enforces_per_device_cap_without_starving_other_devices() {
+        let store = InMemoryDpopNonceStore::with_limits(8, 2);
+        let abusive = DeviceId::new("dev_abusive").unwrap();
+        let honest = DeviceId::new("dev_honest").unwrap();
+        let now = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let exp1 = now + TimeDelta::seconds(60);
+        let exp2 = now + TimeDelta::seconds(120);
+
+        store
+            .check_and_insert_nonce(&abusive, [1u8; 32], exp1, now)
+            .await
+            .unwrap();
+        store
+            .check_and_insert_nonce(&abusive, [2u8; 32], exp2, now)
+            .await
+            .unwrap();
+
+        // Third unexpired nonce for `abusive` hits its per-device cap (2) -> 429.
+        let err = store
+            .check_and_insert_nonce(&abusive, [3u8; 32], exp2, now)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ServerError::TooManyRequests {
+                code: "DPOP_NONCE_STORE_SATURATED",
+                ..
+            }
+        ));
+
+        // Meanwhile, `honest` is completely unaffected and can insert up to its own cap!
+        store
+            .check_and_insert_nonce(&honest, [10u8; 32], exp1, now)
+            .await
+            .unwrap();
+        store
+            .check_and_insert_nonce(&honest, [11u8; 32], exp2, now)
+            .await
+            .unwrap();
+        assert_eq!(store.len(), 4);
+
+        // Once `exp1` expires, `abusive` recovers a slot cleanly without leaking counts.
+        store
+            .check_and_insert_nonce(&abusive, [3u8; 32], exp2 + TimeDelta::seconds(60), exp1)
+            .await
+            .unwrap();
+        assert_eq!(store.len(), 3);
     }
 }

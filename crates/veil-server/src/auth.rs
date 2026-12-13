@@ -659,11 +659,16 @@ impl AuthService {
 
     /// Completes refresh-token rotation for a previously validated `(account, session)` pair,
     /// preserving any bound `sessions.device_id`.
+    ///
+    /// When `require_unbound` is `true`, the store atomically asserts `device_id IS NULL`
+    /// during rotation and returns [`ServerError::DpopProofMissing`] if the session became
+    /// bound concurrently between inspection and rotation.
     pub async fn rotate_verified_refresh_session(
         &self,
         account: &AccountRecord,
         session: &SessionRecord,
         raw_refresh_token: &SecretString,
+        require_unbound: bool,
     ) -> Result<IssuedSession, ServerError> {
         let now = self.clock.now();
         let token_hash = hash_token(raw_refresh_token.expose_secret());
@@ -681,6 +686,7 @@ impl AuthService {
                 new_access_expires_at,
                 new_refresh_expires_at,
                 now,
+                require_unbound,
             })
             .await?;
 
@@ -716,7 +722,7 @@ impl AuthService {
         raw_refresh_token: &SecretString,
     ) -> Result<IssuedSession, ServerError> {
         let (account, session) = self.inspect_refresh_session(raw_refresh_token).await?;
-        self.rotate_verified_refresh_session(&account, &session, raw_refresh_token)
+        self.rotate_verified_refresh_session(&account, &session, raw_refresh_token, false)
             .await
     }
 

@@ -1694,8 +1694,29 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
         )
         .await;
 
-    // Enroll a second active PQ device for Alice so omitting/revoking `dev_alice_pin_v2` in
-    // `GET /v1/devices` still leaves another active device returned by the malicious server.
+    // Enroll a second active PQ device for Alice on a fresh unbound session (ADR-005 §3.1.5)
+    // so omitting/revoking `dev_alice_pin_v2` in `GET /v1/devices` still leaves another active
+    // device returned by the malicious server.
+    let second_dev_config = h.work_dir.path().join("cfg_alice_pin_second");
+    h.advance_totp_window();
+    let mut second_login_in = ScriptedSecretInput::from_stdin_lines([
+        "AlicePinPw!2026".to_owned(),
+        h.generate_totp_code(&alice.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &second_dev_config,
+            &[
+                "login",
+                "--email",
+                "alice_pin@veil.test",
+                "--password-stdin",
+                "--totp-stdin",
+            ],
+            &mut second_login_in,
+        )
+        .await
+        .unwrap();
     h.advance_totp_window();
     let mut second_dev_in = ScriptedSecretInput::from_stdin_lines([
         "AlicePinSecondKs!2026".to_owned(),
@@ -1703,7 +1724,7 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
     ]);
     let _ = h
         .run_cli(
-            &alice.config_dir,
+            &second_dev_config,
             &[
                 "device",
                 "enroll",
@@ -1771,6 +1792,27 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
         .unwrap();
 
     // --- Item #2 (PR #121): Down-level server response to `veil device enroll` fails closed & writes ZERO keystore file ---
+    // Log in on a fresh unbound session (ADR-005 §3.1.5) before enabling the downgrade attack.
+    let bad_enroll_config = h.work_dir.path().join("cfg_alice_pin_downgrade");
+    h.advance_totp_window();
+    let mut bad_login_in = ScriptedSecretInput::from_stdin_lines([
+        "AlicePinPw!2026".to_owned(),
+        h.generate_totp_code(&alice.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &bad_enroll_config,
+            &[
+                "login",
+                "--email",
+                "alice_pin@veil.test",
+                "--password-stdin",
+                "--totp-stdin",
+            ],
+            &mut bad_login_in,
+        )
+        .await
+        .unwrap();
     attack_mode.store(ATTACK_DOWNGRADE_ENROLL, Ordering::SeqCst);
     h.advance_totp_window();
     let mut bad_enroll_in = ScriptedSecretInput::from_stdin_lines([
@@ -1779,7 +1821,7 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
     ]);
     let enroll_err = h
         .run_cli(
-            &alice.config_dir,
+            &bad_enroll_config,
             &[
                 "device",
                 "enroll",
@@ -1796,9 +1838,9 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
         matches!(enroll_err, CliError::CapabilityDenied(_)),
         "expected CapabilityDenied on downgraded enroll response, got {enroll_err:?}"
     );
-    let alice_store = SessionStore::new(alice.config_dir.clone());
+    let bad_enroll_store = SessionStore::new(bad_enroll_config);
     assert!(
-        !alice_store
+        !bad_enroll_store
             .device_keystore_path(&DeviceId::new("dev_downgraded_never_saved").unwrap())
             .exists(),
         "mismatched/downgraded enroll MUST write zero local keystore file"

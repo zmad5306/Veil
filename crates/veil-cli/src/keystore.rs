@@ -40,6 +40,7 @@ use veil_crypto::{
     X25519PublicKey, X25519SecretKey, decrypt_bytes_with_policy,
     derive_hybrid_public_key_from_packed_v3, derive_master_key, ed25519_sign_with_packed_v3,
     ed25519_verifying_key_from_packed_v3, encrypt_bytes_pinned, generate_symmetric_key,
+    inspect_header,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -323,6 +324,19 @@ impl UnlockedDeviceKeypair {
         expected_key_version: u32,
         policy: MemoryLockPolicy,
     ) -> Result<SecretBuffer, CliError> {
+        if expected_key_version == 0 {
+            return Err(CliError::Crypto(CryptoError::EnvelopeValidationFailed(
+                "expected file_key_version must be >= 1".to_owned(),
+            )));
+        }
+        if envelope.file_key_version != expected_key_version {
+            return Err(CliError::Crypto(CryptoError::EnvelopeValidationFailed(
+                format!(
+                    "file_key_version mismatch: expected {expected_key_version}, envelope contained {}",
+                    envelope.file_key_version
+                ),
+            )));
+        }
         if envelope.wrapped_key.algorithm.is_hybrid() {
             match self {
                 Self::Hybrid(kp) => Ok(envelope.unwrap_hybrid_expected(
@@ -384,6 +398,19 @@ impl UnlockedDeviceKeypair {
         expected_key_version: u32,
         policy: MemoryLockPolicy,
     ) -> Result<SecretBuffer, CliError> {
+        if expected_key_version == 0 {
+            return Err(CliError::Crypto(CryptoError::EnvelopeValidationFailed(
+                "expected workspace_key_version must be >= 1".to_owned(),
+            )));
+        }
+        if envelope.workspace_key_version != expected_key_version {
+            return Err(CliError::Crypto(CryptoError::EnvelopeValidationFailed(
+                format!(
+                    "workspace_key_version mismatch: expected {expected_key_version}, envelope contained {}",
+                    envelope.workspace_key_version
+                ),
+            )));
+        }
         if envelope.wrapped_key.algorithm.is_hybrid() {
             match self {
                 Self::Hybrid(kp) => Ok(envelope.unwrap_hybrid_expected(
@@ -1193,6 +1220,13 @@ impl EncryptedDeviceKeystore {
             .map_err(|_| {
                 CliError::Config("keystore encrypted_private_key_b64 is invalid base64".to_owned())
             })?;
+        let header = inspect_header(&ciphertext)?;
+        if header.cipher_suite != self.cipher_suite {
+            return Err(CliError::Config(format!(
+                "keystore ciphertext cipher_suite {:?} does not match declared cipher_suite {:?}",
+                header.cipher_suite, self.cipher_suite
+            )));
+        }
 
         let aad = match self.format_version {
             KEYSTORE_FORMAT_VERSION_V1 => {
@@ -1969,10 +2003,11 @@ mod tests {
             )
             .unwrap();
 
-            // Sweep all 6 lock allocation points during legacy v2 hybrid unlock:
-            // 0: derive_master_key, 1: derive_stream_subkey, 2: external_aad,
-            // 3: decrypt output, 4: pinned_x25519, 5: pinned_mlkem_seed.
-            for fail_after in 0..=5usize {
+            // Sweep all 5 lock allocation points during legacy v2 hybrid unlock
+            // (external_aad uses MemoryLockPolicy::NoLock):
+            // 0: derive_master_key, 1: derive_stream_subkey, 2: decrypt output,
+            // 3: pinned_x25519, 4: pinned_mlkem_seed.
+            for fail_after in 0..=4usize {
                 let op_reg = PurgeRegistry::new();
                 let _deny = ScopedMemoryLockFailureGuard::fail_after(fail_after);
                 let err = ks_v2
@@ -1998,10 +2033,13 @@ mod tests {
             )
             .unwrap();
 
-            // Sweep all 4 lock allocation points during v3 zero-copy single-SecretBuffer unlock:
-            // 0: derive_master_key, 1: derive_stream_subkey, 2: external_aad,
-            // 3: decrypt output (moved zero-copy into HybridSignedDeviceKeypair).
-            for fail_after in 0..=3usize {
+            // Sweep all 3 lock allocation points during v3 zero-copy single-SecretBuffer unlock
+            // (external_aad uses MemoryLockPolicy::NoLock, achieving ADR-005 §3.1.2's exact
+            // 2 pinned OS pages peak and 1 pinned OS page steady-state):
+            // 0: derive_master_key (wrapping_key = 1 page),
+            // 1: derive_stream_subkey (ephemeral subkey dropped inside CipherEngine::new -> peak 2 pages),
+            // 2: decrypt output (128B plaintext moved zero-copy into HybridSignedDeviceKeypair -> peak 2 pages, 1 steady-state).
+            for fail_after in 0..=2usize {
                 let op_reg = PurgeRegistry::new();
                 let _deny = ScopedMemoryLockFailureGuard::fail_after(fail_after);
                 let err = ks_v3
@@ -2018,10 +2056,10 @@ mod tests {
                 );
             }
 
-            // Confirm v3 allocates strictly 4 lock points (fail_after=4 succeeds!).
+            // Confirm v3 allocates strictly 3 lock points (fail_after=3 succeeds, peak 2 live pages!).
             {
                 let op_reg = PurgeRegistry::new();
-                let _deny = ScopedMemoryLockFailureGuard::fail_after(4);
+                let _deny = ScopedMemoryLockFailureGuard::fail_after(3);
                 let mut unlocked = ks_v3
                     .unlock_with_policy(&passphrase, &op_reg, MemoryLockPolicy::Required)
                     .unwrap();
@@ -2063,6 +2101,110 @@ mod tests {
         assert!(
             status.success(),
             "isolated keystore memory-lock denial child test failed: {status}"
+        );
+    }
+
+    #[test]
+    fn unwrap_classical_envelopes_enforces_expected_key_version_unconditionally() {
+        let registry = PurgeRegistry::new();
+        let user_id = UserId::new("usr_cls_ver").unwrap();
+        let device_id = DeviceId::new("dev_cls_ver").unwrap();
+        let passphrase = SecretText::new("ClassicalVerPass!2026");
+        let ks_v3 = EncryptedDeviceKeystore::generate_and_seal(
+            &user_id,
+            &device_id,
+            &passphrase,
+            KdfParams::new(1024, 1, 1).unwrap(),
+            &registry,
+        )
+        .unwrap();
+        let mut unlocked = ks_v3.unlock(&passphrase, &registry).unwrap();
+        let x25519_pk = unlocked.x25519_public_key();
+        let alg = veil_crypto::KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm;
+        let pol = MemoryLockPolicy::BestEffort;
+
+        let dek = generate_symmetric_key(pol).unwrap();
+        let file_env = FileKeyEnvelope::wrap(
+            &dek,
+            "ws_cls",
+            "doc_cls",
+            device_id.as_str(),
+            CipherSuite::Aes256Gcm,
+            3,
+            alg,
+            x25519_pk,
+        )
+        .unwrap();
+        for bad_ver in [0, 2] {
+            let err = unlocked
+                .unwrap_file_envelope(
+                    &file_env,
+                    "ws_cls",
+                    "doc_cls",
+                    device_id.as_str(),
+                    bad_ver,
+                    pol,
+                )
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                CliError::Crypto(CryptoError::EnvelopeValidationFailed(_))
+            ));
+        }
+        let unwrapped_dek = unlocked
+            .unwrap_file_envelope(&file_env, "ws_cls", "doc_cls", device_id.as_str(), 3, pol)
+            .unwrap();
+        assert_eq!(
+            unwrapped_dek.try_as_slice().unwrap(),
+            dek.try_as_slice().unwrap()
+        );
+
+        let wk = generate_symmetric_key(pol).unwrap();
+        let ws_env =
+            WorkspaceKeyEnvelope::wrap(&wk, "ws_cls", device_id.as_str(), 4, alg, x25519_pk)
+                .unwrap();
+        for bad_ver in [0, 3] {
+            let err = unlocked
+                .unwrap_workspace_envelope(&ws_env, "ws_cls", device_id.as_str(), bad_ver, pol)
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                CliError::Crypto(CryptoError::EnvelopeValidationFailed(_))
+            ));
+        }
+        let unwrapped_wk = unlocked
+            .unwrap_workspace_envelope(&ws_env, "ws_cls", device_id.as_str(), 4, pol)
+            .unwrap();
+        assert_eq!(
+            unwrapped_wk.try_as_slice().unwrap(),
+            wk.try_as_slice().unwrap()
+        );
+        unlocked.purge();
+    }
+
+    #[test]
+    fn keystore_unlock_rejects_mismatched_ciphertext_cipher_suite() {
+        let registry = PurgeRegistry::new();
+        let user_id = UserId::new("usr_suite_mismatch").unwrap();
+        let device_id = DeviceId::new("dev_suite_mismatch").unwrap();
+        let passphrase = SecretText::new("SuiteMismatchPass!2026");
+        let fast_kdf = KdfParams::new(1024, 1, 1).unwrap();
+
+        let mut ks = EncryptedDeviceKeystore::generate_and_seal(
+            &user_id,
+            &device_id,
+            &passphrase,
+            fast_kdf,
+            &registry,
+        )
+        .unwrap();
+        // Mutate the JSON-declared cipher_suite away from the stream header's Aes256Gcm.
+        ks.cipher_suite = CipherSuite::ChaCha20Poly1305;
+
+        let err = ks.unlock(&passphrase, &registry).unwrap_err();
+        assert!(
+            matches!(err, CliError::Config(ref msg) if msg.contains("cipher_suite")),
+            "expected cipher_suite mismatch error, got {err:?}"
         );
     }
 }

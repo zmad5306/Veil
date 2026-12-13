@@ -47,7 +47,7 @@ use veil_core::dpop::{
     encode_b64url_nopad, format_dpop_proof_header,
 };
 use veil_core::{DeviceId, UserId};
-use veil_server::store::SessionRecord;
+use veil_server::store::{SessionRecord, SessionRotation, StepUpRecord};
 use veil_server::{
     AbacCondition, AbacEffect, AccountRole, AccountStatus, AppState, Argon2Config, Clock as _,
     DEVICE_ID_HEADER as SRV_DEV_HDR, DPOP_HEADER as SRV_DPOP_HDR, DeviceKeyStatus,
@@ -700,11 +700,16 @@ async fn dpop_device_id_mismatch_and_session_device_binding_mismatch_rejected() 
             [11u8; 16],
         )
         .await;
+    // Per ADR-005 §3.1.5, enrolling a second device requires a fresh unbound session.
+    let alice_dev_b_sess = srv.login_only(&alice.username, &alice.password).await;
+    let alice_dev_b_su = srv
+        .fresh_step_up(&alice_dev_b_sess.access_token, &alice.totp_secret_b32)
+        .await;
     let dev_b = srv
         .enroll_v3_device(
             &alice.user_id,
-            &alice.access_token,
-            &alice.step_up_token,
+            &alice_dev_b_sess.access_token,
+            &alice_dev_b_su,
             "dev_alice_managed",
             [12u8; 16],
         )
@@ -1622,8 +1627,9 @@ async fn verification_before_insertion_dos_and_replay_detection_on_dpop_and_enro
     assert_eq!(ok_enroll.status(), StatusCode::OK);
     assert_eq!(srv.dpop_nonces.len(), 1);
 
-    // Replaying that exact valid enrollment proof fails with 401 DPOP_REPLAY_DETECTED.
-    let replay_enroll = srv
+    // Replaying that exact valid enrollment proof on Alice's now-bound session fails closed
+    // with 403 DPOP_SESSION_DEVICE_MISMATCH (ADR-005 §3.1.5) and consumes zero extra nonces.
+    let replay_enroll_bound = srv
         .client
         .post(srv.url("/v1/devices/enroll"))
         .bearer_auth(&alice.access_token)
@@ -1632,10 +1638,49 @@ async fn verification_before_insertion_dos_and_replay_detection_on_dpop_and_enro
         .send()
         .await
         .unwrap();
-    assert_eq!(replay_enroll.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(replay_enroll_bound.status(), StatusCode::FORBIDDEN);
     assert_eq!(
-        replay_enroll.json::<Value>().await.unwrap()["error"]["code"],
-        "DPOP_REPLAY_DETECTED"
+        replay_enroll_bound.json::<Value>().await.unwrap()["error"]["code"],
+        "DPOP_SESSION_DEVICE_MISMATCH"
+    );
+    assert_eq!(srv.dpop_nonces.len(), 1);
+
+    // On a fresh unbound session, re-submitting already-registered `dev_dos_1` with a
+    // valid self-PoP and fresh nonce fails with 409 DEVICE_ID_CONFLICT BEFORE touching
+    // `DpopNonceStore` (zero nonce capacity consumed!).
+    let alice_fresh = srv.login_only(&alice.username, &alice.password).await;
+    let alice_fresh_su = srv
+        .fresh_step_up(&alice_fresh.access_token, &alice.totp_secret_b32)
+        .await;
+    let dup_enroll = build_v3_enroll_json(
+        &alice.user_id,
+        "dev_dos_1",
+        kp.public_key().as_bytes(),
+        dpk.as_bytes(),
+        &dsk,
+        &alice_fresh.access_token,
+        &alice_fresh_su,
+        now_ts,
+        [79u8; 16],
+    );
+    let dup_resp = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&alice_fresh.access_token)
+        .header(STEP_UP_HEADER, &alice_fresh_su)
+        .json(&dup_enroll)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        dup_resp.json::<Value>().await.unwrap()["error"]["code"],
+        "DEVICE_ID_CONFLICT"
+    );
+    assert_eq!(
+        srv.dpop_nonces.len(),
+        1,
+        "duplicate device_id pre-check must reject BEFORE consuming DpopNonceStore capacity"
     );
 
     let dev = V3Device {
@@ -2087,7 +2132,7 @@ async fn phase2_ratchet_blocks_legacy_enroll_downgrade_on_bound_session_and_all_
     let legacy_kp = ClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
     let legacy_pk_b64 = BASE64_STANDARD.encode(legacy_kp.public_key().as_bytes());
 
-    // 1. Bound session on 100%-v3 account trying to enroll legacy v2 device -> 401 DPOP_PROOF_MISSING.
+    // 1. Bound session on 100%-v3 account trying to enroll legacy v2 device -> 403 DPOP_SESSION_DEVICE_MISMATCH.
     let bound_downgrade = srv
         .client
         .post(srv.url("/v1/devices/enroll"))
@@ -2100,10 +2145,10 @@ async fn phase2_ratchet_blocks_legacy_enroll_downgrade_on_bound_session_and_all_
         .send()
         .await
         .unwrap();
-    assert_eq!(bound_downgrade.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(bound_downgrade.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         bound_downgrade.json::<Value>().await.unwrap()["error"]["code"],
-        "DPOP_PROOF_MISSING"
+        "DPOP_SESSION_DEVICE_MISMATCH"
     );
 
     // 2. Fresh UNBOUND session on 100%-v3 account trying to enroll legacy v2 device -> 401 DPOP_PROOF_MISSING.
@@ -2144,7 +2189,7 @@ async fn phase2_ratchet_blocks_legacy_enroll_downgrade_on_bound_session_and_all_
     assert_eq!(alice_list.len(), 1);
     assert_eq!(alice_list[0]["device_id"], "dev_alice_only_v3");
 
-    // 3. Mixed v2+v3 account on a BOUND session must also refuse legacy enrollment -> 401 DPOP_PROOF_MISSING.
+    // 3. Mixed v2+v3 account on a BOUND session must also refuse enrollment -> 403 DPOP_SESSION_DEVICE_MISMATCH.
     let _bob_v2 = srv
         .enroll_legacy_device(&bob.access_token, &bob.step_up_token, "dev_bob_v2")
         .await;
@@ -2169,10 +2214,10 @@ async fn phase2_ratchet_blocks_legacy_enroll_downgrade_on_bound_session_and_all_
         .send()
         .await
         .unwrap();
-    assert_eq!(bob_bound_legacy.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(bob_bound_legacy.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         bob_bound_legacy.json::<Value>().await.unwrap()["error"]["code"],
-        "DPOP_PROOF_MISSING"
+        "DPOP_SESSION_DEVICE_MISMATCH"
     );
 }
 
@@ -2196,11 +2241,15 @@ async fn phase2_ratchet_blocks_malformed_pct_query_on_revoked_v3_and_duplicate_d
             [130u8; 16],
         )
         .await;
+    let alice_second_sess = srv.login_only(&alice.username, &alice.password).await;
+    let alice_second_su = srv
+        .fresh_step_up(&alice_second_sess.access_token, &alice.totp_secret_b32)
+        .await;
     let _dev_v3_revoked = srv
         .enroll_v3_device(
             &alice.user_id,
-            &alice.access_token,
-            &alice.step_up_token,
+            &alice_second_sess.access_token,
+            &alice_second_su,
             "dev_q_v3_rev",
             [131u8; 16],
         )
@@ -2339,6 +2388,63 @@ fn openapi_3_1_spec_documents_dpop_security_schemes_and_schemas() {
             ["items"]["properties"]["public_key_ed25519_b64"]
             .is_object()
     );
+
+    // Verify every `require_device_pop` route plus `/v1/auth/refresh` and
+    // `/v1/auth/rotate-credentials` attaches both `deviceId` and `deviceDpop`.
+    let expected_dpop_ops = [
+        ("post", "/v1/auth/refresh"),
+        ("post", "/v1/auth/rotate-credentials"),
+        ("post", "/v1/admin/accounts"),
+        ("get", "/v1/admin/accounts/{user_id}"),
+        ("post", "/v1/admin/accounts/{user_id}/suspend"),
+        ("post", "/v1/admin/accounts/{user_id}/revoke"),
+        ("post", "/v1/admin/accounts/{user_id}/activate"),
+        ("put", "/v1/admin/devices/{device_id}/posture"),
+        ("put", "/v1/admin/devices/{device_id}/hardware-posture"),
+        ("get", "/v1/admin/audit-log"),
+        (
+            "post",
+            "/v1/workspaces/{workspace_id}/resources/{resource_id}/envelopes",
+        ),
+        (
+            "post",
+            "/v1/workspaces/{workspace_id}/resources/{resource_id}/share",
+        ),
+        (
+            "post",
+            "/v1/workspaces/{workspace_id}/resources/{resource_id}/revoke",
+        ),
+        ("post", "/v1/keys/exchange/session"),
+        ("get", "/v1/keys/envelopes/{resource_id}"),
+        ("post", "/v1/keys/envelopes/retrieve"),
+        ("post", "/v1/keys/rotate"),
+        ("get", "/v1/users/{user_id}/devices/public-keys"),
+        ("post", "/v1/devices/{device_id}/revoke"),
+        ("get", "/v1/policies/{workspace_id}/roles"),
+        ("post", "/v1/policies/{workspace_id}/roles"),
+        ("post", "/v1/policies/{workspace_id}/roles/revoke"),
+        ("delete", "/v1/policies/{workspace_id}/roles/{user_id}"),
+        ("get", "/v1/policies/{workspace_id}"),
+        ("put", "/v1/policies/{workspace_id}"),
+        ("get", "/v1/policies/{workspace_id}/rules"),
+        ("post", "/v1/policies/{workspace_id}/rules"),
+        ("put", "/v1/policies/{workspace_id}/rules/{rule_id}"),
+        ("delete", "/v1/policies/{workspace_id}/rules/{rule_id}"),
+    ];
+    for (method, path) in expected_dpop_ops {
+        let security_entries = spec["paths"][path][method]["security"]
+            .as_array()
+            .unwrap_or_else(|| panic!("OpenAPI operation {method} {path} missing security array"));
+        let has_dpop_entry = security_entries.iter().any(|entry| {
+            entry
+                .as_object()
+                .is_some_and(|obj| obj.contains_key("deviceId") && obj.contains_key("deviceDpop"))
+        });
+        assert!(
+            has_dpop_entry,
+            "OpenAPI operation {method} {path} must declare both deviceId and deviceDpop security"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2525,6 +2631,23 @@ async fn postgres_migration_0010_dpop_nonce_store_and_revocation_cascade() {
             identity_store.bind_session_device(sid, &uid, other).await,
             Err(ServerError::DpopSessionDeviceMismatch)
         );
+        // [M-1] Rotating a bound session with `require_unbound = true` MUST fail closed
+        // with `DpopProofMissing` without mutating the refresh token hash.
+        assert_eq!(
+            identity_store
+                .rotate_session_tokens(SessionRotation {
+                    session_id: sid,
+                    expected_refresh_hash: r_hash,
+                    new_access_hash: [0x99u8; 32],
+                    new_refresh_hash: [0x98u8; 32],
+                    new_access_expires_at: now + TimeDelta::seconds(1800),
+                    new_refresh_expires_at: now + TimeDelta::seconds(7200),
+                    now: now + TimeDelta::seconds(1),
+                    require_unbound: true,
+                })
+                .await,
+            Err(ServerError::DpopProofMissing)
+        );
         sids.push((sid, a_hash));
         su_hashes.push(su_hash);
     }
@@ -2696,7 +2819,7 @@ async fn postgres_concurrent_session_binding_and_revocation_zero_deadlocks() {
             sids.push(sid);
         }
 
-        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let barrier = Arc::new(tokio::sync::Barrier::new(9));
         let mut handles = Vec::new();
 
         // 4 concurrent `bind_session_device` tasks across dev_a / dev_b
@@ -2716,6 +2839,25 @@ async fn postgres_concurrent_session_binding_and_revocation_zero_deadlocks() {
                     assert!(
                         !msg.contains("40P01") && !msg.to_ascii_lowercase().contains("deadlock"),
                         "PostgreSQL deadlock detected in bind_session_device: {msg}"
+                    );
+                }
+            }));
+        }
+
+        // Concurrent `revoke_sessions_for_device` on dev_b (Level 3b -> 4 -> 5)
+        {
+            let id_store = Arc::clone(&identity_store);
+            let d = dev_b.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                let res = id_store
+                    .revoke_sessions_for_device(&d, now + TimeDelta::seconds(1))
+                    .await;
+                if let Err(ServerError::Internal(ref msg)) = res {
+                    assert!(
+                        !msg.contains("40P01") && !msg.to_ascii_lowercase().contains("deadlock"),
+                        "PostgreSQL deadlock detected in revoke_sessions_for_device: {msg}"
                     );
                 }
             }));
@@ -2844,4 +2986,500 @@ async fn postgres_concurrent_session_binding_and_revocation_zero_deadlocks() {
             "TOCTOU violation on round {round}: active session left bound to revoked device!"
         );
     }
+}
+
+#[tokio::test]
+async fn in_memory_store_parity_bind_to_revoked_device_and_atomic_revocation_cascade() {
+    let (identity_store, key_vault) = InMemoryIdentityStore::new_linked_pair(16);
+    let now = Utc.with_ymd_and_hms(2026, 12, 12, 12, 0, 0).unwrap();
+
+    let alice = UserId::new("usr_mem_parity_alice").unwrap();
+    let bob = UserId::new("usr_mem_parity_bob").unwrap();
+    for (uid, uname) in [(&alice, "mem_alice@veil.test"), (&bob, "mem_bob@veil.test")] {
+        identity_store
+            .create_account(veil_server::store::AccountRecord {
+                user_id: uid.clone(),
+                username: uname.to_owned(),
+                password_hash: "$argon2id$test".to_owned(),
+                role: AccountRole::User,
+                status: AccountStatus::Active,
+                credentials_version: 1,
+                created_at: now,
+                updated_at: now,
+                status_changed_at: Some(now),
+            })
+            .await
+            .unwrap();
+    }
+
+    let alice_kp_1 = ClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+    let alice_kp_2 = ClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+    let bob_kp = ClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+    let alice_dsk_1 = Ed25519SigningKey::generate(MemoryLockPolicy::BestEffort).unwrap();
+    let alice_dsk_2 = Ed25519SigningKey::generate(MemoryLockPolicy::BestEffort).unwrap();
+    let bob_dsk = Ed25519SigningKey::generate(MemoryLockPolicy::BestEffort).unwrap();
+
+    let alice_dev_1 = DeviceId::new("dev_mem_a1").unwrap();
+    let alice_dev_2 = DeviceId::new("dev_mem_a2").unwrap();
+    let bob_dev = DeviceId::new("dev_mem_b1").unwrap();
+    let missing_dev = DeviceId::new("dev_mem_missing").unwrap();
+
+    for (did, uid, kp, dsk) in [
+        (&alice_dev_1, &alice, &alice_kp_1, &alice_dsk_1),
+        (&alice_dev_2, &alice, &alice_kp_2, &alice_dsk_2),
+        (&bob_dev, &bob, &bob_kp, &bob_dsk),
+    ] {
+        key_vault
+            .register_device_key(DevicePublicKeyRecord {
+                device_id: did.clone(),
+                user_id: uid.clone(),
+                public_key_x25519: *kp.public_key().as_bytes(),
+                public_key_mlkem768: None,
+                public_key_ed25519: Some(*dsk.verifying_key().unwrap().as_bytes()),
+                algorithm: DevicePublicKeyAlgorithm::X25519,
+                trust_posture: DeviceTrustPosture::Trusted,
+                hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+                label: None,
+                status: DeviceKeyStatus::Active,
+                enrolled_at: now,
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let limits = SessionCreationLimits {
+        max_active_per_user: 16,
+        max_retained_per_user: 64,
+    };
+    let sid_1 = Uuid::new_v4();
+    let sid_2 = Uuid::new_v4();
+    let sid_unbound = Uuid::new_v4();
+    let access_hash_1 = sha256_digest(b"mem-a1-access");
+    let access_hash_2 = sha256_digest(b"mem-a2-access");
+    let unbound_access_hash = sha256_digest(b"mem-au-access");
+    let step_up_hash_1 = sha256_digest(b"mem-a1-su");
+    let step_up_hash_2 = sha256_digest(b"mem-a2-su");
+
+    for (sid, a_hash, r_seed) in [
+        (sid_1, access_hash_1, b"r-a1".as_slice()),
+        (sid_2, access_hash_2, b"r-a2".as_slice()),
+        (sid_unbound, unbound_access_hash, b"r-au".as_slice()),
+    ] {
+        identity_store
+            .create_session(
+                SessionRecord {
+                    session_id: sid,
+                    user_id: alice.clone(),
+                    device_id: None,
+                    access_token_hash: a_hash,
+                    refresh_token_hash: sha256_digest(r_seed),
+                    access_expires_at: now + TimeDelta::seconds(900),
+                    refresh_expires_at: now + TimeDelta::seconds(3600),
+                    revoked_at: None,
+                    created_at: now,
+                    last_refreshed_at: None,
+                },
+                1,
+                limits,
+            )
+            .await
+            .unwrap();
+    }
+    for (sid, su_hash, step) in [(sid_1, step_up_hash_1, 1), (sid_2, step_up_hash_2, 2)] {
+        identity_store
+            .create_step_up_assertion(StepUpRecord {
+                assertion_id: Uuid::new_v4(),
+                session_id: sid,
+                user_id: alice.clone(),
+                token_hash: su_hash,
+                verified_time_step: step,
+                issued_at: now,
+                expires_at: now + TimeDelta::seconds(300),
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // 1. Binding to nonexistent or foreign device fails atomically with `DpopDeviceRevoked`.
+    assert_eq!(
+        identity_store
+            .bind_session_device(sid_1, &alice, &missing_dev)
+            .await,
+        Err(ServerError::DpopDeviceRevoked)
+    );
+    assert_eq!(
+        identity_store
+            .bind_session_device(sid_1, &alice, &bob_dev)
+            .await,
+        Err(ServerError::DpopDeviceRevoked)
+    );
+
+    // 2. Bind sid_1 -> alice_dev_1 and sid_2 -> alice_dev_2 cleanly.
+    identity_store
+        .bind_session_device(sid_1, &alice, &alice_dev_1)
+        .await
+        .unwrap();
+    identity_store
+        .bind_session_device(sid_2, &alice, &alice_dev_2)
+        .await
+        .unwrap();
+
+    // 3. `InMemoryKeyVaultStore::revoke_device_key` atomically cascades to sid_1 & step_up_hash_1
+    // WITHOUT touching sid_2 or step_up_hash_2!
+    key_vault
+        .revoke_device_key(&alice_dev_1, now + TimeDelta::seconds(10))
+        .await
+        .unwrap();
+    assert!(
+        identity_store
+            .find_session_by_access_hash(&access_hash_1)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+    assert!(
+        identity_store
+            .find_step_up_by_token_hash(&step_up_hash_1)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+    assert!(
+        identity_store
+            .find_session_by_access_hash(&access_hash_2)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_none()
+    );
+    assert!(
+        identity_store
+            .find_step_up_by_token_hash(&step_up_hash_2)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_none()
+    );
+
+    // 4. Attempting to bind an unbound session to the now-revoked `alice_dev_1` fails closed!
+    assert_eq!(
+        identity_store
+            .bind_session_device(sid_unbound, &alice, &alice_dev_1)
+            .await,
+        Err(ServerError::DpopDeviceRevoked)
+    );
+
+    // 5. `InMemoryKeyVaultStore::revoke_all_user_keys` atomically cascades to ALL remaining
+    // user sessions (both bound `sid_2` and unbound `sid_unbound`) and step-ups!
+    key_vault
+        .revoke_all_user_keys(&alice, now + TimeDelta::seconds(20))
+        .await
+        .unwrap();
+    assert!(
+        identity_store
+            .find_session_by_access_hash(&access_hash_2)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+    assert!(
+        identity_store
+            .find_session_by_access_hash(&unbound_access_hash)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+    assert!(
+        identity_store
+            .find_step_up_by_token_hash(&step_up_hash_2)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn refresh_unbound_to_bound_toctou_and_4kib_limit_and_rate_limit() {
+    // 1. Direct InMemory store test for [M-1] unbound-to-bound session TOCTOU guard.
+    let (identity_store, key_vault) = InMemoryIdentityStore::new_linked_pair(8);
+    let now = Utc.with_ymd_and_hms(2026, 12, 12, 13, 0, 0).unwrap();
+    let uid = UserId::new("usr_refresh_toctou").unwrap();
+    identity_store
+        .create_account(veil_server::store::AccountRecord {
+            user_id: uid.clone(),
+            username: "toctou@veil.test".to_owned(),
+            password_hash: "$argon2id$test".to_owned(),
+            role: AccountRole::User,
+            status: AccountStatus::Active,
+            credentials_version: 1,
+            created_at: now,
+            updated_at: now,
+            status_changed_at: Some(now),
+        })
+        .await
+        .unwrap();
+
+    let kp = ClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+    let dsk = Ed25519SigningKey::generate(MemoryLockPolicy::BestEffort).unwrap();
+    let dev = DeviceId::new("dev_refresh_toctou").unwrap();
+    key_vault
+        .register_device_key(DevicePublicKeyRecord {
+            device_id: dev.clone(),
+            user_id: uid.clone(),
+            public_key_x25519: *kp.public_key().as_bytes(),
+            public_key_mlkem768: None,
+            public_key_ed25519: Some(*dsk.verifying_key().unwrap().as_bytes()),
+            algorithm: DevicePublicKeyAlgorithm::X25519,
+            trust_posture: DeviceTrustPosture::Trusted,
+            hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+            label: None,
+            status: DeviceKeyStatus::Active,
+            enrolled_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+    let sid = Uuid::new_v4();
+    let r_hash = sha256_digest(b"toctou-refresh-token");
+    identity_store
+        .create_session(
+            SessionRecord {
+                session_id: sid,
+                user_id: uid.clone(),
+                device_id: None,
+                access_token_hash: sha256_digest(b"toctou-access-token"),
+                refresh_token_hash: r_hash,
+                access_expires_at: now + TimeDelta::seconds(900),
+                refresh_expires_at: now + TimeDelta::seconds(3600),
+                revoked_at: None,
+                created_at: now,
+                last_refreshed_at: None,
+            },
+            1,
+            SessionCreationLimits {
+                max_active_per_user: 16,
+                max_retained_per_user: 64,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Simulate concurrent device binding after `inspect_refresh_session` observed `device_id == None`.
+    identity_store
+        .bind_session_device(sid, &uid, &dev)
+        .await
+        .unwrap();
+
+    // Rotation with `require_unbound = true` MUST fail closed with `DpopProofMissing`!
+    assert_eq!(
+        identity_store
+            .rotate_session_tokens(SessionRotation {
+                session_id: sid,
+                expected_refresh_hash: r_hash,
+                new_access_hash: [0x11u8; 32],
+                new_refresh_hash: [0x22u8; 32],
+                new_access_expires_at: now + TimeDelta::seconds(1800),
+                new_refresh_expires_at: now + TimeDelta::seconds(7200),
+                now: now + TimeDelta::seconds(1),
+                require_unbound: true,
+            })
+            .await,
+        Err(ServerError::DpopProofMissing)
+    );
+    // Refresh token hash remains intact for a legitimate DPoP-authenticated refresh (`require_unbound = false`).
+    identity_store
+        .rotate_session_tokens(SessionRotation {
+            session_id: sid,
+            expected_refresh_hash: r_hash,
+            new_access_hash: [0x11u8; 32],
+            new_refresh_hash: [0x22u8; 32],
+            new_access_expires_at: now + TimeDelta::seconds(1800),
+            new_refresh_expires_at: now + TimeDelta::seconds(7200),
+            now: now + TimeDelta::seconds(2),
+            require_unbound: false,
+        })
+        .await
+        .unwrap();
+
+    // 2. Live HTTP test for [M-3]: `POST /v1/auth/refresh` 4 KiB body limit AND auth rate limit!
+    let mut cfg = ServerConfig::from_lookup(|key| match key {
+        "VEIL_TOTP_ENCRYPTION_KEY" => Some("44".repeat(32)),
+        "VEIL_CAPABILITY_SIGNING_KEY" => Some("77".repeat(32)),
+        "VEIL_ADMIN_BOOTSTRAP_TOKEN" => Some(TEST_BOOTSTRAP_TOKEN.to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    cfg.argon2 = Argon2Config::fast_for_tests();
+    cfg.auth_rate_limit_max_requests = 3;
+    cfg.auth_rate_limit_window_secs = 60;
+    let clock = Arc::new(TestClock::new(now));
+    let id_store = Arc::new(InMemoryIdentityStore::new());
+    let kv_store = Arc::new(InMemoryKeyVaultStore::new());
+    let state = AppState::with_stores(
+        Arc::new(cfg),
+        id_store,
+        Arc::new(InMemoryPolicyStore::new()),
+        kv_store,
+        Arc::new(InMemoryAuditStore::new()),
+        clock,
+    )
+    .unwrap();
+    let app = build_router(state);
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let client = Client::new();
+    let refresh_url = format!("http://{addr}/v1/auth/refresh");
+
+    // 4 KiB + 1 byte body -> 413 PAYLOAD_TOO_LARGE (consumes rate limit slot #1).
+    let oversized_body = vec![b'x'; 4 * 1024 + 1];
+    let resp_413 = client
+        .post(&refresh_url)
+        .header("content-type", "application/json")
+        .body(oversized_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Slots #2 and #3 return 401; slot #4 MUST hit 429 RATE_LIMIT_EXCEEDED!
+    for _ in 0..2 {
+        let r = client
+            .post(&refresh_url)
+            .json(&json!({ "refresh_token": "nonexistent_refresh_token" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+    let resp_429 = client
+        .post(&refresh_url)
+        .json(&json!({ "refresh_token": "nonexistent_refresh_token" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_429.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        resp_429.json::<Value>().await.unwrap()["error"]["code"],
+        "AUTH_RATE_LIMITED"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn bound_session_enroll_rejected_and_global_admin_revoke_enforces_phase2_trigger_2() {
+    let srv = DpopTestServer::spawn(false, 1024).await;
+    let admin = srv
+        .bootstrap_admin("ga_trig2_admin@veil.test", "StrongPass!GaT2Admin1")
+        .await;
+    let alice = srv
+        .register_user("ga_trig2_alice@veil.test", "StrongPass!GaT2Alice1")
+        .await;
+
+    // Enroll legacy v2 device for admin (so admin's own account is NOT ratcheted by Trigger 3
+    // and admin's session is UNBOUND).
+    let _admin_v2 = srv
+        .enroll_legacy_device(&admin.access_token, &admin.step_up_token, "dev_ga_admin_v2")
+        .await;
+
+    // Enroll a v3 Ed25519 device for Alice (binds Alice's session to `dev_ga_alice_v3`).
+    let _alice_v3 = srv
+        .enroll_v3_device(
+            &alice.user_id,
+            &alice.access_token,
+            &alice.step_up_token,
+            "dev_ga_alice_v3",
+            [201u8; 16],
+        )
+        .await;
+    let nonces_before = srv.dpop_nonces.len();
+
+    // [M-2] Alice's already device-bound session trying to enroll a brand-new v3 device
+    // with a valid self-PoP MUST fail with 403 DPOP_SESSION_DEVICE_MISMATCH and consume
+    // ZERO nonce capacity!
+    let attacker_kp = ClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+    let attacker_signing_key = Ed25519SigningKey::generate(MemoryLockPolicy::BestEffort).unwrap();
+    let attacker_verifying_key = attacker_signing_key.verifying_key().unwrap();
+    let attacker_enroll = build_v3_enroll_json(
+        &alice.user_id,
+        "dev_ga_attacker_v3",
+        attacker_kp.public_key().as_bytes(),
+        attacker_verifying_key.as_bytes(),
+        &attacker_signing_key,
+        &alice.access_token,
+        &alice.step_up_token,
+        srv.clock.now().timestamp(),
+        [202u8; 16],
+    );
+    let bound_enroll_resp = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&attacker_enroll)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bound_enroll_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        bound_enroll_resp.json::<Value>().await.unwrap()["error"]["code"],
+        "DPOP_SESSION_DEVICE_MISMATCH"
+    );
+    assert_eq!(srv.dpop_nonces.len(), nonces_before);
+
+    // [Low] GlobalAdmin on an UNBOUND legacy session trying to revoke Alice's v3 Ed25519
+    // device via `POST /v1/devices/dev_ga_alice_v3/revoke` WITHOUT DPoP MUST fail closed
+    // under Phase 2 Trigger (2) with 401 DPOP_PROOF_MISSING!
+    let ga_revoke_no_dpop = srv
+        .client
+        .post(srv.url("/v1/devices/dev_ga_alice_v3/revoke"))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ga_revoke_no_dpop.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        ga_revoke_no_dpop.json::<Value>().await.unwrap()["error"]["code"],
+        "DPOP_PROOF_MISSING"
+    );
+
+    // Verify Alice's device is still Active via `GET /v1/devices`!
+    let devices_resp: Value = srv
+        .client
+        .get(srv.url("/v1/devices"))
+        .bearer_auth(&alice.access_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let devices = devices_resp["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["device_id"], "dev_ga_alice_v3");
+    assert_eq!(devices[0]["status"], "active");
 }

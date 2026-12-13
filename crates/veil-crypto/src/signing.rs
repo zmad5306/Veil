@@ -147,6 +147,15 @@ impl Ed25519VerifyingKey {
                 "Ed25519 verifying key is a weak / small-order point".to_owned(),
             ));
         }
+        let r_bytes: [u8; 32] = signature.as_bytes()[..32].try_into().map_err(|_| {
+            CryptoError::InvalidSignature("Ed25519 signature R component length invalid".to_owned())
+        })?;
+        if !is_canonical_ed25519_y(&r_bytes) {
+            return Err(CryptoError::InvalidSignature(
+                "Ed25519 signature R component has non-canonical y >= 2^255 - 19 encoding"
+                    .to_owned(),
+            ));
+        }
         let sig = ed25519_dalek::Signature::from_bytes(signature.as_bytes());
         vk.verify_strict(message, &sig).map_err(|err| {
             CryptoError::InvalidSignature(format!("Ed25519 strict verification failed: {err}"))
@@ -750,6 +759,32 @@ mod tests {
         assert_eq!(
             sha256_hex_lower(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn verify_strict_rejects_non_canonical_signature_r_component() {
+        let sk = Ed25519SigningKey::generate(MemoryLockPolicy::BestEffort).unwrap();
+        let vk = sk.verifying_key().unwrap();
+        let valid_sig = sk.sign(b"canonical-r-check").unwrap();
+
+        // Construct a signature whose R component encodes y = 2^255 - 19 (non-canonical).
+        let mut non_canonical_sig_bytes = *valid_sig.as_bytes();
+        non_canonical_sig_bytes[0] = 0xed;
+        for byte in &mut non_canonical_sig_bytes[1..31] {
+            *byte = 0xff;
+        }
+        non_canonical_sig_bytes[31] = 0x7f;
+
+        let err = vk
+            .verify_strict(
+                b"canonical-r-check",
+                &Ed25519Signature::from_bytes(non_canonical_sig_bytes),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, CryptoError::InvalidSignature(ref msg) if msg.contains("non-canonical")),
+            "expected non-canonical R rejection, got {err:?}"
         );
     }
 }

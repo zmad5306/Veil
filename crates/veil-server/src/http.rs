@@ -485,6 +485,12 @@ impl AppState {
         dpop_nonces: Arc<dyn DpopNonceStore>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ServerError> {
+        if let (Some(mem_identity), Some(mem_key_vault)) = (
+            store.as_in_memory_identity_store(),
+            key_vault.as_in_memory_key_vault_store(),
+        ) {
+            mem_identity.link_key_vault(mem_key_vault);
+        }
         let auth = Arc::new(AuthService::new(
             Arc::clone(&config),
             Arc::clone(&store),
@@ -744,6 +750,7 @@ struct RefreshRequest {
 }
 
 const MAX_LOGOUT_BODY_BYTES: usize = 4 * 1024;
+const MAX_REFRESH_BODY_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct LogoutRequest {
@@ -1540,7 +1547,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/auth/register", post(register_handler))
         .route("/v1/auth/login", post(login_handler))
-        .route("/v1/auth/refresh", post(refresh_handler))
+        .route(
+            "/v1/auth/refresh",
+            post(refresh_handler).layer(DefaultBodyLimit::max(MAX_REFRESH_BODY_BYTES)),
+        )
         .route(
             "/v1/auth/logout",
             post(logout_handler).layer(DefaultBodyLimit::max(MAX_LOGOUT_BODY_BYTES)),
@@ -2019,18 +2029,20 @@ async fn login_handler(
 
 async fn refresh_handler(
     State(state): State<AppState>,
+    observed_ip: ObservedClientIp,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Json<IssuedSession>, ServerError> {
+    enforce_auth_rate_limit(&state, observed_ip)?;
     ensure_unique_auth_and_dpop_headers(&headers)?;
 
-    let body = axum::body::to_bytes(body, DEFAULT_DPOP_MAX_BODY_BYTES)
+    let body = axum::body::to_bytes(body, MAX_REFRESH_BODY_BYTES)
         .await
         .map_err(|err| {
             ServerError::PayloadTooLarge(format!(
-                "request body exceeded maximum allowed size of {DEFAULT_DPOP_MAX_BODY_BYTES} bytes: {err}"
+                "request body exceeded maximum allowed size of {MAX_REFRESH_BODY_BYTES} bytes: {err}"
             ))
         })?;
 
@@ -2050,7 +2062,7 @@ async fn refresh_handler(
     let has_device_id = headers.contains_key(&device_id_name);
     let has_dpop = headers.contains_key(&dpop_name);
 
-    if session.device_id.is_some() || has_device_id || has_dpop {
+    let dpop_verified = if session.device_id.is_some() || has_device_id || has_dpop {
         let step_up_bytes = extract_optional_trimmed_step_up_bytes(&headers)?;
         // ADR-005 §3.3.1: on `POST /v1/auth/refresh`, `Authorization` is absent, so
         // `raw_access_token_utf8` is `b""` (`SHA-256(b"")`) while the refresh token
@@ -2068,11 +2080,14 @@ async fn refresh_handler(
             session.device_id.as_ref(),
         )
         .await?;
-    }
+        true
+    } else {
+        false
+    };
 
     let rotated = state
         .auth
-        .rotate_verified_refresh_session(&account, &session, &payload.refresh_token)
+        .rotate_verified_refresh_session(&account, &session, &payload.refresh_token, !dpop_verified)
         .await?;
     Ok(Json(rotated))
 }
@@ -2525,6 +2540,12 @@ async fn enroll_device_handler(
 ) -> Result<Json<DeviceKeyResponse>, ServerError> {
     ensure_unique_auth_and_dpop_headers(&headers)?;
 
+    // ADR-005 §3.1.5: enrolling a new device requires a fresh unbound session so stolen
+    // Bearer + TOTP from a device-bound session cannot inject an active attacker device.
+    if claims.device_id.is_some() {
+        return Err(ServerError::DpopSessionDeviceMismatch);
+    }
+
     let device_id = DeviceId::new(payload.device_id)?;
     let public_key_x25519 = decode_and_validate_x25519_b64(&payload.public_key_b64)?;
     let algorithm = match payload.algorithm.as_deref() {
@@ -2661,6 +2682,26 @@ async fn enroll_device_handler(
                 )
             })?;
 
+        // Pre-check per-user device quota BEFORE duplicate `device_id` existence (preserving
+        // anti-probing order) and BEFORE nonce insertion so abusive accounts cannot burn
+        // `DpopNonceStore` capacity by re-submitting existing `device_id`s or exceeding quota.
+        let existing_devices = state.key_vault.list_user_devices(&claims.user_id).await?;
+        if existing_devices.len() >= state.config.max_devices_per_user {
+            return Err(ServerError::Conflict {
+                code: "DEVICE_QUOTA_EXCEEDED",
+                message: format!(
+                    "account has reached the maximum of {} registered devices",
+                    state.config.max_devices_per_user
+                ),
+            });
+        }
+        if state.key_vault.find_device_key(&device_id).await?.is_some() {
+            return Err(ServerError::Conflict {
+                code: "DEVICE_ID_CONFLICT",
+                message: "device_id is already registered".to_owned(),
+            });
+        }
+
         let nonce_hash = sha256_digest(&nonce);
         let ttl_secs = state.config.dpop_max_skew_secs.saturating_mul(2);
         let expires_at = DateTime::from_timestamp(ts_unix_secs.saturating_add(ttl_secs), 0)
@@ -2681,10 +2722,9 @@ async fn enroll_device_handler(
             ));
         }
         // ADR-005 §3.3.3 & §4.2 Phase 2 one-way downgrade ratchet:
-        // Never permit legacy (non-Ed25519) device enrollment when strict DPoP is enabled,
-        // from an already device-bound v3 session, or once the account has ratcheted to
-        // 100% active v3 devices.
-        if state.config.require_device_pop || claims.device_id.is_some() {
+        // Never permit legacy (non-Ed25519) device enrollment when strict DPoP is enabled
+        // or once the account has ratcheted to 100% active v3 devices.
+        if state.config.require_device_pop {
             return Err(ServerError::DpopProofMissing);
         }
         let summary = state
@@ -2844,21 +2884,18 @@ async fn revoke_device_handler(
     }
 
     // Defense-in-depth alongside `require_device_pop` Trigger (2): never revoke a
-    // caller-owned v3 Ed25519 device without a verified DPoP proof.
+    // v3 Ed25519 device (self-service or GlobalAdmin) without a verified DPoP proof.
     if verified_pop.is_none()
-        && existing.user_id == claims.user_id
         && existing.public_key_ed25519.is_some()
+        && (existing.user_id == claims.user_id || claims.role == AccountRole::Admin)
     {
         return Err(ServerError::DpopProofMissing);
     }
 
+    // Both `PostgresKeyVaultStore::revoke_device_key` and linked
+    // `InMemoryKeyVaultStore::revoke_device_key` atomically cascade-revoke bound
+    // sessions and step-up assertions in strict Level 4 -> Level 5 order.
     let result = state.key_vault.revoke_device_key(&device_id, now).await?;
-    // Ensure InMemory parity with PostgresKeyVaultStore's atomic session & step-up
-    // cascade revocation (idempotent on PostgreSQL).
-    let _revoked_sessions = state
-        .store
-        .revoke_sessions_for_device(&device_id, now)
-        .await?;
 
     state
         .audit_store

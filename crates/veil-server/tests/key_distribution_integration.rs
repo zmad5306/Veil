@@ -126,6 +126,10 @@ impl SpyKeyVaultStore {
 
 #[async_trait]
 impl KeyVaultStore for SpyKeyVaultStore {
+    fn as_in_memory_key_vault_store(&self) -> Option<&InMemoryKeyVaultStore> {
+        Some(&self.inner)
+    }
+
     async fn register_device_key(
         &self,
         record: DevicePublicKeyRecord,

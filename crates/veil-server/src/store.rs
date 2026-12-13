@@ -11,6 +11,7 @@
 use core::fmt;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, PoisonError, Weak};
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
@@ -359,6 +360,10 @@ pub struct SessionRotation {
     pub new_refresh_expires_at: DateTime<Utc>,
     /// Current server timestamp.
     pub now: DateTime<Utc>,
+    /// When `true`, atomically asserts `sessions.device_id IS NULL` during token rotation
+    /// and returns [`ServerError::DpopProofMissing`] if the session became device-bound
+    /// concurrently between inspection and rotation (ADR-005 §3.3.1).
+    pub require_unbound: bool,
 }
 
 impl fmt::Debug for SessionRotation {
@@ -371,6 +376,7 @@ impl fmt::Debug for SessionRotation {
             .field("new_access_expires_at", &self.new_access_expires_at)
             .field("new_refresh_expires_at", &self.new_refresh_expires_at)
             .field("now", &self.now)
+            .field("require_unbound", &self.require_unbound)
             .finish()
     }
 }
@@ -580,6 +586,13 @@ pub trait IdentityStore: Send + Sync + fmt::Debug {
         &self,
         token_hash: &[u8; 32],
     ) -> Result<Option<StepUpRecord>, ServerError>;
+
+    /// Returns the underlying [`InMemoryIdentityStore`] when backed by the in-memory
+    /// backend so [`crate::http::AppState`] can wire atomic Level 4 -> Level 5 store parity.
+    #[doc(hidden)]
+    fn as_in_memory_identity_store(&self) -> Option<&InMemoryIdentityStore> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -595,10 +608,56 @@ struct MemoryState {
     step_ups_by_hash: HashMap<[u8; 32], StepUpRecord>,
 }
 
+fn revoke_device_sessions_in_memory(
+    state: &mut MemoryState,
+    owner_user_id: Option<&UserId>,
+    device_id: &DeviceId,
+    now: DateTime<Utc>,
+) -> u64 {
+    let mut affected_session_ids = HashSet::new();
+    let mut revoked_sessions = 0u64;
+    for session in state.sessions_by_id.values_mut() {
+        let user_matches = owner_user_id.is_none_or(|uid| session.user_id == *uid);
+        if user_matches && session.device_id.as_ref() == Some(device_id) {
+            affected_session_ids.insert(session.session_id);
+            if session.revoked_at.is_none() {
+                session.revoked_at = Some(now);
+                revoked_sessions += 1;
+            }
+        }
+    }
+    if !affected_session_ids.is_empty() {
+        for step_up in state.step_ups_by_hash.values_mut() {
+            if affected_session_ids.contains(&step_up.session_id) && step_up.revoked_at.is_none() {
+                step_up.revoked_at = Some(now);
+            }
+        }
+    }
+    revoked_sessions
+}
+
+fn revoke_all_user_sessions_in_memory(
+    state: &mut MemoryState,
+    user_id: &UserId,
+    now: DateTime<Utc>,
+) {
+    for session in state.sessions_by_id.values_mut() {
+        if session.user_id == *user_id && session.revoked_at.is_none() {
+            session.revoked_at = Some(now);
+        }
+    }
+    for step_up in state.step_ups_by_hash.values_mut() {
+        if step_up.user_id == *user_id && step_up.revoked_at.is_none() {
+            step_up.revoked_at = Some(now);
+        }
+    }
+}
+
 /// Thread-safe in-memory [`IdentityStore`] implementation for deterministic tests.
 #[derive(Debug, Default)]
 pub struct InMemoryIdentityStore {
-    state: RwLock<MemoryState>,
+    state: Arc<RwLock<MemoryState>>,
+    linked_key_vault: std::sync::RwLock<Option<Weak<RwLock<MemoryKeyVaultState>>>>,
 }
 
 impl InMemoryIdentityStore {
@@ -607,10 +666,47 @@ impl InMemoryIdentityStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Creates a bidirectionally linked `(InMemoryIdentityStore, InMemoryKeyVaultStore)` pair
+    /// enforcing strict Level 4 (`key_vault`) -> Level 5 (`identity`) lock ordering and full
+    /// atomic session-binding / cascade-revocation parity with PostgreSQL.
+    #[must_use]
+    pub fn new_linked_pair(max_devices_per_user: usize) -> (Self, InMemoryKeyVaultStore) {
+        let identity = Self::new();
+        let key_vault = InMemoryKeyVaultStore::with_max_devices_per_user(max_devices_per_user);
+        identity.link_key_vault(&key_vault);
+        (identity, key_vault)
+    }
+
+    /// Bidirectionally links this identity store with `key_vault` using `Weak` handles
+    /// so `bind_session_device`, `revoke_device_key`, `revoke_all_user_keys`, and
+    /// `revoke_sessions_for_device` execute atomically in strict Level 4 -> Level 5 order.
+    pub fn link_key_vault(&self, key_vault: &InMemoryKeyVaultStore) {
+        *self
+            .linked_key_vault
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&key_vault.state));
+        *key_vault
+            .linked_identity
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&self.state));
+    }
+
+    fn linked_key_vault_state(&self) -> Option<Arc<RwLock<MemoryKeyVaultState>>> {
+        self.linked_key_vault
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
 }
 
 #[async_trait]
 impl IdentityStore for InMemoryIdentityStore {
+    fn as_in_memory_identity_store(&self) -> Option<&InMemoryIdentityStore> {
+        Some(self)
+    }
+
     async fn create_account(&self, account: AccountRecord) -> Result<(), ServerError> {
         let mut guard = self.state.write().await;
         if guard.user_id_by_username.contains_key(&account.username) {
@@ -952,6 +1048,9 @@ impl IdentityStore for InMemoryIdentityStore {
         if !hash_matches {
             return Err(ServerError::SessionInvalid);
         }
+        if rotation.require_unbound && session.device_id.is_some() {
+            return Err(ServerError::DpopProofMissing);
+        }
         session.access_token_hash = rotation.new_access_hash;
         session.refresh_token_hash = rotation.new_refresh_hash;
         session.access_expires_at = rotation.new_access_expires_at;
@@ -985,6 +1084,24 @@ impl IdentityStore for InMemoryIdentityStore {
         user_id: &UserId,
         device_id: &DeviceId,
     ) -> Result<(), ServerError> {
+        // ADR-005 §3.3.3 & §3.4.1 parity with PostgreSQL:
+        // Acquire Level 4 (`key_vault` read) strictly BEFORE Level 5 (`identity` write)
+        // and atomically verify the device exists, belongs to `user_id`, and is `Active`.
+        let kv_state = self.linked_key_vault_state();
+        let _kv_guard = if let Some(ref kv) = kv_state {
+            let guard = kv.read().await;
+            let device = guard
+                .devices
+                .get(device_id.as_str())
+                .ok_or(ServerError::DpopDeviceRevoked)?;
+            if device.user_id != *user_id || device.status != DeviceKeyStatus::Active {
+                return Err(ServerError::DpopDeviceRevoked);
+            }
+            Some(guard)
+        } else {
+            None
+        };
+
         let mut guard = self.state.write().await;
         let session = guard
             .sessions_by_id
@@ -1011,28 +1128,31 @@ impl IdentityStore for InMemoryIdentityStore {
         device_id: &DeviceId,
         now: DateTime<Utc>,
     ) -> Result<u64, ServerError> {
+        // Maintain strict Level 4 (`key_vault` read) -> Level 5 (`identity` write) order.
+        let kv_state = self.linked_key_vault_state();
+        let owner_user_id = if let Some(ref kv) = kv_state {
+            let kv_guard = kv.read().await;
+            let Some(dev) = kv_guard.devices.get(device_id.as_str()) else {
+                return Ok(0);
+            };
+            let owner = dev.user_id.clone();
+            let mut id_guard = self.state.write().await;
+            return Ok(revoke_device_sessions_in_memory(
+                &mut id_guard,
+                Some(&owner),
+                device_id,
+                now,
+            ));
+        } else {
+            None
+        };
         let mut guard = self.state.write().await;
-        let mut affected_session_ids = HashSet::new();
-        let mut revoked_sessions = 0u64;
-        for session in guard.sessions_by_id.values_mut() {
-            if session.device_id.as_ref() == Some(device_id) {
-                affected_session_ids.insert(session.session_id);
-                if session.revoked_at.is_none() {
-                    session.revoked_at = Some(now);
-                    revoked_sessions += 1;
-                }
-            }
-        }
-        if !affected_session_ids.is_empty() {
-            for step_up in guard.step_ups_by_hash.values_mut() {
-                if affected_session_ids.contains(&step_up.session_id)
-                    && step_up.revoked_at.is_none()
-                {
-                    step_up.revoked_at = Some(now);
-                }
-            }
-        }
-        Ok(revoked_sessions)
+        Ok(revoke_device_sessions_in_memory(
+            &mut guard,
+            owner_user_id.as_ref(),
+            device_id,
+            now,
+        ))
     }
 
     async fn upsert_totp_enrollment(
@@ -2199,7 +2319,8 @@ impl IdentityStore for PostgresIdentityStore {
                  access_expires_at = $5, refresh_expires_at = $6, last_refreshed_at = $7 \
              WHERE session_id = $1 \
                AND refresh_token_hash = $2 \
-               AND revoked_at IS NULL",
+               AND revoked_at IS NULL \
+               AND (NOT $8 OR device_id IS NULL)",
         )
         .bind(rotation.session_id)
         .bind(rotation.expected_refresh_hash.as_slice())
@@ -2208,12 +2329,40 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(rotation.new_access_expires_at)
         .bind(rotation.new_refresh_expires_at)
         .bind(rotation.now)
+        .bind(rotation.require_unbound)
         .execute(&self.pool)
         .await
         .map_err(|err| map_sqlx_err("rotate_session_tokens", &err))?
         .rows_affected();
 
         if affected == 0 {
+            if rotation.require_unbound
+                && let Some(row) = sqlx::query(
+                    "SELECT device_id, revoked_at, refresh_token_hash FROM sessions WHERE session_id = $1",
+                )
+                .bind(rotation.session_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|err| map_sqlx_err("inspect session after rotate_session_tokens", &err))?
+            {
+                let revoked_at: Option<DateTime<Utc>> = row
+                    .try_get("revoked_at")
+                    .map_err(|err| map_sqlx_err("read session revoked_at", &err))?;
+                let device_id: Option<String> = row
+                    .try_get("device_id")
+                    .map_err(|err| map_sqlx_err("read session device_id", &err))?;
+                let stored_hash: Vec<u8> = row
+                    .try_get("refresh_token_hash")
+                    .map_err(|err| map_sqlx_err("read session refresh_token_hash", &err))?;
+                let hash_matches: bool = stored_hash.len() == 32
+                    && stored_hash
+                        .as_slice()
+                        .ct_eq(rotation.expected_refresh_hash.as_slice())
+                        .into();
+                if revoked_at.is_none() && hash_matches && device_id.is_some() {
+                    return Err(ServerError::DpopProofMissing);
+                }
+            }
             return Err(ServerError::SessionInvalid);
         }
         Ok(())
@@ -2359,18 +2508,67 @@ impl IdentityStore for PostgresIdentityStore {
         device_id: &DeviceId,
         now: DateTime<Utc>,
     ) -> Result<u64, ServerError> {
+        // ADR-005 §3.4.1 lock hierarchy: resolve owning `user_id` non-locking first, then
+        // acquire Level 3b (`accounts FOR SHARE`) -> Level 4 (`device_public_keys FOR SHARE`)
+        // -> Level 5 (`sessions` -> `step_up_assertions`) inside the transaction to guarantee
+        // zero `40P01` AB-BA deadlocks against `rotate_password_hash` / `set_account_status`.
+        let Some(owner_user_id) = sqlx::query_scalar::<_, String>(
+            "SELECT user_id FROM device_public_keys WHERE device_id = $1",
+        )
+        .bind(device_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| map_sqlx_err("lookup device owner for revoke_sessions_for_device", &err))?
+        else {
+            return Ok(0);
+        };
+
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|err| map_sqlx_err("begin revoke_sessions_for_device tx", &err))?;
 
+        // Level 3b: Lock owning account FOR SHARE.
+        sqlx::query("SELECT 1 FROM accounts WHERE user_id = $1 FOR SHARE")
+            .bind(&owner_user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| {
+                map_sqlx_err(
+                    "lock account FOR SHARE for revoke_sessions_for_device",
+                    &err,
+                )
+            })?;
+
+        // Level 4: Lock device row FOR SHARE.
+        let device_present = sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM device_public_keys WHERE device_id = $1 FOR SHARE",
+        )
+        .bind(device_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| {
+            map_sqlx_err(
+                "lock device_public_keys FOR SHARE for revoke_sessions_for_device",
+                &err,
+            )
+        })?;
+        if device_present.is_none() {
+            tx.commit()
+                .await
+                .map_err(|err| map_sqlx_err("commit empty revoke_sessions_for_device tx", &err))?;
+            return Ok(0);
+        }
+
+        // Level 5: Revoke bound sessions -> step_up_assertions (user_id-scoped to use index).
         let revoked_sessions = sqlx::query(
             "UPDATE sessions SET revoked_at = $2 \
-             WHERE device_id = $1 AND revoked_at IS NULL",
+             WHERE user_id = $3 AND device_id = $1 AND revoked_at IS NULL",
         )
         .bind(device_id.as_str())
         .bind(now)
+        .bind(&owner_user_id)
         .execute(&mut *tx)
         .await
         .map_err(|err| map_sqlx_err("revoke device-bound sessions", &err))?
@@ -2378,11 +2576,14 @@ impl IdentityStore for PostgresIdentityStore {
 
         sqlx::query(
             "UPDATE step_up_assertions SET revoked_at = $2 \
-             WHERE session_id IN (SELECT session_id FROM sessions WHERE device_id = $1) \
+             WHERE session_id IN ( \
+                 SELECT session_id FROM sessions WHERE user_id = $3 AND device_id = $1 \
+             ) \
                AND revoked_at IS NULL",
         )
         .bind(device_id.as_str())
         .bind(now)
+        .bind(&owner_user_id)
         .execute(&mut *tx)
         .await
         .map_err(|err| map_sqlx_err("revoke device-bound step_up_assertions", &err))?;
@@ -3175,6 +3376,13 @@ pub trait KeyVaultStore: Send + Sync + fmt::Debug {
         resource_id: &ResourceId,
         active_only: bool,
     ) -> Result<Vec<WorkspaceWrappedDekRecord>, ServerError>;
+
+    /// Returns the underlying [`InMemoryKeyVaultStore`] when backed by the in-memory
+    /// backend so [`crate::http::AppState`] can wire atomic Level 4 -> Level 5 store parity.
+    #[doc(hidden)]
+    fn as_in_memory_key_vault_store(&self) -> Option<&InMemoryKeyVaultStore> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3756,8 +3964,9 @@ struct MemoryKeyVaultState {
 /// version monotonicity, and cascade-revocation invariants as PostgreSQL.
 #[derive(Debug)]
 pub struct InMemoryKeyVaultStore {
-    state: RwLock<MemoryKeyVaultState>,
+    state: Arc<RwLock<MemoryKeyVaultState>>,
     max_devices_per_user: usize,
+    linked_identity: std::sync::RwLock<Option<Weak<RwLock<MemoryState>>>>,
 }
 
 impl Default for InMemoryKeyVaultStore {
@@ -3778,9 +3987,18 @@ impl InMemoryKeyVaultStore {
     #[must_use]
     pub fn with_max_devices_per_user(max_devices_per_user: usize) -> Self {
         Self {
-            state: RwLock::new(MemoryKeyVaultState::default()),
+            state: Arc::new(RwLock::new(MemoryKeyVaultState::default())),
             max_devices_per_user: max_devices_per_user.max(1),
+            linked_identity: std::sync::RwLock::new(None),
         }
+    }
+
+    fn linked_identity_state(&self) -> Option<Arc<RwLock<MemoryState>>> {
+        self.linked_identity
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade)
     }
 }
 
@@ -4014,6 +4232,10 @@ fn sort_envelopes(envelopes: &mut [WrappedKeyEnvelopeRecord]) {
 #[async_trait]
 #[allow(clippy::too_many_lines)]
 impl KeyVaultStore for InMemoryKeyVaultStore {
+    fn as_in_memory_key_vault_store(&self) -> Option<&InMemoryKeyVaultStore> {
+        Some(self)
+    }
+
     async fn register_device_key(
         &self,
         record: DevicePublicKeyRecord,
@@ -4200,6 +4422,13 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             device.revoked_at = Some(now);
             now
         };
+
+        // Level 5 (strictly while holding Level 4 key_vault write lock): atomically
+        // revoke bound sessions and step-up assertions with exact PostgreSQL parity.
+        if let Some(id_state) = self.linked_identity_state() {
+            let mut id_guard = id_state.write().await;
+            let _ = revoke_device_sessions_in_memory(&mut id_guard, Some(&user_id), device_id, now);
+        }
 
         let mut revoked_envelopes = 0u64;
         for env in guard.envelopes.values_mut() {
@@ -4802,6 +5031,12 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                 dev.revoked_at = Some(now);
                 revoked_devices += 1;
             }
+        }
+        // Level 5 (strictly while holding Level 4 key_vault write lock): atomically
+        // revoke all user sessions and step-up assertions with exact PostgreSQL parity.
+        if let Some(id_state) = self.linked_identity_state() {
+            let mut id_guard = id_state.write().await;
+            revoke_all_user_sessions_in_memory(&mut id_guard, user_id, now);
         }
         let mut revoked_envelopes = 0u64;
         for env in guard.envelopes.values_mut() {
@@ -7073,24 +7308,29 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             now
         };
 
-        // Level 5: Revoke bound sessions -> step-up assertions -> wrapped key envelopes.
+        // Level 5: Revoke bound sessions -> step-up assertions -> wrapped key envelopes
+        // (scoped by `user_id` to leverage `idx_sessions_user_id` and avoid full seq-scans).
         sqlx::query(
             "UPDATE sessions SET revoked_at = $2 \
-             WHERE device_id = $1 AND revoked_at IS NULL",
+             WHERE user_id = $3 AND device_id = $1 AND revoked_at IS NULL",
         )
         .bind(device_id.as_str())
         .bind(now)
+        .bind(&raw_user)
         .execute(&mut *tx)
         .await
         .map_err(|e| map_sqlx_err("cascade-revoke device-bound sessions", &e))?;
 
         sqlx::query(
             "UPDATE step_up_assertions SET revoked_at = $2 \
-             WHERE session_id IN (SELECT session_id FROM sessions WHERE device_id = $1) \
+             WHERE session_id IN ( \
+                 SELECT session_id FROM sessions WHERE user_id = $3 AND device_id = $1 \
+             ) \
                AND revoked_at IS NULL",
         )
         .bind(device_id.as_str())
         .bind(now)
+        .bind(&raw_user)
         .execute(&mut *tx)
         .await
         .map_err(|e| map_sqlx_err("cascade-revoke device-bound step_up_assertions", &e))?;
@@ -8847,14 +9087,21 @@ impl PostgresDpopNonceStore {
         }
     }
 
-    /// Explicitly deletes all expired rows (`expires_at <= now`) from `dpop_seen_nonces`.
+    /// Deletes up to 5,000 expired rows (`expires_at <= now`) per call from `dpop_seen_nonces`
+    /// using a `ctid`-bounded subquery so inline pruning never causes long-running table locks
+    /// or unbounded WAL spikes.
     pub async fn prune_expired(&self, now: DateTime<Utc>) -> Result<u64, ServerError> {
-        let deleted = sqlx::query("DELETE FROM dpop_seen_nonces WHERE expires_at <= $1")
-            .bind(now)
-            .execute(&self.pool)
-            .await
-            .map_err(|err| map_sqlx_err("prune expired dpop_seen_nonces", &err))?
-            .rows_affected();
+        let deleted = sqlx::query(
+            "DELETE FROM dpop_seen_nonces \
+             WHERE ctid IN ( \
+                 SELECT ctid FROM dpop_seen_nonces WHERE expires_at <= $1 LIMIT 5000 \
+             )",
+        )
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| map_sqlx_err("prune expired dpop_seen_nonces", &err))?
+        .rows_affected();
         Ok(deleted)
     }
 
@@ -8868,8 +9115,12 @@ impl PostgresDpopNonceStore {
             .last_prune_unix_secs
             .compare_exchange(prev, now_secs, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
+            && let Err(err) = self.prune_expired(now).await
         {
-            let _ = self.prune_expired(now).await;
+            tracing::warn!(
+                error = %err,
+                "opportunistic pruning of expired dpop_seen_nonces failed"
+            );
         }
     }
 }
