@@ -330,7 +330,7 @@ fn permissions_and_acls_enforced_on_unix_and_windows() {
                 !snap.has_inherited_ace,
                 "expected zero inherited ACEs on {target:?}"
             );
-            assert!(!snap.ace_sids.is_empty());
+            assert_ne!(snap.ace_sids, [] as [String; 0]);
             assert!(
                 !snap
                     .ace_sids
