@@ -76,6 +76,7 @@ import {
 } from "./viewerIpc.ts";
 import type { WatermarkSpecDto } from "./watermarkIpc.ts";
 import type { WorkspaceTreeDto } from "./workspaceBrowser.ts";
+import type { DraftAutosaveStatusSnapshot } from "./draftAutosave.ts";
 
 export type WikiViewMode = "read" | "split" | "edit";
 
@@ -202,6 +203,7 @@ export interface MarkdownWikiCallbacks {
   printDlpCoordinator?: PrintAndDlpCoordinator | null;
   isActivePane?: () => boolean;
   onDirtyChanged?: (documentSessionId: string, dirty: boolean) => void;
+  onContentEdited?: (documentSessionId: string) => void;
   onViewStateChanged?: () => void;
   onRequestCloseTab?: (documentSessionId: string) => void | Promise<void>;
   canRefreshWorkspaceKeys?: () => boolean;
@@ -476,6 +478,60 @@ export class MarkdownWikiController {
 
   public isDocumentDirty(): boolean {
     return this.isDirty;
+  }
+
+  public isBusy(): boolean {
+    return this.saveControls.isBusy() || this.loadingDocSessionId !== null;
+  }
+
+  public setDraftStatus(snapshot: DraftAutosaveStatusSnapshot | null): void {
+    this.saveControls.setDraftStatus(snapshot);
+    if (this.mode === "editable" && this.activeBuffer) {
+      this.renderSaveControls();
+    }
+  }
+
+  public applyRecoveredBuffer(
+    buffer: EditorBufferDto,
+    options?: { watermarkSpec?: WatermarkSpecDto; expectedSessionId?: string },
+  ): boolean {
+    if (this.watermarkFailClosedReason !== null) {
+      return false;
+    }
+    this.clearDebounceTimer();
+    this.editSequence += 1;
+    const nextBuffer: EditorBufferDto = {
+      ...buffer,
+      dirty: true,
+    };
+    this.mode = "editable";
+    this.activeDocSessionId = nextBuffer.document_session_id;
+    this.activeBuffer = nextBuffer;
+    this.activeVirtualPath = nextBuffer.virtual_path;
+    if (options?.expectedSessionId !== undefined) {
+      this.expectedSessionId = options.expectedSessionId;
+    }
+    if (options?.watermarkSpec) {
+      this.activeWatermarkSpec = options.watermarkSpec;
+      this.watermarkBadgeEl.textContent = "Watermark verified";
+      this.watermarkBadgeEl.className = "pill pill-ok wiki-watermark-pill";
+    }
+    const nextText =
+      nextBuffer.content.format === "markdown" ||
+      nextBuffer.content.format === "txt"
+        ? nextBuffer.content.text
+        : "";
+    this.draftText = nextText;
+    this.isDirty = true;
+    this.pendingEditFlush = false;
+    this.editorTextareaEl.disabled = false;
+    this.editorTextareaEl.value = nextText;
+    this.saveControls.syncDocument(nextBuffer.document_session_id);
+    this.parseAndCacheCurrentPage();
+    this.renderAllPanes();
+    this.callbacks.onViewportOpen?.(nextBuffer.document_session_id);
+    this.callbacks.onDirtyChanged?.(nextBuffer.document_session_id, true);
+    return true;
   }
 
   public getDraftText(): string {
@@ -1811,6 +1867,7 @@ export class MarkdownWikiController {
     if (!wasDirty) {
       this.callbacks.onDirtyChanged?.(this.activeDocSessionId, true);
     }
+    this.callbacks.onContentEdited?.(this.activeDocSessionId);
     this.callbacks.onViewStateChanged?.();
 
     // Synchronous live preview & TOC update (0ms latency, zero watermark flicker)
@@ -1843,6 +1900,7 @@ export class MarkdownWikiController {
     if (!wasDirty) {
       this.callbacks.onDirtyChanged?.(this.activeDocSessionId, true);
     }
+    this.callbacks.onContentEdited?.(this.activeDocSessionId);
     this.callbacks.onViewStateChanged?.();
     this.parseAndCacheCurrentPage();
     this.renderPreviewAndToc();

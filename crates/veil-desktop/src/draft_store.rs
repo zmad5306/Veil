@@ -39,7 +39,15 @@ pub use veil_crypto::draft::{
     DraftDeviceKeyPair, DraftEditorKind, DraftHeader, DraftMetadata, DraftRecipientPublicKey,
     DraftScope, OpenedDraft, SealedDraft,
 };
-use veil_crypto::{CipherSuite, MemoryLockPolicy, PurgeRegistry, SecretBuffer};
+use veil_crypto::{
+    CipherSuite, CryptoError, DRAFT_AAD_DOMAIN, HybridPublicKey, KEY_LEN, KeyWrapAlgorithm,
+    MAX_DRAFT_OPAQUE_ID_LEN, MAX_ENCRYPTED_DRAFT_BODY_LEN, MAX_ENCRYPTED_DRAFT_METADATA_LEN,
+    MAX_ORIGINAL_FILENAME_BYTES, MAX_VIRTUAL_PATH_BYTES, ML_KEM_768_CIPHERTEXT_LEN,
+    MemoryLockPolicy, NONCE_LEN, PayloadKey, PurgeRegistry, SecretBuffer, SharedSecretHandle,
+    TAG_LEN, X25519_PUBLIC_KEY_LEN, X25519PublicKey, decrypt_bytes_with_policy, inspect_header,
+    scrub_stack_frame, unwrap_key_hybrid_from_packed_v3_with_policy, unwrap_key_hybrid_with_policy,
+    unwrap_key_with_policy,
+};
 
 use crate::document_create::{
     MAX_DOCUMENT_BLOB_FRAMING_OVERHEAD_BYTES, MAX_UPLOAD_PLAINTEXT_BYTES,
@@ -143,6 +151,52 @@ pub fn derive_opaque_draft_id(
 #[must_use]
 pub fn is_valid_opaque_draft_id(id: &str) -> bool {
     veil_crypto::draft::is_valid_opaque_draft_id(id)
+}
+
+/// Owned, strictly non-secret recipient device public key cloned from a live
+/// [`UnlockedDeviceKeypair`] so [`EncryptedDraftStore::put_draft`] can run inside
+/// `spawn_blocking` without holding the `SharedSecretHandle<UnlockedDeviceKeypair>` mutex
+/// across hashing, bulk AEAD encryption, or disk I/O (`H-2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnedDraftRecipientPublicKey {
+    /// Post-quantum hybrid `X25519 + ML-KEM-768` device public key (Keystore v2/v3).
+    Hybrid(Box<HybridPublicKey>),
+    /// Legacy v1 classical `X25519` device public key.
+    ClassicalLegacyV1(X25519PublicKey),
+}
+
+impl OwnedDraftRecipientPublicKey {
+    /// Borrows this owned recipient key as a [`DraftRecipientPublicKey`].
+    #[must_use]
+    pub fn as_recipient(&self) -> DraftRecipientPublicKey<'_> {
+        match self {
+            Self::Hybrid(pk) => DraftRecipientPublicKey::Hybrid(pk),
+            Self::ClassicalLegacyV1(pk) => DraftRecipientPublicKey::ClassicalLegacyV1(pk),
+        }
+    }
+}
+
+/// Validates that `device_keypair` is NOT purged (`H-1`) and clones ONLY its non-secret
+/// public key into an [`OwnedDraftRecipientPublicKey`] (`H-2`).
+pub fn extract_owned_recipient_public_key(
+    device_keypair: &UnlockedDeviceKeypair,
+) -> Result<OwnedDraftRecipientPublicKey, DesktopError> {
+    if device_keypair.is_purged() {
+        return Err(DesktopError::VaultLocked(
+            "local device keypair has been purged; unlock Veil before persisting drafts".to_owned(),
+        ));
+    }
+    Ok(match device_keypair {
+        UnlockedDeviceKeypair::Hybrid(kp) => {
+            OwnedDraftRecipientPublicKey::Hybrid(Box::new(kp.public_key().clone()))
+        }
+        UnlockedDeviceKeypair::HybridSigned(kp) => {
+            OwnedDraftRecipientPublicKey::Hybrid(Box::new(kp.public_key().clone()))
+        }
+        UnlockedDeviceKeypair::Classical(kp) => {
+            OwnedDraftRecipientPublicKey::ClassicalLegacyV1(*kp.public_key())
+        }
+    })
 }
 
 /// Maps an [`UnlockedDeviceKeypair`] to its corresponding [`DraftRecipientPublicKey`] without
@@ -327,6 +381,44 @@ impl EncryptedDraftStore {
         cipher_suite: CipherSuite,
         registry: &PurgeRegistry,
     ) -> Result<DraftHeader, DesktopError> {
+        self.put_draft_guarded(
+            user_id,
+            device_id,
+            workspace_id,
+            resource_id,
+            recipient,
+            metadata,
+            plaintext,
+            cipher_suite,
+            registry,
+            || Ok(()),
+        )
+    }
+
+    /// Variant of [`Self::put_draft`] that executes `pre_commit_check` strictly WHILE HOLDING
+    /// `self.io_lock` right before the atomic `.vdraft` write/rename (`H-1`, `M-1`).
+    ///
+    /// Because `delete_all_for_user` (on `logout()`) and `delete_draft` (on Full Save) also
+    /// serialize on `self.io_lock`, checking logout/vault-purge/display-protection/save-commit
+    /// invariants inside `pre_commit_check` closes the TOCTOU window where an in-flight draft
+    /// write could otherwise race past `logout()` or Full Save and leave a zombie `.vdraft`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_draft_guarded<F>(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        recipient: DraftRecipientPublicKey<'_>,
+        metadata: &DraftMetadata,
+        plaintext: &SecretBuffer,
+        cipher_suite: CipherSuite,
+        registry: &PurgeRegistry,
+        pre_commit_check: F,
+    ) -> Result<DraftHeader, DesktopError>
+    where
+        F: FnOnce() -> Result<(), DesktopError>,
+    {
         let plaintext_slice = plaintext.try_as_slice()?;
         if plaintext_slice.len() > self.config.max_plaintext_bytes {
             return Err(DesktopError::InvalidInput(format!(
@@ -344,10 +436,32 @@ impl EncryptedDraftStore {
         )?;
         let now = (self.clock)();
 
+        // Encrypt & serialize BEFORE acquiring `self.io_lock` so concurrent `logout()` /
+        // `delete_draft` / `list_headers` operations never stall behind bulk PQ/AEAD crypto.
+        let sealed = SealedDraft::seal(
+            &scope,
+            metadata,
+            plaintext,
+            recipient,
+            cipher_suite,
+            now,
+            self.config.memory_lock_policy,
+            registry,
+        )?;
+        let encoded = sealed.to_bytes()?;
+        if encoded.len() > self.config.max_draft_file_bytes() {
+            return Err(DesktopError::InvalidInput(format!(
+                "encoded draft exceeds maximum allowed file size of {} byte(s)",
+                self.config.max_draft_file_bytes()
+            )));
+        }
+
         let _guard = self
             .io_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        pre_commit_check()?;
 
         let anchored = ensure_secure_drafts_dir(&self.config.config_dir)?;
         // Scope pre-write auto-pruning strictly to `(user_id, device_id)` so another user's
@@ -370,24 +484,6 @@ impl EncryptedDraftStore {
             )));
         }
 
-        let sealed = SealedDraft::seal(
-            &scope,
-            metadata,
-            plaintext,
-            recipient,
-            cipher_suite,
-            now,
-            self.config.memory_lock_policy,
-            registry,
-        )?;
-        let encoded = sealed.to_bytes()?;
-        if encoded.len() > self.config.max_draft_file_bytes() {
-            return Err(DesktopError::InvalidInput(format!(
-                "encoded draft exceeds maximum allowed file size of {} byte(s)",
-                self.config.max_draft_file_bytes()
-            )));
-        }
-
         write_draft_file_atomic(&anchored, &scope.draft_id, &encoded)?;
 
         tracing::debug!(
@@ -406,7 +502,7 @@ impl EncryptedDraftStore {
 
     /// Convenience wrapper around [`Self::put_draft`] extracting the recipient public key from
     /// an unlocked local [`UnlockedDeviceKeypair`] (preserving PQ hybrid posture with zero
-    /// silent downgrade).
+    /// silent downgrade and failing closed with [`DesktopError::VaultLocked`] if purged).
     #[allow(clippy::too_many_arguments)]
     pub fn put_draft_with_keypair(
         &self,
@@ -420,6 +516,12 @@ impl EncryptedDraftStore {
         cipher_suite: CipherSuite,
         registry: &PurgeRegistry,
     ) -> Result<DraftHeader, DesktopError> {
+        if device_keypair.is_purged() {
+            return Err(DesktopError::VaultLocked(
+                "local device keypair has been purged; unlock Veil before persisting drafts"
+                    .to_owned(),
+            ));
+        }
         self.put_draft(
             user_id,
             device_id,
@@ -501,13 +603,156 @@ impl EncryptedDraftStore {
         Ok(headers)
     }
 
+    /// Reads, parses, scope-checks, and TTL-checks a persisted `.vdraft` file from disk under
+    /// `self.io_lock` WITHOUT requiring or locking `vault_handle` (`H-2`).
+    ///
+    /// Returns `Ok(None)` if the draft does not exist or has expired (securely deleting an
+    /// expired draft without decrypting it).
+    pub(crate) fn load_sealed_draft_for_open(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+    ) -> Result<Option<LoadedSealedDraft>, DesktopError> {
+        let scope = DraftScope::new(
+            user_id.as_str(),
+            device_id.as_str(),
+            workspace_id.as_str(),
+            resource_id.as_str(),
+        )?;
+        let now = (self.clock)();
+
+        let wire_bytes = {
+            let _guard = self
+                .io_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            let Some(anchored) = anchor_existing_drafts_dir(&self.config.config_dir)? else {
+                return Ok(None);
+            };
+
+            let target_path = draft_file_path(&anchored.canonical_dir, &scope.draft_id);
+            let Some(wire_bytes) =
+                read_draft_file_nofollow_bounded(&target_path, self.config.max_draft_file_bytes())?
+            else {
+                return Ok(None);
+            };
+
+            let sealed = SealedDraft::from_bytes(&wire_bytes)?;
+            let header = sealed.header();
+            if header.draft_id != scope.draft_id
+                || header.user_id != scope.user_id
+                || header.device_id != scope.device_id
+                || header.workspace_id != scope.workspace_id
+                || header.resource_id != scope.resource_id
+            {
+                return Err(DesktopError::SecurityPolicyViolation(
+                    "encrypted draft outer header does not match requested scope".to_owned(),
+                ));
+            }
+
+            if is_expired(header.updated_at, now, self.config.ttl) {
+                match secure_remove_regular_file_in_anchored_dir(&anchored, &target_path) {
+                    Ok(removed) => {
+                        let tmp_path = draft_tmp_path(&anchored.canonical_dir, &scope.draft_id);
+                        let _ = remove_regular_tmp_if_present(&anchored, &tmp_path);
+                        if removed {
+                            tracing::debug!(
+                                draft_id = %scope.draft_id,
+                                user_id = %user_id,
+                                device_id = %device_id,
+                                "deleted expired encrypted draft without decrypting"
+                            );
+                        }
+                        return Ok(None);
+                    }
+                    Err(DesktopError::SecurityPolicyViolation(msg)) => {
+                        tracing::warn!(
+                            draft_id = %scope.draft_id,
+                            user_id = %user_id,
+                            device_id = %device_id,
+                            error_kind = "security_policy_violation",
+                            "refusing to remove tampered or hardlinked expired encrypted draft without decrypting"
+                        );
+                        return Err(DesktopError::SecurityPolicyViolation(msg));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            draft_id = %scope.draft_id,
+                            user_id = %user_id,
+                            device_id = %device_id,
+                            error_kind = err.kind_label(),
+                            "failed to remove expired encrypted draft during best-effort cleanup; refusing to decrypt"
+                        );
+                        return Ok(None);
+                    }
+                }
+            }
+
+            (wire_bytes, sealed)
+        };
+
+        let (raw_bytes, sealed) = wire_bytes;
+        let (encrypted_metadata, encrypted_body) =
+            extract_sealed_draft_ciphertext_segments(&raw_bytes, sealed.header())?;
+
+        Ok(Some(LoadedSealedDraft {
+            scope,
+            sealed,
+            encrypted_metadata,
+            encrypted_body,
+        }))
+    }
+
+    /// Loads, verifies, and decrypts the local encrypted draft for
+    /// `(user_id, device_id, workspace_id, resource_id)` while holding `vault_handle`
+    /// EXCLUSIVELY for fast KEM decapsulation (`H-2`):
+    /// 1. Reads & parses `SealedDraft` from disk BEFORE touching `vault_handle`.
+    /// 2. Acquires `vault_handle.with_lock(...)` ONLY to verify `!kp.is_purged()` and unwrap the
+    ///    per-snapshot 256-bit DEK via KEM decapsulation, then immediately releases `vault_handle`.
+    /// 3. Runs bulk AEAD decryption (`DraftMetadata` + draft body) and digest verification
+    ///    OUTSIDE both `vault_handle` and `self.io_lock`, so emergency `lock_session()` /
+    ///    `logout()` / display-protection `purge_now()` never blocks behind disk I/O or AEAD.
+    pub fn load_and_open_draft_with_vault_handle(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        vault_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
+        registry: &PurgeRegistry,
+    ) -> Result<Option<OpenedDraft>, DesktopError> {
+        let Some(loaded) =
+            self.load_sealed_draft_for_open(user_id, device_id, workspace_id, resource_id)?
+        else {
+            return Ok(None);
+        };
+
+        let dek_handle = vault_handle.with_lock(|kp| loaded.unwrap_dek(kp, registry))?;
+        let opened = loaded.decrypt_with_dek(&dek_handle, self.config.max_plaintext_bytes)?;
+
+        tracing::debug!(
+            draft_id = %opened.header.draft_id,
+            user_id = %opened.header.user_id,
+            device_id = %opened.header.device_id,
+            workspace_id = %opened.header.workspace_id,
+            resource_id = %opened.header.resource_id,
+            kem_algorithm = %opened.header.kem_algorithm,
+            "loaded and decrypted local encrypted draft"
+        );
+
+        Ok(Some(opened))
+    }
+
     /// Loads, verifies, and decrypts the local encrypted draft for
     /// `(user_id, device_id, workspace_id, resource_id)` using `device_keypair`.
     ///
     /// Returns `Ok(None)` if the draft does not exist or has expired (securely deleting an
-    /// expired draft without decrypting it). Fails closed on symlinks, non-regular files,
-    /// hardlinks, swapped files, wrong device keys, PQ downgrade attempts, or AEAD
-    /// authentication failure.
+    /// expired draft without decrypting it). Fails closed on purged keypairs, symlinks,
+    /// non-regular files, hardlinks, swapped files, wrong device keys, PQ downgrade attempts,
+    /// or AEAD authentication failure.
     pub fn load_and_open_draft(
         &self,
         user_id: &UserId,
@@ -517,82 +762,17 @@ impl EncryptedDraftStore {
         device_keypair: &UnlockedDeviceKeypair,
         registry: &PurgeRegistry,
     ) -> Result<Option<OpenedDraft>, DesktopError> {
-        let scope = DraftScope::new(
-            user_id.as_str(),
-            device_id.as_str(),
-            workspace_id.as_str(),
-            resource_id.as_str(),
-        )?;
-        let now = (self.clock)();
-
-        let _guard = self
-            .io_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let Some(anchored) = anchor_existing_drafts_dir(&self.config.config_dir)? else {
-            return Ok(None);
-        };
-
-        let target_path = draft_file_path(&anchored.canonical_dir, &scope.draft_id);
-        let Some(wire_bytes) =
-            read_draft_file_nofollow_bounded(&target_path, self.config.max_draft_file_bytes())?
+        let Some(loaded) =
+            self.load_sealed_draft_for_open(user_id, device_id, workspace_id, resource_id)?
         else {
             return Ok(None);
         };
 
-        let sealed = SealedDraft::from_bytes(&wire_bytes)?;
-        let header = sealed.header();
-        if header.draft_id != scope.draft_id
-            || header.user_id != scope.user_id
-            || header.device_id != scope.device_id
-            || header.workspace_id != scope.workspace_id
-            || header.resource_id != scope.resource_id
-        {
-            return Err(DesktopError::SecurityPolicyViolation(
-                "encrypted draft outer header does not match requested scope".to_owned(),
-            ));
-        }
-
-        if is_expired(header.updated_at, now, self.config.ttl) {
-            match secure_remove_regular_file_in_anchored_dir(&anchored, &target_path) {
-                Ok(removed) => {
-                    let tmp_path = draft_tmp_path(&anchored.canonical_dir, &scope.draft_id);
-                    let _ = remove_regular_tmp_if_present(&anchored, &tmp_path);
-                    if removed {
-                        tracing::debug!(
-                            draft_id = %scope.draft_id,
-                            user_id = %user_id,
-                            device_id = %device_id,
-                            "deleted expired encrypted draft without decrypting"
-                        );
-                    }
-                    return Ok(None);
-                }
-                Err(DesktopError::SecurityPolicyViolation(msg)) => {
-                    tracing::warn!(
-                        draft_id = %scope.draft_id,
-                        user_id = %user_id,
-                        device_id = %device_id,
-                        error_kind = "security_policy_violation",
-                        "refusing to remove tampered or hardlinked expired encrypted draft without decrypting"
-                    );
-                    return Err(DesktopError::SecurityPolicyViolation(msg));
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        draft_id = %scope.draft_id,
-                        user_id = %user_id,
-                        device_id = %device_id,
-                        error_kind = err.kind_label(),
-                        "failed to remove expired encrypted draft during best-effort cleanup; refusing to decrypt"
-                    );
-                    return Ok(None);
-                }
-            }
-        }
-
-        let opened = sealed.open(&scope, draft_device_keypair(device_keypair), registry)?;
+        let opened = loaded.sealed.open(
+            &loaded.scope,
+            draft_device_keypair(device_keypair),
+            registry,
+        )?;
         if opened.plaintext.len() > self.config.max_plaintext_bytes {
             return Err(DesktopError::InvalidInput(format!(
                 "decrypted draft plaintext exceeds configured maximum of {} byte(s)",
@@ -611,6 +791,90 @@ impl EncryptedDraftStore {
         );
 
         Ok(Some(opened))
+    }
+
+    /// Securely overwrites and deletes ALL encrypted drafts (and regular `.vdraft.tmp`
+    /// siblings) matching `(user_id, workspace_id, resource_id)` across all enrolled devices
+    /// stored under `<config_dir>/drafts`, leaving other users and other resources untouched.
+    pub fn delete_drafts_for_user_resource_all_devices(
+        &self,
+        user_id: &UserId,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+    ) -> Result<usize, DesktopError> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let Some(anchored) = anchor_existing_drafts_dir(&self.config.config_dir)? else {
+            return Ok(0);
+        };
+
+        let scan = scan_vdraft_entries_bounded(&anchored.canonical_dir, self.max_dir_scan_entries)?;
+        let mut deleted_count = 0usize;
+        let mut retained_err: Option<DesktopError> = None;
+        let mut handled_tmp_ids = HashSet::new();
+
+        for (draft_id, path) in scan.vdraft_entries {
+            match read_draft_header_nofollow(&path, self.config.max_draft_file_bytes()) {
+                Ok(Some(header))
+                    if header.user_id == user_id.as_str()
+                        && header.workspace_id == workspace_id.as_str()
+                        && header.resource_id == resource_id.as_str() =>
+                {
+                    match secure_remove_regular_file_in_anchored_dir(&anchored, &path) {
+                        Ok(true) => deleted_count = deleted_count.saturating_add(1),
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                draft_id = %draft_id,
+                                error_kind = err.kind_label(),
+                                "failed to remove encrypted draft during resource deletion cleanup"
+                            );
+                            record_retained_error(&mut retained_err, err);
+                        }
+                    }
+                    handled_tmp_ids.insert(draft_id.clone());
+                    let tmp_path = draft_tmp_path(&anchored.canonical_dir, &draft_id);
+                    if let Err(err) = remove_regular_tmp_if_present(&anchored, &tmp_path) {
+                        record_retained_error(&mut retained_err, err);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        draft_id = %draft_id,
+                        error_kind = err.kind_label(),
+                        "skipping unreadable encrypted draft during resource deletion cleanup"
+                    );
+                }
+            }
+        }
+
+        for (draft_id, tmp_path) in scan.tmp_entries {
+            if handled_tmp_ids.contains(&draft_id) {
+                continue;
+            }
+            if let Ok(Some(header)) =
+                read_draft_header_nofollow(&tmp_path, self.config.max_draft_file_bytes())
+                && header.user_id == user_id.as_str()
+                && header.workspace_id == workspace_id.as_str()
+                && header.resource_id == resource_id.as_str()
+            {
+                match secure_remove_regular_file_in_anchored_dir(&anchored, &tmp_path) {
+                    Ok(true) => deleted_count = deleted_count.saturating_add(1),
+                    Ok(false) => {}
+                    Err(err) => record_retained_error(&mut retained_err, err),
+                }
+            }
+        }
+
+        if let Some(err) = retained_err {
+            return Err(err);
+        }
+
+        Ok(deleted_count)
     }
 
     /// Securely overwrites and deletes the encrypted draft (and any regular `.tmp` sibling)
@@ -801,6 +1065,93 @@ impl EncryptedDraftStore {
                 }
             }
         }
+    }
+
+    /// Reads and structurally verifies the opaque outer [`DraftHeader`] for
+    /// `(user_id, device_id, workspace_id, resource_id)` without decrypting payload bytes.
+    ///
+    /// Returns `Ok(None)` if no draft exists or if the persisted draft has expired.
+    /// Fails closed on symlinks, hardlinks, non-regular files, or mismatched outer scope.
+    pub fn read_draft_header(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+    ) -> Result<Option<DraftHeader>, DesktopError> {
+        let scope = DraftScope::new(
+            user_id.as_str(),
+            device_id.as_str(),
+            workspace_id.as_str(),
+            resource_id.as_str(),
+        )?;
+        let now = (self.clock)();
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let Some(anchored) = anchor_existing_drafts_dir(&self.config.config_dir)? else {
+            return Ok(None);
+        };
+
+        let target_path = draft_file_path(&anchored.canonical_dir, &scope.draft_id);
+        let Some(header) =
+            read_draft_header_nofollow(&target_path, self.config.max_draft_file_bytes())?
+        else {
+            return Ok(None);
+        };
+        if header.draft_id != scope.draft_id
+            || header.user_id != scope.user_id
+            || header.device_id != scope.device_id
+            || header.workspace_id != scope.workspace_id
+            || header.resource_id != scope.resource_id
+        {
+            return Err(DesktopError::SecurityPolicyViolation(
+                "encrypted draft outer header does not match requested scope".to_owned(),
+            ));
+        }
+        if is_expired(header.updated_at, now, self.config.ttl) {
+            return Ok(None);
+        }
+        Ok(Some(header))
+    }
+
+    /// Returns `true` iff a non-expired, structurally valid encrypted draft exists on disk
+    /// for `(user_id, device_id, workspace_id, resource_id)` without decrypting it.
+    pub fn has_draft(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+    ) -> Result<bool, DesktopError> {
+        Ok(self
+            .read_draft_header(user_id, device_id, workspace_id, resource_id)?
+            .is_some())
+    }
+
+    /// Scans `<config_dir>/drafts` and securely removes expired encrypted drafts (and
+    /// expired orphaned `.vdraft.tmp` files) scoped strictly to `(user_id, device_id)`.
+    ///
+    /// Scoped pruning prevents policy-rejected files belonging to other users from causing
+    /// cross-user denial of service when listing or autosaving drafts for the active user.
+    pub fn prune_expired_for_user_device(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<usize, DesktopError> {
+        let now = (self.clock)();
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let Some(anchored) = anchor_existing_drafts_dir(&self.config.config_dir)? else {
+            return Ok(0);
+        };
+
+        self.prune_expired_locked(&anchored, now, Some((user_id, device_id)))
     }
 
     /// Scans `<config_dir>/drafts` and securely removes every encrypted draft (and orphaned
@@ -1762,6 +2113,480 @@ fn scrub_open_regular_file(file: &mut File, file_len: u64) -> Result<(), Desktop
     Ok(())
 }
 
+const DRAFT_METADATA_PADDING_BLOCK: usize = 256;
+const INNER_DRAFT_METADATA_VERSION: u8 = 1;
+const DRAFT_AAD_PURPOSE_METADATA: u8 = 0x02;
+const DRAFT_AAD_PURPOSE_BODY: u8 = 0x03;
+const WRAPPED_DEK_CIPHERTEXT_LEN: usize = KEY_LEN + TAG_LEN;
+
+struct DekPurgeOnDropGuard<'a> {
+    handle: &'a SharedSecretHandle<PayloadKey>,
+}
+
+impl Drop for DekPurgeOnDropGuard<'_> {
+    fn drop(&mut self) {
+        self.handle.purge_now();
+    }
+}
+
+/// A parsed, scope-verified, non-expired `.vdraft` loaded from disk without touching
+/// `vault_handle`, enabling split KEM decapsulation (under a microsecond `vault_handle` lock)
+/// followed by bulk AEAD decryption completely outside `vault_handle` and `io_lock` (`H-2`).
+pub(crate) struct LoadedSealedDraft {
+    scope: DraftScope,
+    sealed: SealedDraft,
+    encrypted_metadata: Vec<u8>,
+    encrypted_body: Vec<u8>,
+}
+
+impl LoadedSealedDraft {
+    /// Performs ONLY fast KEM decapsulation + anti-downgrade / cipher-suite verification using
+    /// `device_keypair`, registering the unwrapped 256-bit DEK in `registry`.
+    ///
+    /// Designed to run inside a microsecond `vault_handle.with_lock(...)` critical section and
+    /// immediately release `vault_handle` BEFORE bulk AEAD decryption.
+    pub(crate) fn unwrap_dek(
+        &self,
+        device_keypair: &UnlockedDeviceKeypair,
+        registry: &PurgeRegistry,
+    ) -> Result<SharedSecretHandle<PayloadKey>, DesktopError> {
+        if device_keypair.is_purged() {
+            return Err(DesktopError::VaultLocked(
+                "local device keypair has been purged; unlock Veil before opening drafts"
+                    .to_owned(),
+            ));
+        }
+
+        let header = self.sealed.header();
+        let kp = draft_device_keypair(device_keypair);
+        if kp.is_hybrid() != header.kem_algorithm.is_hybrid() {
+            return Err(DesktopError::Crypto(CryptoError::EnvelopeValidationFailed(
+                format!(
+                    "SealedDraft KEM algorithm `{}` is incompatible with local device key posture",
+                    header.kem_algorithm
+                ),
+            )));
+        }
+
+        let expected_suite = expected_cipher_suite_for_kem(header.kem_algorithm);
+        let meta_stream_header = inspect_header(&self.encrypted_metadata)?;
+        if meta_stream_header.cipher_suite != expected_suite {
+            return Err(DesktopError::Crypto(CryptoError::EnvelopeValidationFailed(
+                format!(
+                    "SealedDraft encrypted metadata cipher suite `{}` does not match header KEM algorithm `{}`",
+                    meta_stream_header.cipher_suite, header.kem_algorithm
+                ),
+            )));
+        }
+        let body_stream_header = inspect_header(&self.encrypted_body)?;
+        if body_stream_header.cipher_suite != expected_suite {
+            return Err(DesktopError::Crypto(CryptoError::EnvelopeValidationFailed(
+                format!(
+                    "SealedDraft encrypted body cipher suite `{}` does not match header KEM algorithm `{}`",
+                    body_stream_header.cipher_suite, header.kem_algorithm
+                ),
+            )));
+        }
+
+        let wrap_aad = self.sealed.dek_wrap_aad();
+        let dek_policy = kp.policy();
+        let dek_buf = match kp {
+            DraftDeviceKeyPair::Hybrid(hybrid_kp) => unwrap_key_hybrid_with_policy(
+                self.sealed.wrapped_dek(),
+                hybrid_kp,
+                &wrap_aad,
+                dek_policy,
+            )?,
+            DraftDeviceKeyPair::HybridPackedV3(packed) => {
+                unwrap_key_hybrid_from_packed_v3_with_policy(
+                    self.sealed.wrapped_dek(),
+                    packed,
+                    &wrap_aad,
+                    dek_policy,
+                )?
+            }
+            DraftDeviceKeyPair::ClassicalLegacyV1(sk) => {
+                unwrap_key_with_policy(self.sealed.wrapped_dek(), sk, &wrap_aad, dek_policy)?
+            }
+        };
+        let dek = PayloadKey::from_secret_buffer(dek_buf)?;
+        Ok(registry.register_secret(dek))
+    }
+
+    /// Decrypts `DraftMetadata` and the draft body completely OUTSIDE `vault_handle` and
+    /// `io_lock`, verifying constant-time `plaintext_sha256` and `max_plaintext_bytes` and
+    /// unconditionally purging `dek_handle` before returning.
+    pub(crate) fn decrypt_with_dek(
+        &self,
+        dek_handle: &SharedSecretHandle<PayloadKey>,
+        max_plaintext_bytes: usize,
+    ) -> Result<OpenedDraft, DesktopError> {
+        let _dek_guard = DekPurgeOnDropGuard { handle: dek_handle };
+        let header = self.sealed.header();
+
+        let meta_aad = build_draft_metadata_aad(header.format_version, &self.scope)?;
+        let mut decrypted_meta = dek_handle.with_lock(|key| {
+            decrypt_bytes_with_policy(
+                key,
+                &meta_aad,
+                &self.encrypted_metadata,
+                MemoryLockPolicy::NoLock,
+            )
+        })?;
+        let decoded_meta_res = unpad_and_decode_draft_metadata(decrypted_meta.as_slice());
+        decrypted_meta.purge();
+        let metadata = decoded_meta_res?;
+
+        let meta_digest: [u8; 32] = Sha256::digest(&self.encrypted_metadata).into();
+        let body_aad = build_draft_body_aad(header.format_version, &self.scope, &meta_digest)?;
+        let plaintext = dek_handle.with_lock(|key| {
+            decrypt_bytes_with_policy(
+                key,
+                &body_aad,
+                &self.encrypted_body,
+                MemoryLockPolicy::NoLock,
+            )
+        })?;
+
+        if plaintext.len() > max_plaintext_bytes {
+            return Err(DesktopError::InvalidInput(format!(
+                "decrypted draft plaintext exceeds configured maximum of {max_plaintext_bytes} byte(s)"
+            )));
+        }
+        let actual_len = u64::try_from(plaintext.len()).map_err(|_| {
+            DesktopError::Crypto(CryptoError::MalformedStream(
+                "decrypted draft plaintext length overflows u64".to_owned(),
+            ))
+        })?;
+        if actual_len != metadata.plaintext_bytes {
+            return Err(DesktopError::Crypto(CryptoError::AuthenticationFailed));
+        }
+        let computed_digest = sha256_and_scrub(plaintext.as_slice());
+        if !ct_eq_32(&computed_digest, &metadata.plaintext_sha256) {
+            return Err(DesktopError::Crypto(CryptoError::AuthenticationFailed));
+        }
+
+        Ok(OpenedDraft {
+            header: header.clone(),
+            metadata,
+            plaintext,
+        })
+    }
+}
+
+const fn expected_cipher_suite_for_kem(algorithm: KeyWrapAlgorithm) -> CipherSuite {
+    match algorithm {
+        KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm
+        | KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm => CipherSuite::Aes256Gcm,
+        KeyWrapAlgorithm::X25519HkdfSha256ChaCha20Poly1305
+        | KeyWrapAlgorithm::X25519MlKem768HkdfSha256ChaCha20Poly1305 => {
+            CipherSuite::ChaCha20Poly1305
+        }
+    }
+}
+
+#[inline(never)]
+fn sha256_inner(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+#[inline(never)]
+fn sha256_and_scrub(bytes: &[u8]) -> [u8; 32] {
+    let digest = sha256_inner(bytes);
+    scrub_stack_frame();
+    digest
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_sealed_draft_ciphertext_segments(
+    wire_bytes: &[u8],
+    header: &DraftHeader,
+) -> Result<(Vec<u8>, Vec<u8>), DesktopError> {
+    let mut offset = 4usize + 2 + 1;
+    for id in [
+        &header.draft_id,
+        &header.user_id,
+        &header.device_id,
+        &header.workspace_id,
+        &header.resource_id,
+    ] {
+        offset = offset
+            .checked_add(2)
+            .and_then(|n| n.checked_add(id.len()))
+            .ok_or_else(|| {
+                DesktopError::Crypto(CryptoError::MalformedStream(
+                    "SealedDraft header offset overflow".to_owned(),
+                ))
+            })?;
+    }
+    let kem_len = if header.kem_algorithm.is_hybrid() {
+        ML_KEM_768_CIPHERTEXT_LEN
+    } else {
+        0
+    };
+    // updated_at(12) + ciphertext_bytes(8) + envelope_version(2) + key_version(4)
+    // + ephemeral_public_key(32) + kem_ct(0|1088) + nonce(12) + wrapped_key_ct(48)
+    let fixed_middle = 12usize
+        + 8
+        + 2
+        + 4
+        + X25519_PUBLIC_KEY_LEN
+        + kem_len
+        + NONCE_LEN
+        + WRAPPED_DEK_CIPHERTEXT_LEN;
+    offset = offset.checked_add(fixed_middle).ok_or_else(|| {
+        DesktopError::Crypto(CryptoError::MalformedStream(
+            "SealedDraft envelope offset overflow".to_owned(),
+        ))
+    })?;
+
+    let mut cursor = wire_bytes.get(offset..).ok_or_else(|| {
+        DesktopError::Crypto(CryptoError::MalformedStream(
+            "SealedDraft wire payload truncated before metadata segment".to_owned(),
+        ))
+    })?;
+
+    let meta_len_u32 = read_u32_be_slice(&mut cursor)?;
+    let meta_len = usize::try_from(meta_len_u32).map_err(|_| {
+        DesktopError::Crypto(CryptoError::MalformedStream(
+            "encrypted_metadata length overflows usize".to_owned(),
+        ))
+    })?;
+    if meta_len == 0 || meta_len > MAX_ENCRYPTED_DRAFT_METADATA_LEN {
+        return Err(DesktopError::Crypto(CryptoError::MalformedStream(
+            "encrypted_metadata length out of bounds".to_owned(),
+        )));
+    }
+    let encrypted_metadata = read_exact_subslice(&mut cursor, meta_len)?.to_vec();
+
+    let body_len_u64 = read_u64_be_slice(&mut cursor)?;
+    let body_len = usize::try_from(body_len_u64).map_err(|_| {
+        DesktopError::Crypto(CryptoError::MalformedStream(
+            "encrypted_body length overflows usize".to_owned(),
+        ))
+    })?;
+    if body_len == 0 || body_len > MAX_ENCRYPTED_DRAFT_BODY_LEN {
+        return Err(DesktopError::Crypto(CryptoError::MalformedStream(
+            "encrypted_body length out of bounds".to_owned(),
+        )));
+    }
+    let encrypted_body = read_exact_subslice(&mut cursor, body_len)?.to_vec();
+    if !cursor.is_empty() {
+        return Err(DesktopError::Crypto(CryptoError::MalformedStream(
+            "unexpected trailing bytes in SealedDraft".to_owned(),
+        )));
+    }
+
+    Ok((encrypted_metadata, encrypted_body))
+}
+
+fn append_draft_scope_aad(
+    out: &mut Vec<u8>,
+    format_version: u16,
+    purpose: u8,
+    scope: &DraftScope,
+) -> Result<(), DesktopError> {
+    out.extend_from_slice(DRAFT_AAD_DOMAIN);
+    out.extend_from_slice(&format_version.to_be_bytes());
+    out.push(purpose);
+    for field in [
+        &scope.draft_id,
+        &scope.user_id,
+        &scope.device_id,
+        &scope.workspace_id,
+        &scope.resource_id,
+    ] {
+        let len = u32::try_from(field.len()).map_err(|_| {
+            DesktopError::Crypto(CryptoError::InvalidMetadata(
+                "draft AAD field length overflows u32".to_owned(),
+            ))
+        })?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(field.as_bytes());
+    }
+    Ok(())
+}
+
+fn build_draft_metadata_aad(
+    format_version: u16,
+    scope: &DraftScope,
+) -> Result<Vec<u8>, DesktopError> {
+    let mut out = Vec::with_capacity(160);
+    append_draft_scope_aad(&mut out, format_version, DRAFT_AAD_PURPOSE_METADATA, scope)?;
+    Ok(out)
+}
+
+fn build_draft_body_aad(
+    format_version: u16,
+    scope: &DraftScope,
+    encrypted_metadata_sha256: &[u8; 32],
+) -> Result<Vec<u8>, DesktopError> {
+    let mut out = Vec::with_capacity(192);
+    append_draft_scope_aad(&mut out, format_version, DRAFT_AAD_PURPOSE_BODY, scope)?;
+    out.extend_from_slice(encrypted_metadata_sha256);
+    Ok(out)
+}
+
+fn read_exact_subslice<'a>(cursor: &mut &'a [u8], len: usize) -> Result<&'a [u8], DesktopError> {
+    if cursor.len() < len {
+        return Err(DesktopError::Crypto(CryptoError::MalformedStream(
+            "unexpected EOF while parsing SealedDraft payload".to_owned(),
+        )));
+    }
+    let (head, tail) = cursor.split_at(len);
+    *cursor = tail;
+    Ok(head)
+}
+
+fn read_u32_be_slice(cursor: &mut &[u8]) -> Result<u32, DesktopError> {
+    let bytes = read_exact_subslice(cursor, 4)?;
+    Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_u64_be_slice(cursor: &mut &[u8]) -> Result<u64, DesktopError> {
+    let bytes = read_exact_subslice(cursor, 8)?;
+    Ok(u64::from_be_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
+}
+
+fn read_i64_be_slice(cursor: &mut &[u8]) -> Result<i64, DesktopError> {
+    let bytes = read_exact_subslice(cursor, 8)?;
+    Ok(i64::from_be_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
+}
+
+fn read_u32_len_prefixed_utf8(cursor: &mut &[u8], max_len: usize) -> Result<String, DesktopError> {
+    let len_u32 = read_u32_be_slice(cursor)?;
+    let len = usize::try_from(len_u32).map_err(|_| {
+        DesktopError::Crypto(CryptoError::MalformedStream(
+            "DraftMetadata string length overflows usize".to_owned(),
+        ))
+    })?;
+    if len > max_len {
+        return Err(DesktopError::Crypto(CryptoError::InvalidMetadata(
+            "DraftMetadata string exceeds maximum length".to_owned(),
+        )));
+    }
+    let raw = read_exact_subslice(cursor, len)?;
+    std::str::from_utf8(raw).map(str::to_owned).map_err(|_| {
+        DesktopError::Crypto(CryptoError::InvalidMetadata(
+            "DraftMetadata string is not valid UTF-8".to_owned(),
+        ))
+    })
+}
+
+#[allow(clippy::manual_is_multiple_of)]
+fn unpad_and_decode_draft_metadata(padded: &[u8]) -> Result<DraftMetadata, DesktopError> {
+    if padded.len() < DRAFT_METADATA_PADDING_BLOCK
+        || padded.len() % DRAFT_METADATA_PADDING_BLOCK != 0
+    {
+        return Err(DesktopError::Crypto(CryptoError::MalformedStream(
+            "decrypted DraftMetadata payload failed 256-byte block-alignment invariant".to_owned(),
+        )));
+    }
+    let payload_len = u32::from_be_bytes([padded[0], padded[1], padded[2], padded[3]]);
+    let payload_len_usize = usize::try_from(payload_len).map_err(|_| {
+        DesktopError::Crypto(CryptoError::MalformedStream(
+            "decrypted DraftMetadata length overflows usize".to_owned(),
+        ))
+    })?;
+    let end = 4usize.checked_add(payload_len_usize).ok_or_else(|| {
+        DesktopError::Crypto(CryptoError::MalformedStream(
+            "DraftMetadata length overflow".to_owned(),
+        ))
+    })?;
+    if end > padded.len() {
+        return Err(DesktopError::Crypto(CryptoError::MalformedStream(
+            "decrypted DraftMetadata length prefix exceeds padded buffer".to_owned(),
+        )));
+    }
+    let mut non_zero_acc = 0u8;
+    for &byte in &padded[end..] {
+        non_zero_acc |= byte;
+    }
+    if non_zero_acc != 0 {
+        return Err(DesktopError::Crypto(CryptoError::MalformedStream(
+            "non-zero byte found in DraftMetadata block padding".to_owned(),
+        )));
+    }
+
+    let mut cursor = &padded[4..end];
+    let ver = read_exact_subslice(&mut cursor, 1)?[0];
+    if ver != INNER_DRAFT_METADATA_VERSION {
+        return Err(DesktopError::Crypto(CryptoError::UnsupportedFormat(
+            format!("unsupported inner DraftMetadata encoding v{ver}"),
+        )));
+    }
+
+    let mut metadata = DraftMetadata {
+        virtual_path: String::new(),
+        original_filename: String::new(),
+        editor_kind: DraftEditorKind::Basic,
+        base_blob_id: None,
+        base_blob_version: 0,
+        base_key_version: 0,
+        saved_at: DateTime::UNIX_EPOCH,
+        plaintext_sha256: [0u8; 32],
+        plaintext_bytes: 0,
+    };
+
+    metadata.virtual_path = read_u32_len_prefixed_utf8(&mut cursor, MAX_VIRTUAL_PATH_BYTES)?;
+    metadata.original_filename =
+        read_u32_len_prefixed_utf8(&mut cursor, MAX_ORIGINAL_FILENAME_BYTES)?;
+
+    let editor_id = read_exact_subslice(&mut cursor, 1)?[0];
+    metadata.editor_kind = DraftEditorKind::from_id(editor_id).ok_or_else(|| {
+        DesktopError::Crypto(CryptoError::UnsupportedFormat(format!(
+            "unsupported DraftEditorKind id {editor_id}"
+        )))
+    })?;
+
+    metadata.base_blob_id = match read_exact_subslice(&mut cursor, 1)?[0] {
+        0 => None,
+        1 => Some(read_u32_len_prefixed_utf8(
+            &mut cursor,
+            MAX_DRAFT_OPAQUE_ID_LEN,
+        )?),
+        flag => {
+            return Err(DesktopError::Crypto(CryptoError::MalformedStream(format!(
+                "invalid DraftMetadata base_blob_id presence flag 0x{flag:02x}"
+            ))));
+        }
+    };
+
+    metadata.base_blob_version = read_u64_be_slice(&mut cursor)?;
+    metadata.base_key_version = read_u32_be_slice(&mut cursor)?;
+    let secs = read_i64_be_slice(&mut cursor)?;
+    let nanos = read_u32_be_slice(&mut cursor)?;
+    metadata.saved_at = DateTime::from_timestamp(secs, nanos).ok_or_else(|| {
+        DesktopError::Crypto(CryptoError::InvalidMetadata(format!(
+            "out-of-range DraftMetadata UTC timestamp ({secs}s, {nanos}ns)"
+        )))
+    })?;
+    let sha_slice = read_exact_subslice(&mut cursor, 32)?;
+    metadata.plaintext_sha256.copy_from_slice(sha_slice);
+    metadata.plaintext_bytes = read_u64_be_slice(&mut cursor)?;
+
+    if !cursor.is_empty() {
+        return Err(DesktopError::Crypto(CryptoError::MalformedStream(
+            "unexpected trailing bytes in inner DraftMetadata".to_owned(),
+        )));
+    }
+    metadata.validate()?;
+    Ok(metadata)
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone as _;
@@ -2139,5 +2964,244 @@ mod tests {
             slot,
             Some(DesktopError::SecurityPolicyViolation(ref msg)) if msg == "hardlink"
         ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn unit_purged_v3_keypair_rejected_and_split_vault_handle_open_round_trips() {
+        use veil_cli::HybridSignedDeviceKeypair;
+        use veil_crypto::PACKED_V3_KEYSTORE_PLAINTEXT_LEN;
+
+        let tmp = tempdir().unwrap();
+        let store = EncryptedDraftStore::new(tmp.path().to_path_buf()).unwrap();
+        let (user, device, ws, _res) = test_ids();
+        let registry = PurgeRegistry::new();
+
+        // Construct Keystore v3 (HybridSigned), v2 (Hybrid), and v1 (Classical) keypairs.
+        let mut packed_seed = [0u8; PACKED_V3_KEYSTORE_PLAINTEXT_LEN];
+        for (idx, byte) in packed_seed.iter_mut().enumerate() {
+            *byte = u8::try_from((idx.wrapping_mul(17).wrapping_add(5)) & 0xff).unwrap();
+        }
+        let packed_buf = SecretBuffer::with_policy(packed_seed, MemoryLockPolicy::NoLock).unwrap();
+        let v3_kp = UnlockedDeviceKeypair::HybridSigned(Box::new(
+            HybridSignedDeviceKeypair::from_packed_secret_buffer(packed_buf).unwrap(),
+        ));
+        let v2_kp = UnlockedDeviceKeypair::Hybrid(Box::new(
+            HybridClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap(),
+        ));
+        let v1_kp = UnlockedDeviceKeypair::Classical(
+            ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap(),
+        );
+
+        for (label, kp, res_suffix) in [
+            ("v3_hybrid_signed", v3_kp, "res_v3"),
+            ("v2_hybrid", v2_kp, "res_v2"),
+            ("v1_classical", v1_kp, "res_v1"),
+        ] {
+            let res_id = ResourceId::new(res_suffix).unwrap();
+            let pt = SecretBuffer::with_policy(
+                format!("draft payload for {label}").as_bytes(),
+                MemoryLockPolicy::NoLock,
+            )
+            .unwrap();
+            let meta = DraftMetadata::for_plaintext(
+                format!("/Folder/{label}.txt"),
+                format!("{label}.txt"),
+                DraftEditorKind::Basic,
+                Some("blob_1".to_owned()),
+                1,
+                1,
+                Utc::now(),
+                &pt,
+            )
+            .unwrap();
+
+            let vault_handle = registry.register_secret(kp);
+            let owned_recipient = vault_handle
+                .with_lock(|k| extract_owned_recipient_public_key(k))
+                .expect("live keypair must yield owned recipient public key");
+            let hdr = store
+                .put_draft_guarded(
+                    &user,
+                    &device,
+                    &ws,
+                    &res_id,
+                    owned_recipient.as_recipient(),
+                    &meta,
+                    &pt,
+                    CipherSuite::Aes256Gcm,
+                    &registry,
+                    || Ok(()),
+                )
+                .unwrap();
+            assert_eq!(hdr.resource_id, res_suffix);
+
+            // H-2 split open: reads from disk outside vault_handle, holds vault_handle ONLY for
+            // KEM decapsulation, and decrypts bulk AEAD outside vault_handle.
+            let opened = store
+                .load_and_open_draft_with_vault_handle(
+                    &user,
+                    &device,
+                    &ws,
+                    &res_id,
+                    &vault_handle,
+                    &registry,
+                )
+                .unwrap()
+                .expect("draft must open cleanly via split vault handle");
+            assert_eq!(opened.metadata.original_filename, format!("{label}.txt"));
+            assert_eq!(
+                opened.plaintext.as_slice(),
+                format!("draft payload for {label}").as_bytes()
+            );
+
+            // H-1: Purging the keypair (especially Keystore v3 HybridSigned where public_key
+            // remains populated) MUST fail closed with VaultLocked everywhere!
+            vault_handle.purge_now();
+            assert!(vault_handle.is_purged());
+
+            assert!(matches!(
+                vault_handle.with_lock(|k| extract_owned_recipient_public_key(k)),
+                Err(DesktopError::VaultLocked(_))
+            ));
+            let res_purged_write = ResourceId::new(format!("{res_suffix}_after_purge")).unwrap();
+            assert!(matches!(
+                vault_handle.with_lock(|k| store.put_draft_with_keypair(
+                    &user,
+                    &device,
+                    &ws,
+                    &res_purged_write,
+                    k,
+                    &meta,
+                    &pt,
+                    CipherSuite::Aes256Gcm,
+                    &registry,
+                )),
+                Err(DesktopError::VaultLocked(_))
+            ));
+            assert!(
+                !store
+                    .has_draft(&user, &device, &ws, &res_purged_write)
+                    .unwrap(),
+                "purged {label} keypair must NEVER write a zombie .vdraft"
+            );
+            assert!(matches!(
+                vault_handle.with_lock(
+                    |k| store.load_and_open_draft(&user, &device, &ws, &res_id, k, &registry)
+                ),
+                Err(DesktopError::Crypto(veil_crypto::CryptoError::SecretPurged))
+            ));
+            assert!(matches!(
+                store.load_and_open_draft_with_vault_handle(
+                    &user,
+                    &device,
+                    &ws,
+                    &res_id,
+                    &vault_handle,
+                    &registry,
+                ),
+                Err(DesktopError::VaultLocked(_))
+            ));
+        }
+
+        // H-1/M-1: put_draft_guarded aborts BEFORE writing .vdraft if pre_commit_check fails.
+        let fresh_kp = UnlockedDeviceKeypair::Hybrid(Box::new(
+            HybridClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap(),
+        ));
+        let pt = SecretBuffer::with_policy(b"aborted draft", MemoryLockPolicy::NoLock).unwrap();
+        let meta = DraftMetadata::for_plaintext(
+            "/Aborted.txt",
+            "Aborted.txt",
+            DraftEditorKind::Basic,
+            None,
+            1,
+            1,
+            Utc::now(),
+            &pt,
+        )
+        .unwrap();
+        let guarded_res = ResourceId::new("res_guarded_abort").unwrap();
+        let recipient = extract_owned_recipient_public_key(&fresh_kp).unwrap();
+        let abort_err = store
+            .put_draft_guarded(
+                &user,
+                &device,
+                &ws,
+                &guarded_res,
+                recipient.as_recipient(),
+                &meta,
+                &pt,
+                CipherSuite::Aes256Gcm,
+                &registry,
+                || {
+                    Err(DesktopError::SessionLocked(
+                        "logged out mid-write".to_owned(),
+                    ))
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(abort_err, DesktopError::SessionLocked(_)));
+        assert!(!store.has_draft(&user, &device, &ws, &guarded_res).unwrap());
+    }
+
+    #[test]
+    fn unit_delete_drafts_for_user_resource_all_devices_scopes_strictly() {
+        let tmp = tempdir().unwrap();
+        let store = EncryptedDraftStore::new(tmp.path().to_path_buf()).unwrap();
+        let registry = PurgeRegistry::new();
+        let kp = UnlockedDeviceKeypair::Hybrid(Box::new(
+            HybridClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap(),
+        ));
+        let user_a = UserId::new("usr_a").unwrap();
+        let user_b = UserId::new("usr_b").unwrap();
+        let dev_1 = DeviceId::new("dev_1").unwrap();
+        let dev_2 = DeviceId::new("dev_2").unwrap();
+        let ws = WorkspaceId::new("ws_shared").unwrap();
+        let res_target = ResourceId::new("doc_target").unwrap();
+        let res_other = ResourceId::new("doc_keep").unwrap();
+
+        let pt =
+            SecretBuffer::with_policy(b"multi-device draft", MemoryLockPolicy::NoLock).unwrap();
+        let meta = DraftMetadata::for_plaintext(
+            "/Target.txt",
+            "Target.txt",
+            DraftEditorKind::Basic,
+            None,
+            1,
+            1,
+            Utc::now(),
+            &pt,
+        )
+        .unwrap();
+
+        for (u, d, r) in [
+            (&user_a, &dev_1, &res_target),
+            (&user_a, &dev_2, &res_target),
+            (&user_a, &dev_1, &res_other),
+            (&user_b, &dev_1, &res_target),
+        ] {
+            store
+                .put_draft_with_keypair(
+                    u,
+                    d,
+                    &ws,
+                    r,
+                    &kp,
+                    &meta,
+                    &pt,
+                    CipherSuite::Aes256Gcm,
+                    &registry,
+                )
+                .unwrap();
+        }
+
+        let removed = store
+            .delete_drafts_for_user_resource_all_devices(&user_a, &ws, &res_target)
+            .unwrap();
+        assert_eq!(removed, 2);
+        assert!(!store.has_draft(&user_a, &dev_1, &ws, &res_target).unwrap());
+        assert!(!store.has_draft(&user_a, &dev_2, &ws, &res_target).unwrap());
+        assert!(store.has_draft(&user_a, &dev_1, &ws, &res_other).unwrap());
+        assert!(store.has_draft(&user_b, &dev_1, &ws, &res_target).unwrap());
     }
 }

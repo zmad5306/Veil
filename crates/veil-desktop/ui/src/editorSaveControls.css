@@ -106,3 +106,12 @@
 .editor-save-banner-text {
   flex: 1 1 200px;
 }
+
+@media print {
+  .editor-save-controls,
+  .editor-save-pill,
+  .editor-save-banner {
+    display: none !important;
+    visibility: hidden !important;
+  }
+}

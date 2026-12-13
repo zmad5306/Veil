@@ -2,15 +2,18 @@ import {
   approveWindowClose,
   appStatus,
   closeDocumentSession,
+  discardDocumentDraft,
   formatFriendlyAuthError,
   formatIpcError,
   getDisplayProtectionStatus,
   getSecurityPosture,
+  isDraftAccessRevokedError,
   isSessionEndedError,
   isSessionRefreshAuthError,
   isWorkspaceKeysStaleError,
   listAccountDevices,
   listDocumentAccess,
+  listRecoverableDrafts,
   lockSession,
   login,
   logout,
@@ -22,9 +25,11 @@ import {
   openDocumentSession,
   parseIpcError,
   refreshSession,
+  restoreDocumentDraft,
   revokeAccountDevice,
   revokeDocumentAccess,
   rotateWorkspaceWkek,
+  saveDocumentDraft,
   sessionState,
   setWindowFullscreen,
   shareDocumentWithUser,
@@ -35,13 +40,17 @@ import {
   type AppStatusDto,
   type DesktopSecurityPostureDto,
   type DisplayProtectionSnapshotDto,
+  type DraftEditorKind,
   type OpenDocumentSessionDto,
+  type RecoverableDraftSummaryDto,
+  type RestoreDocumentDraftResponseDto,
   type RevokeAccountDeviceResponseDto,
   type SessionPurgeEventDto,
   type SessionStateDto,
   type WorkspaceItemKind,
 } from "./ipc";
 import "./devicesSettingsPanel.css";
+import "./draftRecovery.css";
 import "./editorSaveControls.css";
 import "./editorViewport.css";
 import "./lokEditor.css";
@@ -54,6 +63,13 @@ import "./watermarkOverlay.css";
 import "./workspaceBrowser.css";
 import "./workspaceKeyRefreshModal.css";
 import { DevicesSettingsPanelController } from "./devicesSettingsPanel";
+import {
+  detectDraftLiveVersionConflict,
+  DraftAutosaveManager,
+  DraftConflictConfirmModalController,
+  renderDocumentRecoveryBanner,
+  type DraftAutosaveStatusSnapshot,
+} from "./draftAutosave";
 import {
   MoveModalController,
   type MoveItemTarget,
@@ -484,7 +500,1050 @@ type OpenDocumentTabEntry =
 const openTabEntries = new Map<string, OpenDocumentTabEntry>();
 const perTabWatermarks = new Map<string, MountedViewerWatermarkEntry>();
 const inFlightDocumentOpens = new Map<string, Promise<boolean>>();
+const inFlightDraftRestores = new Set<string>();
+const inFlightDraftDiscards = new Set<string>();
 let globalTeardownGeneration = 0;
+
+interface TabRecoveryBannerState {
+  mode: "available" | "post_restore_conflict";
+  draft: RecoverableDraftSummaryDto;
+  liveVersionChanged: boolean;
+  busy: boolean;
+  error: string | null;
+}
+
+const tabRecoveryState = new Map<string, TabRecoveryBannerState>();
+const draftConflictModal = new DraftConflictConfirmModalController(() => {
+  render();
+});
+
+function resolveDraftEditorKindForEntry(
+  entry: OpenDocumentTabEntry,
+): DraftEditorKind | null {
+  if (entry.kind === "editor") {
+    return "Basic";
+  }
+  if (entry.kind === "lok") {
+    return "RichOffice";
+  }
+  if (entry.kind === "wiki") {
+    return "MarkdownWiki";
+  }
+  return null;
+}
+
+function applyDraftStatusToTab(
+  docId: string,
+  snapshot: DraftAutosaveStatusSnapshot,
+): void {
+  tabWorkspace.updateTabMeta(docId, {
+    hasLocalDraft: snapshot.hasLocalDraft,
+  });
+  const entry = openTabEntries.get(docId);
+  if (!entry) {
+    return;
+  }
+  if (entry.kind === "editor") {
+    entry.controller.setDraftStatus(snapshot);
+  } else if (entry.kind === "lok") {
+    entry.controller.setDraftStatus(snapshot);
+  } else if (entry.kind === "wiki") {
+    entry.controller.setDraftStatus(snapshot);
+  }
+}
+
+const draftAutosave = new DraftAutosaveManager({
+  saveDocumentDraft,
+  getSession: () => state.session,
+  isDisplayProtectionBlocked,
+  isTabOpen: (docId) => openTabEntries.has(docId),
+  onStatusChanged: (docId, snapshot) => {
+    applyDraftStatusToTab(docId, snapshot);
+  },
+  onSessionEnded: () => {
+    void refreshSnapshot();
+  },
+});
+
+function registerAutosaveForTab(
+  doc: OpenDocumentSessionDto,
+  entry: OpenDocumentTabEntry,
+  initialHasLocalDraft = false,
+): void {
+  if (doc.access_mode !== "editable" || entry.kind === "viewer") {
+    return;
+  }
+  const editorKind = resolveDraftEditorKindForEntry(entry);
+  if (!editorKind) {
+    return;
+  }
+  const docId = doc.document_session_id;
+  draftAutosave.registerDocument(
+    {
+      documentSessionId: docId,
+      workspaceId: doc.workspace_id,
+      resourceId: doc.resource_id,
+      editorKind,
+      isEditable: () =>
+        entry.kind === "wiki"
+          ? entry.controller.getMode() === "editable"
+          : doc.access_mode === "editable",
+      isDirty: () => {
+        if (entry.kind === "editor") {
+          return entry.controller.isDirty();
+        }
+        if (entry.kind === "lok") {
+          return entry.controller.isDocumentDirty();
+        }
+        return entry.controller.isDocumentDirty();
+      },
+      isBusy: () =>
+        inFlightDraftRestores.has(entry.docId) ||
+        inFlightDraftDiscards.has(entry.docId) ||
+        entry.controller.isBusy(),
+      ...(entry.kind === "wiki"
+        ? { getMarkdownContent: () => entry.controller.getDraftText() }
+        : {}),
+    },
+    { initialHasLocalDraft },
+  );
+}
+
+function clearTabRecoveryState(docId: string): void {
+  tabRecoveryState.delete(docId);
+  tabWorkspace.setTabRecoveryBanner(docId, null);
+}
+
+function handleDocumentFullSaveCompleted(docId: string): void {
+  draftAutosave.markCleanAndClear(docId, { clearLocalDraftFlag: true });
+  clearTabRecoveryState(docId);
+  tabWorkspace.updateTabMeta(docId, { dirty: false, hasLocalDraft: false });
+  void workspaceBrowser.refreshRecoverableDrafts();
+}
+
+function renderTabRecoveryBanner(docId: string): void {
+  const recovery = tabRecoveryState.get(docId);
+  if (!recovery || !openTabEntries.has(docId)) {
+    tabWorkspace.setTabRecoveryBanner(docId, null);
+    return;
+  }
+  const banner = renderDocumentRecoveryBanner({
+    mode: recovery.mode,
+    draftSavedAt: recovery.draft.saved_at ?? recovery.draft.updated_at,
+    liveVersionChanged: recovery.liveVersionChanged,
+    busy: recovery.busy,
+    error: recovery.error,
+    onRestore: () => {
+      handleRestoreTabDraftClick(docId);
+    },
+    onDiscard: () => {
+      void handleDiscardTabDraft(docId);
+    },
+    onDismiss: () => {
+      clearTabRecoveryState(docId);
+    },
+  });
+  tabWorkspace.setTabRecoveryBanner(docId, banner);
+}
+
+async function probeRecoverableDraftForTab(
+  doc: OpenDocumentSessionDto,
+  expectedTeardownGen: number,
+): Promise<void> {
+  if (doc.access_mode !== "editable" || isDisplayProtectionBlocked()) {
+    return;
+  }
+  const sess = state.session;
+  if (!sess || sess.status !== "authenticated" || !sess.session_id) {
+    return;
+  }
+  const expectedSessionId = sess.session_id;
+  const docId = doc.document_session_id;
+  try {
+    const res = await listRecoverableDrafts({
+      workspace_id: doc.workspace_id,
+      resource_id: doc.resource_id,
+      device_id: workspaceBrowser.getActiveDeviceId(),
+      expected_session_id: expectedSessionId,
+    });
+    if (
+      expectedTeardownGen !== globalTeardownGeneration ||
+      isDisplayProtectionBlocked() ||
+      state.session?.status !== "authenticated" ||
+      state.session.session_id !== expectedSessionId ||
+      !openTabEntries.has(docId)
+    ) {
+      return;
+    }
+    const matching = res.drafts.find(
+      (d) =>
+        d.workspace_id === doc.workspace_id && d.resource_id === doc.resource_id,
+    );
+    if (!matching) {
+      return;
+    }
+    const liveVersionChanged = detectDraftLiveVersionConflict(matching, doc);
+    tabRecoveryState.set(docId, {
+      mode: "available",
+      draft: matching,
+      liveVersionChanged,
+      busy: false,
+      error: null,
+    });
+    draftAutosave.setHasLocalDraft(docId, true);
+    tabWorkspace.updateTabMeta(docId, { hasLocalDraft: true });
+    renderTabRecoveryBanner(docId);
+  } catch (err) {
+    if (expectedTeardownGen !== globalTeardownGeneration) {
+      return;
+    }
+    if (isSessionEndedError(err)) {
+      void refreshSnapshot();
+    }
+  }
+}
+
+function handleRestoreTabDraftClick(docId: string): void {
+  const recovery = tabRecoveryState.get(docId);
+  const entry = openTabEntries.get(docId);
+  if (
+    !recovery ||
+    recovery.mode !== "available" ||
+    recovery.busy ||
+    !entry ||
+    entry.kind === "viewer" ||
+    entry.controller.isBusy() ||
+    inFlightDraftRestores.has(docId) ||
+    inFlightDraftDiscards.has(docId) ||
+    isDisplayProtectionBlocked()
+  ) {
+    return;
+  }
+  if (recovery.liveVersionChanged) {
+    devicesSettingsPanel.teardown("draft_conflict_modal", {
+      preserveAffectedWorkspaces: true,
+    });
+    state.settingsModalOpen = false;
+    contextualModal.close();
+    shareModal.close("draft_conflict_modal");
+    moveModal.close("draft_conflict_modal");
+    keyRefreshModal.close("draft_conflict_modal");
+    const tab = tabWorkspace.getTab(docId);
+    draftConflictModal.open({
+      documentSessionId: docId,
+      filename: tab?.filename ?? recovery.draft.original_filename ?? "Document",
+      draftSavedAt: recovery.draft.saved_at ?? recovery.draft.updated_at,
+      onConfirm: () => {
+        draftConflictModal.close(false);
+        void executeRestoreTabDraft(docId);
+      },
+      onCancel: () => {},
+    });
+    return;
+  }
+  void executeRestoreTabDraft(docId);
+}
+
+async function closeOrphanedRestoredDocumentBestEffort(
+  resp: RestoreDocumentDraftResponseDto,
+): Promise<void> {
+  if (state.session?.status !== "authenticated") {
+    return;
+  }
+  const orphanDocId = resp.document.document_session_id;
+  if (resp.editor_kind === "RichOffice") {
+    await closeOrphanedLokOnFailure(orphanDocId, true);
+  } else {
+    await closeOrphanedDocumentSessionBestEffort(orphanDocId);
+  }
+}
+
+async function applyRestoredDraftInPlace(
+  existingDocId: string,
+  entry: Exclude<OpenDocumentTabEntry, { kind: "viewer" }>,
+  resp: RestoreDocumentDraftResponseDto,
+  restoreTeardownGen: number,
+  expectedSessionId: string,
+): Promise<void> {
+  const newDoc = resp.document;
+  const newDocId = newDoc.document_session_id;
+  const isRestoreContinuityValid = (): boolean =>
+    restoreTeardownGen === globalTeardownGeneration &&
+    !isDisplayProtectionBlocked() &&
+    state.session?.status === "authenticated" &&
+    state.session.session_id === expectedSessionId &&
+    openTabEntries.get(newDocId) === entry;
+
+  const failInPlaceRestore = (errorMessage: string): void => {
+    const current = tabRecoveryState.get(newDocId);
+    if (current && openTabEntries.get(newDocId) === entry) {
+      current.busy = false;
+      current.error = errorMessage;
+      renderTabRecoveryBanner(newDocId);
+    }
+  };
+
+  // Rust closes `existingDocId` synchronously before returning a diverged `newDocId`.
+  // Re-key all local tab, autosave, recovery, busy, and watermark tracking BEFORE
+  // calling `refreshSnapshot(...)` so snapshot reconciliation does not purge the tab.
+  if (newDocId !== existingDocId) {
+    openTabEntries.delete(existingDocId);
+    entry.docId = newDocId;
+    openTabEntries.set(newDocId, entry);
+    if (inFlightDraftRestores.has(existingDocId)) {
+      inFlightDraftRestores.delete(existingDocId);
+      inFlightDraftRestores.add(newDocId);
+    }
+    if (inFlightDraftDiscards.has(existingDocId)) {
+      inFlightDraftDiscards.delete(existingDocId);
+      inFlightDraftDiscards.add(newDocId);
+    }
+    destroyPerTabWatermark(existingDocId, true);
+    watermarkCoordinator.clearDocument(existingDocId);
+    if (entry.kind === "lok" && resp.lok_session) {
+      watermarkCoordinator.setVerifiedSpec(
+        newDocId,
+        resp.lok_session.watermark_spec,
+      );
+    }
+    const prevRecovery = tabRecoveryState.get(existingDocId);
+    tabRecoveryState.delete(existingDocId);
+    if (prevRecovery) {
+      tabRecoveryState.set(newDocId, prevRecovery);
+    }
+    draftAutosave.rekeyDocument(
+      existingDocId,
+      {
+        documentSessionId: newDocId,
+        workspaceId: newDoc.workspace_id,
+        resourceId: newDoc.resource_id,
+        editorKind:
+          resolveDraftEditorKindForEntry(entry) ?? resp.editor_kind,
+        isEditable: () =>
+          entry.kind === "wiki"
+            ? entry.controller.getMode() === "editable"
+            : newDoc.access_mode === "editable",
+        isDirty: () =>
+          entry.kind === "editor"
+            ? entry.controller.isDirty()
+            : entry.controller.isDocumentDirty(),
+        isBusy: () =>
+          inFlightDraftRestores.has(entry.docId) ||
+          inFlightDraftDiscards.has(entry.docId) ||
+          entry.controller.isBusy(),
+        ...(entry.kind === "wiki"
+          ? { getMarkdownContent: () => entry.controller.getDraftText() }
+          : {}),
+      },
+      { preserveHasLocalDraft: true },
+    );
+    tabWorkspace.rekeyTab(existingDocId, newDocId);
+  }
+
+  await refreshSnapshot(new Set([newDocId]));
+  if (!isRestoreContinuityValid()) {
+    await closeOrphanedRestoredDocumentBestEffort(resp);
+    return;
+  }
+
+  let applied = false;
+  if (entry.kind === "lok" && resp.lok_session) {
+    watermarkCoordinator.setVerifiedSpec(
+      newDocId,
+      resp.lok_session.watermark_spec,
+    );
+    const wmGate =
+      await watermarkCoordinator.ensureMandatoryWatermarkReady(newDoc);
+    if (!isRestoreContinuityValid()) {
+      await closeOrphanedRestoredDocumentBestEffort(resp);
+      return;
+    }
+    if (!wmGate.ok) {
+      if (newDocId !== existingDocId) {
+        try {
+          await lokCloseDocument({
+            document_session_id: newDocId,
+            close_document_session: true,
+          });
+        } catch {
+          // Best-effort cleanup of diverged worker before surfacing watermark error.
+        }
+      }
+      setBanner(null, wmGate.reason);
+      failInPlaceRestore(wmGate.reason);
+      return;
+    }
+    applied = await entry.controller.openOpenedDocument(
+      resp.lok_session,
+      expectedSessionId,
+      {
+        closeDocumentSessionOnFailure: newDocId !== existingDocId,
+        initialDirty: true,
+      },
+    );
+    if (!isRestoreContinuityValid()) {
+      if (applied || newDocId === existingDocId) {
+        await closeOrphanedRestoredDocumentBestEffort(resp);
+      }
+      return;
+    }
+    if (!applied) {
+      failInPlaceRestore(
+        "Unable to load the restored draft into the editor. Please try again.",
+      );
+      return;
+    }
+  } else if (entry.kind === "wiki" && resp.editor_buffer) {
+    if (!watermarkCoordinator.getSpec(newDocId)) {
+      await watermarkCoordinator.syncWatermarkForDocument(newDoc, true);
+      if (!isRestoreContinuityValid()) {
+        await closeOrphanedRestoredDocumentBestEffort(resp);
+        return;
+      }
+    }
+    const wmGate =
+      await watermarkCoordinator.ensureMandatoryWatermarkReady(newDoc);
+    if (!isRestoreContinuityValid()) {
+      await closeOrphanedRestoredDocumentBestEffort(resp);
+      return;
+    }
+    if (!wmGate.ok) {
+      setBanner(null, wmGate.reason);
+      failInPlaceRestore(wmGate.reason);
+      return;
+    }
+    const wmSpec = watermarkCoordinator.getSpec(newDocId);
+    applied = entry.controller.applyRecoveredBuffer(resp.editor_buffer, {
+      watermarkSpec: wmSpec,
+      expectedSessionId,
+    });
+    if (!applied) {
+      failInPlaceRestore(
+        "Unable to load the restored draft into the editor. Please try again.",
+      );
+      return;
+    }
+    mountWikiWatermarkForDocument(newDocId, entry.controller);
+  } else if (entry.kind === "editor" && resp.editor_buffer) {
+    if (!watermarkCoordinator.getSpec(newDocId)) {
+      await watermarkCoordinator.syncWatermarkForDocument(newDoc, true);
+      if (!isRestoreContinuityValid()) {
+        await closeOrphanedRestoredDocumentBestEffort(resp);
+        return;
+      }
+    }
+    const wmGate =
+      await watermarkCoordinator.ensureMandatoryWatermarkReady(newDoc);
+    if (!isRestoreContinuityValid()) {
+      await closeOrphanedRestoredDocumentBestEffort(resp);
+      return;
+    }
+    if (!wmGate.ok) {
+      setBanner(null, wmGate.reason);
+      failInPlaceRestore(wmGate.reason);
+      return;
+    }
+    const wmSpec = watermarkCoordinator.getSpec(newDocId);
+    applied = entry.controller.applyRecoveredBuffer(
+      resp.editor_buffer,
+      () => {
+        if (openTabEntries.get(entry.docId) === entry) {
+          renderEditorTabWrapper(entry);
+        }
+      },
+      { watermarkSpec: wmSpec },
+    );
+    if (!applied) {
+      failInPlaceRestore(
+        "Unable to load the restored draft into the editor. Please try again.",
+      );
+      return;
+    }
+  } else {
+    if (newDocId !== existingDocId && state.session?.status === "authenticated") {
+      try {
+        if (resp.editor_kind === "RichOffice") {
+          await lokCloseDocument({
+            document_session_id: newDocId,
+            close_document_session: true,
+          });
+        } else {
+          await editorIoCloseDocument({
+            document_session_id: newDocId,
+            close_document_session: true,
+          });
+        }
+      } catch {
+        // Best-effort cleanup of diverged session when editor payload is unsupported.
+      }
+    }
+    failInPlaceRestore(
+      "Unable to load the restored draft into this editor. Please try again.",
+    );
+    return;
+  }
+
+  if (!applied || !isRestoreContinuityValid()) {
+    if (!isRestoreContinuityValid()) {
+      await closeOrphanedRestoredDocumentBestEffort(resp);
+    } else {
+      failInPlaceRestore(
+        "Unable to load the restored draft into the editor. Please try again.",
+      );
+    }
+    return;
+  }
+
+  draftAutosave.markCleanAndClear(newDocId, { clearLocalDraftFlag: false });
+  draftAutosave.setHasLocalDraft(newDocId, true);
+  tabWorkspace.updateTabMeta(newDocId, {
+    dirty: true,
+    hasLocalDraft: true,
+  });
+  refreshTabHeaderAndStatus(newDocId);
+
+  if (resp.live_version_changed) {
+    tabRecoveryState.set(newDocId, {
+      mode: "post_restore_conflict",
+      draft: {
+        draft_id: resp.draft_id,
+        workspace_id: newDoc.workspace_id,
+        resource_id: newDoc.resource_id,
+        updated_at: resp.draft_saved_at,
+        saved_at: resp.draft_saved_at,
+        ciphertext_bytes: 0,
+        kem_algorithm: "",
+        metadata_locked: false,
+      },
+      liveVersionChanged: true,
+      busy: false,
+      error: null,
+    });
+    renderTabRecoveryBanner(newDocId);
+  } else {
+    clearTabRecoveryState(newDocId);
+  }
+
+  showToast(
+    "Draft restored. Review your changes and click Save when ready.",
+    "success",
+  );
+  void workspaceBrowser.refreshRecoverableDrafts();
+}
+
+async function executeRestoreTabDraft(docId: string): Promise<void> {
+  const recovery = tabRecoveryState.get(docId);
+  const entry = openTabEntries.get(docId);
+  const sess = state.session;
+  if (
+    !recovery ||
+    !entry ||
+    entry.kind === "viewer" ||
+    !sess ||
+    sess.status !== "authenticated" ||
+    !sess.session_id ||
+    isDisplayProtectionBlocked() ||
+    inFlightDraftRestores.has(docId) ||
+    inFlightDraftDiscards.has(docId)
+  ) {
+    return;
+  }
+  const targetEditor = resolveDraftEditorKindForEntry(entry);
+  if (!targetEditor) {
+    return;
+  }
+  const expectedSessionId = sess.session_id;
+  const restoreTeardownGen = globalTeardownGeneration;
+  const deviceId = workspaceBrowser.getActiveDeviceId();
+  const tab = tabWorkspace.getTab(docId);
+  const label = tab?.filename ?? recovery.draft.original_filename ?? "this document";
+
+  inFlightDraftRestores.add(docId);
+  recovery.busy = true;
+  recovery.error = null;
+  renderTabRecoveryBanner(docId);
+
+  try {
+    const resp = await runWithJitAuth(
+      {
+        actionContext: `restore your local draft for ‘${label}’`,
+        requiresVault: true,
+        deviceId,
+      },
+      () =>
+        restoreDocumentDraft({
+          workspace_id: recovery.draft.workspace_id,
+          resource_id: recovery.draft.resource_id,
+          document_session_id: docId,
+          device_id: deviceId,
+          expected_session_id: expectedSessionId,
+          target_editor: targetEditor,
+        }),
+    );
+    if (
+      restoreTeardownGen !== globalTeardownGeneration ||
+      isDisplayProtectionBlocked() ||
+      state.session?.status !== "authenticated" ||
+      state.session.session_id !== expectedSessionId ||
+      !openTabEntries.has(docId)
+    ) {
+      await closeOrphanedRestoredDocumentBestEffort(resp);
+      return;
+    }
+    await applyRestoredDraftInPlace(
+      docId,
+      entry,
+      resp,
+      restoreTeardownGen,
+      expectedSessionId,
+    );
+  } catch (err) {
+    if (restoreTeardownGen !== globalTeardownGeneration) {
+      return;
+    }
+    const activeDocId = entry.docId;
+    if (isJitAuthCancelledError(err)) {
+      const current = tabRecoveryState.get(activeDocId);
+      if (current) {
+        current.busy = false;
+        renderTabRecoveryBanner(activeDocId);
+      }
+      return;
+    }
+    if (isSessionEndedError(err)) {
+      clearTabRecoveryState(activeDocId);
+      draftAutosave.cancelAll("session_ended");
+      void refreshSnapshot();
+      return;
+    }
+    if (isDraftAccessRevokedError(err)) {
+      clearTabRecoveryState(activeDocId);
+      draftAutosave.unregisterDocument(activeDocId);
+      cleanupClosedTabLocally(activeDocId);
+      showToast(formatIpcError(err), "error");
+      void refreshSnapshot();
+      void workspaceBrowser.refreshRecoverableDrafts();
+      return;
+    }
+    const current = tabRecoveryState.get(activeDocId);
+    if (current && openTabEntries.has(activeDocId)) {
+      current.busy = false;
+      current.error = formatIpcError(err);
+      renderTabRecoveryBanner(activeDocId);
+    }
+  } finally {
+    inFlightDraftRestores.delete(docId);
+    inFlightDraftRestores.delete(entry.docId);
+  }
+}
+
+async function handleDiscardTabDraft(docId: string): Promise<void> {
+  const recovery = tabRecoveryState.get(docId);
+  const sess = state.session;
+  if (
+    !recovery ||
+    recovery.busy ||
+    inFlightDraftRestores.has(docId) ||
+    inFlightDraftDiscards.has(docId) ||
+    !sess ||
+    sess.status !== "authenticated" ||
+    !sess.session_id ||
+    isDisplayProtectionBlocked()
+  ) {
+    return;
+  }
+  const expectedSessionId = sess.session_id;
+  const discardTeardownGen = globalTeardownGeneration;
+  inFlightDraftDiscards.add(docId);
+  draftAutosave.markCleanAndClear(docId, { clearLocalDraftFlag: false });
+  recovery.busy = true;
+  recovery.error = null;
+  renderTabRecoveryBanner(docId);
+  try {
+    await discardDocumentDraft({
+      workspace_id: recovery.draft.workspace_id,
+      resource_id: recovery.draft.resource_id,
+      device_id: workspaceBrowser.getActiveDeviceId(),
+      expected_session_id: expectedSessionId,
+    });
+    if (
+      discardTeardownGen !== globalTeardownGeneration ||
+      isDisplayProtectionBlocked() ||
+      state.session?.status !== "authenticated" ||
+      state.session.session_id !== expectedSessionId
+    ) {
+      return;
+    }
+    clearTabRecoveryState(docId);
+    draftAutosave.markCleanAndClear(docId, { clearLocalDraftFlag: true });
+    tabWorkspace.updateTabMeta(docId, { hasLocalDraft: false });
+    const entry = openTabEntries.get(docId);
+    const stillDirty =
+      entry && entry.kind !== "viewer"
+        ? entry.kind === "editor"
+          ? entry.controller.isDirty()
+          : entry.controller.isDocumentDirty()
+        : false;
+    if (stillDirty) {
+      draftAutosave.notifyContentEdited(docId);
+    }
+    showToast("Local draft discarded.", "info");
+    void workspaceBrowser.refreshRecoverableDrafts();
+  } catch (err) {
+    if (discardTeardownGen !== globalTeardownGeneration) {
+      return;
+    }
+    if (isSessionEndedError(err)) {
+      clearTabRecoveryState(docId);
+      draftAutosave.cancelAll("session_ended");
+      void refreshSnapshot();
+      return;
+    }
+    const current = tabRecoveryState.get(docId);
+    if (current && openTabEntries.has(docId)) {
+      current.busy = false;
+      current.error = formatIpcError(err);
+      renderTabRecoveryBanner(docId);
+    }
+  } finally {
+    inFlightDraftDiscards.delete(docId);
+  }
+}
+
+async function handleRecoverDraftFromHub(
+  draft: RecoverableDraftSummaryDto,
+): Promise<boolean> {
+  if (isDisplayProtectionBlocked()) {
+    setBanner(null, getDisplayProtectionBlockedMessage());
+    return false;
+  }
+  const existingTab = tabWorkspace.findTabByResource(
+    draft.workspace_id,
+    draft.resource_id,
+  );
+  if (existingTab) {
+    tabWorkspace.activateTab(existingTab.tabId);
+    const existingEntry = openTabEntries.get(existingTab.tabId);
+    if (
+      !tabRecoveryState.has(existingTab.tabId) &&
+      existingEntry &&
+      existingEntry.kind !== "viewer" &&
+      existingTab.accessMode === "editable"
+    ) {
+      const liveDoc = state.session?.open_document_sessions.find(
+        (d) => d.document_session_id === existingTab.tabId,
+      );
+      const liveVersionChanged = liveDoc
+        ? detectDraftLiveVersionConflict(draft, liveDoc)
+        : false;
+      tabRecoveryState.set(existingTab.tabId, {
+        mode: "available",
+        draft,
+        liveVersionChanged,
+        busy: false,
+        error: null,
+      });
+      draftAutosave.setHasLocalDraft(existingTab.tabId, true);
+      tabWorkspace.updateTabMeta(existingTab.tabId, { hasLocalDraft: true });
+      renderTabRecoveryBanner(existingTab.tabId);
+    }
+    if (tabRecoveryState.has(existingTab.tabId)) {
+      handleRestoreTabDraftClick(existingTab.tabId);
+    }
+    return false;
+  }
+  const sess = state.session;
+  if (!sess || sess.status !== "authenticated" || !sess.session_id) {
+    return false;
+  }
+  const expectedSessionId = sess.session_id;
+  const openTeardownGen = globalTeardownGeneration;
+  const deviceId = workspaceBrowser.getActiveDeviceId();
+  const label = draft.original_filename ?? "this document";
+  const inFlightKey = `${draft.workspace_id}\0${draft.resource_id}`;
+  const existingInFlight = inFlightDocumentOpens.get(inFlightKey);
+  if (existingInFlight) {
+    const ok = await existingInFlight;
+    if (
+      ok &&
+      openTeardownGen === globalTeardownGeneration &&
+      isWorkspaceUnlocked() &&
+      !isDisplayProtectionBlocked()
+    ) {
+      const openedTab = tabWorkspace.findTabByResource(
+        draft.workspace_id,
+        draft.resource_id,
+      );
+      if (openedTab) {
+        tabWorkspace.activateTab(openedTab.tabId);
+      }
+    }
+    return false;
+  }
+
+  let recovered = false;
+  const recoverPromise = (async (): Promise<boolean> => {
+    await runAction(async () => {
+      try {
+        const resp = await runWithJitAuth(
+          {
+            actionContext: `recover your local draft for ‘${label}’`,
+            requiresVault: true,
+            deviceId,
+          },
+          () =>
+            restoreDocumentDraft({
+              workspace_id: draft.workspace_id,
+              resource_id: draft.resource_id,
+              device_id: deviceId,
+              expected_session_id: expectedSessionId,
+            }),
+        );
+        if (
+          openTeardownGen !== globalTeardownGeneration ||
+          isDisplayProtectionBlocked() ||
+          state.session?.status !== "authenticated" ||
+          state.session.session_id !== expectedSessionId
+        ) {
+          await closeOrphanedRestoredDocumentBestEffort(resp);
+          return;
+        }
+        const doc = resp.document;
+        const docId = doc.document_session_id;
+        await refreshSnapshot(new Set([docId]));
+        if (
+          !isDocumentEligibleForTabRegistration(docId, openTeardownGen) ||
+          state.session?.session_id !== expectedSessionId
+        ) {
+          await closeOrphanedRestoredDocumentBestEffort(resp);
+          return;
+        }
+
+        if (resp.editor_kind === "RichOffice" && resp.lok_session) {
+          watermarkCoordinator.setVerifiedSpec(
+            docId,
+            resp.lok_session.watermark_spec,
+          );
+          const wmGate =
+            await watermarkCoordinator.ensureMandatoryWatermarkReady(doc);
+          if (
+            !wmGate.ok ||
+            !isDocumentEligibleForTabRegistration(docId, openTeardownGen) ||
+            state.session?.session_id !== expectedSessionId
+          ) {
+            await closeOrphanedLokOnFailure(docId, true);
+            if (!wmGate.ok) {
+              setBanner(null, wmGate.reason);
+            }
+            return;
+          }
+          const ctrl = createPerTabLokController(docId);
+          const entry: Extract<OpenDocumentTabEntry, { kind: "lok" }> = {
+            kind: "lok",
+            docId,
+            controller: ctrl,
+            paneEl: ctrl.getElement(),
+          };
+          const reg = registerDocumentTab(doc, entry, {
+            expectedTeardownGen: openTeardownGen,
+            skipDraftProbe: true,
+          });
+          if (reg !== "created") {
+            if (reg === "ineligible") {
+              await closeOrphanedLokOnFailure(docId, true);
+            }
+            return;
+          }
+          const ok = await ctrl.openOpenedDocument(
+            resp.lok_session,
+            expectedSessionId,
+            { closeDocumentSessionOnFailure: true, initialDirty: true },
+          );
+          if (!ok) {
+            cleanupClosedTabLocally(docId);
+            return;
+          }
+        } else if (resp.editor_kind === "MarkdownWiki" && resp.editor_buffer) {
+          const wmGate =
+            await watermarkCoordinator.ensureMandatoryWatermarkReady(doc);
+          if (
+            !wmGate.ok ||
+            !isDocumentEligibleForTabRegistration(docId, openTeardownGen) ||
+            state.session?.session_id !== expectedSessionId
+          ) {
+            await closeOrphanedDocumentSessionBestEffort(docId);
+            if (!wmGate.ok) {
+              setBanner(null, wmGate.reason);
+            }
+            return;
+          }
+          const ctrl = createPerTabWikiController(docId);
+          const entry: Extract<OpenDocumentTabEntry, { kind: "wiki" }> = {
+            kind: "wiki",
+            docId,
+            controller: ctrl,
+            paneEl: ctrl.getElement(),
+          };
+          const reg = registerDocumentTab(doc, entry, {
+            expectedTeardownGen: openTeardownGen,
+            skipDraftProbe: true,
+          });
+          if (reg !== "created") {
+            if (reg === "ineligible") {
+              await closeOrphanedDocumentSessionBestEffort(docId);
+            }
+            return;
+          }
+          ctrl.openEditableBuffer(
+            {
+              document: doc,
+              buffer: { ...resp.editor_buffer, dirty: true },
+              watermark_spec: watermarkCoordinator.getSpec(docId),
+            },
+            workspaceBrowser.getActiveTree(),
+            expectedSessionId,
+          );
+        } else if (resp.editor_buffer) {
+          const tabEditor = new EditorViewportController(
+            createPerTabEditorControllerOptions(),
+          );
+          const wrapperEl = el("div", "editor-tab-wrapper");
+          const entry: Extract<OpenDocumentTabEntry, { kind: "editor" }> = {
+            kind: "editor",
+            docId,
+            controller: tabEditor,
+            wrapperEl,
+            paneEl: wrapperEl,
+          };
+          const ok = await tabEditor.openRecoveredBuffer(
+            {
+              document: doc,
+              buffer: { ...resp.editor_buffer, dirty: true },
+              watermark_spec: watermarkCoordinator.getSpec(docId),
+            },
+            () => {
+              if (
+                openTabEntries.get(entry.docId) === entry &&
+                isDocumentEligibleForTabRegistration(
+                  entry.docId,
+                  openTeardownGen,
+                )
+              ) {
+                renderEditorTabWrapper(entry);
+              }
+            },
+            {
+              watermarkRequired: doc.watermark_required,
+              onWatermarkSpecLoaded: (loadedSpec) => {
+                watermarkCoordinator.setVerifiedSpec(
+                  loadedSpec.document_session_id,
+                  loadedSpec,
+                );
+              },
+              onWatermarkError: (failedDocId, errMsg) => {
+                watermarkCoordinator.setError(failedDocId, errMsg);
+              },
+              onWatermarkFailClosed: (lockedDocId, reason) => {
+                recordRuntimeFailClosed(lockedDocId, reason);
+              },
+              onDirtyChanged: (dirtyDocId, dirty) => {
+                recordUserActivity();
+                tabWorkspace.updateTabMeta(dirtyDocId, { dirty });
+              },
+              onContentEdited: (editedDocId) => {
+                recordUserActivity();
+                draftAutosave.notifyContentEdited(editedDocId);
+              },
+            },
+          );
+          if (!ok) {
+            tabEditor.wipeForPurge("open_recovered_failed");
+            wrapperEl.replaceChildren();
+            await closeOrphanedDocumentSessionBestEffort(docId);
+            return;
+          }
+          const reg = registerDocumentTab(doc, entry, {
+            expectedTeardownGen: openTeardownGen,
+            skipDraftProbe: true,
+          });
+          if (reg !== "created") {
+            tabEditor.wipeForPurge("register_ineligible");
+            wrapperEl.replaceChildren();
+            if (reg === "ineligible") {
+              await closeOrphanedDocumentSessionBestEffort(docId);
+            }
+            return;
+          }
+          renderEditorTabWrapper(entry);
+        } else {
+          await closeOrphanedRestoredDocumentBestEffort(resp);
+          showToast(
+            "Unable to open the restored draft in this editor. Please try again.",
+            "error",
+          );
+          return;
+        }
+
+        draftAutosave.setHasLocalDraft(docId, true);
+        tabWorkspace.updateTabMeta(docId, { dirty: true, hasLocalDraft: true });
+        refreshTabHeaderAndStatus(docId);
+
+        if (resp.live_version_changed) {
+          tabRecoveryState.set(docId, {
+            mode: "post_restore_conflict",
+            draft: {
+              draft_id: resp.draft_id,
+              workspace_id: doc.workspace_id,
+              resource_id: doc.resource_id,
+              updated_at: resp.draft_saved_at,
+              saved_at: resp.draft_saved_at,
+              ciphertext_bytes: 0,
+              kem_algorithm: "",
+              metadata_locked: false,
+            },
+            liveVersionChanged: true,
+            busy: false,
+            error: null,
+          });
+          renderTabRecoveryBanner(docId);
+        }
+        showToast(
+          "Draft restored. Review your changes and click Save when ready.",
+          "success",
+        );
+        void workspaceBrowser.refreshRecoverableDrafts();
+        recovered = true;
+      } catch (err) {
+        if (isJitAuthCancelledError(err)) {
+          return;
+        }
+        if (isSessionEndedError(err)) {
+          draftAutosave.cancelAll("session_ended");
+          void refreshSnapshot();
+          return;
+        }
+        if (isDraftAccessRevokedError(err)) {
+          showToast(formatIpcError(err), "error");
+          void refreshSnapshot();
+          void workspaceBrowser.refreshRecoverableDrafts();
+          recovered = true;
+          return;
+        }
+        showToast(formatIpcError(err), "error");
+      }
+    });
+    return recovered;
+  })();
+
+  inFlightDocumentOpens.set(inFlightKey, recoverPromise);
+  try {
+    return await recoverPromise;
+  } finally {
+    if (inFlightDocumentOpens.get(inFlightKey) === recoverPromise) {
+      inFlightDocumentOpens.delete(inFlightKey);
+    }
+  }
+}
 
 interface PersistentWorkspaceShellRefs {
   shellEl: HTMLElement;
@@ -657,7 +1716,7 @@ function renderEditorTabWrapper(entry: Extract<OpenDocumentTabEntry, { kind: "ed
       tabWorkspace.updateTabMeta(docId, { dirty });
     },
     onDocumentSaved: (res) => {
-      tabWorkspace.updateTabMeta(res.document_session_id, { dirty: false });
+      handleDocumentFullSaveCompleted(res.document_session_id);
       showToast(res.rotated ? "Saved & key rotated" : "Saved", "success");
       void refreshSnapshot();
     },
@@ -709,7 +1768,7 @@ async function saveTabById(tabId: string): Promise<boolean> {
           tabWorkspace.updateTabMeta(docId, { dirty });
         },
         onDocumentSaved: (res) => {
-          tabWorkspace.updateTabMeta(res.document_session_id, { dirty: false });
+          handleDocumentFullSaveCompleted(res.document_session_id);
           showToast(res.rotated ? "Saved & key rotated" : "Saved", "success");
           void refreshSnapshot();
         },
@@ -745,6 +1804,7 @@ function openShareDocumentModal(target: ShareDocumentTarget): void {
   contextualModal.close();
   moveModal.close("share_modal");
   keyRefreshModal.close("share_modal");
+  draftConflictModal.close(false);
   void shareModal.open({
     workspaceId: target.workspaceId,
     resourceId: target.resourceId,
@@ -764,6 +1824,7 @@ function openMoveItemModal(target: MoveItemTarget): void {
   contextualModal.close();
   shareModal.close("move_modal");
   keyRefreshModal.close("move_modal");
+  draftConflictModal.close(false);
   moveModal.open({
     ...target,
     deviceId: target.deviceId ?? workspaceBrowser.getActiveDeviceId(),
@@ -781,6 +1842,7 @@ function openWorkspaceKeyRefreshModal(target: WorkspaceKeyRefreshTarget): void {
   contextualModal.close();
   shareModal.close("key_refresh_modal");
   moveModal.close("key_refresh_modal");
+  draftConflictModal.close(false);
   keyRefreshModal.open({
     ...target,
     deviceId: target.deviceId ?? workspaceBrowser.getActiveDeviceId(),
@@ -905,9 +1967,13 @@ function createPerTabViewerController(docId: string): SecureViewerController {
 }
 
 function createPerTabWikiController(docId: string): MarkdownWikiController {
-  const ctrl = new MarkdownWikiController({
+  let trackedDocId = docId;
+  const ctrl: MarkdownWikiController = new MarkdownWikiController({
     printDlpCoordinator,
-    isActivePane: () => isTabPaneCurrentlyActive(docId),
+    isActivePane: (): boolean =>
+      isTabPaneCurrentlyActive(
+        ctrl.getDisplayedDocumentSessionId() ?? trackedDocId,
+      ),
     onStatusNotice: (message) => {
       showToast(message, "info");
     },
@@ -923,6 +1989,7 @@ function createPerTabWikiController(docId: string): MarkdownWikiController {
       void tabWorkspace.requestCloseTab(targetDocId);
     },
     onViewportOpen: (documentSessionId) => {
+      trackedDocId = documentSessionId;
       mountWikiWatermarkForDocument(documentSessionId, ctrl);
     },
     onViewportPurged: () => {
@@ -930,16 +1997,36 @@ function createPerTabWikiController(docId: string): MarkdownWikiController {
       if (!current || current.controller === ctrl) {
         destroyPerTabWatermark(docId, false);
       }
+      const rekeyedIds = new Set<string>();
+      if (trackedDocId !== docId) {
+        rekeyedIds.add(trackedDocId);
+      }
+      const activeDocId = ctrl.getDisplayedDocumentSessionId();
+      if (activeDocId && activeDocId !== docId) {
+        rekeyedIds.add(activeDocId);
+      }
+      for (const candidateId of rekeyedIds) {
+        const rekeyed = openTabEntries.get(candidateId);
+        if (!rekeyed || rekeyed.controller === ctrl) {
+          destroyPerTabWatermark(candidateId, false);
+        }
+      }
     },
     onDirtyChanged: (dirtyDocId, dirty) => {
       recordUserActivity();
       tabWorkspace.updateTabMeta(dirtyDocId, { dirty });
     },
+    onContentEdited: (editedDocId) => {
+      recordUserActivity();
+      draftAutosave.notifyContentEdited(editedDocId);
+    },
     onViewStateChanged: () => {
-      refreshTabHeaderAndStatus(docId);
+      refreshTabHeaderAndStatus(
+        ctrl.getDisplayedDocumentSessionId() ?? trackedDocId,
+      );
     },
     onDocumentSaved: (res) => {
-      tabWorkspace.updateTabMeta(res.document_session_id, { dirty: false });
+      handleDocumentFullSaveCompleted(res.document_session_id);
       showToast(res.rotated ? "Saved & key rotated" : "Saved", "success");
       void refreshSnapshot();
     },
@@ -991,9 +2078,13 @@ function createPerTabWikiController(docId: string): MarkdownWikiController {
 }
 
 function createPerTabLokController(docId: string): LokEditorController {
-  const ctrl = new LokEditorController({
+  let trackedDocId = docId;
+  const ctrl: LokEditorController = new LokEditorController({
     printDlpCoordinator,
-    isActivePane: () => isTabPaneCurrentlyActive(docId),
+    isActivePane: (): boolean =>
+      isTabPaneCurrentlyActive(
+        ctrl.getDisplayedDocumentSessionId() ?? trackedDocId,
+      ),
     onStatusNotice: (message) => {
       showToast(message, "info");
     },
@@ -1017,6 +2108,7 @@ function createPerTabLokController(docId: string): LokEditorController {
       void tabWorkspace.requestCloseTab(targetDocId);
     },
     onViewportOpen: (documentSessionId) => {
+      trackedDocId = documentSessionId;
       mountLokWatermarkForDocument(documentSessionId, ctrl);
     },
     onViewportPurged: () => {
@@ -1024,16 +2116,36 @@ function createPerTabLokController(docId: string): LokEditorController {
       if (!current || current.controller === ctrl) {
         destroyPerTabWatermark(docId, false);
       }
+      const rekeyedIds = new Set<string>();
+      if (trackedDocId !== docId) {
+        rekeyedIds.add(trackedDocId);
+      }
+      const activeDocId = ctrl.getDisplayedDocumentSessionId();
+      if (activeDocId && activeDocId !== docId) {
+        rekeyedIds.add(activeDocId);
+      }
+      for (const candidateId of rekeyedIds) {
+        const rekeyed = openTabEntries.get(candidateId);
+        if (!rekeyed || rekeyed.controller === ctrl) {
+          destroyPerTabWatermark(candidateId, false);
+        }
+      }
     },
     onDirtyChanged: (dirtyDocId, dirty) => {
       recordUserActivity();
       tabWorkspace.updateTabMeta(dirtyDocId, { dirty });
     },
+    onContentEdited: (editedDocId) => {
+      recordUserActivity();
+      draftAutosave.notifyContentEdited(editedDocId);
+    },
     onViewStateChanged: () => {
-      refreshTabHeaderAndStatus(docId);
+      refreshTabHeaderAndStatus(
+        ctrl.getDisplayedDocumentSessionId() ?? trackedDocId,
+      );
     },
     onDocumentSaved: (res) => {
-      tabWorkspace.updateTabMeta(res.document_session_id, { dirty: false });
+      handleDocumentFullSaveCompleted(res.document_session_id);
       showToast(res.rotated ? "Saved & key rotated" : "Saved", "success");
       void refreshSnapshot();
     },
@@ -1140,7 +2252,11 @@ function disposeDuplicateTabEntryAndRustSession(
 function registerDocumentTab(
   doc: OpenDocumentSessionDto,
   entry: OpenDocumentTabEntry,
-  options?: { openToSide?: boolean; expectedTeardownGen?: number },
+  options?: {
+    openToSide?: boolean;
+    expectedTeardownGen?: number;
+    skipDraftProbe?: boolean;
+  },
 ): RegisterDocumentTabResult {
   const docId = doc.document_session_id;
   // Step 1 (Eligibility gate — FIRST): Reject zombie tab registration if lock,
@@ -1188,6 +2304,7 @@ function registerDocumentTab(
     kind: entry.kind,
     accessMode: doc.access_mode,
     dirty: false,
+    hasLocalDraft: false,
     zoom: 1.0,
     statusSummary: initialStatus,
     watermarkVerified: Boolean(
@@ -1207,6 +2324,13 @@ function registerDocumentTab(
     openTabEntries.delete(docId);
     disposeDuplicateTabEntryAndRustSession(entry);
     return "duplicate_focused";
+  }
+  registerAutosaveForTab(doc, entry);
+  if (!options?.skipDraftProbe && doc.access_mode === "editable") {
+    void probeRecoverableDraftForTab(
+      doc,
+      options?.expectedTeardownGen ?? globalTeardownGeneration,
+    );
   }
   return "created";
 }
@@ -1401,9 +2525,14 @@ const workspaceBrowser = new WorkspaceBrowserController({
   setBanner,
   showToast,
   openContextualModal: (cfg) => {
+    devicesSettingsPanel.teardown("contextual_modal", {
+      preserveAffectedWorkspaces: true,
+    });
+    state.settingsModalOpen = false;
     shareModal.close("contextual_modal");
     moveModal.close("contextual_modal");
     keyRefreshModal.close("contextual_modal");
+    draftConflictModal.close(false);
     contextualModal.open(cfg);
   },
   runWithJitAuth,
@@ -1445,6 +2574,7 @@ const workspaceBrowser = new WorkspaceBrowserController({
     }
     await handleCloseDocument(documentSessionId);
   },
+  onRecoverDraft: (draft) => handleRecoverDraftFromHub(draft),
   onShareDocument: (target) => {
     openShareDocumentModal(target);
   },
@@ -1655,6 +2785,11 @@ function getDisplayProtectionBlockedMessage(): string {
 async function purgeAllTabsAndExitFocusMode(reason: string): Promise<void> {
   globalTeardownGeneration += 1;
   inFlightDocumentOpens.clear();
+  inFlightDraftRestores.clear();
+  inFlightDraftDiscards.clear();
+  tabRecoveryState.clear();
+  draftConflictModal.close(false);
+  draftAutosave.cancelAll(reason);
   tabWorkspace.purgeAllForGlobalTeardown();
   syncNativeFullscreenBestEffort(false);
 
@@ -1691,6 +2826,8 @@ const displayProtectionUiDeps: DisplayProtectionUiDeps = {
       moveModal.close();
       keyRefreshModal.close("display_protection_blocked");
       devicesSettingsPanel.teardown("display_protection_blocked");
+      draftConflictModal.close(false);
+      draftAutosave.cancelAll("display_protection_blocked");
       clearAuthSecretInputs();
       void purgeAllTabsAndExitFocusMode("display_protection_blocked");
     }
@@ -1722,6 +2859,8 @@ const displayProtectionUiDeps: DisplayProtectionUiDeps = {
           : {}),
       };
     }
+    draftConflictModal.close(false);
+    draftAutosave.cancelAll("display_protection_failed");
   },
   setErrorBanner: (message) => {
     setBanner(null, message);
@@ -2135,6 +3274,13 @@ function destroyWatermarkForDocument(documentSessionId: string): void {
 function cleanupClosedTabLocally(documentSessionId: string): void {
   const entry = openTabEntries.get(documentSessionId);
   openTabEntries.delete(documentSessionId);
+  inFlightDraftRestores.delete(documentSessionId);
+  inFlightDraftDiscards.delete(documentSessionId);
+  draftAutosave.unregisterDocument(documentSessionId);
+  clearTabRecoveryState(documentSessionId);
+  if (draftConflictModal.getActiveDocumentSessionId() === documentSessionId) {
+    draftConflictModal.close(false);
+  }
   destroyWatermarkForDocument(documentSessionId);
   if (entry) {
     if (entry.kind === "viewer") {
@@ -2184,6 +3330,7 @@ async function handleWorkspacePurge(
     shareModal.close(`workspace_purge:${reason}`);
     moveModal.close(`workspace_purge:${reason}`);
     keyRefreshModal.close(`workspace_purge:${reason}`);
+    draftConflictModal.close(false);
     destroyAllWatermarks(true);
     await purgeAllTabsAndExitFocusMode(reason);
     if (state.session) {
@@ -2198,6 +3345,7 @@ async function handleWorkspacePurge(
 
   clearWorkspaceScopedStaleErrorBanner(preserveWorkspaceId);
   contextualModal.close();
+  draftConflictModal.close(false);
   const activeShareWs = shareModal.getActiveWorkspaceId();
   if (activeShareWs !== null && activeShareWs !== preserveWorkspaceId) {
     shareModal.close(`workspace_purge:${reason}`);
@@ -2280,6 +3428,7 @@ async function refreshSnapshot(
     moveModal.close("session_inactive");
     keyRefreshModal.close("session_inactive");
     devicesSettingsPanel.teardown("session_inactive");
+    draftConflictModal.close(false);
     workspaceBrowser.purgeUiState(session.status === "unauthenticated");
     destroyAllWatermarks(true);
     await purgeAllTabsAndExitFocusMode("session_inactive");
@@ -2290,6 +3439,13 @@ async function refreshSnapshot(
       moveModal.close("session_changed");
       keyRefreshModal.close("session_changed");
       devicesSettingsPanel.teardown("session_changed");
+      draftConflictModal.close(false);
+      draftAutosave.cancelAll("session_changed");
+      inFlightDraftRestores.clear();
+      inFlightDraftDiscards.clear();
+      tabRecoveryState.clear();
+      tabWorkspace.clearAllRecoveryBanners();
+      workspaceBrowser.resetRecoverableDrafts();
     }
     const activeIds = new Set(
       session.open_document_sessions.map((d) => d.document_session_id),
@@ -2354,6 +3510,7 @@ function openSettingsModal(tab: SettingsTabId = "security"): void {
   moveModal.close();
   keyRefreshModal.close("settings_modal");
   contextualModal.close();
+  draftConflictModal.close(false);
   if (
     state.settingsModalOpen &&
     state.activeSettingsTab === "devices" &&
@@ -2495,6 +3652,7 @@ async function handleReauthenticate(): Promise<void> {
   moveModal.close("reauthenticate");
   keyRefreshModal.close("reauthenticate");
   devicesSettingsPanel.teardown("reauthenticate");
+  draftConflictModal.close(false);
   const dirtyFilenames = getUnsavedDocumentFilenames();
   if (dirtyFilenames.length > 0) {
     contextualModal.open({
@@ -2524,6 +3682,12 @@ async function handleSelfDeviceRevoked(
   moveModal.close("self_device_revoked");
   keyRefreshModal.close("self_device_revoked");
   devicesSettingsPanel.teardown("self_device_revoked");
+  draftConflictModal.close(false);
+  draftAutosave.cancelAll("self_device_revoked");
+  inFlightDraftRestores.clear();
+  inFlightDraftDiscards.clear();
+  tabRecoveryState.clear();
+  tabWorkspace.clearAllRecoveryBanners();
   toastManager.clearAll();
   workspaceBrowser.purgeUiState(true);
   clearLocalActiveSessionState("unauthenticated");
@@ -3310,8 +4474,8 @@ async function openDocumentInEditor(
   const isTamperLocked = watermarkCoordinator.isTamperLocked(docId);
   await ctrl.openInEmbeddedEditor(docId, state.session?.session_id, () => {
     if (
-      openTabEntries.get(docId) === entry &&
-      isDocumentEligibleForTabRegistration(docId, openTeardownGen)
+      openTabEntries.get(entry.docId) === entry &&
+      isDocumentEligibleForTabRegistration(entry.docId, openTeardownGen)
     ) {
       renderEditorTabWrapper(entry);
     }
@@ -3333,6 +4497,10 @@ async function openDocumentInEditor(
     onDirtyChanged: (dirtyDocId, dirty) => {
       recordUserActivity();
       tabWorkspace.updateTabMeta(dirtyDocId, { dirty });
+    },
+    onContentEdited: (editedDocId) => {
+      recordUserActivity();
+      draftAutosave.notifyContentEdited(editedDocId);
     },
   });
   if (!isDocumentEligibleForTabRegistration(docId, openTeardownGen)) {
@@ -3406,6 +4574,13 @@ function populateModalHost(modalHost: HTMLElement): void {
     : null;
   if (dirtyModal) {
     modalHost.appendChild(dirtyModal);
+    return;
+  }
+  const conflictModal = workspaceUnlocked
+    ? draftConflictModal.renderModal()
+    : null;
+  if (conflictModal) {
+    modalHost.appendChild(conflictModal);
     return;
   }
   const crudModal = workspaceUnlocked ? contextualModal.renderModal() : null;
@@ -4138,6 +5313,10 @@ async function handleOpenDocument(
                 recordUserActivity();
                 tabWorkspace.updateTabMeta(dirtyDocId, { dirty });
               },
+              onContentEdited: (editedDocId) => {
+                recordUserActivity();
+                draftAutosave.notifyContentEdited(editedDocId);
+              },
             },
           ),
       );
@@ -4577,6 +5756,31 @@ async function closeOrphanedLokOnFailure(
   }
 }
 
+async function closeOrphanedDocumentSessionBestEffort(
+  docId: string,
+): Promise<void> {
+  try {
+    await editorIoCloseDocument({
+      document_session_id: docId,
+      close_document_session: true,
+    });
+  } catch {
+    try {
+      await closeDocumentSession({
+        document_session_id: docId,
+      });
+    } catch {
+      // Best-effort cleanup so an IPC failure never masks the original open failure.
+    }
+  }
+  cleanupClosedTabLocally(docId);
+  try {
+    await refreshSnapshot();
+  } catch {
+    // Preserve original open error if snapshot refresh also fails during cleanup.
+  }
+}
+
 async function openOfficeDocumentInLok(
   workspaceId: string,
   resourceId: string,
@@ -4743,6 +5947,13 @@ async function executeCloseSingleDocumentTab(
   await runAction(async () => {
     const entry = openTabEntries.get(documentSessionId);
     openTabEntries.delete(documentSessionId);
+    inFlightDraftRestores.delete(documentSessionId);
+    inFlightDraftDiscards.delete(documentSessionId);
+    draftAutosave.unregisterDocument(documentSessionId);
+    clearTabRecoveryState(documentSessionId);
+    if (draftConflictModal.getActiveDocumentSessionId() === documentSessionId) {
+      draftConflictModal.close(false);
+    }
     destroyWatermarkForDocument(documentSessionId);
     tabWorkspace.removeTabImmediately(documentSessionId);
 
@@ -4763,6 +5974,7 @@ async function executeCloseSingleDocumentTab(
       render();
       await closePromise;
       await refreshSnapshot();
+      void workspaceBrowser.refreshRecoverableDrafts();
       showToast("Document closed", "info");
       return;
     }
@@ -4775,6 +5987,7 @@ async function executeCloseSingleDocumentTab(
       render();
       await closePromise;
       await refreshSnapshot();
+      void workspaceBrowser.refreshRecoverableDrafts();
       showToast("Document closed", "info");
       return;
     }
@@ -4801,6 +6014,7 @@ async function executeCloseSingleDocumentTab(
         close_document_session: true,
       });
       await refreshSnapshot();
+      void workspaceBrowser.refreshRecoverableDrafts();
       showToast("Document closed", "info");
       return;
     }
@@ -4810,6 +6024,7 @@ async function executeCloseSingleDocumentTab(
       document_session_id: documentSessionId,
     });
     await refreshSnapshot();
+    void workspaceBrowser.refreshRecoverableDrafts();
     showToast("Document closed", "info");
   });
 }
@@ -4863,6 +6078,13 @@ async function closeDocumentTabsForDeletedPaths(
   for (const docId of affectedIds) {
     removedEntries.set(docId, openTabEntries.get(docId));
     openTabEntries.delete(docId);
+    inFlightDraftRestores.delete(docId);
+    inFlightDraftDiscards.delete(docId);
+    draftAutosave.unregisterDocument(docId);
+    clearTabRecoveryState(docId);
+    if (draftConflictModal.getActiveDocumentSessionId() === docId) {
+      draftConflictModal.close(false);
+    }
     destroyWatermarkForDocument(docId);
     tabWorkspace.removeTabImmediately(docId);
   }
@@ -5076,6 +6298,12 @@ function handleGlobalEscapeKey(): boolean {
     void tabWorkspace.resolveDirtyClosePrompt("cancel");
     return true;
   }
+  if (draftConflictModal.isOpen()) {
+    if (!draftConflictModal.isBusy()) {
+      draftConflictModal.cancel(true);
+    }
+    return true;
+  }
   if (contextualModal.isOpen()) {
     contextualModal.close();
     return true;
@@ -5154,6 +6382,7 @@ function attachGlobalHubListeners(): void {
       const modalOpen =
         state.settingsModalOpen ||
         jitAuth.isPromptOpen() ||
+        draftConflictModal.isOpen() ||
         contextualModal.isOpen() ||
         shareModal.isOpen() ||
         moveModal.isOpen() ||
@@ -5229,6 +6458,7 @@ function attachGlobalHubListeners(): void {
             settingsModalOpen: state.settingsModalOpen,
             jitOrContextualModalOpen:
               jitAuth.isPromptOpen() ||
+              draftConflictModal.isOpen() ||
               contextualModal.isOpen() ||
               shareModal.isOpen() ||
               moveModal.isOpen() ||

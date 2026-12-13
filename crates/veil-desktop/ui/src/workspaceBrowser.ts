@@ -19,11 +19,14 @@ import {
   createOfficeDocument,
   createWorkspaceFolder,
   deleteWorkspaceItem,
+  discardDocumentDraft,
   formatIpcError,
   isFolderNotEmptyError,
   isRecipientNotInWorkspaceError,
   isRotationRosterBlockedError,
+  isSessionEndedError,
   isWorkspaceKeysStaleError,
+  listRecoverableDrafts,
   moveWorkspaceItem,
   parseIpcError,
   RECIPIENT_NOT_IN_WORKSPACE_ERROR_MESSAGE,
@@ -38,11 +41,13 @@ import {
   type IpcErrorDto,
   type MoveWorkspaceItemResponseDto,
   type OfficeDocumentFormat,
+  type RecoverableDraftSummaryDto,
   type RenameWorkspaceItemResponseDto,
   type SessionStateDto,
   type UploadWorkspaceFilesResponseDto,
   type WorkspaceItemKind,
 } from "./ipc.ts";
+import { formatDraftSavedTime } from "./draftAutosave.ts";
 import {
   isJitAuthCancelledError,
   type ContextualModalConfig,
@@ -283,6 +288,9 @@ export interface WorkspaceBrowserHostCallbacks {
     },
   ) => Promise<boolean | void> | void;
   onCloseDocument: (documentSessionId: string) => Promise<void>;
+  onRecoverDraft?: (
+    draft: RecoverableDraftSummaryDto,
+  ) => Promise<boolean | void>;
   onShareDocument?: (target: {
     workspaceId: string;
     resourceId: string;
@@ -494,12 +502,18 @@ export class WorkspaceBrowserController {
   private activeSearchInput: HTMLInputElement | null = null;
   private breadcrumbsHostEl: HTMLElement | null = null;
   private conflictHostEl: HTMLElement | null = null;
+  private draftRecoveryHostEl: HTMLElement | null = null;
   private filesPaneEl: HTMLElement | null = null;
   private detailsDrawerHostEl: HTMLElement | null = null;
   private newMenuHostEl: HTMLElement | null = null;
   private listViewBtnEl: HTMLButtonElement | null = null;
   private gridViewBtnEl: HTMLButtonElement | null = null;
   private infoToggleBtnEl: HTMLButtonElement | null = null;
+  private recoverableDrafts: RecoverableDraftSummaryDto[] = [];
+  private draftNoticeDismissedWorkspaceId: string | null = null;
+  private draftRefreshGeneration = 0;
+  private draftActionBusyResourceId: string | null = null;
+  private draftUnlockBusy = false;
 
   constructor(host: WorkspaceBrowserHostCallbacks) {
     this.host = host;
@@ -517,6 +531,36 @@ export class WorkspaceBrowserController {
 
   public getActiveTree(): WorkspaceTreeDto | null {
     return this.tree;
+  }
+
+  public getRecoverableDrafts(): readonly RecoverableDraftSummaryDto[] {
+    return this.recoverableDrafts;
+  }
+
+  public async refreshRecoverableDrafts(): Promise<void> {
+    const wsId = this.tree?.workspace_id;
+    const sess = this.host.getSession();
+    if (
+      !wsId ||
+      !sess ||
+      sess.status !== "authenticated" ||
+      this.host.isDisplayProtectionBlocked?.()
+    ) {
+      this.draftRefreshGeneration += 1;
+      this.recoverableDrafts = [];
+      this.updateDraftRecoveryBannerDom();
+      return;
+    }
+    await this.fetchRecoverableDraftsForWorkspace(wsId, sess.session_id);
+  }
+
+  public resetRecoverableDrafts(): void {
+    this.draftRefreshGeneration += 1;
+    this.recoverableDrafts = [];
+    this.draftNoticeDismissedWorkspaceId = null;
+    this.draftUnlockBusy = false;
+    this.draftActionBusyResourceId = null;
+    this.updateDraftRecoveryBannerDom();
   }
 
   public getDiscoveredWorkspaces(): DiscoveredWorkspaceDto[] {
@@ -742,6 +786,11 @@ export class WorkspaceBrowserController {
    * containers on workspace switch, session lock, logout, or purge events.
    */
   public purgeUiState(clearWorkspaceSelection = false): void {
+    this.draftRefreshGeneration += 1;
+    this.recoverableDrafts = [];
+    this.draftNoticeDismissedWorkspaceId = null;
+    this.draftActionBusyResourceId = null;
+    this.draftUnlockBusy = false;
     this.tree = null;
     this.host.onTreeUpdated?.(null);
     this.searchQuery = "";
@@ -776,6 +825,7 @@ export class WorkspaceBrowserController {
     this.filesPaneEl?.replaceChildren();
     this.detailsDrawerHostEl?.replaceChildren();
     this.updateConflictBannerDom();
+    this.updateDraftRecoveryBannerDom();
     this.host.onSyncSnapshotChanged?.(this.syncSnapshot);
   }
 
@@ -836,6 +886,7 @@ export class WorkspaceBrowserController {
       this.activeSearchInput = null;
       this.breadcrumbsHostEl = null;
       this.conflictHostEl = null;
+      this.draftRecoveryHostEl = null;
       this.filesPaneEl = null;
       this.detailsDrawerHostEl = null;
       this.newMenuHostEl = null;
@@ -858,6 +909,12 @@ export class WorkspaceBrowserController {
     this.conflictHostEl = conflictHost;
     this.populateConflictHost(conflictHost);
     container.appendChild(conflictHost);
+
+    // Subtle local draft recovery notice for closed documents in this workspace
+    const draftRecoveryHost = el("div", "wb-draft-recovery-host");
+    this.draftRecoveryHostEl = draftRecoveryHost;
+    this.populateDraftRecoveryHost(draftRecoveryHost, sess);
+    container.appendChild(draftRecoveryHost);
 
     if (!this.tree) {
       this.filesPaneEl = null;
@@ -3542,6 +3599,432 @@ export class WorkspaceBrowserController {
     }
   }
 
+  private updateDraftRecoveryBannerDom(): void {
+    if (!this.draftRecoveryHostEl) {
+      return;
+    }
+    const sess = this.host.getSession();
+    if (!sess || sess.status !== "authenticated") {
+      this.draftRecoveryHostEl.replaceChildren();
+      return;
+    }
+    this.populateDraftRecoveryHost(this.draftRecoveryHostEl, sess);
+  }
+
+  private populateDraftRecoveryHost(
+    host: HTMLElement,
+    sess: SessionStateDto,
+  ): void {
+    host.replaceChildren();
+    const activeWsId = this.tree?.workspace_id;
+    if (
+      !activeWsId ||
+      this.host.isDisplayProtectionBlocked?.() ||
+      this.draftNoticeDismissedWorkspaceId === activeWsId
+    ) {
+      return;
+    }
+    const openResourceIds = new Set(
+      sess.open_document_sessions
+        .filter((doc) => doc.workspace_id === activeWsId)
+        .map((doc) => doc.resource_id),
+    );
+    const closedDrafts = this.recoverableDrafts.filter(
+      (draft) =>
+        draft.workspace_id === activeWsId &&
+        !openResourceIds.has(draft.resource_id),
+    );
+    if (closedDrafts.length === 0) {
+      return;
+    }
+
+    const isDraftBannerBusy = (): boolean =>
+      this.host.isBusy() ||
+      this.draftUnlockBusy ||
+      this.draftActionBusyResourceId !== null;
+    const busyAny = isDraftBannerBusy();
+
+    const banner = el("div", "wb-draft-recovery-banner");
+    banner.setAttribute("role", "region");
+    banner.setAttribute("aria-label", "Recoverable local drafts");
+    banner.setAttribute("data-wb-draft-recovery-banner", "true");
+    banner.addEventListener("keydown", (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        if (isDraftBannerBusy()) {
+          return;
+        }
+        this.draftNoticeDismissedWorkspaceId = activeWsId;
+        this.updateDraftRecoveryBannerDom();
+      }
+    });
+
+    const header = el("div", "wb-draft-recovery-header");
+    const titleWrap = el("div", "wb-draft-recovery-title-wrap");
+    titleWrap.appendChild(createNavIcon("info", "hub-alert-icon"));
+    const count = closedDrafts.length;
+    titleWrap.appendChild(
+      el(
+        "p",
+        "wb-draft-recovery-title",
+        `You have ${count} unsaved local ${count === 1 ? "draft" : "drafts"} available to recover`,
+      ),
+    );
+    header.appendChild(titleWrap);
+
+    const dismissBtn = el("button", "btn btn-ghost btn-sm", "Dismiss");
+    dismissBtn.type = "button";
+    dismissBtn.disabled = busyAny;
+    dismissBtn.setAttribute("aria-label", "Dismiss draft recovery notice");
+    dismissBtn.setAttribute("data-wb-draft-dismiss", "true");
+    dismissBtn.addEventListener("click", () => {
+      if (isDraftBannerBusy()) {
+        return;
+      }
+      this.draftNoticeDismissedWorkspaceId = activeWsId;
+      this.updateDraftRecoveryBannerDom();
+    });
+    header.appendChild(dismissBtn);
+    banner.appendChild(header);
+
+    const isDraftMetadataLocked = (
+      draft: RecoverableDraftSummaryDto,
+    ): boolean => Boolean(draft.metadata_locked || !sess.vault_unlocked);
+
+    const anyLocked = closedDrafts.some((draft) => isDraftMetadataLocked(draft));
+    if (anyLocked) {
+      const lockedRow = el("div", "wb-draft-locked-row");
+      lockedRow.setAttribute("data-wb-draft-metadata-locked", "true");
+      lockedRow.appendChild(
+        el("p", "wb-draft-locked-note", "Unlock Veil to view draft names"),
+      );
+      const unlockBtn = el(
+        "button",
+        "btn btn-secondary btn-sm",
+        this.draftUnlockBusy ? "Unlocking…" : "Unlock Veil",
+      );
+      unlockBtn.type = "button";
+      unlockBtn.disabled = busyAny;
+      unlockBtn.setAttribute("data-wb-draft-unlock", "true");
+      unlockBtn.addEventListener("click", () => {
+        void this.handleUnlockToViewDrafts(activeWsId);
+      });
+      lockedRow.appendChild(unlockBtn);
+      banner.appendChild(lockedRow);
+    }
+
+    const list = el("ul", "wb-draft-recovery-list");
+    for (const draft of closedDrafts) {
+      const item = el("li", "wb-draft-recovery-item");
+      item.setAttribute("data-wb-draft-resource-id", draft.resource_id);
+
+      const meta = el("div", "wb-draft-recovery-meta");
+      let displayName = "Saved local draft";
+      if (!isDraftMetadataLocked(draft)) {
+        const treeEntry = this.tree?.entries.find(
+          (entry) => entry.resource_id === draft.resource_id,
+        );
+        displayName =
+          draft.original_filename ||
+          treeEntry?.name ||
+          draft.virtual_path?.split("/").filter(Boolean).pop() ||
+          "Untitled document";
+      }
+      meta.appendChild(el("span", "wb-draft-recovery-name", displayName));
+      const savedTime = formatDraftSavedTime(draft.saved_at ?? draft.updated_at);
+      meta.appendChild(
+        el("span", "wb-draft-recovery-time", `Saved locally ${savedTime}`),
+      );
+      item.appendChild(meta);
+
+      const actions = el("div", "wb-draft-recovery-actions");
+      const recoverBtn = el(
+        "button",
+        "btn btn-primary btn-sm",
+        this.draftActionBusyResourceId === draft.resource_id
+          ? "Opening…"
+          : "Open & Recover",
+      );
+      recoverBtn.type = "button";
+      recoverBtn.disabled = busyAny;
+      recoverBtn.setAttribute("data-wb-draft-recover", draft.resource_id);
+      recoverBtn.addEventListener("click", () => {
+        void this.handleRecoverHubDraft(draft);
+      });
+      actions.appendChild(recoverBtn);
+
+      const discardBtn = el("button", "btn btn-ghost btn-sm", "Discard");
+      discardBtn.type = "button";
+      discardBtn.disabled = busyAny;
+      discardBtn.setAttribute("data-wb-draft-discard", draft.resource_id);
+      discardBtn.addEventListener("click", () => {
+        void this.handleDiscardHubDraft(draft);
+      });
+      actions.appendChild(discardBtn);
+
+      item.appendChild(actions);
+      list.appendChild(item);
+    }
+    banner.appendChild(list);
+    host.appendChild(banner);
+  }
+
+  private async fetchRecoverableDraftsForWorkspace(
+    workspaceId: string,
+    expectedSessionId: string | undefined,
+  ): Promise<void> {
+    const gen = ++this.draftRefreshGeneration;
+    if (
+      !this.tree ||
+      this.tree.workspace_id !== workspaceId ||
+      this.host.isDisplayProtectionBlocked?.()
+    ) {
+      return;
+    }
+    try {
+      const response = await listRecoverableDrafts({
+        workspace_id: workspaceId,
+        device_id: this.getActiveDeviceId(),
+        expected_session_id: expectedSessionId,
+      });
+      const currentSession = this.host.getSession();
+      const sessionInvalid =
+        !currentSession ||
+        currentSession.status !== "authenticated" ||
+        (expectedSessionId !== undefined &&
+          currentSession.session_id !== expectedSessionId);
+      if (
+        gen !== this.draftRefreshGeneration ||
+        this.tree?.workspace_id !== workspaceId
+      ) {
+        return;
+      }
+      if (sessionInvalid || this.host.isDisplayProtectionBlocked?.()) {
+        this.purgeUiState(sessionInvalid);
+        return;
+      }
+      this.recoverableDrafts = response.drafts ?? [];
+      this.updateDraftRecoveryBannerDom();
+    } catch (err) {
+      if (gen !== this.draftRefreshGeneration) {
+        return;
+      }
+      if (isSessionEndedError(err)) {
+        this.recoverableDrafts = [];
+        this.updateDraftRecoveryBannerDom();
+        void this.host.refreshSnapshot().catch(() => undefined);
+        return;
+      }
+      // Quietly degrade if local drafts cannot be listed (preserves Hub browse flow).
+      this.recoverableDrafts = [];
+      this.updateDraftRecoveryBannerDom();
+    }
+  }
+
+  private async handleUnlockToViewDrafts(workspaceId: string): Promise<void> {
+    if (
+      this.host.isBusy() ||
+      this.draftUnlockBusy ||
+      this.draftActionBusyResourceId !== null ||
+      this.host.isDisplayProtectionBlocked?.() ||
+      this.tree?.workspace_id !== workspaceId
+    ) {
+      return;
+    }
+    const sess = this.host.getSession();
+    if (!sess || sess.status !== "authenticated") {
+      return;
+    }
+    const expectedSessionId = sess.session_id;
+    const gen = ++this.draftRefreshGeneration;
+    const deviceId = this.getActiveDeviceId();
+    this.draftUnlockBusy = true;
+    this.updateDraftRecoveryBannerDom();
+    try {
+      const dispatchList = () =>
+        listRecoverableDrafts({
+          workspace_id: workspaceId,
+          device_id: deviceId,
+          expected_session_id: expectedSessionId,
+        });
+      const response = this.host.runWithJitAuth
+        ? await this.host.runWithJitAuth(
+            {
+              actionContext: "view saved draft names",
+              requiresVault: true,
+              deviceId,
+            },
+            dispatchList,
+          )
+        : await dispatchList();
+      const currentSession = this.host.getSession();
+      const sessionInvalid =
+        !currentSession ||
+        currentSession.status !== "authenticated" ||
+        (expectedSessionId !== undefined &&
+          currentSession.session_id !== expectedSessionId);
+      if (
+        gen !== this.draftRefreshGeneration ||
+        this.tree?.workspace_id !== workspaceId
+      ) {
+        return;
+      }
+      if (sessionInvalid || this.host.isDisplayProtectionBlocked?.()) {
+        this.purgeUiState(sessionInvalid);
+        return;
+      }
+      this.recoverableDrafts = response.drafts ?? [];
+      if (response.vault_unlocked === false) {
+        await this.host.refreshSnapshot().catch(() => undefined);
+      }
+    } catch (err) {
+      if (isJitAuthCancelledError(err)) {
+        return;
+      }
+      if (isSessionEndedError(err)) {
+        this.purgeUiState(true);
+        void this.host.refreshSnapshot().catch(() => undefined);
+        return;
+      }
+      this.notifyToast(formatIpcError(err), "error");
+    } finally {
+      if (this.draftUnlockBusy) {
+        this.draftUnlockBusy = false;
+        this.updateDraftRecoveryBannerDom();
+      }
+    }
+  }
+
+  private async handleRecoverHubDraft(
+    draft: RecoverableDraftSummaryDto,
+  ): Promise<void> {
+    if (
+      this.host.isBusy() ||
+      this.draftUnlockBusy ||
+      this.draftActionBusyResourceId !== null ||
+      this.host.isDisplayProtectionBlocked?.() ||
+      this.tree?.workspace_id !== draft.workspace_id
+    ) {
+      return;
+    }
+    const sess = this.host.getSession();
+    if (!sess || sess.status !== "authenticated") {
+      return;
+    }
+    const expectedSessionId = sess.session_id;
+    const gen = this.draftRefreshGeneration;
+    this.draftActionBusyResourceId = draft.resource_id;
+    this.updateDraftRecoveryBannerDom();
+    try {
+      let recovered = false;
+      if (this.host.onRecoverDraft) {
+        const result = await this.host.onRecoverDraft(draft);
+        recovered = result !== false;
+      } else {
+        const result = await this.host.onOpenDocument(
+          draft.workspace_id,
+          draft.resource_id,
+          this.getActiveDeviceId(),
+          undefined,
+          {
+            effectivePermission: "edit",
+            filename: draft.original_filename ?? "Document",
+          },
+        );
+        recovered = result !== false;
+      }
+      const currentSession = this.host.getSession();
+      const sessionInvalid =
+        !currentSession ||
+        currentSession.status !== "authenticated" ||
+        (expectedSessionId !== undefined &&
+          currentSession.session_id !== expectedSessionId);
+      if (sessionInvalid || this.host.isDisplayProtectionBlocked?.()) {
+        this.purgeUiState(sessionInvalid);
+        return;
+      }
+      if (
+        gen === this.draftRefreshGeneration &&
+        this.tree?.workspace_id === draft.workspace_id &&
+        recovered
+      ) {
+        this.recoverableDrafts = this.recoverableDrafts.filter(
+          (item) => item.resource_id !== draft.resource_id,
+        );
+      }
+    } finally {
+      if (this.draftActionBusyResourceId === draft.resource_id) {
+        this.draftActionBusyResourceId = null;
+      }
+      this.updateDraftRecoveryBannerDom();
+    }
+  }
+
+  private async handleDiscardHubDraft(
+    draft: RecoverableDraftSummaryDto,
+  ): Promise<void> {
+    if (
+      this.host.isBusy() ||
+      this.draftUnlockBusy ||
+      this.draftActionBusyResourceId !== null ||
+      this.host.isDisplayProtectionBlocked?.() ||
+      this.tree?.workspace_id !== draft.workspace_id
+    ) {
+      return;
+    }
+    const sess = this.host.getSession();
+    if (!sess || sess.status !== "authenticated") {
+      return;
+    }
+    const expectedSessionId = sess.session_id;
+    const gen = this.draftRefreshGeneration;
+    this.draftActionBusyResourceId = draft.resource_id;
+    this.updateDraftRecoveryBannerDom();
+    try {
+      await this.host.runAction(async () => {
+        try {
+          await discardDocumentDraft({
+            workspace_id: draft.workspace_id,
+            resource_id: draft.resource_id,
+            device_id: this.getActiveDeviceId(),
+            expected_session_id: expectedSessionId,
+          });
+        } catch (err) {
+          if (isSessionEndedError(err)) {
+            this.purgeUiState(true);
+            await this.host.refreshSnapshot().catch(() => undefined);
+            return;
+          }
+          throw err;
+        }
+        const currentSession = this.host.getSession();
+        const sessionInvalid =
+          !currentSession ||
+          currentSession.status !== "authenticated" ||
+          (expectedSessionId !== undefined &&
+            currentSession.session_id !== expectedSessionId);
+        if (sessionInvalid || this.host.isDisplayProtectionBlocked?.()) {
+          this.purgeUiState(sessionInvalid);
+          return;
+        }
+        if (
+          gen === this.draftRefreshGeneration &&
+          this.tree?.workspace_id === draft.workspace_id
+        ) {
+          this.recoverableDrafts = this.recoverableDrafts.filter(
+            (item) => item.resource_id !== draft.resource_id,
+          );
+          this.notifyToast("Local draft discarded.", "info");
+        }
+      });
+    } finally {
+      if (this.draftActionBusyResourceId === draft.resource_id) {
+        this.draftActionBusyResourceId = null;
+      }
+      this.updateDraftRecoveryBannerDom();
+    }
+  }
+
   private syncSelectedItemClasses(): void {
     if (!this.filesPaneEl) {
       return;
@@ -3728,6 +4211,9 @@ export class WorkspaceBrowserController {
       this.tree = tree;
       this.workspaceIdInput = tree.workspace_id;
       this.manualWorkspaceIdInput = "";
+      if (previousWs !== tree.workspace_id) {
+        this.draftNoticeDismissedWorkspaceId = null;
+      }
       const desiredFolderPath =
         options?.nextFolderPath !== undefined
           ? options.nextFolderPath
@@ -3757,6 +4243,14 @@ export class WorkspaceBrowserController {
         return;
       }
       if (this.tree !== tree) {
+        return;
+      }
+
+      await this.fetchRecoverableDraftsForWorkspace(
+        tree.workspace_id,
+        expectedSessionId,
+      );
+      if (this.host.isDisplayProtectionBlocked?.() || this.tree !== tree) {
         return;
       }
 

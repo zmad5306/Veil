@@ -18,6 +18,10 @@ import {
   type IpcErrorDto,
   type OpenDocumentSessionDto,
 } from "./ipc.ts";
+import {
+  formatDraftAutosaveStatusLabel,
+  type DraftAutosaveStatusSnapshot,
+} from "./draftAutosave.ts";
 import { isJitAuthCancelledError, type JitAuthActionOptions } from "./jitAuth.ts";
 import type { EditorBufferDto } from "./editorIpc.ts";
 import type { WatermarkSpecDto } from "./watermarkIpc.ts";
@@ -163,6 +167,7 @@ interface SaveControlsState {
   closingDocumentId: string | null;
   busy: boolean;
   lastSave: EditorSaveDocumentResponseDto | null;
+  draftStatus: DraftAutosaveStatusSnapshot | null;
   notice: string | null;
   conflict: string | null;
   error: string | null;
@@ -175,6 +180,7 @@ export class EditorSaveControlsController {
     closingDocumentId: null,
     busy: false,
     lastSave: null,
+    draftStatus: null,
     notice: null,
     conflict: null,
     error: null,
@@ -192,6 +198,7 @@ export class EditorSaveControlsController {
     this.state.closingDocumentId = null;
     this.state.busy = false;
     this.state.lastSave = null;
+    this.state.draftStatus = null;
     this.state.notice = null;
     this.state.conflict = null;
     this.state.error = null;
@@ -219,11 +226,23 @@ export class EditorSaveControlsController {
       this.state.closingDocumentId = null;
       this.state.busy = false;
       this.state.lastSave = null;
+      this.state.draftStatus = null;
       this.state.notice = null;
       this.state.conflict = null;
       this.state.error = null;
       this.state.errorRequiresKeyRefresh = false;
     }
+  }
+
+  /**
+   * Updates the subtle quiet autosave status indicator for the active editor document.
+   */
+  setDraftStatus(snapshot: DraftAutosaveStatusSnapshot | null): void {
+    if (!snapshot || snapshot.status === "idle") {
+      this.state.draftStatus = null;
+      return;
+    }
+    this.state.draftStatus = { ...snapshot };
   }
 
   /**
@@ -311,6 +330,7 @@ export class EditorSaveControlsController {
         return null;
       }
       this.state.lastSave = response;
+      this.state.draftStatus = null;
       this.state.error = null;
       this.state.errorRequiresKeyRefresh = false;
       this.state.conflict = null;
@@ -434,6 +454,23 @@ export class EditorSaveControlsController {
       buffer.dirty ? "dirty" : "clean",
     );
     row.appendChild(dirtyPill);
+
+    if (this.state.draftStatus && this.state.draftStatus.status !== "idle") {
+      const label = formatDraftAutosaveStatusLabel(this.state.draftStatus.status);
+      if (label) {
+        const draftPill = createEl(
+          "span",
+          `draft-status-pill draft-status-${this.state.draftStatus.status}`,
+          label,
+        );
+        draftPill.setAttribute(
+          "data-draft-autosave-status",
+          this.state.draftStatus.status,
+        );
+        draftPill.setAttribute("role", "status");
+        row.appendChild(draftPill);
+      }
+    }
 
     const actions = createEl("div", "editor-save-actions");
 

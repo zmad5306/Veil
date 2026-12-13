@@ -39,8 +39,8 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
 use veil_cli::CapabilityAccessMode;
-use veil_cli::envelope_codec::WORKSPACE_MANIFEST_AAD_CONTEXT;
-use veil_core::WorkspaceId;
+use veil_cli::envelope_codec::{WORKSPACE_MANIFEST_AAD_CONTEXT, manifest_resource_attr_key};
+use veil_core::{ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
     EncryptedWorkspaceManifest, MAX_FOLDER_PATH_SEGMENTS, MAX_VIRTUAL_PATH_BYTES,
     MAX_VIRTUAL_PATH_SEGMENTS, ManifestItemKind, ManifestMutationError, PurgeRegistry,
@@ -571,10 +571,23 @@ impl ContinuityGuard {
     }
 }
 
+/// Non-secret context returned after [`PreparedWorkspaceMutationSession`] scrubs all RAM secrets,
+/// used for post-commit blind-storage and local `.vdraft` cleanup.
+struct PostCommitWorkspaceContext {
+    user_id: UserId,
+    core_ws_id: WorkspaceId,
+    workspace_id: String,
+    storage_ws_id: veil_storage::WorkspaceId,
+    manifest_blob_id: String,
+    backend: Arc<dyn StorageBackend>,
+    continuity: ContinuityGuard,
+}
+
 /// Pre-flighted, RAM-only unlocked workspace mutation context with RAII [`ScopedPurgeGuard`].
 struct PreparedWorkspaceMutationSession {
     op_registry: PurgeRegistry,
     purge_guard: ScopedPurgeGuard,
+    user_id: UserId,
     core_ws_id: WorkspaceId,
     storage_ws_id: veil_storage::WorkspaceId,
     crypto_ws_id: veil_crypto::WorkspaceId,
@@ -600,6 +613,7 @@ impl PreparedWorkspaceMutationSession {
         let initial_display_guard = state.current_display_protection_manager_and_epoch()?;
         let (session_handle, active_session_id, initial_switch_epoch, initial_display_purge_epoch) =
             state.clone_non_expired_authenticated_session(expected_session_id, &op_registry)?;
+        let user_id = session_handle.with_lock(|sess| UserId::new(&sess.user_id))?;
 
         let continuity = ContinuityGuard {
             active_session_id,
@@ -658,6 +672,7 @@ impl PreparedWorkspaceMutationSession {
         Ok(Self {
             op_registry,
             purge_guard,
+            user_id,
             core_ws_id,
             storage_ws_id,
             crypto_ws_id,
@@ -749,17 +764,11 @@ impl PreparedWorkspaceMutationSession {
 
     /// Explicitly scrubs all secret handles registered in `op_registry` and drops this
     /// session, returning only non-secret handles needed for post-commit blind-storage
-    /// cleanup.
-    fn scrub_and_release_for_post_commit(
-        self,
-    ) -> (
-        String,
-        veil_storage::WorkspaceId,
-        String,
-        Arc<dyn StorageBackend>,
-        ContinuityGuard,
-    ) {
-        let workspace_id = self.core_ws_id.as_str().to_owned();
+    /// and local encrypted draft cleanup.
+    fn scrub_and_release_for_post_commit(self) -> PostCommitWorkspaceContext {
+        let user_id = self.user_id;
+        let core_ws_id = self.core_ws_id;
+        let workspace_id = core_ws_id.as_str().to_owned();
         let storage_ws_id = self.storage_ws_id.clone();
         let manifest_blob_id = self.mctx.manifest_addr.blob_id.as_str().to_owned();
         let backend = Arc::clone(&self.backend);
@@ -771,13 +780,15 @@ impl PreparedWorkspaceMutationSession {
         drop(self.purge_guard);
         drop(self.op_registry);
 
-        (
+        PostCommitWorkspaceContext {
+            user_id,
+            core_ws_id,
             workspace_id,
             storage_ws_id,
             manifest_blob_id,
             backend,
             continuity,
-        )
+        }
     }
 }
 
@@ -819,17 +830,17 @@ pub async fn create_workspace_folder_inner(
         })
         .await?;
 
-    let (workspace_id, _, _, _, _) = prepared.scrub_and_release_for_post_commit();
+    let post = prepared.scrub_and_release_for_post_commit();
 
     tracing::info!(
-        workspace_id = %workspace_id,
+        workspace_id = %post.workspace_id,
         created_folder_count = add_result.created_folders.len(),
         manifest_revision,
         "created encrypted workspace folder(s)"
     );
 
     Ok(CreatedWorkspaceFolderDto {
-        workspace_id,
+        workspace_id: post.workspace_id,
         folder_path: add_result.folder_path.clone(),
         created_folders: add_result.created_folders.clone(),
         manifest_revision,
@@ -878,13 +889,13 @@ pub async fn rename_workspace_item_inner(
         &rename_result.renamed_files,
     )?;
 
-    let (workspace_id, _, _, _, _) = prepared.scrub_and_release_for_post_commit();
+    let post = prepared.scrub_and_release_for_post_commit();
 
     let updated_file_count = rename_result.renamed_files.len();
     let updated_folder_count = rename_result.renamed_folders.len();
 
     tracing::info!(
-        workspace_id = %workspace_id,
+        workspace_id = %post.workspace_id,
         item_kind = ?request.item_kind,
         updated_file_count,
         updated_folder_count,
@@ -894,7 +905,7 @@ pub async fn rename_workspace_item_inner(
     );
 
     Ok(RenamedWorkspaceItemDto {
-        workspace_id,
+        workspace_id: post.workspace_id,
         item_kind: request.item_kind,
         old_path: rename_result.old_path.clone(),
         new_path: rename_result.new_path.clone(),
@@ -946,13 +957,13 @@ pub async fn move_workspace_item_inner(
         &move_result.moved_files,
     )?;
 
-    let (workspace_id, _, _, _, _) = prepared.scrub_and_release_for_post_commit();
+    let post = prepared.scrub_and_release_for_post_commit();
 
     let moved_file_count = move_result.moved_files.len();
     let moved_folder_count = move_result.moved_folders.len();
 
     tracing::info!(
-        workspace_id = %workspace_id,
+        workspace_id = %post.workspace_id,
         item_kind = ?request.item_kind,
         moved_file_count,
         moved_folder_count,
@@ -962,7 +973,7 @@ pub async fn move_workspace_item_inner(
     );
 
     Ok(MovedWorkspaceItemDto {
-        workspace_id,
+        workspace_id: post.workspace_id,
         item_kind: request.item_kind,
         source_path: move_result.source_path.clone(),
         destination_path: move_result.destination_path.clone(),
@@ -976,7 +987,7 @@ pub async fn move_workspace_item_inner(
 /// structured `folder_not_empty` + child counts unless `recursive: true`) from the
 /// encrypted `WorkspaceManifest`, purges any affected open Rust document sessions,
 /// scrubs all secrets from RAM, and then performs best-effort post-commit cleanup
-/// of unreferenced blobs on blind storage.
+/// of unreferenced blobs on blind storage and matching local `.vdraft` files.
 #[tauri::command]
 pub async fn delete_workspace_item(
     state: State<'_, Arc<DesktopAppState>>,
@@ -985,7 +996,27 @@ pub async fn delete_workspace_item(
     delete_workspace_item_inner(state.inner(), request).await
 }
 
+fn cleanup_deleted_local_drafts_best_effort(
+    state: &DesktopAppState,
+    user_id: &UserId,
+    core_ws_id: &WorkspaceId,
+    deleted_resource_ids: &BTreeSet<String>,
+) -> usize {
+    let mut deleted_draft_count = 0usize;
+    for raw_res_id in deleted_resource_ids {
+        if let Ok(res_id) = ResourceId::new(raw_res_id) {
+            deleted_draft_count = deleted_draft_count.saturating_add(
+                state.delete_local_drafts_for_resource_all_devices_best_effort(
+                    user_id, core_ws_id, &res_id,
+                ),
+            );
+        }
+    }
+    deleted_draft_count
+}
+
 /// Deterministic Rust-only entrypoint for `delete_workspace_item`.
+#[allow(clippy::too_many_lines)]
 pub async fn delete_workspace_item_inner(
     state: &DesktopAppState,
     request: DeleteWorkspaceItemRequest,
@@ -1001,18 +1032,48 @@ pub async fn delete_workspace_item_inner(
     )
     .await?;
 
-    let (manifest_revision, delete_result) = prepared
+    let target_attr_key = zeroize::Zeroizing::new(manifest_resource_attr_key(&canonical_target));
+    let target_descendant_prefix =
+        zeroize::Zeroizing::new(format!("{}/", target_attr_key.as_str()));
+
+    let (manifest_revision, (delete_result, mut deleted_resource_ids)) = prepared
         .update_manifest_with_retry_guarded(state, |manifest| {
-            manifest
+            // Snapshot ONLY target / descendant `res:<path>` custom attributes in Zeroizing
+            // containers BEFORE `delete_item` strips them so unrelated secret paths are never
+            // cloned and temporary keys are deterministically scrubbed on drop.
+            let pre_delete_res_attrs: Vec<(zeroize::Zeroizing<String>, String)> = manifest
+                .custom_attributes
+                .iter()
+                .filter(|(k, _)| {
+                    k.as_str() == target_attr_key.as_str()
+                        || (request.recursive
+                            && k.as_str().starts_with(target_descendant_prefix.as_str()))
+                })
+                .map(|(k, v)| (zeroize::Zeroizing::new(k.clone()), v.clone()))
+                .collect();
+
+            let result = manifest
                 .delete_item(manifest_kind, &canonical_target, request.recursive)
-                .map_err(|err| map_manifest_mutation_error(&err))
+                .map_err(|err| map_manifest_mutation_error(&err))?;
+
+            let mut res_ids = BTreeSet::new();
+            for (deleted_path, _) in &result.deleted_files {
+                let attr_key = zeroize::Zeroizing::new(manifest_resource_attr_key(deleted_path));
+                if let Some((_, res_id)) = pre_delete_res_attrs
+                    .iter()
+                    .find(|(k, _)| k.as_str() == attr_key.as_str())
+                {
+                    res_ids.insert(res_id.clone());
+                }
+            }
+            drop(pre_delete_res_attrs);
+            Ok((result, res_ids))
         })
         .await?;
 
     // Immediately scrub ALL cryptographic & session secrets from RAM BEFORE closing open
-    // document sessions and performing best-effort blind-storage blob cleanup.
-    let (workspace_id, storage_ws_id, manifest_blob_id, backend, continuity) =
-        prepared.scrub_and_release_for_post_commit();
+    // document sessions and performing best-effort blind-storage & local draft cleanup.
+    let post = prepared.scrub_and_release_for_post_commit();
 
     // [H-1] Immediately close and purge all open Rust document sessions (plus EditorRuntime,
     // EditorIo, LokBridge, Viewer, and Watermark hooks) matching deleted virtual paths OR
@@ -1023,8 +1084,22 @@ pub async fn delete_workspace_item_inner(
         .iter()
         .map(|(path, blob)| (path.clone(), blob.as_str().to_owned()))
         .collect();
-    let closed_open_docs =
-        state.close_document_sessions_for_paths(&workspace_id, &deleted_file_pairs);
+    let (closed_open_docs, closed_doc_resources) = state
+        .close_document_sessions_for_paths_returning_resources(
+            &post.workspace_id,
+            &deleted_file_pairs,
+        );
+    deleted_resource_ids.extend(closed_doc_resources);
+
+    // Best-effort post-commit cleanup of local encrypted `.vdraft` files for every deleted
+    // file (single file or all descendants of a recursively deleted folder) across enrolled
+    // devices for the user. Never fails an already-committed workspace deletion.
+    let deleted_draft_count = cleanup_deleted_local_drafts_best_effort(
+        state,
+        &post.user_id,
+        &post.core_ws_id,
+        &deleted_resource_ids,
+    );
 
     let mut deleted_paths_set = BTreeSet::new();
     for (file_path, _) in &delete_result.deleted_files {
@@ -1038,23 +1113,23 @@ pub async fn delete_workspace_item_inner(
     let mut deleted_blob_count = 0usize;
     for opaque_blob in &delete_result.unreferenced_blobs {
         // Defense-in-depth: the workspace manifest blob itself can NEVER be deleted.
-        if opaque_blob.as_str() == manifest_blob_id {
+        if opaque_blob.as_str() == post.manifest_blob_id {
             continue;
         }
         let Ok(blob_id) = BlobId::new(opaque_blob.as_str()) else {
             tracing::warn!(
-                workspace_id = %workspace_id,
+                workspace_id = %post.workspace_id,
                 blob_id = %opaque_blob.as_str(),
                 "skipping malformed opaque blob id during post-delete cleanup"
             );
             continue;
         };
-        let blob_addr = BlobAddress::new(storage_ws_id.clone(), blob_id);
+        let blob_addr = BlobAddress::new(post.storage_ws_id.clone(), blob_id);
         // [M-1] Verify session & display-protection continuity WITHOUT re-requiring fresh
         // TOTP step-up after the manifest commit has already succeeded.
-        continuity.verify_session_and_display(state)?;
-        let del_res = backend.delete_blob(&blob_addr, None).await;
-        continuity.verify_session_and_display(state)?;
+        post.continuity.verify_session_and_display(state)?;
+        let del_res = post.backend.delete_blob(&blob_addr, None).await;
+        post.continuity.verify_session_and_display(state)?;
         match del_res {
             Ok(()) => {
                 deleted_blob_count += 1;
@@ -1066,7 +1141,7 @@ pub async fn delete_workspace_item_inner(
                 // Best-effort post-commit cleanup: log ONLY opaque identifiers and NEVER
                 // fail the already-committed delete.
                 tracing::warn!(
-                    workspace_id = %workspace_id,
+                    workspace_id = %post.workspace_id,
                     blob_id = %opaque_blob.as_str(),
                     error = %err,
                     "best-effort post-delete blob cleanup failed after manifest commit"
@@ -1076,24 +1151,25 @@ pub async fn delete_workspace_item_inner(
     }
 
     // Final session/display-protection continuity check before returning decrypted `deleted_paths`.
-    continuity.verify_session_and_display(state)?;
+    post.continuity.verify_session_and_display(state)?;
 
     let deleted_file_count = delete_result.deleted_files.len();
     let deleted_folder_count = delete_result.deleted_folders.len();
 
     tracing::info!(
-        workspace_id = %workspace_id,
+        workspace_id = %post.workspace_id,
         item_kind = ?request.item_kind,
         deleted_file_count,
         deleted_folder_count,
         deleted_blob_count,
+        deleted_draft_count,
         closed_open_docs,
         manifest_revision,
         "deleted workspace item from encrypted manifest"
     );
 
     Ok(DeletedWorkspaceItemDto {
-        workspace_id,
+        workspace_id: post.workspace_id,
         item_kind: request.item_kind,
         deleted_path: delete_result.deleted_path.clone(),
         deleted_file_count,

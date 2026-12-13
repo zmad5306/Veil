@@ -42,6 +42,10 @@ import {
   computeVisibleTileGrid,
   computeWriterPageIndicator,
   cssPxToTwips,
+  LOK_KEY_BACKSPACE,
+  LOK_KEY_DELETE,
+  LOK_KEY_RETURN,
+  LOK_KEY_TAB,
   mapDomKeyboardEventToLokKey,
   mapDomModifiersToLok,
   mapDomMouseButtonsToLok,
@@ -93,6 +97,10 @@ import {
 } from "./lokTileCache.ts";
 
 import { isJitAuthCancelledError, type JitAuthActionOptions } from "./jitAuth.ts";
+import {
+  formatDraftAutosaveStatusLabel,
+  type DraftAutosaveStatusSnapshot,
+} from "./draftAutosave.ts";
 
 export interface LokEditorControllerOptions {
   ipc?: Partial<LokIpcDeps>;
@@ -115,6 +123,7 @@ export interface LokEditorControllerOptions {
   printDlpCoordinator?: PrintAndDlpCoordinator | null;
   isActivePane?: () => boolean;
   onDirtyChanged?: (documentSessionId: string, dirty: boolean) => void;
+  onContentEdited?: (documentSessionId: string) => void;
   onViewStateChanged?: () => void;
   onRequestCloseTab?: (documentSessionId: string) => void | Promise<void>;
   tileCacheMaxEntries?: number;
@@ -173,6 +182,7 @@ export class LokEditorController {
   private readonly saveBtn: HTMLButtonElement;
   private readonly saveRotateBtn: HTMLButtonElement;
   private readonly saveStatusEl: HTMLElement;
+  private readonly draftStatusPillEl: HTMLElement;
   private readonly conflictBannerEl: HTMLElement;
 
   // Fallback notice & DLP alert banners
@@ -202,6 +212,7 @@ export class LokEditorController {
   private displayProtectionBlocked = false;
   private isDirty = false;
   private saveBusy = false;
+  private openingBusy = false;
   private loadSequence = 0;
   private renderGeneration = 0;
   private previewGeneration = 0;
@@ -346,9 +357,17 @@ export class LokEditorController {
     });
 
     this.saveStatusEl = el("span", "lok-save-status", "");
+    this.draftStatusPillEl = el(
+      "span",
+      "draft-status-pill draft-status-pill-hidden",
+      "",
+    );
+    this.draftStatusPillEl.setAttribute("role", "status");
+    this.draftStatusPillEl.setAttribute("data-draft-autosave-status", "idle");
     saveRow.appendChild(this.saveBtn);
     saveRow.appendChild(this.saveRotateBtn);
     saveRow.appendChild(this.saveStatusEl);
+    saveRow.appendChild(this.draftStatusPillEl);
     this.conflictBannerEl = el(
       "div",
       "banner banner-error lok-conflict-banner lok-hidden",
@@ -519,6 +538,38 @@ export class LokEditorController {
 
   isDocumentDirty(): boolean {
     return this.isDirty;
+  }
+
+  isBusy(): boolean {
+    return (
+      this.saveBusy ||
+      this.openingBusy ||
+      this.loadingDocumentSessionId !== null
+    );
+  }
+
+  setDraftStatus(snapshot: DraftAutosaveStatusSnapshot | null): void {
+    if (!snapshot || snapshot.status === "idle") {
+      this.draftStatusPillEl.textContent = "";
+      this.draftStatusPillEl.className =
+        "draft-status-pill draft-status-pill-hidden";
+      this.draftStatusPillEl.setAttribute("data-draft-autosave-status", "idle");
+      return;
+    }
+    const label = formatDraftAutosaveStatusLabel(snapshot.status);
+    if (!label) {
+      this.draftStatusPillEl.textContent = "";
+      this.draftStatusPillEl.className =
+        "draft-status-pill draft-status-pill-hidden";
+      this.draftStatusPillEl.setAttribute("data-draft-autosave-status", "idle");
+      return;
+    }
+    this.draftStatusPillEl.textContent = label;
+    this.draftStatusPillEl.className = `draft-status-pill draft-status-${snapshot.status}`;
+    this.draftStatusPillEl.setAttribute(
+      "data-draft-autosave-status",
+      snapshot.status,
+    );
   }
 
   getZoom(): number {
@@ -739,7 +790,10 @@ export class LokEditorController {
   async openOpenedDocument(
     opened: LokOpenDocumentResponseDto,
     expectedSessionId?: string,
-    options?: { closeDocumentSessionOnFailure?: boolean },
+    options?: {
+      closeDocumentSessionOnFailure?: boolean;
+      initialDirty?: boolean;
+    },
   ): Promise<boolean> {
     const doc = opened.document;
     const docId = doc.document_session_id;
@@ -767,157 +821,168 @@ export class LokEditorController {
     }
 
     const seq = ++this.loadSequence;
-    this.renderGeneration += 1;
-    this.previewGeneration += 1;
-    this.partRequestSeq += 1;
-    this.loadingDocumentSessionId = docId;
-
-    // Clean any previous active visual state before mounting the new document.
-    this.scrubVisualBuffersAndStopTimers("switch_document");
-    this.detachEventListeners();
-    this.detachPrintAndUnloadGuards();
-
-    this.activeDocument = doc;
-    this.activeMetadata = opened.metadata;
-    this.activeFormat = opened.format;
-    this.activeSessionId = expectedSessionId;
-    this.activeWatermarkSpec = opened.watermark_spec;
-    this.watermarkError = null;
-    this.watermarkTamperLocked = false;
-    this.isDirty = false;
-    this.saveBusy = false;
-    this.zoom = 1.0;
-    this.scrollXCss = 0;
-    this.scrollYCss = 0;
-    this.cursorRectTwips = null;
-    this.selectionRectsTwips = [];
-    this.isComposing = false;
-    this.isPointerDragging = false;
-    this.loadingDocumentSessionId = null;
-
-    // Update persistent card UI
-    this.cardEl.classList.remove("lok-card-hidden");
-    setHidden(this.fallbackBannerEl, true);
-    setHidden(this.saveControlsEl, false);
-    setHidden(this.ribbon.ribbonEl, false);
-    setHidden(this.stageFrameEl, false);
-    setHidden(this.conflictBannerEl, true);
-    setHidden(this.dlpAlertEl, true);
-
-    this.titleEl.textContent = doc.original_filename || doc.virtual_path;
-    this.formatBadgeEl.textContent = opened.format.toUpperCase();
-    this.sandboxBadgeEl.textContent = "Sandboxed";
-    this.watermarkBadgeEl.textContent = opened.watermark_spec.server_verified
-      ? "Watermark Verified"
-      : "Verifying Watermark";
-    this.updateDirtyBadge();
-    this.saveStatusEl.textContent = "";
-    this.setSaveControlsDisabled(false);
-
-    this.ribbon.configureDocument(
-      opened.metadata.doc_type,
-      opened.metadata.parts,
-      opened.metadata.active_part,
-    );
-    this.ribbon.setDisabled(false);
-    this.ribbon.setZoom(this.zoom);
-
-    this.syncViewportCanvasDimensions();
-    this.updateScrollRanges();
-    this.updateWriterPageReadout();
-
-    // Notify main.ts to mount `#44` tamper-resistant watermark overlay immediately.
-    this.opts.onViewportOpen?.(docId);
-
-    // Check BEFORE attaching print/unload guards or IPC listeners so a synchronous
-    // fail-closed purge inside `onViewportOpen` never leaves `window.print` hijacked
-    // or leaks global window listeners.
-    if (seq !== this.loadSequence) {
-      await this.closeOrphanedRustWorkerBestEffort(
-        docId,
-        closeDocSessionOnFailure,
-      );
-      return false;
-    }
-    if (!this.isWatermarkGatePassing()) {
-      this.purgeLocalOnly("watermark_gate_failed");
-      await this.closeOrphanedRustWorkerBestEffort(
-        docId,
-        closeDocSessionOnFailure,
-      );
-      return false;
-    }
-
-    this.attachPrintAndUnloadGuards();
+    this.openingBusy = true;
     try {
-      await this.attachLokEventListeners(seq);
-    } catch (err) {
+      this.renderGeneration += 1;
+      this.previewGeneration += 1;
+      this.partRequestSeq += 1;
+      this.loadingDocumentSessionId = docId;
+
+      // Clean any previous active visual state before mounting the new document.
+      this.scrubVisualBuffersAndStopTimers("switch_document");
+      this.detachEventListeners();
+      this.detachPrintAndUnloadGuards();
+
+      this.activeDocument = doc;
+      this.activeMetadata = opened.metadata;
+      this.activeFormat = opened.format;
+      this.activeSessionId = expectedSessionId;
+      this.activeWatermarkSpec = opened.watermark_spec;
+      this.watermarkError = null;
+      this.watermarkTamperLocked = false;
+      this.isDirty = Boolean(options?.initialDirty);
+      this.saveBusy = false;
+      this.zoom = 1.0;
+      this.scrollXCss = 0;
+      this.scrollYCss = 0;
+      this.cursorRectTwips = null;
+      this.selectionRectsTwips = [];
+      this.isComposing = false;
+      this.isPointerDragging = false;
+      this.loadingDocumentSessionId = null;
+
+      // Update persistent card UI
+      this.cardEl.classList.remove("lok-card-hidden");
+      setHidden(this.fallbackBannerEl, true);
+      setHidden(this.saveControlsEl, false);
+      setHidden(this.ribbon.ribbonEl, false);
+      setHidden(this.stageFrameEl, false);
+      setHidden(this.conflictBannerEl, true);
+      setHidden(this.dlpAlertEl, true);
+
+      this.titleEl.textContent = doc.original_filename || doc.virtual_path;
+      this.formatBadgeEl.textContent = opened.format.toUpperCase();
+      this.sandboxBadgeEl.textContent = "Sandboxed";
+      this.watermarkBadgeEl.textContent = opened.watermark_spec.server_verified
+        ? "Watermark Verified"
+        : "Verifying Watermark";
+      this.updateDirtyBadge();
+      if (this.isDirty) {
+        this.opts.onDirtyChanged?.(docId, true);
+      }
+      this.saveStatusEl.textContent = "";
+      this.setDraftStatus(null);
+      this.setSaveControlsDisabled(false);
+
+      this.ribbon.configureDocument(
+        opened.metadata.doc_type,
+        opened.metadata.parts,
+        opened.metadata.active_part,
+      );
+      this.ribbon.setDisabled(false);
+      this.ribbon.setZoom(this.zoom);
+
+      this.syncViewportCanvasDimensions();
+      this.updateScrollRanges();
+      this.updateWriterPageReadout();
+
+      // Notify main.ts to mount `#44` tamper-resistant watermark overlay immediately.
+      this.opts.onViewportOpen?.(docId);
+
+      // Check BEFORE attaching print/unload guards or IPC listeners so a synchronous
+      // fail-closed purge inside `onViewportOpen` never leaves `window.print` hijacked
+      // or leaks global window listeners.
+      if (seq !== this.loadSequence) {
+        await this.closeOrphanedRustWorkerBestEffort(
+          docId,
+          closeDocSessionOnFailure,
+        );
+        return false;
+      }
+      if (!this.isWatermarkGatePassing()) {
+        this.purgeLocalOnly("watermark_gate_failed");
+        await this.closeOrphanedRustWorkerBestEffort(
+          docId,
+          closeDocSessionOnFailure,
+        );
+        return false;
+      }
+
+      this.attachPrintAndUnloadGuards();
+      try {
+        await this.attachLokEventListeners(seq);
+      } catch (err) {
+        if (seq === this.loadSequence) {
+          this.purgeLocalOnly("listener_attach_failed");
+          this.opts.onError?.(formatIpcError(err));
+        }
+        await this.closeOrphanedRustWorkerBestEffort(
+          docId,
+          closeDocSessionOnFailure,
+        );
+        return false;
+      }
+
+      if (seq !== this.loadSequence) {
+        await this.closeOrphanedRustWorkerBestEffort(
+          docId,
+          closeDocSessionOnFailure,
+        );
+        return false;
+      }
+      if (!this.isWatermarkGatePassing()) {
+        this.purgeLocalOnly("watermark_gate_failed");
+        await this.closeOrphanedRustWorkerBestEffort(
+          docId,
+          closeDocSessionOnFailure,
+        );
+        return false;
+      }
+
+      // Replay initial LOK callback events captured during `lok_open_document` so
+      // initial cursor, Calc A1 formula/address, and ribbon toggle states render immediately.
+      this.replayInitialEvents(opened.initial_events, seq, docId);
+
+      this.startCaretBlinkTimer();
+      await this.renderVisibleTiles();
+      if (
+        seq !== this.loadSequence ||
+        this.activeDocument?.document_session_id !== docId ||
+        !this.isWatermarkGatePassing()
+      ) {
+        if (this.activeDocument?.document_session_id === docId) {
+          this.purgeLocalOnly("open_post_render_failed");
+        }
+        await this.closeOrphanedRustWorkerBestEffort(
+          docId,
+          closeDocSessionOnFailure,
+        );
+        return false;
+      }
+      if (opened.metadata.doc_type === "presentation") {
+        await this.renderAllSlidePreviews();
+      }
+      if (
+        seq !== this.loadSequence ||
+        this.activeDocument?.document_session_id !== docId ||
+        !this.isWatermarkGatePassing()
+      ) {
+        if (this.activeDocument?.document_session_id === docId) {
+          this.purgeLocalOnly("open_post_preview_failed");
+        }
+        await this.closeOrphanedRustWorkerBestEffort(
+          docId,
+          closeDocSessionOnFailure,
+        );
+        return false;
+      }
+      this.focusCanvas();
+      return true;
+    } finally {
       if (seq === this.loadSequence) {
-        this.purgeLocalOnly("listener_attach_failed");
-        this.opts.onError?.(formatIpcError(err));
+        this.openingBusy = false;
       }
-      await this.closeOrphanedRustWorkerBestEffort(
-        docId,
-        closeDocSessionOnFailure,
-      );
-      return false;
     }
-
-    if (seq !== this.loadSequence) {
-      await this.closeOrphanedRustWorkerBestEffort(
-        docId,
-        closeDocSessionOnFailure,
-      );
-      return false;
-    }
-    if (!this.isWatermarkGatePassing()) {
-      this.purgeLocalOnly("watermark_gate_failed");
-      await this.closeOrphanedRustWorkerBestEffort(
-        docId,
-        closeDocSessionOnFailure,
-      );
-      return false;
-    }
-
-    // Replay initial LOK callback events captured during `lok_open_document` so
-    // initial cursor, Calc A1 formula/address, and ribbon toggle states render immediately.
-    this.replayInitialEvents(opened.initial_events, seq, docId);
-
-    this.startCaretBlinkTimer();
-    await this.renderVisibleTiles();
-    if (
-      seq !== this.loadSequence ||
-      this.activeDocument?.document_session_id !== docId ||
-      !this.isWatermarkGatePassing()
-    ) {
-      if (this.activeDocument?.document_session_id === docId) {
-        this.purgeLocalOnly("open_post_render_failed");
-      }
-      await this.closeOrphanedRustWorkerBestEffort(
-        docId,
-        closeDocSessionOnFailure,
-      );
-      return false;
-    }
-    if (opened.metadata.doc_type === "presentation") {
-      await this.renderAllSlidePreviews();
-    }
-    if (
-      seq !== this.loadSequence ||
-      this.activeDocument?.document_session_id !== docId ||
-      !this.isWatermarkGatePassing()
-    ) {
-      if (this.activeDocument?.document_session_id === docId) {
-        this.purgeLocalOnly("open_post_preview_failed");
-      }
-      await this.closeOrphanedRustWorkerBestEffort(
-        docId,
-        closeDocSessionOnFailure,
-      );
-      return false;
-    }
-    this.focusCanvas();
-    return true;
   }
 
   /**
@@ -942,6 +1007,7 @@ export class LokEditorController {
     this.dirtyBadgeEl.textContent = "Saved";
     this.dirtyBadgeEl.classList.remove("lok-dirty-pill-unsaved");
     this.saveStatusEl.textContent = "";
+    this.setDraftStatus(null);
     this.conflictBannerEl.textContent = "";
     setHidden(this.conflictBannerEl, true);
     setHidden(this.dlpAlertEl, true);
@@ -957,6 +1023,7 @@ export class LokEditorController {
     this.watermarkTamperLocked = false;
     this.isDirty = false;
     this.saveBusy = false;
+    this.openingBusy = false;
     this.cursorRectTwips = null;
     this.selectionRectsTwips = [];
     this.isComposing = false;
@@ -1543,6 +1610,7 @@ export class LokEditorController {
       }
       this.isDirty = false;
       this.updateDirtyBadge();
+      this.setDraftStatus(null);
       this.opts.onDirtyChanged?.(docId, false);
       this.saveStatusEl.textContent = resp.rotated
         ? `Saved & key rotated (v${resp.document_version})`
@@ -1986,7 +2054,13 @@ export class LokEditorController {
       ) {
         return;
       }
-      if (eventType === "key_input" && charCode !== 0) {
+      const baseKeyCode = keyCode & 0x0fff;
+      const isEditingSpecialKey =
+        baseKeyCode === LOK_KEY_RETURN ||
+        baseKeyCode === LOK_KEY_TAB ||
+        baseKeyCode === LOK_KEY_BACKSPACE ||
+        baseKeyCode === LOK_KEY_DELETE;
+      if (eventType === "key_input" && (charCode !== 0 || isEditingSpecialKey)) {
         this.markDirty();
       }
     } catch (err) {
@@ -2704,6 +2778,9 @@ export class LokEditorController {
       if (this.activeDocument) {
         this.opts.onDirtyChanged?.(this.activeDocument.document_session_id, true);
       }
+    }
+    if (this.activeDocument) {
+      this.opts.onContentEdited?.(this.activeDocument.document_session_id);
     }
   }
 

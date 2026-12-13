@@ -45,6 +45,14 @@ pub enum DesktopError {
     #[error("capability denied: {0}")]
     CapabilityDenied(String),
 
+    /// Local encrypted draft was permanently wiped because live server verification
+    /// confirmed access was revoked, downgraded to view-only, or the document was deleted.
+    #[error("draft access revoked ({reason}): local encrypted draft wiped")]
+    DraftAccessRevoked {
+        /// Stable machine-readable sub-reason (`"revoked"`, `"downgraded_view_only"`, or `"deleted"`).
+        reason: String,
+    },
+
     /// Requested Rust-side document session identifier was not found or already closed.
     #[error("document session `{0}` not found")]
     DocumentSessionNotFound(Uuid),
@@ -227,6 +235,7 @@ impl DesktopError {
             Self::TotpRequired(_) => "totp_required",
             Self::VaultLocked(_) => "vault_locked",
             Self::CapabilityDenied(_) => "capability_denied",
+            Self::DraftAccessRevoked { .. } => "draft_access_revoked",
             Self::DocumentSessionNotFound(_) => "document_session_not_found",
             Self::SecurityPolicyViolation(_) => "security_policy_violation",
             Self::Server { code, .. } => code.as_str(),

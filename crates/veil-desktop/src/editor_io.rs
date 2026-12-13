@@ -1596,6 +1596,9 @@ impl EditorIoService {
         let crypto_ws_id = veil_crypto::WorkspaceId::parse(&save_ctx.summary.workspace_id)?;
         let core_ws_id = WorkspaceId::new(crypto_ws_id.as_str())?;
         let resource_id = ResourceId::new(&save_ctx.summary.resource_id)?;
+        let owner_user_id = save_ctx
+            .session_handle
+            .with_lock(|s| UserId::new(&s.user_id).ok());
 
         // Step 1: When saving from the in-process embedded editor, stream bytes back
         // (`child -> parent`) across the active OS anonymous `MemoryPipePair`. For LOK saves,
@@ -2396,6 +2399,14 @@ impl EditorIoService {
                                 );
                             }
                         }
+                        if let Some(ref uid) = owner_user_id {
+                            let _ = state.delete_local_draft_best_effort(
+                                uid,
+                                &device_id,
+                                &core_ws_id,
+                                &resource_id,
+                            );
+                        }
                         tracing::warn!(
                             workspace_id = %core_ws_id,
                             resource_id = %resource_id,
@@ -2498,7 +2509,15 @@ impl EditorIoService {
             )
         };
 
-        // Step 5: Synchronize Rust-side DesktopAppState & EditorRuntimeManager or close & zeroize.
+        // Step 5: Blind-storage save is already committed; immediately delete any matching
+        // local `.vdraft` (best-effort) BEFORE local state sync so a local sync/continuity
+        // error can never leave a stale `.vdraft` behind (`M-3`).
+        if let Some(ref uid) = owner_user_id {
+            let _ =
+                state.delete_local_draft_best_effort(uid, &device_id, &core_ws_id, &resource_id);
+        }
+
+        // Synchronize Rust-side DesktopAppState & EditorRuntimeManager or close & zeroize.
         let mut purged_targets = 0usize;
         if request.close_after_save {
             let continuity_res = state.verify_save_session_continuity(

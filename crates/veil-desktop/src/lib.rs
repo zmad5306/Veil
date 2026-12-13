@@ -21,6 +21,7 @@
 
 pub mod display_protection;
 pub mod document_create;
+pub mod draft_ipc;
 pub mod draft_store;
 pub mod editor_io;
 pub mod editor_runtime;
@@ -58,6 +59,13 @@ pub use crate::document_create::{
     normalize_office_filename, normalize_target_folder_path,
     upload_workspace_files_from_paths_inner, upload_workspace_files_from_paths_with_limit_inner,
     upload_workspace_files_with_picker_inner, validate_document_filename,
+};
+pub use crate::draft_ipc::{
+    DiscardDocumentDraftRequest, DiscardDocumentDraftResponseDto, IDLE_LOCK_DRAFT_FLUSH_TIMEOUT,
+    ListRecoverableDraftsRequest, ListRecoverableDraftsResponseDto, RecoverableDraftSummaryDto,
+    RestoreDocumentDraftRequest, RestoreDocumentDraftResponseDto, SaveDocumentDraftRequest,
+    SaveDocumentDraftResponseDto, discard_document_draft_inner, list_recoverable_drafts_inner,
+    lock_session_with_bounded_draft_flush, restore_document_draft_inner, save_document_draft_inner,
 };
 pub use crate::draft_store::{
     DEFAULT_DRAFT_TTL_SECONDS, DEFAULT_MAX_DRAFT_PLAINTEXT_BYTES,
@@ -356,6 +364,11 @@ pub fn build_app_with_display_protection(
             lok_bridge::lok_select_text,
             lok_bridge::lok_reset_selection,
             lok_bridge::lok_poll_events,
+            // Encrypted drafts autosave & fail-closed recovery (#189)
+            draft_ipc::save_document_draft,
+            draft_ipc::list_recoverable_drafts,
+            draft_ipc::restore_document_draft,
+            draft_ipc::discard_document_draft,
         ])
         .on_window_event(move |window, event| match event {
             WindowEvent::Focused(true)
