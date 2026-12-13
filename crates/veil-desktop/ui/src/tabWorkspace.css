@@ -672,8 +672,11 @@
   .doc-tab-pane,
   .doc-split-container,
   .doc-tab-header,
+  .doc-tab-recovery-host,
   .doc-tab-body,
-  .doc-tab-status-bar {
+  .doc-tab-status-bar,
+  .dirty-close-backdrop,
+  .dirty-close-modal {
     display: none !important;
     visibility: hidden !important;
   }

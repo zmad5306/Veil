@@ -21,6 +21,7 @@ import {
 } from "./icons.ts";
 import type { CapabilityAccessMode } from "./ipc.ts";
 import type { ToastTone } from "./jitAuth.ts";
+import { attachDialogFocusTrap } from "./draftAutosave.ts";
 
 export const FILES_TAB_ID = "files" as const;
 
@@ -44,6 +45,7 @@ export interface DocumentTabDescriptor {
   kind: DocumentTabKind;
   accessMode: CapabilityAccessMode;
   dirty: boolean;
+  hasLocalDraft?: boolean;
   zoom: number;
   statusSummary: string;
   watermarkVerified: boolean;
@@ -55,6 +57,7 @@ export type DirtyClosePromptState =
       kind: "single_tab";
       tabId: string;
       filename: string;
+      hasLocalDraft?: boolean;
       busy: boolean;
       error: string | null;
     }
@@ -62,6 +65,7 @@ export type DirtyClosePromptState =
       kind: "window_close";
       dirtyTabIds: string[];
       filenames: string[];
+      draftCount?: number;
       busy: boolean;
       error: string | null;
     };
@@ -93,6 +97,7 @@ export type TabShortcutAction =
 export interface DocTabPaneRefs {
   paneEl: HTMLElement;
   headerEl: HTMLElement;
+  recoveryBannerHostEl: HTMLElement;
   iconWrapEl?: HTMLElement;
   titleEl: HTMLElement;
   dirtyBadgeEl: HTMLElement;
@@ -338,9 +343,41 @@ export class TabWorkspaceManager {
   private hiddenPoolEl: HTMLElement | null = null;
   private isDraggingSplit = false;
   private activeSplitDragCleanup: (() => void) | null = null;
+  private dirtyPromptPreviouslyFocused: HTMLElement | null = null;
+  private dirtyPromptGeneration = 0;
 
   constructor(callbacks: TabWorkspaceCallbacks) {
     this.callbacks = callbacks;
+  }
+
+  private captureDirtyPromptFocus(): void {
+    const wasClosed = this.dirtyClosePrompt === null;
+    this.dirtyPromptGeneration += 1;
+    if (!wasClosed) {
+      return;
+    }
+    if (
+      typeof document !== "undefined" &&
+      document.activeElement &&
+      typeof (document.activeElement as HTMLElement).focus === "function"
+    ) {
+      this.dirtyPromptPreviouslyFocused = document.activeElement as HTMLElement;
+    } else {
+      this.dirtyPromptPreviouslyFocused = null;
+    }
+  }
+
+  private restoreDirtyPromptFocus(): void {
+    this.dirtyPromptGeneration += 1;
+    const prev = this.dirtyPromptPreviouslyFocused;
+    this.dirtyPromptPreviouslyFocused = null;
+    if (
+      prev &&
+      typeof prev.focus === "function" &&
+      prev.isConnected !== false
+    ) {
+      prev.focus();
+    }
   }
 
   getTabs(): readonly DocumentTabDescriptor[] {
@@ -447,7 +484,91 @@ export class TabWorkspaceManager {
   }
 
   /**
+   * Mounts or clears a CSP-safe recovery/conflict banner inside `.doc-tab-pane`
+   * strictly outside any `#44` editor watermark host.
+   */
+  setTabRecoveryBanner(tabId: string, bannerEl: HTMLElement | null): void {
+    const refs = this.tabPaneRefs.get(tabId);
+    if (!refs) {
+      return;
+    }
+    if (bannerEl) {
+      refs.recoveryBannerHostEl.replaceChildren(bannerEl);
+    } else {
+      refs.recoveryBannerHostEl.replaceChildren();
+    }
+  }
+
+  clearAllRecoveryBanners(): void {
+    for (const refs of this.tabPaneRefs.values()) {
+      refs.recoveryBannerHostEl.replaceChildren();
+    }
+  }
+
+  /**
+   * Re-keys an existing open tab onto a new `document_session_id` (e.g., when
+   * an in-place `restore_document_draft` transitions a diverged live session).
+   */
+  rekeyTab(oldTabId: string, newDocumentSessionId: string): boolean {
+    if (!oldTabId || !newDocumentSessionId || oldTabId === newDocumentSessionId) {
+      return false;
+    }
+    const tab = this.getTab(oldTabId);
+    if (!tab || this.getTab(newDocumentSessionId)) {
+      return false;
+    }
+    tab.tabId = newDocumentSessionId;
+    tab.documentSessionId = newDocumentSessionId;
+
+    const paneEl = this.tabPanes.get(oldTabId);
+    if (paneEl) {
+      this.tabPanes.delete(oldTabId);
+      paneEl.setAttribute("data-tab-pane-id", newDocumentSessionId);
+      this.tabPanes.set(newDocumentSessionId, paneEl);
+    }
+    const refs = this.tabPaneRefs.get(oldTabId);
+    if (refs) {
+      this.tabPaneRefs.delete(oldTabId);
+      refs.headerEl.setAttribute("data-doc-tab-header", newDocumentSessionId);
+      refs.dirtyBadgeEl.setAttribute("data-tab-dirty-badge", newDocumentSessionId);
+      refs.recoveryBannerHostEl.setAttribute(
+        "data-doc-tab-recovery-host",
+        newDocumentSessionId,
+      );
+      refs.bodyEl.setAttribute("data-doc-tab-body", newDocumentSessionId);
+      refs.statusBarEl.setAttribute("data-doc-tab-status", newDocumentSessionId);
+      this.tabPaneRefs.set(newDocumentSessionId, refs);
+    }
+    if (this.activeTabId === oldTabId) {
+      this.activeTabId = newDocumentSessionId;
+    }
+    if (this.focusedPaneTabId === oldTabId) {
+      this.focusedPaneTabId = newDocumentSessionId;
+    }
+    if (this.splitSecondaryTabId === oldTabId) {
+      this.splitSecondaryTabId = newDocumentSessionId;
+    }
+    if (this.tabContextMenuTabId === oldTabId) {
+      this.tabContextMenuTabId = newDocumentSessionId;
+    }
+    if (
+      this.dirtyClosePrompt?.kind === "single_tab" &&
+      this.dirtyClosePrompt.tabId === oldTabId
+    ) {
+      this.dirtyClosePrompt.tabId = newDocumentSessionId;
+    } else if (this.dirtyClosePrompt?.kind === "window_close") {
+      this.dirtyClosePrompt.dirtyTabIds = this.dirtyClosePrompt.dirtyTabIds.map(
+        (id) => (id === oldTabId ? newDocumentSessionId : id),
+      );
+    }
+    this.syncAllPaneHeaders();
+    this.callbacks.onStateChanged();
+    return true;
+  }
+
+  /**
    * Builds a persistent `.doc-tab-pane` with compact Office-style document header,
+   * CSP-safe recovery banner host (strictly outside watermark hosts),
    * elevated canvas body host, and minimal bottom status bar.
    */
   createDocumentTabPane(
@@ -459,9 +580,13 @@ export class TabWorkspaceManager {
     paneEl.setAttribute("data-tab-kind", desc.kind);
     paneEl.setAttribute("data-tab-access-mode", desc.accessMode);
 
+    const resolveCurrentTabId = (): string =>
+      paneEl.getAttribute("data-tab-pane-id") ?? desc.tabId;
+
     paneEl.addEventListener("pointerdown", () => {
-      if (this.focusedPaneTabId !== desc.tabId) {
-        this.focusedPaneTabId = desc.tabId;
+      const currentTabId = resolveCurrentTabId();
+      if (this.focusedPaneTabId !== currentTabId) {
+        this.focusedPaneTabId = currentTabId;
         this.syncPaneFocusClasses();
       }
     });
@@ -495,11 +620,19 @@ export class TabWorkspaceManager {
     searchInputEl.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
         event.preventDefault();
-        this.callbacks.onInDocSearch?.(desc.tabId, searchInputEl.value, true);
+        this.callbacks.onInDocSearch?.(
+          resolveCurrentTabId(),
+          searchInputEl.value,
+          true,
+        );
       }
     });
     searchInputEl.addEventListener("input", () => {
-      this.callbacks.onInDocSearch?.(desc.tabId, searchInputEl.value, false);
+      this.callbacks.onInDocSearch?.(
+        resolveCurrentTabId(),
+        searchInputEl.value,
+        false,
+      );
     });
     searchWrap.appendChild(searchInputEl);
     centerGroup.appendChild(searchWrap);
@@ -526,7 +659,7 @@ export class TabWorkspaceManager {
     shareBtn.appendChild(createNavIcon("share", "veil-icon-sm"));
     shareBtn.appendChild(el("span", undefined, "Share"));
     shareBtn.addEventListener("click", () => {
-      const latest = this.getTab(desc.tabId) ?? desc;
+      const latest = this.getTab(resolveCurrentTabId()) ?? desc;
       this.callbacks.onShareTab?.(latest);
     });
     rightGroup.appendChild(shareBtn);
@@ -543,7 +676,7 @@ export class TabWorkspaceManager {
     zoomSelectEl.addEventListener("change", () => {
       const parsed = Number.parseInt(zoomSelectEl.value, 10);
       if (Number.isFinite(parsed) && parsed > 0) {
-        this.callbacks.onZoomChange?.(desc.tabId, parsed / 100);
+        this.callbacks.onZoomChange?.(resolveCurrentTabId(), parsed / 100);
       }
     });
     rightGroup.appendChild(zoomSelectEl);
@@ -572,6 +705,11 @@ export class TabWorkspaceManager {
 
     headerEl.appendChild(rightGroup);
     paneEl.appendChild(headerEl);
+
+    // 1b. Per-Document Local Draft Recovery Banner Host (strictly outside #44 watermark hosts)
+    const recoveryBannerHostEl = el("div", "doc-tab-recovery-host");
+    recoveryBannerHostEl.setAttribute("data-doc-tab-recovery-host", desc.tabId);
+    paneEl.appendChild(recoveryBannerHostEl);
 
     // 2. Elevated Document Canvas Host
     const bodyEl = el("div", "doc-tab-body");
@@ -602,7 +740,7 @@ export class TabWorkspaceManager {
     zoomRangeEl.addEventListener("input", () => {
       const parsed = Number.parseInt(zoomRangeEl.value, 10);
       if (Number.isFinite(parsed) && parsed > 0) {
-        this.callbacks.onZoomChange?.(desc.tabId, parsed / 100);
+        this.callbacks.onZoomChange?.(resolveCurrentTabId(), parsed / 100);
       }
     });
     const zoomReadoutEl = el(
@@ -618,6 +756,7 @@ export class TabWorkspaceManager {
     const refs: DocTabPaneRefs = {
       paneEl,
       headerEl,
+      recoveryBannerHostEl,
       iconWrapEl,
       titleEl,
       dirtyBadgeEl,
@@ -786,6 +925,7 @@ export class TabWorkspaceManager {
       Pick<
         DocumentTabDescriptor,
         | "dirty"
+        | "hasLocalDraft"
         | "zoom"
         | "statusSummary"
         | "watermarkVerified"
@@ -807,6 +947,13 @@ export class TabWorkspaceManager {
       tab.dirty = patch.dirty;
       changed = true;
       tabBarChanged = true;
+    }
+    if (
+      patch.hasLocalDraft !== undefined &&
+      Boolean(tab.hasLocalDraft) !== patch.hasLocalDraft
+    ) {
+      tab.hasLocalDraft = patch.hasLocalDraft;
+      changed = true;
     }
     if (patch.zoom !== undefined && tab.zoom !== patch.zoom) {
       tab.zoom = patch.zoom;
@@ -1081,10 +1228,12 @@ export class TabWorkspaceManager {
     this.tabContextMenuTabId = null;
 
     if (tab.dirty) {
+      this.captureDirtyPromptFocus();
       this.dirtyClosePrompt = {
         kind: "single_tab",
         tabId: tab.tabId,
         filename: tab.filename,
+        hasLocalDraft: Boolean(tab.hasLocalDraft),
         busy: false,
         error: null,
       };
@@ -1108,11 +1257,14 @@ export class TabWorkspaceManager {
     if (choice === "cancel") {
       this.dirtyClosePrompt = null;
       this.callbacks.onStateChanged();
+      this.restoreDirtyPromptFocus();
       return false;
     }
 
     if (choice === "discard") {
       this.dirtyClosePrompt = null;
+      this.dirtyPromptPreviouslyFocused = null;
+      this.dirtyPromptGeneration += 1;
       if (prompt.kind === "single_tab") {
         this.finalizeTabRemoval(prompt.tabId);
         await this.callbacks.onCloseTabConfirmed(prompt.tabId);
@@ -1148,6 +1300,8 @@ export class TabWorkspaceManager {
         return false;
       }
       this.dirtyClosePrompt = null;
+      this.dirtyPromptPreviouslyFocused = null;
+      this.dirtyPromptGeneration += 1;
       this.finalizeTabRemoval(prompt.tabId);
       await this.callbacks.onCloseTabConfirmed(prompt.tabId);
       return true;
@@ -1178,6 +1332,8 @@ export class TabWorkspaceManager {
       }
     }
     this.dirtyClosePrompt = null;
+    this.dirtyPromptPreviouslyFocused = null;
+    this.dirtyPromptGeneration += 1;
     this.callbacks.onStateChanged();
     this.callbacks.onWindowCloseApproved?.();
     return true;
@@ -1188,10 +1344,13 @@ export class TabWorkspaceManager {
     if (dirtyTabs.length === 0) {
       return true;
     }
+    this.captureDirtyPromptFocus();
+    const draftCount = dirtyTabs.filter((t) => Boolean(t.hasLocalDraft)).length;
     this.dirtyClosePrompt = {
       kind: "window_close",
       dirtyTabIds: dirtyTabs.map((t) => t.tabId),
       filenames: dirtyTabs.map((t) => t.filename),
+      draftCount,
       busy: false,
       error: null,
     };
@@ -1208,6 +1367,8 @@ export class TabWorkspaceManager {
       this.dirtyClosePrompt.tabId === tabId
     ) {
       this.dirtyClosePrompt = null;
+      this.dirtyPromptPreviouslyFocused = null;
+      this.dirtyPromptGeneration += 1;
     }
     this.finalizeTabRemoval(tabId);
   }
@@ -1227,6 +1388,10 @@ export class TabWorkspaceManager {
           : null;
 
     this.tabs.splice(index, 1);
+    const refs = this.tabPaneRefs.get(tabId);
+    if (refs && typeof refs.recoveryBannerHostEl.replaceChildren === "function") {
+      refs.recoveryBannerHostEl.replaceChildren();
+    }
     const paneEl = this.tabPanes.get(tabId);
     if (paneEl && typeof paneEl.remove === "function") {
       paneEl.remove();
@@ -1278,11 +1443,18 @@ export class TabWorkspaceManager {
     this.focusMode = false;
     this.splitSecondaryTabId = null;
     this.dirtyClosePrompt = null;
+    this.dirtyPromptPreviouslyFocused = null;
+    this.dirtyPromptGeneration += 1;
     this.overflowMenuOpen = false;
     this.tabContextMenuTabId = null;
     this.activeTabId = FILES_TAB_ID;
     this.focusedPaneTabId = FILES_TAB_ID;
     this.tabs = [];
+    for (const refs of this.tabPaneRefs.values()) {
+      if (typeof refs.recoveryBannerHostEl.replaceChildren === "function") {
+        refs.recoveryBannerHostEl.replaceChildren();
+      }
+    }
     for (const paneEl of this.tabPanes.values()) {
       if (typeof paneEl.replaceChildren === "function") {
         paneEl.replaceChildren();
@@ -1717,6 +1889,7 @@ export class TabWorkspaceManager {
       return null;
     }
 
+    const generation = this.dirtyPromptGeneration;
     const backdrop = el("div", "hub-modal-backdrop dirty-close-backdrop");
     backdrop.setAttribute("data-dirty-close-modal", prompt.kind);
     backdrop.addEventListener("click", (event) => {
@@ -1729,6 +1902,12 @@ export class TabWorkspaceManager {
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true");
     dialog.setAttribute("aria-labelledby", "veil-dirty-close-title");
+    attachDialogFocusTrap(dialog, {
+      isBusy: () => Boolean(this.dirtyClosePrompt?.busy),
+      onEscape: () => {
+        void this.resolveDirtyClosePrompt("cancel");
+      },
+    });
 
     const head = el("div", "hub-modal-head");
     const title = el("h2", "hub-modal-title", "Unsaved changes");
@@ -1745,7 +1924,9 @@ export class TabWorkspaceManager {
         el(
           "p",
           "dirty-close-sub",
-          "Your unsaved changes will be discarded if you close without saving.",
+          prompt.hasLocalDraft
+            ? "A local draft is saved on this device. Closing without saving keeps your local draft so you can recover it when you reopen this document."
+            : "Your unsaved changes will be discarded if you close without saving.",
         ),
       );
     } else {
@@ -1756,6 +1937,18 @@ export class TabWorkspaceManager {
           `You have unsaved changes in ${prompt.filenames.length} document${prompt.filenames.length === 1 ? "" : "s"}.`,
         ),
       );
+      if ((prompt.draftCount ?? 0) > 0) {
+        const count = prompt.draftCount ?? 0;
+        body.appendChild(
+          el(
+            "p",
+            "dirty-close-sub",
+            count === 1
+              ? "A local draft is saved on this device for 1 of these documents and can be recovered when you reopen it."
+              : `Local drafts are saved on this device for ${count} of these documents and can be recovered when you reopen them.`,
+          ),
+        );
+      }
       const list = el("ul", "dirty-close-file-list");
       for (const name of prompt.filenames) {
         list.appendChild(el("li", undefined, name));
@@ -1776,11 +1969,15 @@ export class TabWorkspaceManager {
       void this.resolveDirtyClosePrompt("cancel");
     });
 
-    const discardBtn = el(
-      "button",
-      "btn btn-danger",
-      prompt.kind === "single_tab" ? "Discard" : "Discard & Close",
-    );
+    const discardLabel =
+      prompt.kind === "single_tab"
+        ? prompt.hasLocalDraft
+          ? "Close Without Saving"
+          : "Discard"
+        : (prompt.draftCount ?? 0) > 0
+          ? "Close Without Saving"
+          : "Discard & Close";
+    const discardBtn = el("button", "btn btn-danger", discardLabel);
     discardBtn.type = "button";
     discardBtn.disabled = prompt.busy;
     discardBtn.setAttribute("data-dirty-action", "discard");
@@ -1810,6 +2007,18 @@ export class TabWorkspaceManager {
     body.appendChild(actions);
     dialog.appendChild(body);
     backdrop.appendChild(dialog);
+
+    queueMicrotask(() => {
+      if (
+        this.dirtyPromptGeneration === generation &&
+        this.dirtyClosePrompt !== null &&
+        !saveBtn.disabled &&
+        typeof saveBtn.focus === "function"
+      ) {
+        saveBtn.focus();
+      }
+    });
+
     return backdrop;
   }
 }

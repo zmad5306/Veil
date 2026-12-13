@@ -1,0 +1,151 @@
+/* Encrypted Local Draft Autosave Status Pills, Recovery Banner & Conflict Modal (Story #190) */
+/* Strictly semantic var(--...) tokens from styles.css — ZERO bare hex/rgb/rgba literals. */
+
+.draft-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  font-size: 0.74rem;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.draft-status-pill-hidden {
+  display: none;
+}
+
+.draft-status-saving {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.draft-status-saved {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+
+.draft-status-paused {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.doc-tab-recovery-host:empty {
+  display: none;
+}
+
+.doc-tab-recovery-host {
+  padding: 10px 14px 0;
+  background: var(--bg);
+}
+
+.draft-recovery-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 0.84rem;
+}
+
+.draft-recovery-banner-conflict {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.draft-recovery-content {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.draft-recovery-title {
+  margin: 0;
+  font-weight: 600;
+  font-size: 0.86rem;
+}
+
+.draft-recovery-detail {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.draft-recovery-conflict-note {
+  margin: 4px 0 0;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  font-size: 0.8rem;
+  font-weight: 500;
+}
+
+.draft-recovery-error {
+  margin: 4px 0 0;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  font-size: 0.8rem;
+}
+
+.draft-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.draft-conflict-modal {
+  max-width: 460px;
+}
+
+.draft-conflict-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.draft-conflict-modal-lead {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--text);
+}
+
+.draft-conflict-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+@media print {
+  .draft-status-pill,
+  .doc-tab-recovery-host,
+  .draft-recovery-banner,
+  .draft-recovery-banner-conflict,
+  .draft-conflict-modal-backdrop,
+  .draft-conflict-modal {
+    display: none !important;
+    visibility: hidden !important;
+  }
+}

@@ -11,6 +11,8 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { EditorBufferDto } from "./editorIpc.ts";
+import type { LokOpenDocumentResponseDto } from "./lokIpc.ts";
 
 export type SessionLifecycleStatus =
   | "unauthenticated"
@@ -400,6 +402,99 @@ export interface RevokeDocumentAccessResponseDto {
   inherited_workspace_role?: string;
 }
 
+export type DraftEditorKind = "Basic" | "RichOffice" | "MarkdownWiki";
+
+export interface SaveDocumentDraftRequest {
+  document_session_id: string;
+  expected_session_id?: string;
+  editor_kind?: DraftEditorKind;
+  markdown_content?: string;
+  force?: boolean;
+}
+
+export interface SaveDocumentDraftResponseDto {
+  draft_id: string;
+  workspace_id: string;
+  resource_id: string;
+  editor_kind: DraftEditorKind;
+  updated_at: string;
+  ciphertext_bytes: number;
+  kem_algorithm: string;
+  saved: boolean;
+  skipped_unchanged: boolean;
+}
+
+export interface ListRecoverableDraftsRequest {
+  workspace_id?: string;
+  resource_id?: string;
+  device_id?: string;
+  expected_session_id?: string;
+}
+
+export interface RecoverableDraftSummaryDto {
+  draft_id: string;
+  workspace_id: string;
+  resource_id: string;
+  updated_at: string;
+  ciphertext_bytes: number;
+  kem_algorithm: string;
+  metadata_locked: boolean;
+  original_filename?: string;
+  virtual_path?: string;
+  editor_kind?: DraftEditorKind;
+  base_blob_id?: string;
+  base_blob_version?: number;
+  base_key_version?: number;
+  saved_at?: string;
+  plaintext_bytes?: number;
+}
+
+export interface ListRecoverableDraftsResponseDto {
+  drafts: RecoverableDraftSummaryDto[];
+  pruned_expired_count: number;
+  vault_unlocked: boolean;
+}
+
+export interface RestoreDocumentDraftRequest {
+  workspace_id: string;
+  resource_id: string;
+  document_session_id?: string;
+  device_id?: string;
+  expected_session_id?: string;
+  target_editor?: DraftEditorKind;
+}
+
+export interface RestoreDocumentDraftResponseDto {
+  document: OpenDocumentSessionDto;
+  draft_id: string;
+  editor_kind: DraftEditorKind;
+  dirty: boolean;
+  live_version_changed: boolean;
+  draft_saved_at: string;
+  base_blob_id: string | null;
+  base_blob_version: number;
+  base_key_version: number;
+  live_blob_id: string;
+  live_document_version: number;
+  live_key_version: number;
+  editor_buffer?: EditorBufferDto;
+  lok_session?: LokOpenDocumentResponseDto;
+}
+
+export interface DiscardDocumentDraftRequest {
+  workspace_id: string;
+  resource_id: string;
+  device_id?: string;
+  expected_session_id?: string;
+}
+
+export interface DiscardDocumentDraftResponseDto {
+  draft_id: string;
+  workspace_id: string;
+  resource_id: string;
+  deleted: boolean;
+}
+
 export interface SetWindowFullscreenRequest {
   fullscreen: boolean;
 }
@@ -574,6 +669,38 @@ export function revokeDocumentAccess(
   });
 }
 
+export function saveDocumentDraft(
+  request: SaveDocumentDraftRequest,
+): Promise<SaveDocumentDraftResponseDto> {
+  return invoke<SaveDocumentDraftResponseDto>("save_document_draft", {
+    request,
+  });
+}
+
+export function listRecoverableDrafts(
+  request: ListRecoverableDraftsRequest = {},
+): Promise<ListRecoverableDraftsResponseDto> {
+  return invoke<ListRecoverableDraftsResponseDto>("list_recoverable_drafts", {
+    request,
+  });
+}
+
+export function restoreDocumentDraft(
+  request: RestoreDocumentDraftRequest,
+): Promise<RestoreDocumentDraftResponseDto> {
+  return invoke<RestoreDocumentDraftResponseDto>("restore_document_draft", {
+    request,
+  });
+}
+
+export function discardDocumentDraft(
+  request: DiscardDocumentDraftRequest,
+): Promise<DiscardDocumentDraftResponseDto> {
+  return invoke<DiscardDocumentDraftResponseDto>("discard_document_draft", {
+    request,
+  });
+}
+
 export function setWindowFullscreen(
   request: SetWindowFullscreenRequest,
 ): Promise<void> {
@@ -700,6 +827,11 @@ export function isTotpStepUpError(err: unknown): boolean {
 export function isVaultLockedError(err: unknown): boolean {
   const parsed = parseIpcError(err);
   return parsed?.code === "vault_locked";
+}
+
+export function isDraftAccessRevokedError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  return parsed?.code === "draft_access_revoked";
 }
 
 const ACCOUNT_INACTIVE_ERROR_CODES = new Set([
@@ -875,6 +1007,9 @@ export function formatIpcError(err: unknown): string {
     }
     if (rawCode === "storage_conflict") {
       return "This item already exists or was changed elsewhere. Refresh the workspace and try again.";
+    }
+    if (rawCode === "draft_access_revoked") {
+      return "This draft was removed because you no longer have edit access to this document.";
     }
     if (isForbiddenError(err)) {
       return "You don't have permission to perform this action in this workspace.";

@@ -94,3 +94,12 @@
   border-color: var(--danger-border);
   color: var(--danger-text);
 }
+
+@media print {
+  .editor-save-controls,
+  .editor-save-pill,
+  .editor-save-banner {
+    display: none !important;
+    visibility: hidden !important;
+  }
+}
