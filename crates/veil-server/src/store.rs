@@ -35,11 +35,12 @@ use crate::capability::{
     ExchangeSessionStore, MAX_CACHED_EXCHANGE_SESSIONS,
 };
 use crate::config::DEFAULT_MAX_DEVICES_PER_USER;
+use crate::dpop::DpopNonceStore;
 use crate::error::ServerError;
 use crate::keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceRevocationResult,
-    DeviceTrustPosture, EpochWrapPosture, HardwareIsolationPosture, KeyRotationResult,
-    MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_KEY_LEN, OpaqueResourceRecord,
+    DeviceTrustPosture, ED25519_PUBLIC_KEY_LEN, EpochWrapPosture, HardwareIsolationPosture,
+    KeyRotationResult, MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_KEY_LEN, OpaqueResourceRecord,
     UserKeyRevocationResult, WorkspaceWrappedDekRecord, WrappedEnvelopeStatus,
     WrappedKeyEnvelopeRecord, parse_cipher_suite, parse_symmetric_wrap_algorithm,
     parse_wrap_algorithm, validate_classification_tags, validate_device_record,
@@ -149,6 +150,8 @@ pub struct SessionRecord {
     pub session_id: Uuid,
     /// Owning user identifier.
     pub user_id: UserId,
+    /// Optional `device_id` bound to this session (`NULL` until first verified `DPoP` proof or v3 enroll).
+    pub device_id: Option<DeviceId>,
     /// SHA-256 hash of the current short-lived access token.
     pub access_token_hash: [u8; 32],
     /// SHA-256 hash of the current refresh token.
@@ -170,6 +173,7 @@ impl fmt::Debug for SessionRecord {
         f.debug_struct("SessionRecord")
             .field("session_id", &self.session_id)
             .field("user_id", &self.user_id)
+            .field("device_id", &self.device_id)
             .field("access_token_hash", &"[REDACTED]")
             .field("refresh_token_hash", &"[REDACTED]")
             .field("access_expires_at", &self.access_expires_at)
@@ -179,6 +183,16 @@ impl fmt::Debug for SessionRecord {
             .field("last_refreshed_at", &self.last_refreshed_at)
             .finish()
     }
+}
+
+/// Summary of an account's active devices and Ed25519 `DPoP` enrollment coverage
+/// used by the ADR-005 §4.2 Phase 2 one-way downgrade ratchet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AccountDpopDeviceSummary {
+    /// Total count of `status = 'active'` devices owned by the user.
+    pub active_devices: usize,
+    /// Count of `status = 'active'` devices owned by the user with `public_key_ed25519 IS NOT NULL`.
+    pub active_ed25519_devices: usize,
 }
 
 /// Default maximum number of devices returned per page on device inventory endpoints.
@@ -488,6 +502,29 @@ pub trait IdentityStore: Send + Sync + fmt::Debug {
     /// Revokes a single session and any step-up assertions bound to it.
     async fn revoke_session(&self, session_id: Uuid, now: DateTime<Utc>)
     -> Result<(), ServerError>;
+
+    /// Atomically binds an unbound, unrevoked session to an active `device_id`
+    /// owned by `user_id` strictly obeying ADR-005 §3.4.1 lock order (Level 4
+    /// `device_public_keys FOR SHARE` BEFORE Level 5 `UPDATE sessions`).
+    ///
+    /// Idempotent when the session is already bound to the same `device_id`;
+    /// fails closed with `403 DPOP_SESSION_DEVICE_MISMATCH` if bound to a different
+    /// device, `403 DPOP_DEVICE_REVOKED` if the device is missing/revoked/foreign,
+    /// or `401 SESSION_REVOKED` if the session has already been revoked.
+    async fn bind_session_device(
+        &self,
+        session_id: Uuid,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<(), ServerError>;
+
+    /// Atomically revokes all active sessions currently bound to `device_id`
+    /// and any active `step_up_assertions` attached to those sessions.
+    async fn revoke_sessions_for_device(
+        &self,
+        device_id: &DeviceId,
+        now: DateTime<Utc>,
+    ) -> Result<u64, ServerError>;
 
     /// Atomically verifies `accounts.status == Active`, `credentials_version == expected_credentials_version`,
     /// and that `record.enrolled_by_session_id` is an active, unrevoked, unexpired session owned by
@@ -942,6 +979,62 @@ impl IdentityStore for InMemoryIdentityStore {
         Ok(())
     }
 
+    async fn bind_session_device(
+        &self,
+        session_id: Uuid,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<(), ServerError> {
+        let mut guard = self.state.write().await;
+        let session = guard
+            .sessions_by_id
+            .get_mut(&session_id)
+            .ok_or(ServerError::SessionInvalid)?;
+        if session.user_id != *user_id {
+            return Err(ServerError::SessionInvalid);
+        }
+        if session.revoked_at.is_some() {
+            return Err(ServerError::SessionRevoked);
+        }
+        match session.device_id.as_ref() {
+            None => {
+                session.device_id = Some(device_id.clone());
+                Ok(())
+            }
+            Some(existing) if existing == device_id => Ok(()),
+            Some(_) => Err(ServerError::DpopSessionDeviceMismatch),
+        }
+    }
+
+    async fn revoke_sessions_for_device(
+        &self,
+        device_id: &DeviceId,
+        now: DateTime<Utc>,
+    ) -> Result<u64, ServerError> {
+        let mut guard = self.state.write().await;
+        let mut affected_session_ids = HashSet::new();
+        let mut revoked_sessions = 0u64;
+        for session in guard.sessions_by_id.values_mut() {
+            if session.device_id.as_ref() == Some(device_id) {
+                affected_session_ids.insert(session.session_id);
+                if session.revoked_at.is_none() {
+                    session.revoked_at = Some(now);
+                    revoked_sessions += 1;
+                }
+            }
+        }
+        if !affected_session_ids.is_empty() {
+            for step_up in guard.step_ups_by_hash.values_mut() {
+                if affected_session_ids.contains(&step_up.session_id)
+                    && step_up.revoked_at.is_none()
+                {
+                    step_up.revoked_at = Some(now);
+                }
+            }
+        }
+        Ok(revoked_sessions)
+    }
+
     async fn upsert_totp_enrollment(
         &self,
         mut record: TotpEnrollmentRecord,
@@ -1201,6 +1294,8 @@ const MIGRATION_0008_SQL: &str =
     include_str!("../migrations/0008_totp_enrollment_generation_and_bounds.sql");
 const MIGRATION_0009_SQL: &str =
     include_str!("../migrations/0009_wrapped_envelopes_epoch_posture_index.sql");
+const MIGRATION_0010_SQL: &str =
+    include_str!("../migrations/0010_dpop_and_session_device_binding.sql");
 
 const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_identity_and_totp", MIGRATION_0001_SQL),
@@ -1223,6 +1318,11 @@ const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
         9,
         "0009_wrapped_envelopes_epoch_posture_index",
         MIGRATION_0009_SQL,
+    ),
+    (
+        10,
+        "0010_dpop_and_session_device_binding",
+        MIGRATION_0010_SQL,
     ),
 ];
 
@@ -1461,6 +1561,10 @@ fn parse_session_row(row: &sqlx::postgres::PgRow) -> Result<SessionRecord, Serve
     let raw_user_id: String = row
         .try_get("user_id")
         .map_err(|e| map_sqlx_err("read session.user_id", &e))?;
+    let raw_device_id: Option<String> = row
+        .try_get("device_id")
+        .map_err(|e| map_sqlx_err("read session.device_id", &e))?;
+    let device_id = raw_device_id.map(DeviceId::new).transpose()?;
     let access_vec: Vec<u8> = row
         .try_get("access_token_hash")
         .map_err(|e| map_sqlx_err("read session.access_token_hash", &e))?;
@@ -1473,6 +1577,7 @@ fn parse_session_row(row: &sqlx::postgres::PgRow) -> Result<SessionRecord, Serve
             .try_get("session_id")
             .map_err(|e| map_sqlx_err("read session.session_id", &e))?,
         user_id: UserId::new(raw_user_id)?,
+        device_id,
         access_token_hash: bytes_to_array(&access_vec, "access_token_hash")?,
         refresh_token_hash: bytes_to_array(&refresh_vec, "refresh_token_hash")?,
         access_expires_at: row
@@ -2029,12 +2134,13 @@ impl IdentityStore for PostgresIdentityStore {
 
         sqlx::query(
             "INSERT INTO sessions \
-             (session_id, user_id, access_token_hash, refresh_token_hash, access_expires_at, \
+             (session_id, user_id, device_id, access_token_hash, refresh_token_hash, access_expires_at, \
               refresh_expires_at, revoked_at, created_at, last_refreshed_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(session.session_id)
         .bind(session.user_id.as_str())
+        .bind(session.device_id.as_ref().map(DeviceId::as_str))
         .bind(session.access_token_hash.as_slice())
         .bind(session.refresh_token_hash.as_slice())
         .bind(session.access_expires_at)
@@ -2057,7 +2163,7 @@ impl IdentityStore for PostgresIdentityStore {
         token_hash: &[u8; 32],
     ) -> Result<Option<SessionRecord>, ServerError> {
         let row = sqlx::query(
-            "SELECT session_id, user_id, access_token_hash, refresh_token_hash, \
+            "SELECT session_id, user_id, device_id, access_token_hash, refresh_token_hash, \
              access_expires_at, refresh_expires_at, revoked_at, created_at, last_refreshed_at \
              FROM sessions WHERE access_token_hash = $1",
         )
@@ -2074,7 +2180,7 @@ impl IdentityStore for PostgresIdentityStore {
         token_hash: &[u8; 32],
     ) -> Result<Option<SessionRecord>, ServerError> {
         let row = sqlx::query(
-            "SELECT session_id, user_id, access_token_hash, refresh_token_hash, \
+            "SELECT session_id, user_id, device_id, access_token_hash, refresh_token_hash, \
              access_expires_at, refresh_expires_at, revoked_at, created_at, last_refreshed_at \
              FROM sessions WHERE refresh_token_hash = $1",
         )
@@ -2147,6 +2253,144 @@ impl IdentityStore for PostgresIdentityStore {
             .await
             .map_err(|err| map_sqlx_err("commit revoke_session tx", &err))?;
         Ok(())
+    }
+
+    async fn bind_session_device(
+        &self,
+        session_id: Uuid,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<(), ServerError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_sqlx_err("begin bind_session_device tx", &err))?;
+
+        // ADR-005 §3.3.3 & §3.4.1 global lock hierarchy:
+        // Acquire Level 4 (`device_public_keys FOR SHARE`) strictly BEFORE Level 5
+        // (`UPDATE sessions`) so PostgreSQL's FK trigger never inverts lock order against
+        // `revoke_device_key` / `revoke_all_user_keys`, and a concurrently revoked device
+        // can never be bound to an active session.
+        let device_row = sqlx::query(
+            "SELECT user_id, status FROM device_public_keys WHERE device_id = $1 FOR SHARE",
+        )
+        .bind(device_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("lock device_public_keys for session binding", &err))?
+        .ok_or(ServerError::DpopDeviceRevoked)?;
+
+        let owner_user_id: String = device_row
+            .try_get("user_id")
+            .map_err(|err| map_sqlx_err("read device owner user_id", &err))?;
+        let raw_status: String = device_row
+            .try_get("status")
+            .map_err(|err| map_sqlx_err("read device status", &err))?;
+        if owner_user_id != user_id.as_str()
+            || DeviceKeyStatus::from_db_str(&raw_status)? != DeviceKeyStatus::Active
+        {
+            return Err(ServerError::DpopDeviceRevoked);
+        }
+
+        let affected = sqlx::query(
+            "UPDATE sessions \
+             SET device_id = $2 \
+             WHERE session_id = $1 \
+               AND user_id = $3 \
+               AND device_id IS NULL \
+               AND revoked_at IS NULL",
+        )
+        .bind(session_id)
+        .bind(device_id.as_str())
+        .bind(user_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("bind sessions.device_id", &err))?
+        .rows_affected();
+
+        if affected == 1 {
+            tx.commit()
+                .await
+                .map_err(|err| map_sqlx_err("commit bind_session_device tx", &err))?;
+            return Ok(());
+        }
+
+        let session_row = sqlx::query(
+            "SELECT user_id, device_id, revoked_at FROM sessions WHERE session_id = $1",
+        )
+        .bind(session_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("inspect session after bind_session_device", &err))?
+        .ok_or(ServerError::SessionInvalid)?;
+
+        let sess_user_id: String = session_row
+            .try_get("user_id")
+            .map_err(|err| map_sqlx_err("read session user_id", &err))?;
+        if sess_user_id != user_id.as_str() {
+            return Err(ServerError::SessionInvalid);
+        }
+
+        let revoked_at: Option<DateTime<Utc>> = session_row
+            .try_get("revoked_at")
+            .map_err(|err| map_sqlx_err("read session revoked_at", &err))?;
+        if revoked_at.is_some() {
+            return Err(ServerError::SessionRevoked);
+        }
+
+        let existing_device: Option<String> = session_row
+            .try_get("device_id")
+            .map_err(|err| map_sqlx_err("read session device_id", &err))?;
+        match existing_device.as_deref() {
+            Some(bound) if bound == device_id.as_str() => {
+                tx.commit().await.map_err(|err| {
+                    map_sqlx_err("commit idempotent bind_session_device tx", &err)
+                })?;
+                Ok(())
+            }
+            Some(_) => Err(ServerError::DpopSessionDeviceMismatch),
+            None => Err(ServerError::SessionInvalid),
+        }
+    }
+
+    async fn revoke_sessions_for_device(
+        &self,
+        device_id: &DeviceId,
+        now: DateTime<Utc>,
+    ) -> Result<u64, ServerError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_sqlx_err("begin revoke_sessions_for_device tx", &err))?;
+
+        let revoked_sessions = sqlx::query(
+            "UPDATE sessions SET revoked_at = $2 \
+             WHERE device_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(device_id.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("revoke device-bound sessions", &err))?
+        .rows_affected();
+
+        sqlx::query(
+            "UPDATE step_up_assertions SET revoked_at = $2 \
+             WHERE session_id IN (SELECT session_id FROM sessions WHERE device_id = $1) \
+               AND revoked_at IS NULL",
+        )
+        .bind(device_id.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("revoke device-bound step_up_assertions", &err))?;
+
+        tx.commit()
+            .await
+            .map_err(|err| map_sqlx_err("commit revoke_sessions_for_device tx", &err))?;
+        Ok(revoked_sessions)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2704,6 +2948,13 @@ pub trait KeyVaultStore: Send + Sync + fmt::Debug {
         limit: u32,
         offset: u64,
     ) -> Result<DeviceListPage, ServerError>;
+
+    /// Returns the total active device count and active Ed25519 `DPoP`-enrolled device
+    /// count for `user_id` (used by the ADR-005 §4.2 Phase 2 one-way ratchet).
+    async fn summarize_user_active_dpop_devices(
+        &self,
+        user_id: &UserId,
+    ) -> Result<AccountDpopDeviceSummary, ServerError>;
 
     /// Updates a registered device's server-controlled [`DeviceTrustPosture`]
     /// (admin-only / attested endpoint).
@@ -3872,6 +4123,23 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             has_more,
             next_offset,
         })
+    }
+
+    async fn summarize_user_active_dpop_devices(
+        &self,
+        user_id: &UserId,
+    ) -> Result<AccountDpopDeviceSummary, ServerError> {
+        let guard = self.state.read().await;
+        let mut summary = AccountDpopDeviceSummary::default();
+        for device in guard.devices.values() {
+            if device.user_id == *user_id && device.status == DeviceKeyStatus::Active {
+                summary.active_devices += 1;
+                if device.public_key_ed25519.is_some() {
+                    summary.active_ed25519_devices += 1;
+                }
+            }
+        }
+        Ok(summary)
     }
 
     async fn update_device_trust_posture(
@@ -5068,6 +5336,13 @@ fn parse_device_key_row(row: &sqlx::postgres::PgRow) -> Result<DevicePublicKeyRe
     let public_key_mlkem768: Option<Vec<u8>> = row
         .try_get("public_key_mlkem768")
         .map_err(|e| map_sqlx_err("read device_public_keys.public_key_mlkem768", &e))?;
+    let public_key_ed25519_vec: Option<Vec<u8>> = row
+        .try_get("public_key_ed25519")
+        .map_err(|e| map_sqlx_err("read device_public_keys.public_key_ed25519", &e))?;
+    let public_key_ed25519 = public_key_ed25519_vec
+        .as_deref()
+        .map(|bytes| bytes_to_array::<ED25519_PUBLIC_KEY_LEN>(bytes, "public_key_ed25519"))
+        .transpose()?;
     let raw_algo: String = row
         .try_get("algorithm")
         .map_err(|e| map_sqlx_err("read device_public_keys.algorithm", &e))?;
@@ -5111,6 +5386,7 @@ fn parse_device_key_row(row: &sqlx::postgres::PgRow) -> Result<DevicePublicKeyRe
         user_id: UserId::new(raw_user)?,
         public_key_x25519: bytes_to_array(&pk_vec, "public_key_x25519")?,
         public_key_mlkem768,
+        public_key_ed25519,
         algorithm,
         trust_posture: DeviceTrustPosture::from_db_str(&raw_posture)?,
         hardware_isolation_posture: HardwareIsolationPosture::from_db_str(&raw_hw_posture)?,
@@ -6484,15 +6760,16 @@ impl KeyVaultStore for PostgresKeyVaultStore {
 
         let inserted = sqlx::query(
             "INSERT INTO device_public_keys \
-             (device_id, user_id, public_key_x25519, public_key_mlkem768, algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+             (device_id, user_id, public_key_x25519, public_key_mlkem768, public_key_ed25519, algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
              ON CONFLICT (device_id) DO NOTHING \
-             RETURNING device_id, user_id, public_key_x25519, public_key_mlkem768, algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at",
+             RETURNING device_id, user_id, public_key_x25519, public_key_mlkem768, public_key_ed25519, algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at",
         )
         .bind(record.device_id.as_str())
         .bind(record.user_id.as_str())
         .bind(record.public_key_x25519.as_slice())
         .bind(record.public_key_mlkem768.as_deref())
+        .bind(record.public_key_ed25519.as_ref().map(<[u8; ED25519_PUBLIC_KEY_LEN]>::as_slice))
         .bind(record.algorithm.as_db_str())
         .bind(record.trust_posture.as_db_str())
         .bind(record.hardware_isolation_posture.as_db_str())
@@ -6525,8 +6802,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         device_id: &DeviceId,
     ) -> Result<Option<DevicePublicKeyRecord>, ServerError> {
         let row = sqlx::query(
-            "SELECT device_id, user_id, public_key_x25519, public_key_mlkem768, algorithm, \
-                    trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at \
+            "SELECT device_id, user_id, public_key_x25519, public_key_mlkem768, public_key_ed25519, \
+                    algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at \
              FROM device_public_keys WHERE device_id = $1",
         )
         .bind(device_id.as_str())
@@ -6542,8 +6819,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         user_id: &UserId,
     ) -> Result<Vec<DevicePublicKeyRecord>, ServerError> {
         let rows = sqlx::query(
-            "SELECT device_id, user_id, public_key_x25519, public_key_mlkem768, algorithm, \
-                    trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at \
+            "SELECT device_id, user_id, public_key_x25519, public_key_mlkem768, public_key_ed25519, \
+                    algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at \
              FROM device_public_keys WHERE user_id = $1 \
              ORDER BY enrolled_at ASC, device_id ASC",
         )
@@ -6570,8 +6847,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         let fetch_limit = i64::from(effective_limit) + 1;
 
         let rows = sqlx::query(
-            "SELECT device_id, user_id, public_key_x25519, public_key_mlkem768, algorithm, \
-                    trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at \
+            "SELECT device_id, user_id, public_key_x25519, public_key_mlkem768, public_key_ed25519, \
+                    algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at \
              FROM device_public_keys \
              WHERE user_id = $1 \
                AND ($2 = FALSE OR status = 'active') \
@@ -6601,6 +6878,34 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             devices,
             has_more,
             next_offset,
+        })
+    }
+
+    async fn summarize_user_active_dpop_devices(
+        &self,
+        user_id: &UserId,
+    ) -> Result<AccountDpopDeviceSummary, ServerError> {
+        let row = sqlx::query(
+            "SELECT COUNT(*)::BIGINT AS active_devices, \
+                    COUNT(public_key_ed25519)::BIGINT AS active_ed25519_devices \
+             FROM device_public_keys \
+             WHERE user_id = $1 AND status = 'active'",
+        )
+        .bind(user_id.as_str())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("summarize_user_active_dpop_devices", &e))?;
+
+        let active_devices_i64: i64 = row
+            .try_get("active_devices")
+            .map_err(|e| map_sqlx_err("read active_devices count", &e))?;
+        let active_ed25519_i64: i64 = row
+            .try_get("active_ed25519_devices")
+            .map_err(|e| map_sqlx_err("read active_ed25519_devices count", &e))?;
+
+        Ok(AccountDpopDeviceSummary {
+            active_devices: usize::try_from(active_devices_i64).unwrap_or(0),
+            active_ed25519_devices: usize::try_from(active_ed25519_i64).unwrap_or(0),
         })
     }
 
@@ -6636,8 +6941,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         let row = sqlx::query(
             "UPDATE device_public_keys SET trust_posture = $2 \
              WHERE device_id = $1 \
-             RETURNING device_id, user_id, public_key_x25519, public_key_mlkem768, algorithm, \
-                       trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at",
+             RETURNING device_id, user_id, public_key_x25519, public_key_mlkem768, public_key_ed25519, \
+                       algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at",
         )
         .bind(device_id.as_str())
         .bind(trust_posture.as_db_str())
@@ -6683,8 +6988,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         let row = sqlx::query(
             "UPDATE device_public_keys SET hardware_isolation_posture = $2 \
              WHERE device_id = $1 \
-             RETURNING device_id, user_id, public_key_x25519, public_key_mlkem768, algorithm, \
-                       trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at",
+             RETURNING device_id, user_id, public_key_x25519, public_key_mlkem768, public_key_ed25519, \
+                       algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at",
         )
         .bind(device_id.as_str())
         .bind(hardware_isolation_posture.as_db_str())
@@ -6704,12 +7009,35 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         device_id: &DeviceId,
         now: DateTime<Utc>,
     ) -> Result<DeviceRevocationResult, ServerError> {
+        // Unlocked lookup to resolve the immutable owning `user_id` BEFORE acquiring any
+        // row locks so the transaction obeys ADR-005 §3.4.1 global lock order strictly:
+        // Level 3b (`accounts FOR SHARE`) -> Level 4 (`device_public_keys FOR UPDATE`)
+        // -> Level 5 (`sessions` -> `step_up_assertions` -> `wrapped_key_envelopes`).
+        let owner_row = sqlx::query("SELECT user_id FROM device_public_keys WHERE device_id = $1")
+            .bind(device_id.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_err("lookup device owner for revoke", &e))?
+            .ok_or_else(|| ServerError::NotFound("device key not found".to_owned()))?;
+        let owner_user_id: String = owner_row
+            .try_get("user_id")
+            .map_err(|e| map_sqlx_err("read device owner user_id", &e))?;
+
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| map_sqlx_err("begin revoke_device_key tx", &e))?;
 
+        // Level 3b: Serialize against account-level mutations (`register_device_key`,
+        // `rotate_password_hash`, `set_account_status`, `revoke_all_user_keys`).
+        sqlx::query("SELECT 1 FROM accounts WHERE user_id = $1 FOR SHARE")
+            .bind(&owner_user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("lock account FOR SHARE for revoke_device_key", &e))?;
+
+        // Level 4: Lock target device row exclusively.
         let existing = sqlx::query(
             "SELECT user_id, status, revoked_at FROM device_public_keys \
              WHERE device_id = $1 FOR UPDATE",
@@ -6744,6 +7072,28 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             .map_err(|e| map_sqlx_err("revoke device key", &e))?;
             now
         };
+
+        // Level 5: Revoke bound sessions -> step-up assertions -> wrapped key envelopes.
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = $2 \
+             WHERE device_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(device_id.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("cascade-revoke device-bound sessions", &e))?;
+
+        sqlx::query(
+            "UPDATE step_up_assertions SET revoked_at = $2 \
+             WHERE session_id IN (SELECT session_id FROM sessions WHERE device_id = $1) \
+               AND revoked_at IS NULL",
+        )
+        .bind(device_id.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("cascade-revoke device-bound step_up_assertions", &e))?;
 
         let revoked_envelopes = sqlx::query(
             "UPDATE wrapped_key_envelopes SET status = 'revoked', revoked_at = $2 \
@@ -7605,6 +7955,25 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             .await
             .map_err(|e| map_sqlx_err("begin revoke_all_user_keys tx", &e))?;
 
+        // ADR-005 §3.4.1 Level 3b: Lock owning account FOR SHARE before Level 4 device rows.
+        sqlx::query("SELECT 1 FROM accounts WHERE user_id = $1 FOR SHARE")
+            .bind(user_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("lock account FOR SHARE for revoke_all_user_keys", &e))?;
+
+        // ADR-005 §3.4.1 Level 4: Lock all user device rows in deterministic `device_id ASC` order.
+        sqlx::query(
+            "SELECT device_id FROM device_public_keys \
+             WHERE user_id = $1 \
+             ORDER BY device_id ASC \
+             FOR UPDATE",
+        )
+        .bind(user_id.as_str())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("lock user devices in sorted order", &e))?;
+
         let revoked_devices = sqlx::query(
             "UPDATE device_public_keys SET status = 'revoked', revoked_at = $2 \
              WHERE user_id = $1 AND status = 'active'",
@@ -7615,6 +7984,27 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .await
         .map_err(|e| map_sqlx_err("revoke all user devices", &e))?
         .rows_affected();
+
+        // ADR-005 §3.4.1 Level 5: Revoke sessions -> step_up_assertions -> wrapped_key_envelopes.
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = $2 \
+             WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(user_id.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("revoke all user sessions", &e))?;
+
+        sqlx::query(
+            "UPDATE step_up_assertions SET revoked_at = $2 \
+             WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(user_id.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("revoke all user step_up_assertions", &e))?;
 
         let revoked_envelopes = sqlx::query(
             "UPDATE wrapped_key_envelopes SET status = 'revoked', revoked_at = $2 \
@@ -8436,6 +8826,89 @@ impl ExchangeSessionStore for PostgresExchangeSessionStore {
     }
 }
 
+/// Minimum interval in seconds between opportunistic expired-row prunes in
+/// [`PostgresDpopNonceStore`] to prevent hot-path write amplification.
+const DPOP_NONCE_PRUNE_INTERVAL_SECS: i64 = 10;
+
+/// Multi-replica PostgreSQL [`DpopNonceStore`] backed by `dpop_seen_nonces` (Migration `0010`).
+#[derive(Debug)]
+pub struct PostgresDpopNonceStore {
+    pool: PgPool,
+    last_prune_unix_secs: AtomicI64,
+}
+
+impl PostgresDpopNonceStore {
+    /// Wraps an existing `sqlx::PgPool`.
+    #[must_use]
+    pub const fn new(pool: PgPool) -> Self {
+        Self {
+            pool,
+            last_prune_unix_secs: AtomicI64::new(i64::MIN),
+        }
+    }
+
+    /// Explicitly deletes all expired rows (`expires_at <= now`) from `dpop_seen_nonces`.
+    pub async fn prune_expired(&self, now: DateTime<Utc>) -> Result<u64, ServerError> {
+        let deleted = sqlx::query("DELETE FROM dpop_seen_nonces WHERE expires_at <= $1")
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| map_sqlx_err("prune expired dpop_seen_nonces", &err))?
+            .rows_affected();
+        Ok(deleted)
+    }
+
+    async fn maybe_prune_expired(&self, now: DateTime<Utc>) {
+        let now_secs = now.timestamp();
+        let prev = self.last_prune_unix_secs.load(Ordering::Relaxed);
+        if now_secs.saturating_sub(prev) < DPOP_NONCE_PRUNE_INTERVAL_SECS {
+            return;
+        }
+        if self
+            .last_prune_unix_secs
+            .compare_exchange(prev, now_secs, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let _ = self.prune_expired(now).await;
+        }
+    }
+}
+
+#[async_trait]
+impl DpopNonceStore for PostgresDpopNonceStore {
+    async fn check_and_insert_nonce(
+        &self,
+        device_id: &DeviceId,
+        nonce_hash: [u8; 32],
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), ServerError> {
+        self.maybe_prune_expired(now).await;
+
+        let affected = sqlx::query(
+            "INSERT INTO dpop_seen_nonces (device_id, nonce_hash, expires_at, seen_at) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (device_id, nonce_hash) DO UPDATE \
+                 SET expires_at = EXCLUDED.expires_at, \
+                     seen_at = EXCLUDED.seen_at \
+                 WHERE dpop_seen_nonces.expires_at <= $4",
+        )
+        .bind(device_id.as_str())
+        .bind(nonce_hash.as_slice())
+        .bind(expires_at)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| map_sqlx_err("insert dpop_seen_nonces", &err))?
+        .rows_affected();
+
+        if affected == 0 {
+            return Err(ServerError::DpopReplayDetected);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8513,7 +8986,7 @@ mod tests {
 
     #[test]
     fn migration_0004_adds_hardware_isolation_posture_with_zero_plaintext_columns() {
-        assert_eq!(EMBEDDED_MIGRATIONS.len(), 9);
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 10);
         assert_eq!(EMBEDDED_MIGRATIONS[3].0, 4);
         assert_eq!(EMBEDDED_MIGRATIONS[3].1, "0004_device_hardware_isolation");
 
@@ -8700,7 +9173,7 @@ mod tests {
 
     #[test]
     fn migration_0008_adds_totp_enrollment_generation_and_bounds() {
-        assert_eq!(EMBEDDED_MIGRATIONS.len(), 9);
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 10);
         assert_eq!(EMBEDDED_MIGRATIONS[7].0, 8);
         assert_eq!(
             EMBEDDED_MIGRATIONS[7].1,
@@ -8772,6 +9245,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn migration_0010_adds_dpop_keys_session_binding_and_nonce_cache() {
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 10);
+        assert_eq!(EMBEDDED_MIGRATIONS[9].0, 10);
+        assert_eq!(
+            EMBEDDED_MIGRATIONS[9].1,
+            "0010_dpop_and_session_device_binding"
+        );
+
+        let statements = split_sql_statements(MIGRATION_0010_SQL);
+        assert_eq!(statements.len(), 7);
+        assert!(statements[0].starts_with("ALTER TABLE device_public_keys"));
+        assert!(statements[1].starts_with("ALTER TABLE device_public_keys"));
+        assert!(statements[2].starts_with("ALTER TABLE device_public_keys"));
+        assert!(statements[3].starts_with("ALTER TABLE sessions"));
+        assert!(statements[4].starts_with("CREATE INDEX IF NOT EXISTS idx_sessions_device_id"));
+        assert!(statements[5].starts_with("CREATE TABLE IF NOT EXISTS dpop_seen_nonces"));
+        assert!(
+            statements[6].starts_with("CREATE INDEX IF NOT EXISTS idx_dpop_seen_nonces_expires_at")
+        );
+
+        let sql_without_comments: String = MIGRATION_0010_SQL
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_ascii_lowercase();
+
+        assert!(!sql_without_comments.contains("do $$"));
+        assert!(sql_without_comments.contains("add column if not exists public_key_ed25519 bytea"));
+        assert!(sql_without_comments.contains("chk_device_public_keys_ed25519_len"));
+        assert!(sql_without_comments.contains(
+            "check (public_key_ed25519 is null or octet_length(public_key_ed25519) = 32)"
+        ));
+        assert!(sql_without_comments.contains(
+            "add column if not exists device_id text references device_public_keys (device_id) on delete set null"
+        ));
+        assert!(sql_without_comments.contains("primary key (device_id, nonce_hash)"));
+        assert!(sql_without_comments.contains("octet_length(nonce_hash) = 32"));
+        // Verify dpop_seen_nonces.device_id intentionally omits any FOREIGN KEY constraint.
+        let nonce_table_sql = statements[5].to_ascii_lowercase();
+        assert!(
+            !nonce_table_sql.contains("references"),
+            "dpop_seen_nonces must NOT have a foreign key on device_id"
+        );
+
+        for forbidden_col in [
+            "filename",
+            "file_name",
+            "document_content",
+            "plaintext",
+            "raw_key",
+            "unwrapped_key",
+            "symmetric_key",
+            "secret_seed",
+            "signing_key",
+            "private_key",
+        ] {
+            assert!(
+                !sql_without_comments.contains(forbidden_col),
+                "migration 0010 must never contain column `{forbidden_col}`"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn in_memory_create_session_rejects_stale_credentials_version_and_inactive_account() {
         let store = InMemoryIdentityStore::new();
@@ -8799,6 +9337,7 @@ mod tests {
         let make_session = |sid: Uuid| SessionRecord {
             session_id: sid,
             user_id: user_id.clone(),
+            device_id: None,
             access_token_hash: [1u8; 32],
             refresh_token_hash: [2u8; 32],
             access_expires_at: now + TimeDelta::seconds(900),
@@ -8882,6 +9421,7 @@ mod tests {
                 SessionRecord {
                     session_id: keep_sid,
                     user_id: user_id.clone(),
+                    device_id: None,
                     access_token_hash: [3u8; 32],
                     refresh_token_hash: [4u8; 32],
                     access_expires_at: now + TimeDelta::seconds(900),
@@ -9128,6 +9668,7 @@ mod tests {
                     SessionRecord {
                         session_id: sid,
                         user_id: user_id.clone(),
+                        device_id: None,
                         access_token_hash: [0x60 + idx; 32],
                         refresh_token_hash: [0x70 + idx; 32],
                         access_expires_at: now + TimeDelta::seconds(900),
@@ -9315,6 +9856,7 @@ mod tests {
                     SessionRecord {
                         session_id: sid,
                         user_id: user_id.clone(),
+                        device_id: None,
                         access_token_hash: a_hash,
                         refresh_token_hash: r_hash,
                         access_expires_at: ts + TimeDelta::seconds(900),
@@ -9436,6 +9978,7 @@ mod tests {
                     user_id: user_id.clone(),
                     public_key_x25519: [idx + 1; 32],
                     public_key_mlkem768: None,
+                    public_key_ed25519: None,
                     algorithm: DevicePublicKeyAlgorithm::X25519,
                     trust_posture: DeviceTrustPosture::Trusted,
                     hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
@@ -9456,6 +9999,7 @@ mod tests {
                 user_id: user_id.clone(),
                 public_key_x25519: [99u8; 32],
                 public_key_mlkem768: None,
+                public_key_ed25519: None,
                 algorithm: DevicePublicKeyAlgorithm::X25519,
                 trust_posture: DeviceTrustPosture::Trusted,
                 hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
@@ -9480,6 +10024,7 @@ mod tests {
                 user_id: user_id.clone(),
                 public_key_x25519: [6u8; 32],
                 public_key_mlkem768: None,
+                public_key_ed25519: None,
                 algorithm: DevicePublicKeyAlgorithm::X25519,
                 trust_posture: DeviceTrustPosture::Trusted,
                 hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
@@ -9506,6 +10051,7 @@ mod tests {
                 user_id: other_user,
                 public_key_x25519: [88u8; 32],
                 public_key_mlkem768: None,
+                public_key_ed25519: None,
                 algorithm: DevicePublicKeyAlgorithm::X25519,
                 trust_posture: DeviceTrustPosture::Trusted,
                 hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,

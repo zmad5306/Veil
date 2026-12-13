@@ -521,8 +521,10 @@ async fn desktop_pq_hybrid_v2_and_v1_posture_open_edit_save_wiki_and_tamper_reje
     // 3. Owner B creates PQ workspace, uploads team-pool & restricted `.txt` documents,
     //    onboards User A (v2 PQ) and User C (v1 classical), and shares restricted doc with User A.
     h.advance_totp_window();
-    let mut create_ws_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user_b.totp_secret)]);
+    let mut create_ws_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&user_b.totp_secret),
+        user_b.passphrase.clone(),
+    ]);
     let ws_id = h
         .run_cli(
             &user_b.config_dir,
@@ -533,6 +535,7 @@ async fn desktop_pq_hybrid_v2_and_v1_posture_open_edit_save_wiki_and_tamper_reje
                 "PQ Desktop Workspace",
                 "--require-pq",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_ws_in,
         )
@@ -543,8 +546,10 @@ async fn desktop_pq_hybrid_v2_and_v1_posture_open_edit_save_wiki_and_tamper_reje
     h.assign_role(&mut admin, &ws_id, &user_b.user_id, "owner")
         .await;
     h.advance_totp_window();
-    let mut mount_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user_b.totp_secret)]);
+    let mut mount_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&user_b.totp_secret),
+        user_b.passphrase.clone(),
+    ]);
     let _ = h
         .run_cli(
             &user_b.config_dir,
@@ -554,6 +559,7 @@ async fn desktop_pq_hybrid_v2_and_v1_posture_open_edit_save_wiki_and_tamper_reje
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut mount_in,
         )
@@ -848,8 +854,13 @@ async fn desktop_pq_hybrid_v2_and_v1_posture_open_edit_save_wiki_and_tamper_reje
     let unlocked_keypair_a = keystore_a
         .unlock(&SecretText::new(&user_a.passphrase), &registry)
         .unwrap();
+    let dev_a_id = DeviceId::new(&user_a.device_id).unwrap();
+    let unlocked_keypair_a_handle = registry.register_secret(unlocked_keypair_a);
     let mut cli_sess_a = store_a.load_for_server(&h.server_url).unwrap();
-    let api = veil_cli::VeilApiClient::new(&h.server_url).unwrap();
+    let api = veil_cli::VeilApiClient::new(&h.server_url)
+        .unwrap()
+        .with_clock(h.cli_clock())
+        .with_dpop_signer(dev_a_id.clone(), unlocked_keypair_a_handle.clone());
     h.advance_totp_window();
     let fresh_step_up = api
         .totp_verify(
@@ -866,7 +877,7 @@ async fn desktop_pq_hybrid_v2_and_v1_posture_open_edit_save_wiki_and_tamper_reje
         None,
         &core_ws_id,
         &ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap(),
-        &DeviceId::new(&user_a.device_id).unwrap(),
+        &dev_a_id,
         None,
         h.clock.now(),
     )
@@ -890,14 +901,14 @@ async fn desktop_pq_hybrid_v2_and_v1_posture_open_edit_save_wiki_and_tamper_reje
     kem_b64_bytes[0] = if kem_b64_bytes[0] == b'A' { b'B' } else { b'A' };
     tampered.kem_ciphertext_b64 = Some(String::from_utf8(kem_b64_bytes).unwrap());
     assert!(matches!(
-        unwrap_workspace_key_from_server(
+        unlocked_keypair_a_handle.with_lock(|kp| unwrap_workspace_key_from_server(
             &tampered,
-            &unlocked_keypair_a,
+            kp,
             &ws_id,
             &user_a.device_id,
             manifest_ret.current_key_version,
             MemoryLockPolicy::NoLock,
-        ),
+        )),
         Err(CliError::Crypto(CryptoError::AuthenticationFailed))
     ));
 }
@@ -1043,21 +1054,22 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
 
     let mut admin = h.bootstrap_admin().await;
 
-    // Provision a user with a v2 PQ device AND enroll a second v1 classical device in the same
-    // config_dir so multiple keystores coexist locally.
-    let user = h
+    // Provision a user starting with a legacy v1 classical device (`dev_desk_multi_v1`),
+    // then enroll a v3 PQ+DPoP device (`dev_desk_multi_v2`) in the same config_dir so
+    // multiple keystores coexist locally while respecting ADR-005's Phase 2 one-way ratchet.
+    let mut user = h
         .provision_user(
             "desk_multi",
             "desk_multi@veil.test",
             "DeskMultiPw!2026",
-            "dev_desk_multi_v2",
+            "dev_desk_multi_v1",
             "DeskMultiKs!2026",
-            false,
+            true,
         )
         .await;
 
     h.advance_totp_window();
-    let mut enroll_v1_in = ScriptedSecretInput::from_stdin_lines([
+    let mut enroll_v3_in = ScriptedSecretInput::from_stdin_lines([
         user.passphrase.clone(),
         h.generate_totp_code(&user.totp_secret),
     ]);
@@ -1068,19 +1080,21 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
                 "device",
                 "enroll",
                 "--device-id",
-                "dev_desk_multi_v1",
-                "--classical-only",
+                "dev_desk_multi_v2",
                 "--passphrase-stdin",
                 "--totp-stdin",
             ],
-            &mut enroll_v1_in,
+            &mut enroll_v3_in,
         )
         .await;
+    user.device_id = "dev_desk_multi_v2".to_owned();
 
     // Create and mount a workspace with the v2 PQ device.
     h.advance_totp_window();
-    let mut create_ws_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user.totp_secret)]);
+    let mut create_ws_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&user.totp_secret),
+        user.passphrase.clone(),
+    ]);
     let ws_id = h
         .run_cli(
             &user.config_dir,
@@ -1092,6 +1106,7 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
                 "--device-id",
                 "dev_desk_multi_v2",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_ws_in,
         )
@@ -1102,8 +1117,10 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
     h.assign_role(&mut admin, &ws_id, &user.user_id, "owner")
         .await;
     h.advance_totp_window();
-    let mut mount_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user.totp_secret)]);
+    let mut mount_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&user.totp_secret),
+        user.passphrase.clone(),
+    ]);
     let _ = h
         .run_cli(
             &user.config_dir,
@@ -1115,6 +1132,7 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
                 "--device-id",
                 "dev_desk_multi_v2",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut mount_in,
         )

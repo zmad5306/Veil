@@ -23,6 +23,7 @@ use crate::commands::{
     CommandContext, MAX_DOCUMENT_BLOB_BYTES, MAX_MANIFEST_BLOB_BYTES, ensure_step_up,
     ephemeral_retrieve_verified, load_device_keystore, open_mounted_storage, resolve_device_id,
     sanitize_terminal_text, sync_pending_workspace_manifest_envelope, unlock_device_keypair,
+    unlock_device_keypair_if_v3,
 };
 use crate::envelope_codec::{
     RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
@@ -107,6 +108,7 @@ pub async fn create(
     )
     .await;
     session.purge();
+    ctx.api.clear_dpop_signer();
     let _ = ctx.registry.on_file_close();
     res
 }
@@ -125,6 +127,8 @@ async fn create_inner(
     let _local_pubkey = RecipientDevicePublicKey::from_keystore(&keystore)?;
 
     ensure_step_up(ctx, session, args.totp_stdin).await?;
+    let _dpop_handle =
+        unlock_device_keypair_if_v3(ctx, session, &device_id, args.passphrase_stdin)?;
 
     // Collect all active enrolled devices for the authenticated user so every active device
     // receives a wrapped WKEK envelope (hybrid PQ devices always receive hybrid envelopes),
@@ -353,6 +357,7 @@ pub async fn mount(
     let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
     let res = mount_inner(ctx, &mut session, args, &core_ws_id).await;
     session.purge();
+    ctx.api.clear_dpop_signer();
     let _ = ctx.registry.on_file_close();
     res
 }
@@ -377,6 +382,8 @@ async fn mount_inner(
     {
         let device_id: DeviceId = resolve_device_id(session, args.device_id.as_deref())?;
         ensure_step_up(ctx, session, args.totp_stdin).await?;
+        let _dpop_handle =
+            unlock_device_keypair_if_v3(ctx, session, &device_id, args.passphrase_stdin)?;
         pending_synced =
             sync_pending_workspace_manifest_envelope(ctx, session, core_ws_id, &device_id).await?;
     }
@@ -607,6 +614,7 @@ pub async fn add_member(
     )
     .await;
     session.purge();
+    ctx.api.clear_dpop_signer();
     let _ = ctx.registry.on_file_close();
     res
 }
@@ -735,7 +743,6 @@ async fn add_member_inner(
                 MemoryLockPolicy::BestEffort,
             )
         })?;
-        keypair_handle.purge_now();
 
         let wkek_handle = ctx.registry.register_secret(wkek_buf);
 
@@ -840,7 +847,6 @@ async fn add_member_inner(
     }
     .await;
 
-    keypair_handle.purge_now();
     let (wk_version, wrapped_device_ids, shared_envelopes) = match wrap_and_share_res {
         Ok(res) => res,
         Err(err) => {
@@ -869,6 +875,7 @@ async fn add_member_inner(
                     sanitize_terminal_text(&rendered_rollback),
                 );
             }
+            keypair_handle.purge_now();
             return Err(err);
         }
     };
@@ -876,7 +883,8 @@ async fn add_member_inner(
         && prior_workspace_role.is_some()
         && prior_workspace_role.as_deref() != Some(role.as_str())
     {
-        ctx.api
+        let upgrade_res = ctx
+            .api
             .assign_workspace_role(
                 &session.access_token,
                 session.step_up_token.as_ref(),
@@ -884,7 +892,11 @@ async fn add_member_inner(
                 target_user_id,
                 role,
             )
-            .await?;
+            .await;
+        keypair_handle.purge_now();
+        upgrade_res?;
+    } else {
+        keypair_handle.purge_now();
     }
     let output = WorkspaceAddMemberOutput {
         workspace_id: core_ws_id.as_str().to_owned(),
@@ -964,6 +976,7 @@ pub async fn add_device(
     )
     .await;
     session.purge();
+    ctx.api.clear_dpop_signer();
     let _ = ctx.registry.on_file_close();
     res
 }
@@ -1051,7 +1064,6 @@ async fn add_device_inner(
             MemoryLockPolicy::BestEffort,
         )
     })?;
-    keypair_handle.purge_now();
 
     let wkek_handle = ctx.registry.register_secret(wkek_buf);
 
@@ -1107,15 +1119,20 @@ async fn add_device_inner(
                 ref code,
                 ..
             }) if code == "ENVELOPE_REVOKED_AT_VERSION" => {
+                keypair_handle.purge_now();
                 return Err(revoked_envelope_readd_error(
                     core_ws_id,
                     &target_user_id,
                     wk_version,
                 ));
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                keypair_handle.purge_now();
+                return Err(err);
+            }
         }
     }
+    keypair_handle.purge_now();
 
     let output = WorkspaceAddDeviceOutput {
         workspace_id: core_ws_id.as_str().to_owned(),
@@ -1205,6 +1222,7 @@ pub async fn rotate_wkek(
     )
     .await;
     session.purge();
+    ctx.api.clear_dpop_signer();
     let _ = ctx.registry.on_file_close();
     res
 }
@@ -1394,7 +1412,6 @@ async fn rotate_wkek_inner(
             MemoryLockPolicy::BestEffort,
         )
     })?;
-    keypair_handle.purge_now();
 
     let new_manifest_cipher: CipherSuite = args.cipher.map_or(existing_manifest_cipher, Into::into);
 
@@ -1565,6 +1582,7 @@ async fn rotate_wkek_inner(
             return Err(err);
         }
     };
+    keypair_handle.purge_now();
 
     // Step 8: Update local WorkspaceStateStore and delete superseded manifest blob only AFTER commit.
     let ws_store = WorkspaceStateStore::from_session_store(&ctx.store);
@@ -1660,6 +1678,7 @@ pub async fn rotate_all(
     let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
     let res = rotate_all_inner(ctx, &mut session, args, &crypto_ws_id, &core_ws_id).await;
     session.purge();
+    ctx.api.clear_dpop_signer();
     let _ = ctx.registry.on_file_close();
     res
 }

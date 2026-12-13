@@ -24,6 +24,8 @@ pub enum CryptoError {
     KeyDerivationFailed(String),
     /// Provided public key is malformed or yielded a non-contributory shared secret.
     InvalidPublicKey(String),
+    /// Cryptographic signature is malformed or failed strict verification.
+    InvalidSignature(String),
     /// Key envelope metadata or scope invariants failed validation.
     EnvelopeValidationFailed(String),
     /// Configured plaintext chunk size fell outside allowed streaming bounds.
@@ -80,6 +82,7 @@ impl fmt::Display for CryptoError {
             Self::SecretPurged => f.write_str("secret material has already been purged"),
             Self::KeyDerivationFailed(detail) => write!(f, "key derivation failed: {detail}"),
             Self::InvalidPublicKey(detail) => write!(f, "invalid public key: {detail}"),
+            Self::InvalidSignature(detail) => write!(f, "invalid signature: {detail}"),
             Self::EnvelopeValidationFailed(detail) => {
                 write!(f, "key envelope validation failed: {detail}")
             }

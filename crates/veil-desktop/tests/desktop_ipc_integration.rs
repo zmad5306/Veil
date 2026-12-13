@@ -507,7 +507,7 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
     // Create workspace & encrypt a document via veil-cli so desktop opens real encrypted blobs.
     h.advance_totp_window();
     let ws_code = h.generate_totp_code(&alice_totp_secret);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_passphrase.to_owned()]);
     let ws_out = h
         .run_cli(
             &alice_cfg,
@@ -517,6 +517,7 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
                 "--name",
                 "Board Room",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -802,7 +803,10 @@ async fn view_only_capability_and_pinned_ed25519_verification_fail_closed() {
         .await;
 
     h.advance_totp_window();
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&alice_totp)]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&alice_totp),
+        "Alice2Passphrase!2026".to_owned(),
+    ]);
     let ws_out = h
         .run_cli(
             &alice_cfg,
@@ -812,6 +816,7 @@ async fn view_only_capability_and_pinned_ed25519_verification_fail_closed() {
                 "--name",
                 "Audit Room",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -1001,11 +1006,21 @@ async fn concurrent_session_switch_and_lock_races_fail_closed() {
     .unwrap();
 
     h.advance_totp_window();
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&alice_totp)]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&alice_totp),
+        "RaceAliceKey!2026".to_owned(),
+    ]);
     let ws_out = h
         .run_cli(
             &alice_cli_cfg,
-            &["workspace", "create", "--name", "Race Room", "--totp-stdin"],
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Race Room",
+                "--totp-stdin",
+                "--passphrase-stdin",
+            ],
             &mut ws_in,
         )
         .await;
@@ -1183,7 +1198,10 @@ async fn wave2_unlock_vault_once_preserves_across_step_up_and_purges_on_teardown
     .unwrap();
 
     h.advance_totp_window();
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&totp_secret)]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&totp_secret),
+        "VaultKeyPass!2026".to_owned(),
+    ]);
     let ws_out = h
         .run_cli(
             &cli_cfg,
@@ -1193,6 +1211,7 @@ async fn wave2_unlock_vault_once_preserves_across_step_up_and_purges_on_teardown
                 "--name",
                 "Vault Room",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -1489,7 +1508,10 @@ async fn wave3_multi_tab_concurrent_mixed_documents_single_close_and_global_purg
     .unwrap();
 
     h.advance_totp_window();
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&totp_secret)]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&totp_secret),
+        "Wave3VaultPass!2026".to_owned(),
+    ]);
     let ws_out = h
         .run_cli(
             &cli_cfg,
@@ -1499,6 +1521,7 @@ async fn wave3_multi_tab_concurrent_mixed_documents_single_close_and_global_purg
                 "--name",
                 "Wave3 Multi-Tab Room",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -2103,7 +2126,8 @@ fn desktop_keystore_unlock_required_enforces_pinning_on_both_vault_and_ephemeral
 
             harness.advance_totp_window();
             let ws_code = harness.generate_totp_code(&totp_secret);
-            let mut ws_stdin = ScriptedSecretInput::from_stdin_lines([ws_code]);
+            let mut ws_stdin =
+                ScriptedSecretInput::from_stdin_lines([ws_code, passphrase.to_owned()]);
             let ws_out = harness
                 .run_cli(
                     &alice_cfg,
@@ -2113,6 +2137,7 @@ fn desktop_keystore_unlock_required_enforces_pinning_on_both_vault_and_ephemeral
                         "--name",
                         "Pinning Room",
                         "--totp-stdin",
+                        "--passphrase-stdin",
                     ],
                     &mut ws_stdin,
                 )

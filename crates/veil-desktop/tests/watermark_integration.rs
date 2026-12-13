@@ -478,11 +478,19 @@ impl WatermarkTestHarness {
     ) -> (String, String) {
         self.advance_totp_window();
         let ws_code = self.generate_totp_code(owner_totp_secret);
-        let mut create_input = ScriptedSecretInput::from_stdin_lines([ws_code]);
+        let mut create_input =
+            ScriptedSecretInput::from_stdin_lines([ws_code, owner_passphrase.to_owned()]);
         let ws_out = self
             .run_cli(
                 owner_cfg,
-                &["workspace", "create", "--name", ws_name, "--totp-stdin"],
+                &[
+                    "workspace",
+                    "create",
+                    "--name",
+                    ws_name,
+                    "--totp-stdin",
+                    "--passphrase-stdin",
+                ],
                 &mut create_input,
             )
             .await;

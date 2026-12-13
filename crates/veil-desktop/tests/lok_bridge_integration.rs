@@ -130,6 +130,7 @@ struct LokIntegrationHarness {
     http: Client,
     sync_root: TempDir,
     work_dir: TempDir,
+    passphrases: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>,
     _server_handle: tokio::task::JoinHandle<()>,
 }
 
@@ -181,6 +182,7 @@ impl LokIntegrationHarness {
             http: Client::new(),
             sync_root: tempfile::tempdir().unwrap(),
             work_dir: tempfile::tempdir().unwrap(),
+            passphrases: std::sync::Mutex::new(std::collections::HashMap::new()),
             _server_handle: server_handle,
         }
     }
@@ -355,6 +357,10 @@ impl LokIntegrationHarness {
         passphrase: &str,
     ) -> (String, String) {
         let mut reg_in = ScriptedSecretInput::from_stdin_lines([password]);
+        self.passphrases
+            .lock()
+            .unwrap()
+            .insert(config_dir.to_path_buf(), passphrase.to_owned());
         let reg = self
             .run_cli(
                 config_dir,
@@ -432,9 +438,16 @@ impl LokIntegrationHarness {
         self.assign_role(admin, &ws_id, owner_user_id, "owner")
             .await;
 
+        let passphrase = self
+            .passphrases
+            .lock()
+            .unwrap()
+            .get(config_dir)
+            .cloned()
+            .expect("provisioned passphrase for config_dir");
         self.advance_totp_window();
         let totp_code = self.generate_totp_code(totp_secret);
-        let mut ws_in = ScriptedSecretInput::from_stdin_lines([totp_code]);
+        let mut ws_in = ScriptedSecretInput::from_stdin_lines([totp_code, passphrase]);
         let _ = self
             .run_cli(
                 config_dir,
@@ -446,6 +459,7 @@ impl LokIntegrationHarness {
                     "--workspace-id",
                     &ws_id,
                     "--totp-stdin",
+                    "--passphrase-stdin",
                 ],
                 &mut ws_in,
             )

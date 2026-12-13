@@ -8,6 +8,7 @@
 
 pub mod config;
 pub mod domain;
+pub mod dpop;
 pub mod error;
 
 pub use config::ClientEnvironmentConfig;
@@ -16,6 +17,15 @@ pub use domain::{
     DeviceKeyAlgorithm, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, ResourceId, UserId,
     WORKSPACE_MANIFEST_RESOURCE_ID, WorkspaceId, WorkspaceWrappedDekDescriptor,
     WrappedKeyEnvelopeDescriptor, is_workspace_manifest_resource_id,
+};
+pub use dpop::{
+    DEVICE_ID_HEADER, DEVICE_SELF_POP_FORMAT_VERSION, DEVICE_SELF_POP_KEM_ALG_X25519,
+    DEVICE_SELF_POP_KEM_ALG_X25519_MLKEM768, DEVICE_SELF_POP_SIGNING_DOMAIN, DPOP_HEADER,
+    DPOP_HEADER_VERSION, DPOP_NONCE_B64URL_LEN, DPOP_NONCE_LEN, DPOP_SIGNATURE_B64URL_LEN,
+    EMPTY_SHA256_HEX, HTTP_DPOP_SIGNING_DOMAIN, ParsedDpopProof, build_device_self_pop_transcript,
+    build_http_dpop_transcript, canonicalize_dpop_path_and_query, canonicalize_dpop_query_pairs,
+    decode_b64url_nopad_exact, device_self_pop_kem_alg_id, encode_b64url_nopad,
+    format_dpop_proof_header, parse_canonical_dpop_timestamp, parse_dpop_proof_header,
 };
 pub use error::CoreError;
 pub use veil_crypto as crypto;

@@ -1062,7 +1062,7 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_passphrase.to_owned()]);
     let ws_out = harness
         .run_cli(
             alice_cli_cfg.path(),
@@ -1072,6 +1072,7 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
                 "--name",
                 "Display Protection Vault",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -1503,7 +1504,7 @@ async fn open_document_session_closes_async_toctou_across_await_on_failure_and_p
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_passphrase.to_owned()]);
     let ws_out = harness
         .run_cli(
             alice_cli_cfg.path(),
@@ -1513,6 +1514,7 @@ async fn open_document_session_closes_async_toctou_across_await_on_failure_and_p
                 "--name",
                 "TOCTOU Vault",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -1709,7 +1711,7 @@ async fn browse_workspace_tree_closes_async_toctou_across_watch_sync_state_await
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_passphrase.to_owned()]);
     let ws_out = harness
         .run_cli(
             alice_cli_cfg.path(),
@@ -1719,6 +1721,7 @@ async fn browse_workspace_tree_closes_async_toctou_across_watch_sync_state_await
                 "--name",
                 "Browse TOCTOU Vault",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )

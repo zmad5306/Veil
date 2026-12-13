@@ -324,6 +324,7 @@ pub async fn encrypt(
     )
     .await;
     session.purge();
+    ctx.api.clear_dpop_signer();
     let _ = ctx.registry.on_file_close();
     res
 }
@@ -670,6 +671,7 @@ pub async fn list(ctx: &mut CommandContext<'_>, args: &ListArgs) -> Result<ListO
     let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
     let res = list_inner(ctx, &mut session, args, &crypto_ws_id, &core_ws_id).await;
     session.purge();
+    ctx.api.clear_dpop_signer();
     let _ = ctx.registry.on_file_close();
     res
 }
@@ -897,6 +899,7 @@ pub async fn open(ctx: &mut CommandContext<'_>, args: &OpenArgs) -> Result<OpenO
     )
     .await;
     session.purge();
+    ctx.api.clear_dpop_signer();
     let _ = ctx.registry.on_file_close();
     res
 }
@@ -1183,6 +1186,7 @@ pub async fn update(
     )
     .await;
     session.purge();
+    ctx.api.clear_dpop_signer();
     let _ = ctx.registry.on_file_close();
     res
 }
@@ -1284,7 +1288,6 @@ async fn update_inner(
         MemoryLockPolicy::BestEffort,
     )
     .await?;
-    keypair_handle.purge_now();
 
     let existing_cipher = unwrapped.cipher_suite;
     let old_dek_key = PayloadKey::from_secret_buffer(unwrapped.dek)?;
@@ -1504,6 +1507,7 @@ async fn update_inner(
             return Err(err);
         }
     };
+    keypair_handle.purge_now();
 
     // Step 3: Update WorkspaceManifest (with IfMatch retry) to reference new_blob_name and
     // surviving collaborators (for restricted docs).
@@ -1635,6 +1639,7 @@ pub async fn share(
     )
     .await;
     session.purge();
+    ctx.api.clear_dpop_signer();
     let _ = ctx.registry.on_file_close();
     res
 }

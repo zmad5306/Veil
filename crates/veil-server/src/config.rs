@@ -93,6 +93,15 @@ pub const DEFAULT_AUDIT_DENIAL_BURST: u32 = 10;
 /// Default denied-request audit throttle window duration in seconds.
 pub const DEFAULT_AUDIT_DENIAL_WINDOW_SECS: i64 = 60;
 
+/// Default maximum allowed per-request `DPoP` clock skew in seconds (ADR-005 §3.3.2).
+pub const DEFAULT_DPOP_MAX_SKEW_SECS: i64 = 60;
+
+/// Minimum allowed `VEIL_DPOP_MAX_SKEW_SECS` value after clamping (ADR-005 §3.3.2).
+pub const MIN_DPOP_MAX_SKEW_SECS: i64 = 15;
+
+/// Maximum allowed `VEIL_DPOP_MAX_SKEW_SECS` value after clamping (ADR-005 §3.3.2).
+pub const MAX_DPOP_MAX_SKEW_SECS: i64 = 300;
+
 /// OWASP-aligned memory-hard Argon2id parameters for password hashing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Argon2Config {
@@ -181,6 +190,7 @@ impl fmt::Debug for TlsConfig {
 
 /// Runtime configuration for `veil-server`.
 #[derive(Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ServerConfig {
     /// Socket address on which the orchestration API listens.
     pub bind_addr: SocketAddr,
@@ -226,6 +236,14 @@ pub struct ServerConfig {
     /// HTTP `400 PQ_HYBRID_KEM_REQUIRED`. Defaults to `false` for backward-compatible rolling
     /// migration.
     pub require_pq_hybrid_kem: bool,
+    /// When `true` (`VEIL_REQUIRE_DEVICE_POP`), requires Ed25519 per-request `DPoP` proofs
+    /// (`X-Veil-Device-Id` + `X-Veil-DPoP`) on all sensitive routes and Ed25519 self-PoP on
+    /// `POST /v1/devices/enroll`. Defaults to `false` for ADR-005 §4.2 Phase 1/2 rollout
+    /// (with the Phase 2 one-way ratchet enforced unconditionally once upgraded).
+    pub require_device_pop: bool,
+    /// Maximum allowed absolute clock skew in seconds for `DPoP` proofs
+    /// (`VEIL_DPOP_MAX_SKEW_SECS`, default `60`, clamped to `15..=300`).
+    pub dpop_max_skew_secs: i64,
     /// Memory-hard `Argon2id` parameters for password hashing.
     pub argon2: Argon2Config,
     /// Maximum concurrent `Argon2id` hash/verify operations (`VEIL_ARGON2_MAX_CONCURRENCY`).
@@ -379,6 +397,17 @@ impl ServerConfig {
             "VEIL_REQUIRE_PQ_HYBRID_KEM",
             lookup("VEIL_REQUIRE_PQ_HYBRID_KEM").as_deref(),
         )?;
+        let require_device_pop = parse_bool_flag(
+            "VEIL_REQUIRE_DEVICE_POP",
+            lookup("VEIL_REQUIRE_DEVICE_POP").as_deref(),
+        )?;
+        let dpop_max_skew_secs = parse_clamped_positive_i64(
+            "VEIL_DPOP_MAX_SKEW_SECS",
+            lookup("VEIL_DPOP_MAX_SKEW_SECS").as_deref(),
+            DEFAULT_DPOP_MAX_SKEW_SECS,
+            MIN_DPOP_MAX_SKEW_SECS,
+            MAX_DPOP_MAX_SKEW_SECS,
+        )?;
 
         let argon2_max_concurrency = parse_positive_usize(
             "VEIL_ARGON2_MAX_CONCURRENCY",
@@ -472,6 +501,8 @@ impl ServerConfig {
             capability_claim_ttl_secs,
             exchange_session_ttl_secs,
             require_pq_hybrid_kem,
+            require_device_pop,
+            dpop_max_skew_secs,
             argon2: Argon2Config::default(),
             argon2_max_concurrency,
             argon2_max_queue_waiters,
@@ -567,6 +598,27 @@ fn parse_positive_i64(name: &str, raw: Option<&str>, default: i64) -> Result<i64
         )));
     }
     Ok(parsed)
+}
+
+fn parse_clamped_positive_i64(
+    name: &str,
+    raw: Option<&str>,
+    default: i64,
+    min: i64,
+    max: i64,
+) -> Result<i64, CoreError> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(default.clamp(min, max));
+    };
+    let parsed = value
+        .parse::<i64>()
+        .map_err(|err| CoreError::InvalidConfig(format!("invalid {name} `{value}`: {err}")))?;
+    if parsed <= 0 {
+        return Err(CoreError::InvalidConfig(format!(
+            "{name} must be a positive integer"
+        )));
+    }
+    Ok(parsed.clamp(min, max))
 }
 
 fn parse_positive_u32(name: &str, raw: Option<&str>, default: u32) -> Result<u32, CoreError> {
@@ -693,6 +745,8 @@ impl fmt::Debug for ServerConfig {
             .field("capability_claim_ttl_secs", &self.capability_claim_ttl_secs)
             .field("exchange_session_ttl_secs", &self.exchange_session_ttl_secs)
             .field("require_pq_hybrid_kem", &self.require_pq_hybrid_kem)
+            .field("require_device_pop", &self.require_device_pop)
+            .field("dpop_max_skew_secs", &self.dpop_max_skew_secs)
             .field("argon2", &self.argon2)
             .field("argon2_max_concurrency", &self.argon2_max_concurrency)
             .field("argon2_max_queue_waiters", &self.argon2_max_queue_waiters)
@@ -934,6 +988,53 @@ mod tests {
             _ => None,
         });
         assert!(bad_cfg.is_err());
+    }
+
+    #[test]
+    fn dpop_config_parses_defaults_clamps_skew_and_rejects_invalid() {
+        let default_cfg = from_lookup_with_test_key(|_| None).unwrap();
+        assert!(!default_cfg.require_device_pop);
+        assert_eq!(default_cfg.dpop_max_skew_secs, DEFAULT_DPOP_MAX_SKEW_SECS);
+
+        let enabled_cfg = from_lookup_with_test_key(|key| match key {
+            "VEIL_REQUIRE_DEVICE_POP" => Some("true".to_owned()),
+            "VEIL_DPOP_MAX_SKEW_SECS" => Some("120".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(enabled_cfg.require_device_pop);
+        assert_eq!(enabled_cfg.dpop_max_skew_secs, 120);
+        let debug_str = format!("{enabled_cfg:?}");
+        assert!(debug_str.contains("require_device_pop: true"));
+        assert!(debug_str.contains("dpop_max_skew_secs: 120"));
+
+        // Values below 15 clamp up to 15; values above 300 clamp down to 300.
+        let clamped_low = from_lookup_with_test_key(|key| {
+            (key == "VEIL_DPOP_MAX_SKEW_SECS").then(|| "5".to_owned())
+        })
+        .unwrap();
+        assert_eq!(clamped_low.dpop_max_skew_secs, MIN_DPOP_MAX_SKEW_SECS);
+
+        let clamped_high = from_lookup_with_test_key(|key| {
+            (key == "VEIL_DPOP_MAX_SKEW_SECS").then(|| "9999".to_owned())
+        })
+        .unwrap();
+        assert_eq!(clamped_high.dpop_max_skew_secs, MAX_DPOP_MAX_SKEW_SECS);
+
+        // Invalid boolean or non-positive / non-integer skew must fail closed.
+        for (env_key, bad_val) in [
+            ("VEIL_REQUIRE_DEVICE_POP", "sometimes"),
+            ("VEIL_DPOP_MAX_SKEW_SECS", "0"),
+            ("VEIL_DPOP_MAX_SKEW_SECS", "-10"),
+            ("VEIL_DPOP_MAX_SKEW_SECS", "not_a_number"),
+        ] {
+            let err = from_lookup_with_test_key(|key| (key == env_key).then(|| bad_val.to_owned()))
+                .unwrap_err();
+            assert!(
+                matches!(err, CoreError::InvalidConfig(_)),
+                "{env_key}={bad_val} must fail closed"
+            );
+        }
     }
 
     #[test]

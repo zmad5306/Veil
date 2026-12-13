@@ -4043,6 +4043,7 @@ pub async fn wiki_create_subpage_inner(
     if let Some(pw_handle) = passphrase_handle {
         pw_handle.purge_now();
     }
+    let dpop_api = state.api_client_for_keypair(&device_id, resolved_keypair.handle());
 
     state.verify_workspace_mutation_continuity(
         active_session_id,
@@ -4194,7 +4195,6 @@ pub async fn wiki_create_subpage_inner(
 
     match plan {
         SubpagePlan::DirectInFolder { subpage_path } => {
-            resolved_keypair.release_if_ephemeral();
             // Default to O(1) team-pool `WKEK -> DEK` wrapping unless `restricted: true`
             // or explicit collaborators were requested.
             let use_restricted =
@@ -4203,6 +4203,7 @@ pub async fn wiki_create_subpage_inner(
                 let empty_tracked = BTreeSet::new();
                 collect_target_device_pubkeys_with_guard(
                     state,
+                    &dpop_api,
                     &session_handle,
                     &core_ws_id,
                     None,
@@ -4353,8 +4354,7 @@ pub async fn wiki_create_subpage_inner(
             let create_env_res = {
                 let session_snapshot = session_handle.with_lock(|s| s.clone());
                 let res = if let Some(ref wwd) = workspace_wrapped_dek {
-                    state
-                        .api_client()
+                    dpop_api
                         .create_workspace_wrapped_resource(
                             &session_snapshot.access_token,
                             session_snapshot.step_up_token.as_ref(),
@@ -4368,8 +4368,7 @@ pub async fn wiki_create_subpage_inner(
                         )
                         .await
                 } else {
-                    state
-                        .api_client()
+                    dpop_api
                         .create_resource_envelopes(
                             &session_snapshot.access_token,
                             session_snapshot.step_up_token.as_ref(),
@@ -4386,6 +4385,7 @@ pub async fn wiki_create_subpage_inner(
                 drop(session_snapshot);
                 res
             };
+            resolved_keypair.release_if_ephemeral();
             if let Err(err) = create_env_res {
                 rollback_uncommitted_blob(
                     backend.as_ref(),
@@ -4477,7 +4477,7 @@ pub async fn wiki_create_subpage_inner(
             let parent_retrieved = {
                 let session_snapshot = session_handle.with_lock(|s| s.clone());
                 let res = ephemeral_retrieve_verified(
-                    state.api_client(),
+                    &dpop_api,
                     state.session_store(),
                     &session_snapshot,
                     state.pinned_capability_key_fingerprint(),
@@ -4520,7 +4520,7 @@ pub async fn wiki_create_subpage_inner(
             let parent_unwrapped = {
                 let session_snapshot = session_handle.with_lock(|s| s.clone());
                 let res = unwrap_document_dek_dual_mode(
-                    state.api_client(),
+                    &dpop_api,
                     state.session_store(),
                     &session_snapshot,
                     state.pinned_capability_key_fingerprint(),
@@ -4548,7 +4548,6 @@ pub async fn wiki_create_subpage_inner(
                     Err(err) => return Err(err.into()),
                 }
             };
-            resolved_keypair.release_if_ephemeral();
 
             let parent_is_workspace_wrapped = parent_unwrapped.mode.is_workspace_wrapped();
             let parent_cipher = parent_unwrapped.cipher_suite;
@@ -4649,6 +4648,7 @@ pub async fn wiki_create_subpage_inner(
 
                 collect_target_device_pubkeys_with_guard(
                     state,
+                    &dpop_api,
                     &session_handle,
                     &core_ws_id,
                     Some(&parent_resource_id),
@@ -4789,8 +4789,7 @@ pub async fn wiki_create_subpage_inner(
             let create_sub_env_res = {
                 let session_snapshot = session_handle.with_lock(|s| s.clone());
                 let res = if let Some(ref wwd) = subpage_workspace_wrapped_dek {
-                    state
-                        .api_client()
+                    dpop_api
                         .create_workspace_wrapped_resource(
                             &session_snapshot.access_token,
                             session_snapshot.step_up_token.as_ref(),
@@ -4804,8 +4803,7 @@ pub async fn wiki_create_subpage_inner(
                         )
                         .await
                 } else {
-                    state
-                        .api_client()
+                    dpop_api
                         .create_resource_envelopes(
                             &session_snapshot.access_token,
                             session_snapshot.step_up_token.as_ref(),
@@ -4822,6 +4820,7 @@ pub async fn wiki_create_subpage_inner(
                 drop(session_snapshot);
                 res
             };
+            resolved_keypair.release_if_ephemeral();
             if let Err(err) = create_sub_env_res {
                 rollback_uncommitted_blob(
                     backend.as_ref(),

@@ -678,7 +678,7 @@ async fn view_only_binary_ipc_delivers_exact_raw_bytes_for_pdf_png_jpeg_webp_wit
 
     h.advance_totp_window();
     let ws_code = h.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_passphrase.to_owned()]);
     let ws_out = h
         .run_cli(
             &alice_cfg,
@@ -688,6 +688,7 @@ async fn view_only_binary_ipc_delivers_exact_raw_bytes_for_pdf_png_jpeg_webp_wit
                 "--name",
                 "Board Vault",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -936,7 +937,7 @@ async fn view_only_rejects_unsupported_formats_and_spoofed_magic_bytes() {
 
     h.advance_totp_window();
     let ws_code = h.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_passphrase.to_owned()]);
     let ws_out = h
         .run_cli(
             &alice_cfg,
@@ -946,6 +947,7 @@ async fn view_only_rejects_unsupported_formats_and_spoofed_magic_bytes() {
                 "--name",
                 "Spoof Test Vault",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -1087,7 +1089,7 @@ async fn view_only_enforces_session_continuity_expiry_and_purge_registry_hooks()
 
     h.advance_totp_window();
     let ws_code = h.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_passphrase.to_owned()]);
     let ws_out = h
         .run_cli(
             &alice_cfg,
@@ -1097,6 +1099,7 @@ async fn view_only_enforces_session_continuity_expiry_and_purge_registry_hooks()
                 "--name",
                 "Lifecycle Vault",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -1341,7 +1344,7 @@ async fn view_only_rejects_oversized_payload_and_keeps_viewer_state_clean_under_
 
     h.advance_totp_window();
     let ws_code = h.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_passphrase.to_owned()]);
     let ws_out = h
         .run_cli(
             &alice_cfg,
@@ -1351,6 +1354,7 @@ async fn view_only_rejects_oversized_payload_and_keeps_viewer_state_clean_under_
                 "--name",
                 "Limit & Race Vault",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -1491,7 +1495,7 @@ async fn mandatory_watermark_enforced_in_fetch_view_only_payload_and_fail_closed
         .await;
     h.advance_totp_window();
     let ws_code = h.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_passphrase.to_owned()]);
     let ws_out = h
         .run_cli(
             &alice_cfg,
@@ -1501,6 +1505,7 @@ async fn mandatory_watermark_enforced_in_fetch_view_only_payload_and_fail_closed
                 "--name",
                 "Watermark Viewer Vault",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -1759,7 +1764,7 @@ async fn viewer_state_clears_per_document_on_direct_close_and_workspace_switch()
         .await;
     h.advance_totp_window();
     let ws1_code = h.generate_totp_code(&alice_totp);
-    let mut ws1_in = ScriptedSecretInput::from_stdin_lines([ws1_code]);
+    let mut ws1_in = ScriptedSecretInput::from_stdin_lines([ws1_code, alice_passphrase.to_owned()]);
     let ws1_out = h
         .run_cli(
             &alice_cfg,
@@ -1769,6 +1774,7 @@ async fn viewer_state_clears_per_document_on_direct_close_and_workspace_switch()
                 "--name",
                 "Cleanup Vault One",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws1_in,
         )
@@ -1779,7 +1785,7 @@ async fn viewer_state_clears_per_document_on_direct_close_and_workspace_switch()
 
     h.advance_totp_window();
     let ws2_code = h.generate_totp_code(&alice_totp);
-    let mut ws2_in = ScriptedSecretInput::from_stdin_lines([ws2_code]);
+    let mut ws2_in = ScriptedSecretInput::from_stdin_lines([ws2_code, alice_passphrase.to_owned()]);
     let ws2_out = h
         .run_cli(
             &alice_cfg,
@@ -1789,6 +1795,7 @@ async fn viewer_state_clears_per_document_on_direct_close_and_workspace_switch()
                 "--name",
                 "Cleanup Vault Two",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws2_in,
         )

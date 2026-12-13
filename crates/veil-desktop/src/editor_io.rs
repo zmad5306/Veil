@@ -1703,13 +1703,14 @@ impl EditorIoService {
         if let Some(pw_handle) = passphrase_handle {
             pw_handle.purge_now();
         }
+        let dpop_api = state.api_client_for_keypair(&device_id, resolved_keypair.handle());
 
         // Step 3: Live Editable capability verification against veil-server (offline-verifying
         // the pinned Ed25519 signature) so revoked or downgraded ViewOnly principals fail closed.
         let retrieved = {
             let session_snapshot = save_ctx.session_handle.with_lock(|s| s.clone());
             let res = ephemeral_retrieve_verified(
-                state.api_client(),
+                &dpop_api,
                 state.session_store(),
                 &session_snapshot,
                 state.pinned_capability_key_fingerprint(),
@@ -1761,7 +1762,7 @@ impl EditorIoService {
         let unwrapped = {
             let session_snapshot = save_ctx.session_handle.with_lock(|s| s.clone());
             let res = unwrap_document_dek_dual_mode(
-                state.api_client(),
+                &dpop_api,
                 state.session_store(),
                 &session_snapshot,
                 state.pinned_capability_key_fingerprint(),
@@ -1913,7 +1914,6 @@ impl EditorIoService {
                 resolved_keypair.handle(),
             )
             .await?;
-            resolved_keypair.release_if_ephemeral();
             current_dek_handle.purge_now();
 
             state.verify_save_session_continuity(
@@ -1979,6 +1979,7 @@ impl EditorIoService {
 
                 collect_target_device_pubkeys(
                     state,
+                    &dpop_api,
                     &save_ctx.session_handle,
                     expected_session_id,
                     doc_id,
@@ -2176,8 +2177,7 @@ impl EditorIoService {
             let rotate_res = {
                 let session_snapshot = save_ctx.session_handle.with_lock(|s| s.clone());
                 let res = if let Some(ref wwd) = rotated_workspace_dek {
-                    state
-                        .api_client()
+                    dpop_api
                         .rotate_workspace_wrapped_dek(
                             &session_snapshot.access_token,
                             session_snapshot.step_up_token.as_ref(),
@@ -2191,8 +2191,7 @@ impl EditorIoService {
                         )
                         .await
                 } else {
-                    state
-                        .api_client()
+                    dpop_api
                         .rotate_keys_checked(
                             &session_snapshot.access_token,
                             session_snapshot.step_up_token.as_ref(),
@@ -2209,6 +2208,7 @@ impl EditorIoService {
                 drop(session_snapshot);
                 res
             };
+            resolved_keypair.release_if_ephemeral();
 
             let rotate_resp = match rotate_res {
                 Ok(resp) => resp,
@@ -2663,10 +2663,11 @@ pub(crate) async fn unlock_manifest_with_mode(
     requested_mode: Option<CapabilityAccessMode>,
 ) -> Result<Option<UnlockedManifestContext>, DesktopError> {
     let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+    let dpop_api = state.api_client_for_keypair(device_id, keypair_handle);
     let retrieve_res = {
         let session_snapshot = session_handle.with_lock(|s| s.clone());
         let res = ephemeral_retrieve_verified(
-            state.api_client(),
+            &dpop_api,
             state.session_store(),
             &session_snapshot,
             state.pinned_capability_key_fingerprint(),
@@ -2843,6 +2844,7 @@ pub(crate) async fn rollback_uncommitted_blob(
 #[allow(clippy::too_many_arguments)]
 async fn collect_target_device_pubkeys(
     state: &DesktopAppState,
+    api: &veil_cli::VeilApiClient,
     session_handle: &SharedSecretHandle<LocalSession>,
     expected_session_id: Uuid,
     doc_id: Uuid,
@@ -2861,6 +2863,7 @@ async fn collect_target_device_pubkeys(
 > {
     collect_target_device_pubkeys_with_guard(
         state,
+        api,
         session_handle,
         core_ws_id,
         Some(resource_id),
@@ -2875,6 +2878,7 @@ async fn collect_target_device_pubkeys(
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(crate) async fn collect_target_device_pubkeys_with_guard<F>(
     state: &DesktopAppState,
+    api: &veil_cli::VeilApiClient,
     session_handle: &SharedSecretHandle<LocalSession>,
     core_ws_id: &WorkspaceId,
     resource_id: Option<&ResourceId>,
@@ -2901,10 +2905,7 @@ where
     verify_continuity()?;
     let own_devices = {
         let session_snapshot = session_handle.with_lock(|s| s.clone());
-        let res = state
-            .api_client()
-            .list_devices(&session_snapshot.access_token)
-            .await;
+        let res = api.list_devices(&session_snapshot.access_token).await;
         drop(session_snapshot);
         res?
     };
@@ -2937,8 +2938,7 @@ where
         let user_id = UserId::new(raw_user_id)?;
         let resp = {
             let session_snapshot = session_handle.with_lock(|s| s.clone());
-            let res = state
-                .api_client()
+            let res = api
                 .get_user_device_public_keys(
                     &session_snapshot.access_token,
                     session_snapshot.step_up_token.as_ref(),
@@ -2977,8 +2977,7 @@ where
         verify_continuity()?;
         let lookup_res = {
             let session_snapshot = session_handle.with_lock(|s| s.clone());
-            let res = state
-                .api_client()
+            let res = api
                 .get_user_device_public_keys(
                     &session_snapshot.access_token,
                     session_snapshot.step_up_token.as_ref(),

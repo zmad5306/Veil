@@ -159,6 +159,13 @@ impl KeyVaultStore for SpyKeyVaultStore {
             .await
     }
 
+    async fn summarize_user_active_dpop_devices(
+        &self,
+        user_id: &UserId,
+    ) -> Result<veil_server::AccountDpopDeviceSummary, ServerError> {
+        self.inner.summarize_user_active_dpop_devices(user_id).await
+    }
+
     async fn update_device_trust_posture(
         &self,
         device_id: &DeviceId,
@@ -5676,6 +5683,7 @@ async fn require_pq_hybrid_kem_rejects_workspace_wrapped_dek_writes_until_wkek_r
             algorithm: DevicePublicKeyAlgorithm::X25519,
             public_key_x25519: *bob_classical_kp.public_key().as_bytes(),
             public_key_mlkem768: None,
+            public_key_ed25519: None,
             trust_posture: DeviceTrustPosture::Managed,
             hardware_isolation_posture: HardwareIsolationPosture::default(),
             label: Some("Bob Legacy".to_owned()),

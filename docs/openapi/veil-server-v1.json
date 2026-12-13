@@ -30,6 +30,18 @@
         "in": "header",
         "name": "X-Veil-Bootstrap-Token",
         "description": "One-time bootstrap secret for initial administrator provisioning."
+      },
+      "deviceId": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Veil-Device-Id",
+        "description": "Opaque caller device identifier bound to the Ed25519 DPoP signature in X-Veil-DPoP."
+      },
+      "deviceDpop": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Veil-DPoP",
+        "description": "Per-request Ed25519 Device Proof-of-Possession header (`v1.<ts_unix_secs>.<nonce_b64url>.<sig_b64url>`) binding method, canonical RFC 3986 path+query, device_id, timestamp, nonce, access token, step-up token, and raw request body."
       }
     },
     "schemas": {
@@ -43,7 +55,12 @@
             "properties": {
               "code": { "type": "string" },
               "message": { "type": "string" },
-              "retry_after_seconds": { "type": "integer", "minimum": 1 }
+              "retry_after_seconds": { "type": "integer", "minimum": 1 },
+              "server_time_utc": {
+                "type": "string",
+                "format": "date-time",
+                "description": "Authoritative server UTC timestamp populated on 401 DPOP_CLOCK_SKEW_EXCEEDED for client clock-skew recovery."
+              }
             }
           }
         }
@@ -570,6 +587,26 @@
             "format": "byte",
             "description": "Base64-encoded 1,184-byte FIPS 203 ML-KEM-768 encapsulation key (required iff algorithm is x25519-mlkem768)."
           },
+          "public_key_ed25519_b64": {
+            "type": "string",
+            "format": "byte",
+            "description": "Standard Base64-encoded 32-byte Ed25519 device DPoP verifying key (required when VEIL_REQUIRE_DEVICE_POP=true)."
+          },
+          "device_self_pop_ts_unix_secs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "UTC Unix timestamp in seconds bound into the inline device_self_pop_sig_b64 proof."
+          },
+          "device_self_pop_nonce_b64": {
+            "type": "string",
+            "format": "byte",
+            "description": "Standard Base64-encoded 16-byte single-use nonce bound into the inline device_self_pop_sig_b64 proof."
+          },
+          "device_self_pop_sig_b64": {
+            "type": "string",
+            "format": "byte",
+            "description": "Standard Base64-encoded 64-byte Ed25519 self-PoP signature over the canonical veil-v1-device-self-pop binary transcript."
+          },
           "label": { "type": "string" }
         }
       },
@@ -593,6 +630,11 @@
             "type": "string",
             "format": "byte",
             "description": "Base64-encoded 1,184-byte FIPS 203 ML-KEM-768 encapsulation key (present iff algorithm is x25519-mlkem768)."
+          },
+          "public_key_ed25519_b64": {
+            "type": "string",
+            "format": "byte",
+            "description": "Standard Base64-encoded 32-byte Ed25519 device DPoP verifying key (present when enrolled with DPoP)."
           },
           "algorithm": { "type": "string", "enum": ["x25519", "x25519-mlkem768"] },
           "trust_posture": {
@@ -665,6 +707,11 @@
                   "type": "string",
                   "format": "byte",
                   "description": "Base64-encoded 1,184-byte FIPS 203 ML-KEM-768 encapsulation key (present iff algorithm is x25519-mlkem768)."
+                },
+                "public_key_ed25519_b64": {
+                  "type": "string",
+                  "format": "byte",
+                  "description": "Standard Base64-encoded 32-byte Ed25519 device DPoP verifying key (present when enrolled with DPoP)."
                 },
                 "algorithm": { "type": "string", "enum": ["x25519", "x25519-mlkem768"] },
                 "trust_posture": {

@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 use veil_core::crypto::{
-    CipherSuite, KeyWrapAlgorithm, ML_KEM_768_CIPHERTEXT_LEN, ML_KEM_768_PUBLIC_KEY_LEN,
-    MlKem768PublicKey,
+    CipherSuite, ED25519_PUBLIC_KEY_LEN as CORE_ED25519_PUBLIC_KEY_LEN, Ed25519VerifyingKey,
+    KeyWrapAlgorithm, ML_KEM_768_CIPHERTEXT_LEN, ML_KEM_768_PUBLIC_KEY_LEN, MlKem768PublicKey,
 };
 use veil_core::storage::BlobId;
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId, is_workspace_manifest_resource_id};
@@ -32,6 +32,9 @@ use crate::error::ServerError;
 
 /// Required byte length for an X25519 public key.
 pub const X25519_PUBLIC_KEY_LEN: usize = 32;
+
+/// Required byte length for an Ed25519 device `DPoP` verifying key (ADR-005 §2.2).
+pub const ED25519_PUBLIC_KEY_LEN: usize = CORE_ED25519_PUBLIC_KEY_LEN;
 
 /// Required byte length for an ML-KEM-768 public encapsulation key (NIST FIPS 203).
 pub const MLKEM768_PUBLIC_KEY_LEN: usize = ML_KEM_768_PUBLIC_KEY_LEN;
@@ -349,6 +352,8 @@ pub struct DevicePublicKeyRecord {
     /// Optional validated 1,184-byte ML-KEM-768 encapsulation key (present iff `x25519-mlkem768`).
     /// Heap-allocated (`Vec<u8>`) to keep async store futures compact.
     pub public_key_mlkem768: Option<Vec<u8>>,
+    /// Optional validated 32-byte Ed25519 device `DPoP` verifying key (ADR-005 §4.1).
+    pub public_key_ed25519: Option<[u8; ED25519_PUBLIC_KEY_LEN]>,
     /// Asymmetric key algorithm (`x25519` or `x25519-mlkem768`).
     pub algorithm: DevicePublicKeyAlgorithm,
     /// Device trust posture used by ABAC policies.
@@ -380,6 +385,14 @@ impl DevicePublicKeyRecord {
             .map(|bytes| BASE64_STANDARD.encode(bytes))
     }
 
+    /// Encodes the optional 32-byte Ed25519 `DPoP` public key as standard Base64.
+    #[must_use]
+    pub fn public_key_ed25519_b64(&self) -> Option<String> {
+        self.public_key_ed25519
+            .as_ref()
+            .map(|bytes| BASE64_STANDARD.encode(bytes))
+    }
+
     /// Returns the SHA-256 hex fingerprint of the X25519 public key for audit logging.
     #[must_use]
     pub fn fingerprint_hex(&self) -> String {
@@ -392,6 +405,14 @@ impl DevicePublicKeyRecord {
         self.public_key_mlkem768
             .as_ref()
             .map(|bytes| hex::encode(Sha256::digest(bytes)))
+    }
+
+    /// Returns the SHA-256 hex fingerprint of the optional Ed25519 `DPoP` public key for audit logging.
+    #[must_use]
+    pub fn public_key_ed25519_fingerprint_hex(&self) -> Option<String> {
+        self.public_key_ed25519
+            .as_ref()
+            .map(public_key_fingerprint_hex)
     }
 
     /// Converts this full record into a compact [`RegisteredDeviceKey`] summary.
@@ -793,10 +814,47 @@ pub fn validate_envelope_device_algorithm_compatibility(
     }
 }
 
+/// Validates a raw 32-byte Ed25519 device `DPoP` verifying key, rejecting wrong
+/// lengths, invalid curve encodings, and small-order/weak torsion points.
+pub fn validate_ed25519_public_key(
+    bytes: &[u8],
+) -> Result<[u8; ED25519_PUBLIC_KEY_LEN], ServerError> {
+    let key =
+        Ed25519VerifyingKey::try_from_slice(bytes).map_err(|err| ServerError::BadRequest {
+            code: "INVALID_PUBLIC_KEY",
+            message: format!("invalid Ed25519 public key: {err}"),
+        })?;
+    Ok(*key.as_bytes())
+}
+
+/// Decodes a standard Base64-encoded Ed25519 public key and validates it with
+/// [`validate_ed25519_public_key`].
+pub fn decode_and_validate_ed25519_b64(
+    encoded: &str,
+) -> Result<[u8; ED25519_PUBLIC_KEY_LEN], ServerError> {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_PUBLIC_KEY",
+            message: "public_key_ed25519_b64 must not be empty".to_owned(),
+        });
+    }
+    let decoded = BASE64_STANDARD
+        .decode(trimmed)
+        .map_err(|_| ServerError::BadRequest {
+            code: "INVALID_PUBLIC_KEY",
+            message: "public_key_ed25519_b64 is not valid standard Base64".to_owned(),
+        })?;
+    validate_ed25519_public_key(&decoded)
+}
+
 /// Validates structural and lifecycle invariants of a [`DevicePublicKeyRecord`]
 /// before persistence (matching the PostgreSQL `CHECK` constraints).
 pub fn validate_device_record(record: &DevicePublicKeyRecord) -> Result<(), ServerError> {
     validate_x25519_public_key(&record.public_key_x25519)?;
+    if let Some(ed25519_bytes) = record.public_key_ed25519.as_ref() {
+        let _ = validate_ed25519_public_key(ed25519_bytes)?;
+    }
     match (record.algorithm, record.public_key_mlkem768.as_deref()) {
         (DevicePublicKeyAlgorithm::X25519, None) => {}
         (DevicePublicKeyAlgorithm::X25519, Some(_)) => {

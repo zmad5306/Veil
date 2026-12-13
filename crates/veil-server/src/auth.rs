@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use uuid::Uuid;
-use veil_core::UserId;
+use veil_core::{DeviceId, UserId};
 
 use crate::config::{Argon2Config, ServerConfig};
 use crate::error::ServerError;
@@ -111,6 +111,8 @@ pub struct SessionClaims {
     pub session_id: Uuid,
     /// Account authorization role.
     pub role: AccountRole,
+    /// Optional `device_id` permanently bound to this session upon first verified `DPoP` proof or enrollment.
+    pub device_id: Option<DeviceId>,
     /// Whether mandatory TOTP MFA verification has been completed for this request.
     pub totp_verified: bool,
     /// Timestamp when the verified TOTP step-up assertion was issued, if present.
@@ -522,6 +524,7 @@ impl AuthService {
         let session = SessionRecord {
             session_id,
             user_id: account.user_id.clone(),
+            device_id: None,
             access_token_hash: hash_token(access_token.expose_secret()),
             refresh_token_hash: hash_token(refresh_token.expose_secret()),
             access_expires_at,
@@ -609,18 +612,20 @@ impl AuthService {
             username: account.username,
             session_id: session.session_id,
             role: account.role,
+            device_id: session.device_id,
             totp_verified: false,
             totp_verified_at: None,
             expires_at: session.access_expires_at,
         })
     }
 
-    /// Exchanges a valid refresh token for a freshly rotated access + refresh
-    /// token pair. Rejects expired, revoked, or inactive-account sessions.
-    pub async fn refresh_session(
+    /// Validates a refresh token against the store without rotating it, returning
+    /// the live `(AccountRecord, SessionRecord)` so callers (e.g., `POST /v1/auth/refresh`)
+    /// can enforce per-request `DPoP` strictly before rotating session tokens.
+    pub async fn inspect_refresh_session(
         &self,
         raw_refresh_token: &SecretString,
-    ) -> Result<IssuedSession, ServerError> {
+    ) -> Result<(AccountRecord, SessionRecord), ServerError> {
         let token_hash = hash_token(raw_refresh_token.expose_secret());
         let session = self
             .store
@@ -649,6 +654,19 @@ impl AuthService {
             return Err(ServerError::SessionExpired);
         }
 
+        Ok((account, session))
+    }
+
+    /// Completes refresh-token rotation for a previously validated `(account, session)` pair,
+    /// preserving any bound `sessions.device_id`.
+    pub async fn rotate_verified_refresh_session(
+        &self,
+        account: &AccountRecord,
+        session: &SessionRecord,
+        raw_refresh_token: &SecretString,
+    ) -> Result<IssuedSession, ServerError> {
+        let now = self.clock.now();
+        let token_hash = hash_token(raw_refresh_token.expose_secret());
         let new_access_token = generate_opaque_token();
         let new_refresh_token = generate_opaque_token();
         let new_access_expires_at = now + TimeDelta::seconds(self.config.access_token_ttl_secs);
@@ -689,6 +707,17 @@ impl AuthService {
             refresh_expires_at: new_refresh_expires_at,
             totp_enrolled,
         })
+    }
+
+    /// Exchanges a valid refresh token for a freshly rotated access + refresh
+    /// token pair. Rejects expired, revoked, or inactive-account sessions.
+    pub async fn refresh_session(
+        &self,
+        raw_refresh_token: &SecretString,
+    ) -> Result<IssuedSession, ServerError> {
+        let (account, session) = self.inspect_refresh_session(raw_refresh_token).await?;
+        self.rotate_verified_refresh_session(&account, &session, raw_refresh_token)
+            .await
     }
 
     /// Immediately revokes the caller's session and bound step-up assertions.
