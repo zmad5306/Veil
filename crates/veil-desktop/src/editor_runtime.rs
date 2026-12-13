@@ -2846,6 +2846,13 @@ impl EditorRuntimeManager {
             })
         });
 
+        let weak_doc_path_sync = Arc::downgrade(self);
+        state.register_document_path_sync_hook(move |doc_id, virtual_path, original_filename| {
+            weak_doc_path_sync.upgrade().is_some_and(|manager| {
+                manager.sync_session_path(doc_id, virtual_path, original_filename)
+            })
+        });
+
         let weak_loss = Arc::downgrade(self);
         state.register_document_loss_hook(move || {
             weak_loss.upgrade().map_or(0, |manager| {
@@ -2871,6 +2878,24 @@ impl EditorRuntimeManager {
             });
 
         hook_id
+    }
+
+    /// Synchronizes `virtual_path` and `original_filename` on an open in-memory editor
+    /// session after a workspace rename or move so `get_buffer`, edit buffers, and UI headers
+    /// stay aligned with the authoritative `WorkspaceManifest` path.
+    pub fn sync_session_path(
+        &self,
+        document_session_id: Uuid,
+        virtual_path: &str,
+        original_filename: &str,
+    ) -> bool {
+        let mut guard = lock_unpoisoned(&self.inner);
+        let Some(session) = guard.sessions.get_mut(&document_session_id) else {
+            return false;
+        };
+        virtual_path.clone_into(&mut session.virtual_path);
+        original_filename.clone_into(&mut session.original_filename);
+        true
     }
 
     /// Returns the active [`EditorRuntimeConfig`].

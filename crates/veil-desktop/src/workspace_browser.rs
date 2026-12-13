@@ -625,30 +625,63 @@ struct FolderAccumulator {
 }
 
 impl FolderAccumulator {
+    /// Computes `(missing_nodes, missing_path_bytes)` for `folder_segments` without
+    /// mutating `self`, enabling atomic budget charging prior to tree insertion.
+    fn missing_folder_cost(&self, folder_segments: &[String]) -> (usize, usize) {
+        let mut current_existing: Option<&FolderAccumulator> = Some(self);
+        let mut running_path_len = 0_usize;
+        let mut needed_nodes = 0_usize;
+        let mut needed_bytes = 0_usize;
+        for segment in folder_segments {
+            running_path_len = running_path_len
+                .saturating_add(1)
+                .saturating_add(segment.len());
+            if let Some(existing) = current_existing.and_then(|node| node.subfolders.get(segment)) {
+                current_existing = Some(existing);
+            } else {
+                current_existing = None;
+                needed_nodes = needed_nodes.saturating_add(1);
+                // Account for both `Folder::name` and full materialized `Folder::path`.
+                let folder_bytes = segment.len().saturating_add(running_path_len);
+                needed_bytes = needed_bytes.saturating_add(folder_bytes);
+            }
+        }
+        (needed_nodes, needed_bytes)
+    }
+
+    fn try_insert_folder(
+        &mut self,
+        folder_segments: &[String],
+        budget: &mut TreeExpansionBudget,
+    ) -> Result<(), DesktopError> {
+        let (needed_nodes, needed_bytes) = self.missing_folder_cost(folder_segments);
+        if needed_nodes > 0 || needed_bytes > 0 {
+            budget.try_charge(needed_nodes, needed_bytes)?;
+        }
+        let mut current = self;
+        for segment in folder_segments {
+            current = current.subfolders.entry(segment.clone()).or_default();
+        }
+        Ok(())
+    }
+
     fn try_insert_file(
         &mut self,
         folder_segments: &[String],
         entry: WorkspaceBrowserEntryDto,
         budget: &mut TreeExpansionBudget,
     ) -> Result<(), DesktopError> {
-        let mut current = self;
-        let mut running_path_len = 0_usize;
-        for segment in folder_segments {
-            running_path_len = running_path_len
-                .saturating_add(1)
-                .saturating_add(segment.len());
-            current = match current.subfolders.entry(segment.clone()) {
-                std::collections::btree_map::Entry::Occupied(occ) => occ.into_mut(),
-                std::collections::btree_map::Entry::Vacant(vac) => {
-                    // Account for both `Folder::name` and full materialized `Folder::path`.
-                    let folder_bytes = segment.len().saturating_add(running_path_len);
-                    budget.try_charge(1, folder_bytes)?;
-                    vac.insert(FolderAccumulator::default())
-                }
-            };
-        }
+        let (missing_folder_nodes, missing_folder_bytes) =
+            self.missing_folder_cost(folder_segments);
         let file_bytes = entry.name.len().saturating_add(entry.virtual_path.len());
-        budget.try_charge(1, file_bytes)?;
+        let total_nodes = missing_folder_nodes.saturating_add(1);
+        let total_bytes = missing_folder_bytes.saturating_add(file_bytes);
+        budget.try_charge(total_nodes, total_bytes)?;
+
+        let mut current = self;
+        for segment in folder_segments {
+            current = current.subfolders.entry(segment.clone()).or_default();
+        }
         current.files.push(entry);
         Ok(())
     }
@@ -734,6 +767,20 @@ fn split_virtual_path(virtual_path: &str) -> (Vec<String>, String) {
     (segments, leaf)
 }
 
+fn split_folder_segments(folder_path: &str) -> Vec<String> {
+    if folder_path.contains('\\')
+        || crate::document_create::contains_forbidden_control_or_bidi(folder_path)
+    {
+        return Vec::new();
+    }
+    folder_path
+        .split('/')
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 fn bound_folder_segments(mut segments: Vec<String>) -> Vec<String> {
     if segments.len() <= MAX_TREE_DEPTH {
         return segments;
@@ -759,6 +806,12 @@ pub fn try_build_workspace_tree_with_limits(
             listing.entries.len()
         )));
     }
+    if listing.folders.len() > max_nodes {
+        return Err(DesktopError::SecurityPolicyViolation(format!(
+            "workspace folder list exceeds maximum safe node budget ({} > {max_nodes})",
+            listing.folders.len()
+        )));
+    }
 
     let mut budget = TreeExpansionBudget::new(max_nodes, max_path_bytes);
     let mut root = FolderAccumulator::default();
@@ -780,6 +833,15 @@ pub fn try_build_workspace_tree_with_limits(
             conflict_file_count += 1;
         }
         enriched_entries.push(entry);
+    }
+
+    for raw_folder in &listing.folders {
+        let raw_segments = split_folder_segments(raw_folder);
+        if raw_segments.is_empty() {
+            continue;
+        }
+        let bounded_segments = bound_folder_segments(raw_segments);
+        root.try_insert_folder(&bounded_segments, &mut budget)?;
     }
 
     enriched_entries.sort_by(|a, b| {
@@ -871,6 +933,20 @@ pub fn build_workspace_tree(
             conflict_file_count += 1;
         }
         enriched_entries.push(entry);
+    }
+
+    for raw_folder in listing.folders.iter().take(MAX_WORKSPACE_TREE_NODES) {
+        let raw_segments = split_folder_segments(raw_folder);
+        if raw_segments.is_empty() {
+            continue;
+        }
+        let bounded_segments = bound_folder_segments(raw_segments);
+        if root
+            .try_insert_folder(&bounded_segments, &mut budget)
+            .is_err()
+        {
+            break;
+        }
     }
 
     enriched_entries.sort_by(|a, b| {
@@ -2146,6 +2222,7 @@ mod tests {
                     conflict_blobs: Vec::new(),
                 },
             ],
+            folders: Vec::new(),
             unindexed_blobs: Vec::new(),
         };
 
@@ -2287,6 +2364,7 @@ mod tests {
                 sync_status: "synced".to_owned(),
                 conflict_blobs: Vec::new(),
             }],
+            folders: Vec::new(),
             unindexed_blobs: Vec::new(),
         };
 
@@ -2340,6 +2418,7 @@ mod tests {
                 sync_status: "synced".to_owned(),
                 conflict_blobs: Vec::new(),
             }],
+            folders: Vec::new(),
             unindexed_blobs: Vec::new(),
         };
 
@@ -2399,6 +2478,7 @@ mod tests {
                     make_entry(format!("/{prefix}/file.txt"), i)
                 })
                 .collect(),
+            folders: Vec::new(),
             unindexed_blobs: Vec::new(),
         };
         let err = try_build_workspace_tree_with_limits(
@@ -2424,6 +2504,315 @@ mod tests {
         .unwrap_err();
         assert!(
             matches!(err_bytes, DesktopError::SecurityPolicyViolation(ref m) if m.contains("path byte budget"))
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn workspace_tree_materializes_empty_nested_folders_with_sorting_and_dedup() {
+        let listing = WorkspaceEntriesDto {
+            workspace_id: "ws_11111111-1111-4111-8111-111111111111".to_owned(),
+            display_name: "Folders Vault".to_owned(),
+            manifest_revision: 3,
+            manifest_blob_id: "blob_manifest_folders".to_owned(),
+            access_mode: CapabilityAccessMode::Editable,
+            entries: vec![
+                WorkspaceEntryDto {
+                    virtual_path: "/Notes.txt".to_owned(),
+                    resource_id: Some("res_notes".to_owned()),
+                    opaque_blob_id: "blob_notes".to_owned(),
+                    size_bytes: 64,
+                    hydration: "hydrated".to_owned(),
+                    sync_status: "synced".to_owned(),
+                    conflict_blobs: Vec::new(),
+                },
+                WorkspaceEntryDto {
+                    virtual_path: "/Finance/2026/Budget.xlsx".to_owned(),
+                    resource_id: Some("res_budget".to_owned()),
+                    opaque_blob_id: "blob_budget".to_owned(),
+                    size_bytes: 512,
+                    hydration: "hydrated".to_owned(),
+                    sync_status: "synced".to_owned(),
+                    conflict_blobs: Vec::new(),
+                },
+            ],
+            folders: vec![
+                "/alpha/Nested/Empty".to_owned(),
+                "/Finance".to_owned(),
+                "/Finance/2026".to_owned(),
+                "/Finance/2026/Q4".to_owned(),
+                "/Finance/2026/Q4".to_owned(),
+                // Invalid/empty/root paths must be ignored gracefully without panicking or empty nodes.
+                String::new(),
+                "/".to_owned(),
+                "///".to_owned(),
+                "/./..".to_owned(),
+            ],
+            unindexed_blobs: Vec::new(),
+        };
+
+        let tree_strict =
+            try_build_workspace_tree(&listing, WorkspaceSyncSnapshotDto::default(), 0).unwrap();
+        let tree_bounded = build_workspace_tree(&listing, WorkspaceSyncSnapshotDto::default(), 0);
+        assert_eq!(tree_strict, tree_bounded);
+
+        assert_eq!(tree_strict.total_files, 2);
+        // Folders: /alpha, /alpha/Nested, /alpha/Nested/Empty, /Finance, /Finance/2026, /Finance/2026/Q4 = 6
+        assert_eq!(tree_strict.total_folders, 6);
+        // Root nodes sorted folders-first case-insensitively: alpha, Finance, Notes.txt
+        assert_eq!(tree_strict.nodes.len(), 3);
+        match &tree_strict.nodes[0] {
+            WorkspaceTreeNodeDto::Folder {
+                name,
+                path,
+                file_count,
+                conflict_count,
+                children,
+            } => {
+                assert_eq!(name, "alpha");
+                assert_eq!(path, "/alpha");
+                assert_eq!(*file_count, 0);
+                assert_eq!(*conflict_count, 0);
+                assert_eq!(children.len(), 1);
+                match &children[0] {
+                    WorkspaceTreeNodeDto::Folder {
+                        name: sub_name,
+                        path: sub_path,
+                        file_count: sub_files,
+                        conflict_count: sub_conflicts,
+                        children: sub_children,
+                    } => {
+                        assert_eq!(sub_name, "Nested");
+                        assert_eq!(sub_path, "/alpha/Nested");
+                        assert_eq!(*sub_files, 0);
+                        assert_eq!(*sub_conflicts, 0);
+                        assert_eq!(sub_children.len(), 1);
+                        match &sub_children[0] {
+                            WorkspaceTreeNodeDto::Folder {
+                                name: leaf_name,
+                                path: leaf_path,
+                                file_count: leaf_files,
+                                conflict_count: leaf_conflicts,
+                                children: leaf_children,
+                            } => {
+                                assert_eq!(leaf_name, "Empty");
+                                assert_eq!(leaf_path, "/alpha/Nested/Empty");
+                                assert_eq!(*leaf_files, 0);
+                                assert_eq!(*leaf_conflicts, 0);
+                                assert_eq!(leaf_children.as_slice(), []);
+                            }
+                            WorkspaceTreeNodeDto::File { .. } => {
+                                unreachable!("expected Empty folder");
+                            }
+                        }
+                    }
+                    WorkspaceTreeNodeDto::File { .. } => unreachable!("expected Nested folder"),
+                }
+            }
+            WorkspaceTreeNodeDto::File { .. } => unreachable!("expected alpha folder first"),
+        }
+        match &tree_strict.nodes[1] {
+            WorkspaceTreeNodeDto::Folder {
+                name,
+                path,
+                file_count,
+                ..
+            } => {
+                assert_eq!(name, "Finance");
+                assert_eq!(path, "/Finance");
+                assert_eq!(*file_count, 1);
+            }
+            WorkspaceTreeNodeDto::File { .. } => unreachable!("expected Finance folder second"),
+        }
+        match &tree_strict.nodes[2] {
+            WorkspaceTreeNodeDto::File { name, .. } => assert_eq!(name, "Notes.txt"),
+            WorkspaceTreeNodeDto::Folder { .. } => unreachable!("expected Notes.txt file third"),
+        }
+    }
+
+    #[test]
+    fn workspace_tree_enforces_depth_node_and_path_byte_budgets_for_explicit_folders() {
+        fn max_folder_depth(nodes: &[WorkspaceTreeNodeDto]) -> usize {
+            let mut deepest = 0usize;
+            for node in nodes {
+                if let WorkspaceTreeNodeDto::Folder { children, .. } = node {
+                    deepest = deepest.max(1 + max_folder_depth(children));
+                }
+            }
+            deepest
+        }
+
+        // Depth > MAX_TREE_DEPTH on explicit folder is bounded to MAX_TREE_DEPTH.
+        let deep_folder = format!(
+            "/{}",
+            (0..90)
+                .map(|i| format!("lvl{i}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let deep_listing = WorkspaceEntriesDto {
+            workspace_id: "ws_deep_folders".to_owned(),
+            display_name: "Deep Folders".to_owned(),
+            manifest_revision: 1,
+            manifest_blob_id: "blob_manifest_deep".to_owned(),
+            access_mode: CapabilityAccessMode::Editable,
+            entries: Vec::new(),
+            folders: vec![deep_folder],
+            unindexed_blobs: Vec::new(),
+        };
+        let deep_tree =
+            try_build_workspace_tree(&deep_listing, WorkspaceSyncSnapshotDto::default(), 0)
+                .unwrap();
+        assert_eq!(deep_tree.total_files, 0);
+        assert_eq!(deep_tree.total_folders, MAX_TREE_DEPTH);
+        assert_eq!(max_folder_depth(&deep_tree.nodes), MAX_TREE_DEPTH);
+
+        // Explicit folder node budget bomb (> max_nodes).
+        let folder_bomb = WorkspaceEntriesDto {
+            workspace_id: "ws_folder_bomb".to_owned(),
+            display_name: "Folder Bomb".to_owned(),
+            manifest_revision: 1,
+            manifest_blob_id: "blob_manifest_bomb".to_owned(),
+            access_mode: CapabilityAccessMode::Editable,
+            entries: Vec::new(),
+            folders: (0..6)
+                .map(|i| {
+                    let chain = (0..10)
+                        .map(|d| format!("f_{i}_{d}"))
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    format!("/{chain}")
+                })
+                .collect(),
+            unindexed_blobs: Vec::new(),
+        };
+        let err_nodes = try_build_workspace_tree_with_limits(
+            &folder_bomb,
+            WorkspaceSyncSnapshotDto::default(),
+            0,
+            25,
+            1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_nodes, DesktopError::SecurityPolicyViolation(ref m) if m.contains("node budget"))
+        );
+
+        // Explicit folder path-byte budget bomb (> max_path_bytes).
+        let err_bytes = try_build_workspace_tree_with_limits(
+            &folder_bomb,
+            WorkspaceSyncSnapshotDto::default(),
+            0,
+            100,
+            512,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_bytes, DesktopError::SecurityPolicyViolation(ref m) if m.contains("path byte budget"))
+        );
+    }
+
+    #[test]
+    fn workspace_tree_skips_malformed_backslash_control_bidi_folders_and_bounds_dos_and_phantoms() {
+        // 1. Malformed explicit folders containing backslashes, control chars, or Bidi chars
+        //    must NEVER be materialized into UI folder nodes.
+        let malformed_listing = WorkspaceEntriesDto {
+            workspace_id: "ws_malformed_folders".to_owned(),
+            display_name: "Malformed Folders".to_owned(),
+            manifest_revision: 1,
+            manifest_blob_id: "blob_manifest_malformed".to_owned(),
+            access_mode: CapabilityAccessMode::Editable,
+            entries: Vec::new(),
+            folders: vec![
+                "/ValidFolder".to_owned(),
+                "/A\\B".to_owned(),
+                "/Bad\0Null".to_owned(),
+                "/Bad\nControl".to_owned(),
+                "/Bad\u{202E}Bidi".to_owned(),
+                "/Bad\u{FEFF}Bom".to_owned(),
+            ],
+            unindexed_blobs: Vec::new(),
+        };
+        let clean_tree =
+            try_build_workspace_tree(&malformed_listing, WorkspaceSyncSnapshotDto::default(), 0)
+                .unwrap();
+        let clean_bounded =
+            build_workspace_tree(&malformed_listing, WorkspaceSyncSnapshotDto::default(), 0);
+        assert_eq!(clean_tree, clean_bounded);
+        assert_eq!(clean_tree.total_folders, 1);
+        assert_eq!(clean_tree.nodes.len(), 1);
+        assert!(matches!(
+            &clean_tree.nodes[0],
+            WorkspaceTreeNodeDto::Folder { name, path, .. }
+                if name == "ValidFolder" && path == "/ValidFolder"
+        ));
+
+        // 2. Oversized `listing.folders` (even all duplicates/empty `"/"`) must fast-fail
+        //    against `max_nodes` in `try_build_workspace_tree_with_limits`.
+        let dup_dos_listing = WorkspaceEntriesDto {
+            workspace_id: "ws_dup_dos".to_owned(),
+            display_name: "Dup DoS".to_owned(),
+            manifest_revision: 1,
+            manifest_blob_id: "blob_manifest_dup_dos".to_owned(),
+            access_mode: CapabilityAccessMode::Editable,
+            entries: Vec::new(),
+            folders: vec!["/".to_owned(); 101],
+            unindexed_blobs: Vec::new(),
+        };
+        let dos_err = try_build_workspace_tree_with_limits(
+            &dup_dos_listing,
+            WorkspaceSyncSnapshotDto::default(),
+            0,
+            100,
+            MAX_WORKSPACE_TREE_PATH_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(dos_err, DesktopError::SecurityPolicyViolation(ref m) if m.contains("node budget")),
+            "expected SecurityPolicyViolation for folders.len() > max_nodes, got: {dos_err:?}"
+        );
+
+        // 3. Mid-path budget exhaustion in `build_workspace_tree` must be atomic and leave
+        //    ZERO phantom empty folders.
+        let mut entries: Vec<WorkspaceEntryDto> = (0..(MAX_WORKSPACE_TREE_NODES - 1))
+            .map(|i| WorkspaceEntryDto {
+                virtual_path: format!("/f{i}.txt"),
+                resource_id: None,
+                opaque_blob_id: format!("blob_{i}"),
+                size_bytes: 1,
+                hydration: "hydrated".to_owned(),
+                sync_status: "synced".to_owned(),
+                conflict_blobs: Vec::new(),
+            })
+            .collect();
+        // Adding `/Phantom1/Phantom2/leaf.txt` requires 3 nodes (2 folders + 1 file) with only 1
+        // node left in budget; atomic pre-charge must reject the entire insertion without leaving
+        // an empty `/Phantom1` folder behind.
+        entries.push(WorkspaceEntryDto {
+            virtual_path: "/Phantom1/Phantom2/leaf.txt".to_owned(),
+            resource_id: None,
+            opaque_blob_id: "blob_phantom".to_owned(),
+            size_bytes: 1,
+            hydration: "hydrated".to_owned(),
+            sync_status: "synced".to_owned(),
+            conflict_blobs: Vec::new(),
+        });
+        let phantom_listing = WorkspaceEntriesDto {
+            workspace_id: "ws_no_phantom".to_owned(),
+            display_name: "No Phantom".to_owned(),
+            manifest_revision: 1,
+            manifest_blob_id: "blob_manifest_no_phantom".to_owned(),
+            access_mode: CapabilityAccessMode::Editable,
+            entries,
+            folders: vec!["/EmptyPhantom1/EmptyPhantom2".to_owned()],
+            unindexed_blobs: Vec::new(),
+        };
+        let bounded =
+            build_workspace_tree(&phantom_listing, WorkspaceSyncSnapshotDto::default(), 0);
+        assert_eq!(bounded.total_files, MAX_WORKSPACE_TREE_NODES - 1);
+        assert_eq!(
+            bounded.total_folders, 0,
+            "atomic budget pre-charge must not leave phantom empty folders on truncation"
         );
     }
 }

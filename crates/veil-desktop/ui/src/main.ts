@@ -6,16 +6,19 @@ import {
   formatIpcError,
   getDisplayProtectionStatus,
   getSecurityPosture,
+  isSessionEndedError,
   isSessionRefreshAuthError,
   listDocumentAccess,
   lockSession,
   login,
   logout,
+  moveWorkspaceItem,
   onDisplayProtectionStatus,
   onSessionLocked,
   onSessionPurged,
   onWindowCloseRequested,
   openDocumentSession,
+  parseIpcError,
   refreshSession,
   revokeDocumentAccess,
   sessionState,
@@ -29,16 +32,22 @@ import {
   type DisplayProtectionSnapshotDto,
   type OpenDocumentSessionDto,
   type SessionStateDto,
+  type WorkspaceItemKind,
 } from "./ipc";
 import "./editorSaveControls.css";
 import "./editorViewport.css";
 import "./lokEditor.css";
 import "./markdownWiki.css";
+import "./moveModal.css";
 import "./shareModal.css";
 import "./tabWorkspace.css";
 import "./viewerPanel.css";
 import "./watermarkOverlay.css";
 import "./workspaceBrowser.css";
+import {
+  MoveModalController,
+  type MoveItemTarget,
+} from "./moveModal";
 import {
   ShareModalController,
   type ShareDocumentTarget,
@@ -133,6 +142,8 @@ import {
   formatFriendlySyncStatus,
   formatSessionStatusSummary,
   formatWorkspaceShortLabel,
+  normalizeFolderPath,
+  rewritePathAfterRenameOrMove,
   SESSION_AUTO_REFRESH_INTERVAL_MS,
   shouldAttemptSilentSessionRefresh,
   shouldTriggerHubSearchShortcut,
@@ -269,6 +280,27 @@ const shareModal = new ShareModalController({
   },
 });
 
+const moveModal = new MoveModalController({
+  moveWorkspaceItem,
+  runWithJitAuth,
+  getDeviceId: () => workspaceBrowser.getActiveDeviceId(),
+  getExpectedSessionId: () => state.session?.session_id,
+  isDisplayProtectionBlocked: () => isDisplayProtectionBlocked(),
+  onStateChanged: () => {
+    render();
+  },
+  onToast: showToast,
+  onMoveCompleted: async (result) => {
+    await workspaceBrowser.handleMoveCompleted(result);
+  },
+  onSessionEnded: () => {
+    void refreshSnapshot();
+  },
+  cancelJitPrompt: (reason) => {
+    jitAuth.cancelActivePrompt(reason);
+  },
+});
+
 const printDlpCoordinator = getSharedPrintAndDlpCoordinator();
 
 type OpenDocumentTabEntry =
@@ -389,6 +421,7 @@ async function finalizeApprovedWindowClose(): Promise<void> {
   jitAuth.cancelActivePrompt("window_close");
   contextualModal.close();
   shareModal.close();
+  moveModal.close();
   await purgeAllTabsAndExitFocusMode("window_close");
   try {
     await approveWindowClose();
@@ -534,10 +567,24 @@ function openShareDocumentModal(target: ShareDocumentTarget): void {
   }
   state.settingsModalOpen = false;
   contextualModal.close();
+  moveModal.close("share_modal");
   void shareModal.open({
     workspaceId: target.workspaceId,
     resourceId: target.resourceId,
     filename: target.filename,
+    deviceId: target.deviceId ?? workspaceBrowser.getActiveDeviceId(),
+  });
+}
+
+function openMoveItemModal(target: MoveItemTarget): void {
+  if (!isWorkspaceUnlocked() || isDisplayProtectionBlocked()) {
+    return;
+  }
+  state.settingsModalOpen = false;
+  contextualModal.close();
+  shareModal.close("move_modal");
+  moveModal.open({
+    ...target,
     deviceId: target.deviceId ?? workspaceBrowser.getActiveDeviceId(),
   });
 }
@@ -1122,6 +1169,7 @@ const workspaceBrowser = new WorkspaceBrowserController({
   showToast,
   openContextualModal: (cfg) => {
     shareModal.close("contextual_modal");
+    moveModal.close("contextual_modal");
     contextualModal.open(cfg);
   },
   runWithJitAuth,
@@ -1165,6 +1213,22 @@ const workspaceBrowser = new WorkspaceBrowserController({
   },
   onShareDocument: (target) => {
     openShareDocumentModal(target);
+  },
+  onOpenMoveModal: (item, tree) => {
+    openMoveItemModal({
+      workspaceId: tree.workspace_id,
+      itemKind: item.kind,
+      itemName: item.name,
+      sourcePath: item.virtualPath,
+      tree,
+      deviceId: workspaceBrowser.getActiveDeviceId(),
+    });
+  },
+  onItemsRenamedOrMoved: async (workspaceId, itemKind, oldPath, newPath) => {
+    await syncOpenTabsAfterRenameOrMove(workspaceId, itemKind, oldPath, newPath);
+  },
+  onItemsDeleted: async (workspaceId, targetPath, itemKind) => {
+    await closeDocumentTabsForDeletedPaths(workspaceId, targetPath, itemKind);
   },
   onTreeUpdated: (tree) => {
     wikiController.setWorkspaceTree(tree);
@@ -1347,6 +1411,7 @@ const displayProtectionUiDeps: DisplayProtectionUiDeps = {
       jitAuth.cancelActivePrompt("display_protection_blocked");
       contextualModal.close();
       shareModal.close();
+      moveModal.close();
       clearAuthSecretInputs();
       void purgeAllTabsAndExitFocusMode("display_protection_blocked");
     }
@@ -1366,6 +1431,8 @@ const displayProtectionUiDeps: DisplayProtectionUiDeps = {
   clearOpenDocumentSessions: () => {
     jitAuth.cancelActivePrompt("display_protection_failed");
     shareModal.close();
+    moveModal.close();
+    contextualModal.close();
     if (state.session) {
       state.session = {
         ...state.session,
@@ -1831,7 +1898,9 @@ async function handleWorkspacePurge(
   preserveWorkspaceId?: string,
 ): Promise<void> {
   if (preserveWorkspaceId === undefined) {
+    contextualModal.close();
     shareModal.close(`workspace_purge:${reason}`);
+    moveModal.close(`workspace_purge:${reason}`);
     destroyAllWatermarks(true);
     await purgeAllTabsAndExitFocusMode(reason);
     if (state.session) {
@@ -1844,9 +1913,14 @@ async function handleWorkspacePurge(
     return;
   }
 
+  contextualModal.close();
   const activeShareWs = shareModal.getActiveWorkspaceId();
   if (activeShareWs !== null && activeShareWs !== preserveWorkspaceId) {
     shareModal.close(`workspace_purge:${reason}`);
+  }
+  const activeMoveWs = moveModal.getActiveWorkspaceId();
+  if (activeMoveWs !== null && activeMoveWs !== preserveWorkspaceId) {
+    moveModal.close(`workspace_purge:${reason}`);
   }
 
   const currentDocs = state.session?.open_document_sessions ?? [];
@@ -1910,13 +1984,17 @@ async function refreshSnapshot(
     state.sessionRefreshFailed = false;
   }
   if (session.status !== "authenticated") {
+    contextualModal.close();
     shareModal.close("session_inactive");
+    moveModal.close("session_inactive");
     workspaceBrowser.purgeUiState(session.status === "unauthenticated");
     destroyAllWatermarks(true);
     await purgeAllTabsAndExitFocusMode("session_inactive");
   } else {
     if (prevSessionId && session.session_id !== prevSessionId) {
+      contextualModal.close();
       shareModal.close("session_changed");
+      moveModal.close("session_changed");
     }
     const activeIds = new Set(
       session.open_document_sessions.map((d) => d.document_session_id),
@@ -1978,6 +2056,8 @@ function setThemeMode(theme: HubThemeMode): void {
 
 function openSettingsModal(tab: SettingsTabId = "security"): void {
   shareModal.close();
+  moveModal.close();
+  contextualModal.close();
   state.activeSettingsTab = tab;
   state.settingsModalOpen = true;
   render();
@@ -2097,6 +2177,7 @@ function getUnsavedDocumentFilenames(): string[] {
 async function handleReauthenticate(): Promise<void> {
   state.settingsModalOpen = false;
   shareModal.close("reauthenticate");
+  moveModal.close("reauthenticate");
   const dirtyFilenames = getUnsavedDocumentFilenames();
   if (dirtyFilenames.length > 0) {
     contextualModal.open({
@@ -2941,6 +3022,11 @@ function populateModalHost(modalHost: HTMLElement): void {
     modalHost.appendChild(activeShareModal);
     return;
   }
+  const activeMoveModal = workspaceUnlocked ? moveModal.renderModal() : null;
+  if (activeMoveModal) {
+    modalHost.appendChild(activeMoveModal);
+    return;
+  }
   if (state.settingsModalOpen) {
     modalHost.appendChild(renderSettingsModal());
   }
@@ -3111,15 +3197,22 @@ function render(): void {
 async function runAction(fn: () => Promise<void>): Promise<void> {
   state.busy = true;
   render();
+  let shouldRefreshSession = false;
   try {
     await fn();
   } catch (err) {
     if (!isJitAuthCancelledError(err)) {
       setBanner(null, formatIpcError(err));
+      if (isSessionEndedError(err)) {
+        shouldRefreshSession = true;
+      }
     }
   } finally {
     state.busy = false;
     render();
+  }
+  if (shouldRefreshSession) {
+    await refreshSnapshot();
   }
 }
 
@@ -3139,6 +3232,7 @@ async function handleLogin(email: string, password: string): Promise<void> {
     jitAuth.cancelActivePrompt("login");
     contextualModal.close();
     shareModal.close();
+    moveModal.close();
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState(priorStatus);
     const tabPurgePromise = purgeAllTabsAndExitFocusMode("login");
@@ -3258,6 +3352,7 @@ async function handleLock(): Promise<void> {
     jitAuth.cancelActivePrompt("lock_session");
     contextualModal.close();
     shareModal.close();
+    moveModal.close();
     toastManager.clearAll();
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("locked");
@@ -3278,6 +3373,7 @@ async function handleLogout(): Promise<void> {
     jitAuth.cancelActivePrompt("logout");
     contextualModal.close();
     shareModal.close();
+    moveModal.close();
     toastManager.clearAll();
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("unauthenticated");
@@ -4305,6 +4401,253 @@ async function handleCloseDocument(documentSessionId: string): Promise<void> {
   await executeCloseSingleDocumentTab(documentSessionId);
 }
 
+function isPathAffectedByDeletion(
+  virtualPath: string,
+  targetPath: string,
+  itemKind: WorkspaceItemKind,
+): boolean {
+  const normalizedPath = normalizeFolderPath(virtualPath);
+  const normalizedTarget = normalizeFolderPath(targetPath);
+  if (normalizedPath === normalizedTarget) {
+    return true;
+  }
+  return (
+    itemKind === "folder" && normalizedPath.startsWith(`${normalizedTarget}/`)
+  );
+}
+
+async function closeDocumentTabsForDeletedPaths(
+  workspaceId: string,
+  targetPath: string,
+  itemKind: WorkspaceItemKind,
+): Promise<void> {
+  const affectedIds = new Set<string>();
+  for (const tab of tabWorkspace.getTabs()) {
+    if (
+      tab.workspaceId === workspaceId &&
+      isPathAffectedByDeletion(tab.virtualPath, targetPath, itemKind)
+    ) {
+      affectedIds.add(tab.documentSessionId);
+    }
+  }
+  for (const doc of state.session?.open_document_sessions ?? []) {
+    if (
+      doc.workspace_id === workspaceId &&
+      isPathAffectedByDeletion(doc.virtual_path, targetPath, itemKind)
+    ) {
+      affectedIds.add(doc.document_session_id);
+    }
+  }
+  if (affectedIds.size === 0) {
+    return;
+  }
+
+  const removedEntries = new Map<string, OpenDocumentTabEntry | undefined>();
+  for (const docId of affectedIds) {
+    removedEntries.set(docId, openTabEntries.get(docId));
+    openTabEntries.delete(docId);
+    destroyWatermarkForDocument(docId);
+    tabWorkspace.removeTabImmediately(docId);
+  }
+  if (state.session) {
+    state.session = {
+      ...state.session,
+      open_document_sessions: state.session.open_document_sessions.filter(
+        (doc) => !affectedIds.has(doc.document_session_id),
+      ),
+    };
+  }
+  render();
+
+  const isNotFound = (err: unknown): boolean =>
+    parseIpcError(err)?.code === "document_session_not_found";
+
+  for (const [docId, entry] of removedEntries.entries()) {
+    // Scrub local controller state first without invoking controller-level
+    // `closeActiveDocument({ notifyRust: true })`, which swallows IPC errors,
+    // emits red error banners, and prevents `closeDocumentSession` fallback.
+    let wikiWasViewOnly = false;
+    if (entry?.kind === "lok") {
+      entry.controller.purgeLocalOnly("item_deleted");
+    } else if (entry?.kind === "wiki") {
+      wikiWasViewOnly = entry.controller.getMode() === "view_only";
+      entry.controller.purgeLocalOnly("item_deleted", false);
+    } else if (entry?.kind === "viewer") {
+      try {
+        await entry.controller.purgeLocalOnly("item_deleted");
+      } finally {
+        entry.controller.dispose();
+      }
+    } else if (entry?.kind === "editor") {
+      entry.controller.wipeForPurge("item_deleted");
+      entry.wrapperEl.replaceChildren();
+    }
+
+    let needsFallbackClose = !entry;
+    if (entry?.kind === "lok") {
+      try {
+        await lokCloseDocument({
+          document_session_id: docId,
+          close_document_session: true,
+        });
+      } catch (err) {
+        if (!isNotFound(err)) {
+          needsFallbackClose = true;
+        }
+      }
+    } else if (entry?.kind === "wiki") {
+      try {
+        if (wikiWasViewOnly) {
+          await closeViewOnlyDocument({
+            document_session_id: docId,
+            expected_session_id: state.session?.session_id,
+          });
+        } else {
+          await editorIoCloseDocument({
+            document_session_id: docId,
+            close_document_session: true,
+          });
+        }
+      } catch (err) {
+        if (!isNotFound(err)) {
+          needsFallbackClose = true;
+        }
+      }
+    } else if (entry?.kind === "viewer") {
+      try {
+        await closeViewOnlyDocument({
+          document_session_id: docId,
+          expected_session_id: state.session?.session_id,
+        });
+      } catch (err) {
+        if (!isNotFound(err)) {
+          needsFallbackClose = true;
+        }
+      }
+    } else if (entry?.kind === "editor") {
+      try {
+        await editorIoCloseDocument({
+          document_session_id: docId,
+          close_document_session: true,
+        });
+      } catch (err) {
+        if (!isNotFound(err)) {
+          needsFallbackClose = true;
+        }
+      }
+    }
+
+    if (needsFallbackClose) {
+      try {
+        await closeDocumentSession({ document_session_id: docId });
+      } catch (err) {
+        if (!isNotFound(err)) {
+          // Best-effort teardown; ignore residual close errors after delete.
+        }
+      }
+    }
+  }
+
+  await refreshSnapshot();
+}
+
+async function syncOpenTabsAfterRenameOrMove(
+  workspaceId: string,
+  itemKind: WorkspaceItemKind,
+  oldPath: string,
+  newPath: string,
+): Promise<void> {
+  let anyUpdated = false;
+  const syncedDocIds = new Set<string>();
+  const syncControllerPath = (
+    docId: string,
+    virtualPath: string,
+    filename: string,
+  ): void => {
+    if (syncedDocIds.has(docId)) {
+      return;
+    }
+    const entry = openTabEntries.get(docId);
+    if (!entry) {
+      return;
+    }
+    if (
+      entry.kind === "wiki" ||
+      entry.kind === "viewer" ||
+      entry.kind === "editor"
+    ) {
+      entry.controller.syncActiveVirtualPath(virtualPath, filename);
+      syncedDocIds.add(docId);
+    }
+  };
+
+  for (const tab of tabWorkspace.getTabs()) {
+    if (tab.workspaceId !== workspaceId) {
+      continue;
+    }
+    const rewritten = rewritePathAfterRenameOrMove(
+      tab.virtualPath,
+      oldPath,
+      newPath,
+      itemKind,
+    );
+    if (!rewritten) {
+      continue;
+    }
+    const filename =
+      rewritten.split("/").filter(Boolean).pop() ?? tab.filename;
+    const effectiveMimeHint =
+      filename !== tab.filename && filename.includes(".") ? "" : tab.mimeHint;
+    const iconKind = deriveTabIconKind(filename, effectiveMimeHint);
+    tabWorkspace.updateTabMeta(tab.tabId, {
+      filename,
+      virtualPath: rewritten,
+      iconKind,
+      mimeHint: effectiveMimeHint,
+    });
+    syncControllerPath(tab.documentSessionId, rewritten, filename);
+    anyUpdated = true;
+  }
+
+  if (state.session) {
+    let sessionDocsChanged = false;
+    const nextDocs = state.session.open_document_sessions.map((doc) => {
+      if (doc.workspace_id !== workspaceId) {
+        return doc;
+      }
+      const rewritten = rewritePathAfterRenameOrMove(
+        doc.virtual_path,
+        oldPath,
+        newPath,
+        itemKind,
+      );
+      if (!rewritten) {
+        return doc;
+      }
+      sessionDocsChanged = true;
+      const filename =
+        rewritten.split("/").filter(Boolean).pop() ?? doc.original_filename;
+      syncControllerPath(doc.document_session_id, rewritten, filename);
+      return {
+        ...doc,
+        virtual_path: rewritten,
+        original_filename: filename,
+      };
+    });
+    if (sessionDocsChanged) {
+      state.session = {
+        ...state.session,
+        open_document_sessions: nextDocs,
+      };
+      anyUpdated = true;
+    }
+  }
+
+  if (anyUpdated) {
+    await refreshSnapshot();
+  }
+}
+
 function handleGlobalEscapeKey(): boolean {
   if (jitAuth.isPromptOpen()) {
     if (!jitAuth.isPromptBusy()) {
@@ -4323,6 +4666,12 @@ function handleGlobalEscapeKey(): boolean {
   if (shareModal.isOpen()) {
     if (!shareModal.isBusy()) {
       shareModal.close();
+    }
+    return true;
+  }
+  if (moveModal.isOpen()) {
+    if (!moveModal.isBusy()) {
+      moveModal.close("escape");
     }
     return true;
   }
@@ -4372,6 +4721,7 @@ function attachGlobalHubListeners(): void {
         jitAuth.isPromptOpen() ||
         contextualModal.isOpen() ||
         shareModal.isOpen() ||
+        moveModal.isOpen() ||
         tabWorkspace.hasPendingDirtyClosePrompt();
 
       const target = event.target as HTMLElement | null;
@@ -4444,7 +4794,8 @@ function attachGlobalHubListeners(): void {
             jitOrContextualModalOpen:
               jitAuth.isPromptOpen() ||
               contextualModal.isOpen() ||
-              shareModal.isOpen(),
+              shareModal.isOpen() ||
+              moveModal.isOpen(),
             lokCanvasHasFocus: lokCanvasFocused,
             targetTagName: target?.tagName,
             targetIsContentEditable: Boolean(
@@ -4579,6 +4930,7 @@ async function bootstrap(): Promise<void> {
       jitAuth.cancelActivePrompt(`session_locked:${evt.reason}`);
       contextualModal.close();
       shareModal.close();
+      moveModal.close();
       toastManager.clearAll();
       state.settingsModalOpen = false;
       state.authInlineError = null;
@@ -4596,6 +4948,7 @@ async function bootstrap(): Promise<void> {
       jitAuth.cancelActivePrompt(`session_purged:${evt.reason}`);
       contextualModal.close();
       shareModal.close();
+      moveModal.close();
       toastManager.clearAll();
       state.settingsModalOpen = false;
       state.sessionRefreshFailed = false;

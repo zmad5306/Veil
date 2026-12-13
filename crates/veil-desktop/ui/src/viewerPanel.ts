@@ -1116,6 +1116,30 @@ export class SecureViewerController {
     });
   }
 
+  /**
+   * Synchronizes the active viewer header after the open document (or an ancestor
+   * folder) is renamed or moved so the displayed title and path never stay stale.
+   */
+  public syncActiveVirtualPath(
+    virtualPath: string,
+    displayName?: string,
+  ): boolean {
+    if (!this.activeDescriptor) {
+      return false;
+    }
+    const nextName =
+      displayName ??
+      virtualPath.split("/").filter(Boolean).pop() ??
+      this.activeDescriptor.display_name;
+    this.activeDescriptor = {
+      ...this.activeDescriptor,
+      virtual_path: virtualPath,
+      display_name: nextName,
+    };
+    this.updateHeaderAndBadges(this.activeDescriptor);
+    return true;
+  }
+
   private updateHeaderAndBadges(descriptor: ViewOnlyDocumentDescriptorDto): void {
     this.titleEl.textContent = descriptor.display_name;
     this.subtitleEl.textContent = `${descriptor.virtual_path} · ${descriptor.mime_type} · ${descriptor.byte_length} B`;

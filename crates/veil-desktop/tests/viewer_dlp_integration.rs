@@ -814,7 +814,10 @@ async fn view_only_binary_ipc_delivers_exact_raw_bytes_for_pdf_png_jpeg_webp_wit
             .await
             .unwrap();
         assert_eq!(doc.access_mode, CapabilityAccessMode::ViewOnly);
-        assert_eq!(spy.get_count(), idx + 1);
+        // Each open performs 2 StorageBackend reads: the encrypted document blob and the
+        // encrypted WorkspaceManifest (to reconcile live virtual_path/original_filename after
+        // zero-copy rename/move).
+        assert_eq!(spy.get_count(), (idx + 1) * 2);
 
         // Snapshot all directories before view-only descriptor, binary fetch, and close.
         let sync_before_view = snapshot_directory_tree(h.sync_root.path());
@@ -894,8 +897,9 @@ async fn view_only_binary_ipc_delivers_exact_raw_bytes_for_pdf_png_jpeg_webp_wit
         ));
     }
 
-    // Verify ZERO StorageBackend writes, deletes, or sync watch mutations across the full run.
-    assert_eq!(spy.get_count(), cases.len());
+    // Verify ZERO StorageBackend writes, deletes, or sync watch mutations across the full run
+    // (2 reads per open: encrypted document blob + encrypted WorkspaceManifest).
+    assert_eq!(spy.get_count(), cases.len() * 2);
     assert_eq!(spy.put_count(), 0, "view-only flow must perform zero puts");
     assert_eq!(
         spy.delete_count(),

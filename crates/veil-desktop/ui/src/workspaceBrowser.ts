@@ -17,12 +17,24 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { createFileTypeIcon, createNavIcon } from "./icons.ts";
 import {
   createOfficeDocument,
+  createWorkspaceFolder,
+  deleteWorkspaceItem,
+  isFolderNotEmptyError,
+  moveWorkspaceItem,
+  parseIpcError,
+  renameWorkspaceItem,
   uploadWorkspaceFiles,
   type CapabilityAccessMode,
   type CreatedDocumentDto,
+  type CreateWorkspaceFolderResponseDto,
+  type DeleteWorkspaceItemResponseDto,
+  type IpcErrorDto,
+  type MoveWorkspaceItemResponseDto,
   type OfficeDocumentFormat,
+  type RenameWorkspaceItemResponseDto,
   type SessionStateDto,
   type UploadWorkspaceFilesResponseDto,
+  type WorkspaceItemKind,
 } from "./ipc.ts";
 import {
   isJitAuthCancelledError,
@@ -34,11 +46,18 @@ import { wikiCreatePage } from "./markdownWiki.ts";
 import {
   buildDetailsInspectorModel,
   buildFolderBreadcrumbs,
+  classifyMoveDestination,
+  collectFolderHierarchy,
+  countFolderSubtreeItems,
+  extractParentFolder,
   filterWorkspaceHubItems,
   formatWorkspaceShortLabel,
   getFolderChildrenAtPath,
   normalizeFolderPath,
   resolveConflictDisplayName,
+  resolveSurvivingFolderPath,
+  rewritePathAfterRenameOrMove,
+  type FolderHierarchyNode,
   type HubListItem,
   type HubNavSection,
   type HubRecentEntry,
@@ -260,6 +279,21 @@ export interface WorkspaceBrowserHostCallbacks {
   }) => void | Promise<void>;
   onRenameItem?: (item: HubListItem, newName: string) => Promise<void>;
   onDeleteItem?: (item: HubListItem) => Promise<void>;
+  onOpenMoveModal?: (
+    item: HubListItem,
+    tree: WorkspaceTreeDto,
+  ) => void | Promise<void>;
+  onItemsRenamedOrMoved?: (
+    workspaceId: string,
+    itemKind: WorkspaceItemKind,
+    oldPath: string,
+    newPath: string,
+  ) => Promise<void> | void;
+  onItemsDeleted?: (
+    workspaceId: string,
+    targetPath: string,
+    itemKind: WorkspaceItemKind,
+  ) => Promise<void> | void;
   onTreeUpdated?: (tree: WorkspaceTreeDto | null) => void;
   onSyncSnapshotChanged?: (snapshot: WorkspaceSyncSnapshotDto) => void;
   isDisplayProtectionBlocked?: () => boolean;
@@ -310,6 +344,101 @@ export function buildWikiPageVirtualPath(
   return normalizedFolder === "/"
     ? `/${withExt}`
     : `${normalizedFolder}/${withExt}`;
+}
+
+const FORBIDDEN_CONTROL_OR_BIDI_RE =
+  /[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/;
+
+const WINDOWS_RESERVED_DEVICE_RE =
+  /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+
+function isForbiddenClientControlOrBidi(value: string): boolean {
+  return FORBIDDEN_CONTROL_OR_BIDI_RE.test(value);
+}
+
+function validateClientItemSegment(
+  segment: string,
+  kindLabel: "Folder" | "Item",
+): string | null {
+  if (!segment || !segment.trim()) {
+    return `${kindLabel} name cannot be empty.`;
+  }
+  if (isForbiddenClientControlOrBidi(segment)) {
+    return `${kindLabel} name cannot contain control or hidden directional characters.`;
+  }
+  if (segment.includes("/") || segment.includes("\\") || segment.includes(":")) {
+    return `${kindLabel} name cannot contain slashes or colons.`;
+  }
+  const trimmed = segment.trim();
+  if (trimmed === "." || trimmed === "..") {
+    return `${kindLabel} name cannot be ‘.’ or ‘..’.`;
+  }
+  if (trimmed.startsWith(".") || trimmed.endsWith(".")) {
+    return `${kindLabel} name cannot start or end with a period.`;
+  }
+  const baseStem = trimmed.split(/[.:]/)[0]?.trimEnd() ?? "";
+  if (WINDOWS_RESERVED_DEVICE_RE.test(baseStem)) {
+    return `${kindLabel} name uses a reserved system name.`;
+  }
+  return null;
+}
+
+function hasFolderNodeInHierarchy(
+  root: FolderHierarchyNode | null,
+  targetPath: string,
+): boolean {
+  if (!root) {
+    return false;
+  }
+  if (root.path === targetPath) {
+    return true;
+  }
+  for (const child of root.children) {
+    if (hasFolderNodeInHierarchy(child, targetPath)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeNewFolderPathInput(raw: string): {
+  path: string;
+  invalidInteriorSlash: boolean;
+  error?: string;
+} {
+  if (isForbiddenClientControlOrBidi(raw)) {
+    return {
+      path: "",
+      invalidInteriorSlash: false,
+      error: "Folder name cannot contain control or hidden directional characters.",
+    };
+  }
+  if (raw.includes("\\") || raw.includes(":")) {
+    return {
+      path: "",
+      invalidInteriorSlash: false,
+      error: "Folder paths cannot contain backslashes or colons.",
+    };
+  }
+  const outer = raw.replace(/^[\s/]+|[\s/]+$/g, "");
+  if (!outer) {
+    return { path: "", invalidInteriorSlash: false };
+  }
+  const segments = outer.split("/").map((segment) => segment.trim());
+  if (segments.some((segment) => segment.length === 0)) {
+    return {
+      path: "",
+      invalidInteriorSlash: true,
+      error: "Folder paths cannot contain empty segments.",
+    };
+  }
+  for (const segment of segments) {
+    const segErr = validateClientItemSegment(segment, "Folder");
+    if (segErr) {
+      return { path: "", invalidInteriorSlash: false, error: segErr };
+    }
+  }
+  return { path: segments.join("/"), invalidInteriorSlash: false };
 }
 
 function sectionDisplayTitle(section: HubNavSection): string {
@@ -1093,14 +1222,38 @@ export class WorkspaceBrowserController {
   }
 
   private openNewFolderModal(tree: WorkspaceTreeDto): void {
+    const expectedWorkspaceId = tree.workspace_id;
+    const expectedFolderPath = normalizeFolderPath(this.currentFolderPath);
     const folderLabel =
-      this.currentFolderPath === "/" ? tree.display_name : this.currentFolderPath;
+      expectedFolderPath === "/" ? tree.display_name : expectedFolderPath;
     if (this.host.openContextualModal) {
       this.host.openContextualModal({
         kind: "new_folder",
         folderLabel,
-        onConfirm: async (folderName) => {
-          await this.createFolderInCurrentFolder(folderName);
+        onConfirm: async (rawFolderName) => {
+          if (
+            this.host.isBusy() ||
+            !this.tree ||
+            this.tree.workspace_id !== expectedWorkspaceId ||
+            this.tree.access_mode !== "editable"
+          ) {
+            return;
+          }
+          const normalized = normalizeNewFolderPathInput(rawFolderName);
+          if (!normalized.path) {
+            this.notifyToast(
+              normalized.invalidInteriorSlash
+                ? "Folder paths cannot contain empty segments."
+                : "Enter a folder name.",
+              "warning",
+            );
+            return;
+          }
+          await this.handleCreateFolder(
+            expectedWorkspaceId,
+            expectedFolderPath,
+            normalized.path,
+          );
         },
       });
       return;
@@ -1432,34 +1585,758 @@ export class WorkspaceBrowserController {
   }
 
   public async createFolderInCurrentFolder(folderName: string): Promise<void> {
+    if (this.host.isBusy()) {
+      return;
+    }
     if (!this.tree) {
       return;
     }
-    const sanitized = folderName
-      .trim()
-      .replace(/\\/g, "/")
-      .replace(/\.\.+/g, "")
-      .split("/")
-      .map((seg) => seg.trim())
-      .filter((seg) => seg.length > 0 && seg !== ".")
-      .join("/");
-    if (!sanitized) {
-      this.notifyToast("Enter a folder name.", "warning");
+    if (this.tree.access_mode !== "editable") {
+      this.notifyToast(
+        "This workspace is view only. Creating folders requires edit access.",
+        "warning",
+      );
       return;
     }
-    const baseFolder = normalizeFolderPath(this.currentFolderPath);
-    const virtualPath =
-      baseFolder === "/"
-        ? `/${sanitized}/Readme.md`
-        : `${baseFolder}/${sanitized}/Readme.md`;
-    const initialContent = `# ${sanitized}\n\n`;
-    await this.handleCreateWikiPage(
+    const normalized = normalizeNewFolderPathInput(folderName);
+    if (!normalized.path) {
+      this.notifyToast(
+        normalized.error ??
+          (normalized.invalidInteriorSlash
+            ? "Folder paths cannot contain empty segments."
+            : "Enter a folder name."),
+        "warning",
+      );
+      return;
+    }
+    await this.handleCreateFolder(
       this.tree.workspace_id,
-      virtualPath,
-      initialContent,
-      "Folder created",
-      false,
+      normalizeFolderPath(this.currentFolderPath),
+      normalized.path,
     );
+  }
+
+  private async handleCreateFolder(
+    workspaceId: string,
+    parentFolderPath: string,
+    folderName: string,
+  ): Promise<boolean> {
+    if (this.host.isBusy()) {
+      return false;
+    }
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return false;
+    }
+    const deviceId = this.getActiveDeviceId();
+    const normalizedParent = normalizeFolderPath(parentFolderPath);
+    let created: CreateWorkspaceFolderResponseDto | null = null;
+    let initialSessionId: string | undefined;
+
+    await this.host.runAction(async () => {
+      if (this.host.isDisplayProtectionBlocked?.()) {
+        this.purgeUiState(false);
+        return;
+      }
+      const sess = this.host.getSession();
+      if (!sess || sess.status !== "authenticated") {
+        this.purgeUiState(true);
+        return;
+      }
+      initialSessionId = sess.session_id;
+      const pinnedSessionId = initialSessionId;
+      const dispatchCreate = () =>
+        createWorkspaceFolder({
+          workspace_id: workspaceId,
+          parent_folder_path: normalizedParent,
+          folder_name: folderName,
+          device_id: deviceId,
+          expected_session_id: pinnedSessionId,
+        });
+      try {
+        created = this.host.runWithJitAuth
+          ? await this.host.runWithJitAuth(
+              {
+                actionContext: `create folder ‘${folderName}’`,
+                requiresVault: true,
+                requiresStepUp: true,
+                deviceId,
+              },
+              dispatchCreate,
+            )
+          : await dispatchCreate();
+      } catch (err) {
+        if (isJitAuthCancelledError(err)) {
+          return;
+        }
+        throw err;
+      }
+    });
+
+    const createdFolder = created as CreateWorkspaceFolderResponseDto | null;
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return false;
+    }
+    if (initialSessionId !== undefined) {
+      const postSession = this.host.getSession();
+      if (
+        !postSession ||
+        postSession.status !== "authenticated" ||
+        postSession.session_id !== initialSessionId
+      ) {
+        this.purgeUiState(true);
+        this.host.requestRender();
+        return false;
+      }
+    }
+    if (!createdFolder) {
+      return false;
+    }
+    if (!this.tree || this.tree.workspace_id !== workspaceId) {
+      return false;
+    }
+
+    const createdCount = createdFolder.created_folders?.length ?? 1;
+    const leafName =
+      createdFolder.folder_path.split("/").filter(Boolean).pop() ?? folderName;
+    this.notifyToast(
+      createdCount > 1
+        ? `Created ${createdCount} nested folders.`
+        : `Created folder ‘${leafName}’.`,
+      "success",
+    );
+    await this.handleBrowseWorkspace(workspaceId, deviceId, undefined, {
+      preserveFolderPath: true,
+      suppressOpenToast: true,
+    });
+    return true;
+  }
+
+  private syncRecentEntriesAfterRenameOrMove(
+    workspaceId: string,
+    itemKind: WorkspaceItemKind,
+    oldPath: string,
+    newPath: string,
+  ): void {
+    this.recentEntries = this.recentEntries.map((entry) => {
+      if (entry.workspaceId !== workspaceId) {
+        return entry;
+      }
+      const rewritten = rewritePathAfterRenameOrMove(
+        entry.virtualPath,
+        oldPath,
+        newPath,
+        itemKind,
+      );
+      if (!rewritten) {
+        return entry;
+      }
+      const leaf = rewritten.split("/").filter(Boolean).pop() ?? entry.name;
+      return {
+        ...entry,
+        virtualPath: rewritten,
+        name: leaf,
+      };
+    });
+  }
+
+  private pruneRecentEntriesAfterDelete(
+    workspaceId: string,
+    itemKind: WorkspaceItemKind,
+    targetPath: string,
+  ): void {
+    const normalizedTarget = normalizeFolderPath(targetPath);
+    this.recentEntries = this.recentEntries.filter((entry) => {
+      if (entry.workspaceId !== workspaceId) {
+        return true;
+      }
+      const entryPath = normalizeFolderPath(entry.virtualPath);
+      if (entryPath === normalizedTarget) {
+        return false;
+      }
+      if (
+        itemKind === "folder" &&
+        entryPath.startsWith(`${normalizedTarget}/`)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }
+
+  public async handleRenameItem(
+    item: HubListItem,
+    rawNewName: string,
+  ): Promise<boolean> {
+    if (this.host.isBusy()) {
+      return false;
+    }
+    if (!this.tree) {
+      return false;
+    }
+    if (
+      this.tree.access_mode !== "editable" ||
+      item.permissionReason === "capability_view_only"
+    ) {
+      this.notifyToast(
+        "This workspace is view only. Renaming items requires edit access.",
+        "warning",
+      );
+      return false;
+    }
+    const newName = rawNewName.trim();
+    if (!newName) {
+      this.notifyToast("Enter a new name.", "warning");
+      return false;
+    }
+    const renameValidationError = validateClientItemSegment(
+      rawNewName,
+      item.kind === "folder" ? "Folder" : "Item",
+    );
+    if (renameValidationError) {
+      this.notifyToast(renameValidationError, "warning");
+      return false;
+    }
+    if (newName === item.name) {
+      return false;
+    }
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return false;
+    }
+
+    const workspaceId = this.tree.workspace_id;
+    const deviceId = this.getActiveDeviceId();
+    const itemKind: WorkspaceItemKind = item.kind;
+    const currentPath = normalizeFolderPath(item.virtualPath);
+    let renamed: RenameWorkspaceItemResponseDto | null = null;
+    let initialSessionId: string | undefined;
+
+    await this.host.runAction(async () => {
+      if (this.host.isDisplayProtectionBlocked?.()) {
+        this.purgeUiState(false);
+        return;
+      }
+      const sess = this.host.getSession();
+      if (!sess || sess.status !== "authenticated") {
+        this.purgeUiState(true);
+        return;
+      }
+      initialSessionId = sess.session_id;
+      const pinnedSessionId = initialSessionId;
+      const dispatchRename = () =>
+        renameWorkspaceItem({
+          workspace_id: workspaceId,
+          item_kind: itemKind,
+          current_path: currentPath,
+          new_name: newName,
+          device_id: deviceId,
+          expected_session_id: pinnedSessionId,
+        });
+      try {
+        renamed = this.host.runWithJitAuth
+          ? await this.host.runWithJitAuth(
+              {
+                actionContext: `rename ‘${item.name}’`,
+                requiresVault: true,
+                requiresStepUp: true,
+                deviceId,
+              },
+              dispatchRename,
+            )
+          : await dispatchRename();
+      } catch (err) {
+        if (isJitAuthCancelledError(err)) {
+          return;
+        }
+        throw err;
+      }
+    });
+
+    const renamedResult = renamed as RenameWorkspaceItemResponseDto | null;
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return false;
+    }
+    if (initialSessionId !== undefined) {
+      const postSession = this.host.getSession();
+      if (
+        !postSession ||
+        postSession.status !== "authenticated" ||
+        postSession.session_id !== initialSessionId
+      ) {
+        this.purgeUiState(true);
+        this.host.requestRender();
+        return false;
+      }
+    }
+    if (!renamedResult) {
+      return false;
+    }
+    if (!this.tree || this.tree.workspace_id !== workspaceId) {
+      return false;
+    }
+
+    const nextFolderPath =
+      rewritePathAfterRenameOrMove(
+        this.currentFolderPath,
+        renamedResult.old_path,
+        renamedResult.new_path,
+        renamedResult.item_kind,
+      ) ?? this.currentFolderPath;
+    this.syncRecentEntriesAfterRenameOrMove(
+      workspaceId,
+      renamedResult.item_kind,
+      renamedResult.old_path,
+      renamedResult.new_path,
+    );
+    await this.host.onItemsRenamedOrMoved?.(
+      workspaceId,
+      renamedResult.item_kind,
+      renamedResult.old_path,
+      renamedResult.new_path,
+    );
+
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return false;
+    }
+    if (initialSessionId !== undefined) {
+      const postHookSession = this.host.getSession();
+      if (
+        !postHookSession ||
+        postHookSession.status !== "authenticated" ||
+        postHookSession.session_id !== initialSessionId
+      ) {
+        this.purgeUiState(true);
+        this.host.requestRender();
+        return false;
+      }
+    }
+    if (!this.tree || this.tree.workspace_id !== workspaceId) {
+      return false;
+    }
+
+    const newLeaf =
+      renamedResult.new_path.split("/").filter(Boolean).pop() ?? newName;
+    this.notifyToast(`Renamed ‘${item.name}’ to ‘${newLeaf}’.`, "success");
+    await this.handleBrowseWorkspace(workspaceId, deviceId, undefined, {
+      preserveFolderPath: true,
+      nextFolderPath,
+      suppressOpenToast: true,
+    });
+    return true;
+  }
+
+  public async handleMoveCompleted(
+    result: MoveWorkspaceItemResponseDto,
+  ): Promise<void> {
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return;
+    }
+    const entrySession = this.host.getSession();
+    if (!entrySession || entrySession.status !== "authenticated") {
+      this.purgeUiState(true);
+      this.host.requestRender();
+      return;
+    }
+    const initialSessionId = entrySession.session_id;
+    if (!this.tree || this.tree.workspace_id !== result.workspace_id) {
+      return;
+    }
+    const nextFolderPath =
+      rewritePathAfterRenameOrMove(
+        this.currentFolderPath,
+        result.source_path,
+        result.destination_path,
+        result.item_kind,
+      ) ?? this.currentFolderPath;
+    this.syncRecentEntriesAfterRenameOrMove(
+      result.workspace_id,
+      result.item_kind,
+      result.source_path,
+      result.destination_path,
+    );
+    await this.host.onItemsRenamedOrMoved?.(
+      result.workspace_id,
+      result.item_kind,
+      result.source_path,
+      result.destination_path,
+    );
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return;
+    }
+    const postHookSession = this.host.getSession();
+    if (
+      !postHookSession ||
+      postHookSession.status !== "authenticated" ||
+      postHookSession.session_id !== initialSessionId
+    ) {
+      this.purgeUiState(true);
+      this.host.requestRender();
+      return;
+    }
+    if (!this.tree || this.tree.workspace_id !== result.workspace_id) {
+      return;
+    }
+    await this.handleBrowseWorkspace(
+      result.workspace_id,
+      this.getActiveDeviceId(),
+      undefined,
+      {
+        preserveFolderPath: true,
+        nextFolderPath,
+        suppressOpenToast: true,
+      },
+    );
+  }
+
+  public async handleMoveItem(
+    item: HubListItem,
+    destinationFolderPath: string,
+  ): Promise<boolean> {
+    if (this.host.isBusy()) {
+      return false;
+    }
+    if (!this.tree) {
+      return false;
+    }
+    if (
+      this.tree.access_mode !== "editable" ||
+      item.permissionReason === "capability_view_only"
+    ) {
+      this.notifyToast(
+        "This workspace is view only. Moving items requires edit access.",
+        "warning",
+      );
+      return false;
+    }
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return false;
+    }
+
+    const workspaceId = this.tree.workspace_id;
+    const workspaceName = this.tree.display_name;
+    const deviceId = this.getActiveDeviceId();
+    const itemKind: WorkspaceItemKind = item.kind;
+    const sourcePath = normalizeFolderPath(item.virtualPath);
+    const normalizedDest = normalizeFolderPath(destinationFolderPath);
+    const hierarchy = collectFolderHierarchy(this.tree);
+    if (!hasFolderNodeInHierarchy(hierarchy, normalizedDest)) {
+      this.notifyToast("Choose an existing destination folder.", "warning");
+      return false;
+    }
+    const destinationCheck = classifyMoveDestination(
+      { kind: itemKind, virtualPath: sourcePath },
+      normalizedDest,
+    );
+    if (!destinationCheck.allowed) {
+      this.notifyToast("Choose a different destination folder.", "warning");
+      return false;
+    }
+    let moved: MoveWorkspaceItemResponseDto | null = null;
+    let initialSessionId: string | undefined;
+
+    await this.host.runAction(async () => {
+      if (this.host.isDisplayProtectionBlocked?.()) {
+        this.purgeUiState(false);
+        return;
+      }
+      const sess = this.host.getSession();
+      if (!sess || sess.status !== "authenticated") {
+        this.purgeUiState(true);
+        return;
+      }
+      initialSessionId = sess.session_id;
+      const pinnedSessionId = initialSessionId;
+      const dispatchMove = () =>
+        moveWorkspaceItem({
+          workspace_id: workspaceId,
+          item_kind: itemKind,
+          source_path: sourcePath,
+          destination_folder_path: normalizedDest,
+          device_id: deviceId,
+          expected_session_id: pinnedSessionId,
+        });
+      try {
+        moved = this.host.runWithJitAuth
+          ? await this.host.runWithJitAuth(
+              {
+                actionContext: `move ‘${item.name}’`,
+                requiresVault: true,
+                requiresStepUp: true,
+                deviceId,
+              },
+              dispatchMove,
+            )
+          : await dispatchMove();
+      } catch (err) {
+        if (isJitAuthCancelledError(err)) {
+          return;
+        }
+        throw err;
+      }
+    });
+
+    const movedResult = moved as MoveWorkspaceItemResponseDto | null;
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return false;
+    }
+    if (initialSessionId !== undefined) {
+      const postSession = this.host.getSession();
+      if (
+        !postSession ||
+        postSession.status !== "authenticated" ||
+        postSession.session_id !== initialSessionId
+      ) {
+        this.purgeUiState(true);
+        this.host.requestRender();
+        return false;
+      }
+    }
+    if (!movedResult) {
+      return false;
+    }
+    if (!this.tree || this.tree.workspace_id !== workspaceId) {
+      return false;
+    }
+    const targetLabel =
+      normalizedDest === "/" ? workspaceName || "Workspace" : normalizedDest;
+    this.notifyToast(`Moved ‘${item.name}’ to ${targetLabel}.`, "success");
+    await this.handleMoveCompleted(movedResult);
+    return true;
+  }
+
+  public async handleDeleteItem(
+    item: HubListItem,
+    options?: { recursive?: boolean },
+  ): Promise<boolean> {
+    if (this.host.isBusy()) {
+      return false;
+    }
+    if (!this.tree) {
+      return false;
+    }
+    if (
+      this.tree.access_mode !== "editable" ||
+      item.permissionReason === "capability_view_only"
+    ) {
+      this.notifyToast(
+        "This workspace is view only. Deleting items requires edit access.",
+        "warning",
+      );
+      return false;
+    }
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return false;
+    }
+
+    const workspaceId = this.tree.workspace_id;
+    const deviceId = this.getActiveDeviceId();
+    const itemKind: WorkspaceItemKind = item.kind;
+    const targetPath = normalizeFolderPath(item.virtualPath);
+    const recursive = Boolean(options?.recursive);
+    let deleted: DeleteWorkspaceItemResponseDto | null = null;
+    let folderNotEmptyErr: IpcErrorDto | null = null;
+    let initialSessionId: string | undefined;
+
+    await this.host.runAction(async () => {
+      if (this.host.isDisplayProtectionBlocked?.()) {
+        this.purgeUiState(false);
+        return;
+      }
+      const sess = this.host.getSession();
+      if (!sess || sess.status !== "authenticated") {
+        this.purgeUiState(true);
+        return;
+      }
+      initialSessionId = sess.session_id;
+      const pinnedSessionId = initialSessionId;
+      const dispatchDelete = () =>
+        deleteWorkspaceItem({
+          workspace_id: workspaceId,
+          item_kind: itemKind,
+          target_path: targetPath,
+          ...(recursive ? { recursive: true } : {}),
+          device_id: deviceId,
+          expected_session_id: pinnedSessionId,
+        });
+      try {
+        deleted = this.host.runWithJitAuth
+          ? await this.host.runWithJitAuth(
+              {
+                actionContext: `delete ‘${item.name}’`,
+                requiresVault: true,
+                requiresStepUp: true,
+                deviceId,
+              },
+              dispatchDelete,
+            )
+          : await dispatchDelete();
+      } catch (err) {
+        if (isJitAuthCancelledError(err)) {
+          return;
+        }
+        if (!recursive && itemKind === "folder" && isFolderNotEmptyError(err)) {
+          folderNotEmptyErr = parseIpcError(err);
+          return;
+        }
+        throw err;
+      }
+    });
+
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return false;
+    }
+    if (initialSessionId !== undefined) {
+      const postSession = this.host.getSession();
+      if (
+        !postSession ||
+        postSession.status !== "authenticated" ||
+        postSession.session_id !== initialSessionId
+      ) {
+        this.purgeUiState(true);
+        this.host.requestRender();
+        return false;
+      }
+    }
+    if (!this.tree || this.tree.workspace_id !== workspaceId) {
+      return false;
+    }
+
+    const notEmpty = folderNotEmptyErr as IpcErrorDto | null;
+    if (notEmpty) {
+      const childFileCount = notEmpty.child_file_count ?? 0;
+      const childFolderCount = notEmpty.child_folder_count ?? 0;
+      const restrictedFileCount = notEmpty.restricted_file_count ?? 0;
+      const total = Math.max(
+        notEmpty.child_count ?? 0,
+        childFileCount + childFolderCount,
+      );
+      const restrictedSuffix =
+        restrictedFileCount > 0
+          ? ` Includes ${restrictedFileCount} shared ${restrictedFileCount === 1 ? "file" : "files"} with individual access permissions that will also be permanently deleted.`
+          : "";
+      if (this.host.openContextualModal) {
+        this.host.openContextualModal({
+          kind: "delete_confirm",
+          itemName: item.name,
+          itemKind: "folder",
+          childFileCount,
+          childFolderCount,
+          restrictedFileCount,
+          warningText:
+            childFileCount === 0 && childFolderCount === 0
+              ? total > 0
+                ? `This folder contains ${total} ${total === 1 ? "item" : "items"}. Deleting it will permanently remove everything inside.${restrictedSuffix}`
+                : `This folder is not empty. Deleting it will permanently remove the folder and everything inside.${restrictedSuffix}`
+              : undefined,
+          confirmLabel: "Delete Folder & Contents",
+          onConfirm: async () => {
+            if (
+              this.host.isBusy() ||
+              !this.tree ||
+              this.tree.workspace_id !== workspaceId ||
+              this.tree.access_mode !== "editable"
+            ) {
+              return;
+            }
+            await this.handleDeleteItem(item, { recursive: true });
+          },
+        });
+      } else {
+        this.notifyToast(
+          `This folder is not empty. Confirm recursive deletion to remove everything inside.${restrictedSuffix}`,
+          "warning",
+        );
+      }
+      return false;
+    }
+
+    const deletedResult = deleted as DeleteWorkspaceItemResponseDto | null;
+    if (!deletedResult) {
+      return false;
+    }
+
+    this.pruneRecentEntriesAfterDelete(
+      workspaceId,
+      deletedResult.item_kind,
+      deletedResult.deleted_path,
+    );
+    await this.host.onItemsDeleted?.(
+      workspaceId,
+      deletedResult.deleted_path,
+      deletedResult.item_kind,
+    );
+
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return false;
+    }
+    if (initialSessionId !== undefined) {
+      const postHookSession = this.host.getSession();
+      if (
+        !postHookSession ||
+        postHookSession.status !== "authenticated" ||
+        postHookSession.session_id !== initialSessionId
+      ) {
+        this.purgeUiState(true);
+        this.host.requestRender();
+        return false;
+      }
+    }
+    if (!this.tree || this.tree.workspace_id !== workspaceId) {
+      return false;
+    }
+
+    const normalizedCurrent = normalizeFolderPath(this.currentFolderPath);
+    const deletedNorm = normalizeFolderPath(deletedResult.deleted_path);
+    const nextFolderPath =
+      normalizedCurrent === deletedNorm ||
+      (deletedResult.item_kind === "folder" &&
+        normalizedCurrent.startsWith(`${deletedNorm}/`))
+        ? extractParentFolder(deletedNorm)
+        : normalizedCurrent;
+
+    if (deletedResult.item_kind === "folder") {
+      const childRemoved =
+        deletedResult.deleted_file_count +
+        Math.max(0, deletedResult.deleted_folder_count - 1);
+      this.notifyToast(
+        childRemoved > 0
+          ? `Deleted ‘${item.name}’ and ${childRemoved} ${childRemoved === 1 ? "item" : "items"}.`
+          : `Deleted folder ‘${item.name}’.`,
+        "success",
+      );
+    } else {
+      this.notifyToast(`Deleted ‘${item.name}’.`, "success");
+    }
+
+    await this.handleBrowseWorkspace(workspaceId, deviceId, undefined, {
+      preserveFolderPath: true,
+      nextFolderPath,
+      suppressOpenToast: true,
+    });
+    return true;
   }
 
   private async handleCreateWikiPage(
@@ -1796,6 +2673,15 @@ export class WorkspaceBrowserController {
     } else if (this.navSection === "shared") {
       title = "Nothing shared with you here";
       body = "Read-only shared files in this workspace will appear here.";
+    } else if (
+      this.navSection === "my_files" &&
+      normalizeFolderPath(this.currentFolderPath) !== "/"
+    ) {
+      title = "Empty folder";
+      body =
+        tree.access_mode === "editable"
+          ? "This folder is empty. Upload files or use + New to add folders and documents here."
+          : "This folder is empty.";
     }
 
     empty.appendChild(el("p", "hub-empty-title", title));
@@ -2217,31 +3103,34 @@ export class WorkspaceBrowserController {
       });
     }
 
-    const isReadOnly = item.effectivePermission !== "edit";
+    const isReadOnly =
+      tree.access_mode !== "editable" ||
+      item.permissionReason === "capability_view_only";
     addItem(
       "rename",
       "Rename",
       () => {
         if (this.host.openContextualModal) {
+          const expectedWorkspaceId = tree.workspace_id;
           this.host.openContextualModal({
             kind: "rename",
             itemName: item.name,
             onConfirm: async (newName) => {
+              if (
+                this.host.isBusy() ||
+                !this.tree ||
+                this.tree.workspace_id !== expectedWorkspaceId ||
+                this.tree.access_mode !== "editable"
+              ) {
+                return;
+              }
               if (this.host.onRenameItem) {
                 await this.host.onRenameItem(item, newName);
               } else {
-                this.notifyToast(
-                  `Renaming ‘${item.name}’ is not yet enabled on this server.`,
-                  "info",
-                );
+                await this.handleRenameItem(item, newName);
               }
             },
           });
-        } else {
-          this.notifyToast(
-            `Renaming ‘${item.name}’ is not yet enabled on this server.`,
-            "info",
-          );
         }
       },
       isReadOnly,
@@ -2251,10 +3140,14 @@ export class WorkspaceBrowserController {
       "move",
       "Move",
       () => {
-        this.notifyToast(
-          `Moving ‘${item.name}’ directly in Veil is coming soon.`,
-          "info",
-        );
+        if (this.host.isDisplayProtectionBlocked?.()) {
+          this.purgeUiState(false);
+          this.host.requestRender();
+          return;
+        }
+        if (this.host.onOpenMoveModal) {
+          void this.host.onOpenMoveModal(item, tree);
+        }
       },
       isReadOnly,
     );
@@ -2264,26 +3157,42 @@ export class WorkspaceBrowserController {
       "Delete",
       () => {
         if (this.host.openContextualModal) {
+          const expectedWorkspaceId = tree.workspace_id;
+          const counts =
+            item.kind === "folder"
+              ? countFolderSubtreeItems(tree, item.virtualPath)
+              : { fileCount: 0, folderCount: 0, totalCount: 0 };
+          const isNonEmptyFolder =
+            item.kind === "folder" && counts.totalCount > 0;
           this.host.openContextualModal({
             kind: "delete_confirm",
             itemName: item.name,
             itemKind: item.kind === "folder" ? "folder" : "file",
+            ...(isNonEmptyFolder
+              ? {
+                  childFileCount: counts.fileCount,
+                  childFolderCount: counts.folderCount,
+                  confirmLabel: "Delete Folder & Contents",
+                }
+              : {}),
             onConfirm: async () => {
+              if (
+                this.host.isBusy() ||
+                !this.tree ||
+                this.tree.workspace_id !== expectedWorkspaceId ||
+                this.tree.access_mode !== "editable"
+              ) {
+                return;
+              }
               if (this.host.onDeleteItem) {
                 await this.host.onDeleteItem(item);
               } else {
-                this.notifyToast(
-                  `Deleting ‘${item.name}’ is not yet enabled on this server.`,
-                  "info",
-                );
+                await this.handleDeleteItem(item, {
+                  recursive: isNonEmptyFolder,
+                });
               }
             },
           });
-        } else {
-          this.notifyToast(
-            `Deleting ‘${item.name}’ is not yet enabled on this server.`,
-            "info",
-          );
         }
       },
       isReadOnly,
@@ -2629,7 +3538,11 @@ export class WorkspaceBrowserController {
     workspaceId: string,
     deviceId: string | undefined,
     passphrase?: string,
-    options?: { preserveFolderPath?: boolean; suppressOpenToast?: boolean },
+    options?: {
+      preserveFolderPath?: boolean;
+      nextFolderPath?: string;
+      suppressOpenToast?: boolean;
+    },
   ): Promise<boolean> {
     const preSession = this.host.getSession();
     if (!preSession || preSession.status !== "authenticated") {
@@ -2729,10 +3642,16 @@ export class WorkspaceBrowserController {
       this.tree = tree;
       this.workspaceIdInput = tree.workspace_id;
       this.manualWorkspaceIdInput = "";
-      this.currentFolderPath =
-        options?.preserveFolderPath && previousWs === workspaceId
-          ? priorFolderPath
-          : "/";
+      const desiredFolderPath =
+        options?.nextFolderPath !== undefined
+          ? options.nextFolderPath
+          : options?.preserveFolderPath && previousWs === workspaceId
+            ? priorFolderPath
+            : "/";
+      this.currentFolderPath = resolveSurvivingFolderPath(
+        tree,
+        desiredFolderPath,
+      );
       this.selectedItemKey = null;
       this.openContextMenuKey = null;
       this.host.onTreeUpdated?.(tree);

@@ -25,6 +25,10 @@ export interface IpcErrorDto {
   message: string;
   status?: number;
   retry_after_seconds?: number;
+  child_file_count?: number;
+  child_folder_count?: number;
+  child_count?: number;
+  restricted_file_count?: number;
 }
 
 export interface AppStatusDto {
@@ -184,6 +188,7 @@ export interface WorkspaceEntriesDto {
   manifest_blob_id: string;
   access_mode: CapabilityAccessMode;
   entries: WorkspaceEntryDto[];
+  folders?: string[];
   unindexed_blobs: string[];
 }
 
@@ -262,6 +267,81 @@ export interface CreatedDocumentDto {
   manifest_revision: number;
   key_wrapping_mode?: string;
   wk_version?: number;
+}
+
+export type WorkspaceItemKind = "folder" | "file";
+
+export interface CreateWorkspaceFolderRequest {
+  workspace_id: string;
+  parent_folder_path?: string;
+  folder_name: string;
+  device_id?: string;
+  expected_session_id?: string;
+}
+
+export interface CreateWorkspaceFolderResponseDto {
+  workspace_id: string;
+  folder_path: string;
+  created_folders: string[];
+  manifest_revision: number;
+}
+
+export interface RenameWorkspaceItemRequest {
+  workspace_id: string;
+  item_kind: WorkspaceItemKind;
+  current_path: string;
+  new_name: string;
+  device_id?: string;
+  expected_session_id?: string;
+}
+
+export interface RenameWorkspaceItemResponseDto {
+  workspace_id: string;
+  item_kind: WorkspaceItemKind;
+  old_path: string;
+  new_path: string;
+  updated_file_count: number;
+  updated_folder_count: number;
+  manifest_revision: number;
+}
+
+export interface MoveWorkspaceItemRequest {
+  workspace_id: string;
+  item_kind: WorkspaceItemKind;
+  source_path: string;
+  destination_folder_path: string;
+  device_id?: string;
+  expected_session_id?: string;
+}
+
+export interface MoveWorkspaceItemResponseDto {
+  workspace_id: string;
+  item_kind: WorkspaceItemKind;
+  source_path: string;
+  destination_path: string;
+  moved_file_count: number;
+  moved_folder_count: number;
+  manifest_revision: number;
+}
+
+export interface DeleteWorkspaceItemRequest {
+  workspace_id: string;
+  item_kind: WorkspaceItemKind;
+  target_path: string;
+  recursive?: boolean;
+  device_id?: string;
+  expected_session_id?: string;
+}
+
+export interface DeleteWorkspaceItemResponseDto {
+  workspace_id: string;
+  item_kind: WorkspaceItemKind;
+  deleted_path: string;
+  deleted_file_count: number;
+  deleted_folder_count: number;
+  deleted_blob_count: number;
+  deleted_paths: string[];
+  manifest_revision: number;
 }
 
 export type DocumentShareRole = "viewer" | "editor";
@@ -440,6 +520,38 @@ export function createOfficeDocument(
   return invoke<CreatedDocumentDto>("create_office_document", { request });
 }
 
+export function createWorkspaceFolder(
+  request: CreateWorkspaceFolderRequest,
+): Promise<CreateWorkspaceFolderResponseDto> {
+  return invoke<CreateWorkspaceFolderResponseDto>("create_workspace_folder", {
+    request,
+  });
+}
+
+export function renameWorkspaceItem(
+  request: RenameWorkspaceItemRequest,
+): Promise<RenameWorkspaceItemResponseDto> {
+  return invoke<RenameWorkspaceItemResponseDto>("rename_workspace_item", {
+    request,
+  });
+}
+
+export function moveWorkspaceItem(
+  request: MoveWorkspaceItemRequest,
+): Promise<MoveWorkspaceItemResponseDto> {
+  return invoke<MoveWorkspaceItemResponseDto>("move_workspace_item", {
+    request,
+  });
+}
+
+export function deleteWorkspaceItem(
+  request: DeleteWorkspaceItemRequest,
+): Promise<DeleteWorkspaceItemResponseDto> {
+  return invoke<DeleteWorkspaceItemResponseDto>("delete_workspace_item", {
+    request,
+  });
+}
+
 export function listDocumentAccess(
   request: ListDocumentAccessRequest,
 ): Promise<DocumentAccessListDto> {
@@ -532,6 +644,14 @@ const INVALID_TOTP_ERROR_CODES = new Set([
   "TOTP_STEP_UP_INVALID",
 ]);
 
+function parseNonNegativeCount(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return undefined;
+  }
+  const truncated = Math.trunc(value);
+  return truncated === 0 ? 0 : truncated;
+}
+
 export function parseIpcError(err: unknown): IpcErrorDto | null {
   if (typeof err !== "object" || err === null) {
     return null;
@@ -540,6 +660,12 @@ export function parseIpcError(err: unknown): IpcErrorDto | null {
   if (typeof candidate.code !== "string" && typeof candidate.message !== "string") {
     return null;
   }
+  const childFileCount = parseNonNegativeCount(candidate.child_file_count);
+  const childFolderCount = parseNonNegativeCount(candidate.child_folder_count);
+  const childCount = parseNonNegativeCount(candidate.child_count);
+  const restrictedFileCount = parseNonNegativeCount(
+    candidate.restricted_file_count,
+  );
   return {
     code: typeof candidate.code === "string" ? candidate.code : "unknown_error",
     message:
@@ -551,7 +677,16 @@ export function parseIpcError(err: unknown): IpcErrorDto | null {
       typeof candidate.retry_after_seconds === "number"
         ? candidate.retry_after_seconds
         : undefined,
+    child_file_count: childFileCount,
+    child_folder_count: childFolderCount,
+    child_count: childCount,
+    restricted_file_count: restrictedFileCount,
   };
+}
+
+export function isFolderNotEmptyError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  return parsed?.code === "folder_not_empty";
 }
 
 export function isTotpStepUpError(err: unknown): boolean {
@@ -726,17 +861,35 @@ export function formatFriendlyAuthError(
 }
 
 export function formatIpcError(err: unknown): string {
-  if (typeof err === "object" && err !== null && "message" in err) {
-    const dto = err as Partial<IpcErrorDto>;
-    const rawCode = typeof dto.code === "string" ? dto.code : "";
+  const parsed = parseIpcError(err);
+  if (parsed) {
+    const rawCode =
+      typeof (err as Partial<IpcErrorDto>).code === "string"
+        ? ((err as Partial<IpcErrorDto>).code as string)
+        : parsed.code;
     if (rawCode === "config_error") {
       return "Cloud storage settings need attention. Check your storage connection details and try again.";
     }
-    if (rawCode === "storage_error") {
+    if (rawCode === "storage_error" || rawCode === "transport_error") {
       return "Unable to reach your cloud storage right now. Check your connection and try again.";
+    }
+    if (rawCode === "storage_conflict") {
+      return "This item already exists or was changed elsewhere. Refresh the workspace and try again.";
+    }
+    if (isForbiddenError(err)) {
+      return "You don't have permission to perform this action in this workspace.";
+    }
+    if (rawCode === "not_found" || parsed.status === 404) {
+      return "The requested item could no longer be found. Refresh the workspace and try again.";
+    }
+    if (rawCode === "security_policy_violation") {
+      return "This action was blocked by your workspace security policy.";
     }
     if (rawCode === "vault_locked") {
       return "Your vault is locked. Unlock Veil to continue.";
+    }
+    if (rawCode === "session_locked" || rawCode === "not_authenticated") {
+      return "Your session has ended. Please sign in again to continue.";
     }
     if (rawCode === "memory_lock_failed") {
       return "Strict OS memory pinning was denied while unlocking your device key. Increase RLIMIT_MEMLOCK / working-set quota or enable best-effort mode.";
@@ -747,8 +900,38 @@ export function formatIpcError(err: unknown): string {
     if (TOTP_STEP_UP_ERROR_CODES.has(rawCode)) {
       return "Two-factor verification is required to complete this action.";
     }
+    if (rawCode === "folder_not_empty") {
+      const sumCounts =
+        (parsed.child_file_count ?? 0) + (parsed.child_folder_count ?? 0);
+      const total = Math.max(parsed.child_count ?? 0, sumCounts);
+      const restricted = parsed.restricted_file_count ?? 0;
+      const restrictedSuffix =
+        restricted > 0
+          ? ` Includes ${restricted} shared ${restricted === 1 ? "file" : "files"} with individual access permissions.`
+          : "";
+      if (total > 0) {
+        return `This folder contains ${total} ${total === 1 ? "item" : "items"}. Confirm deletion to remove everything inside.${restrictedSuffix}`;
+      }
+      return `This folder is not empty. Confirm deletion to remove all items inside.${restrictedSuffix}`;
+    }
+    if (rawCode === "invalid_input" || rawCode === "validation_error") {
+      if (/depth/i.test(parsed.message)) {
+        return "That folder structure exceeds the maximum nested folder depth.";
+      }
+      if (/descendant|itself|destination/i.test(parsed.message)) {
+        return "Choose a different destination folder.";
+      }
+      if (/not found/i.test(parsed.message)) {
+        return "The requested item could no longer be found. Refresh the workspace and try again.";
+      }
+      if (/reserved|naming|segment|whitespace|traversal|character|dot|colon|slash|empty|name/i.test(parsed.message)) {
+        return "That name isn't valid. Avoid leading or trailing dots, slashes, colons, or reserved system names.";
+      }
+      return "The requested name or action isn't valid. Check the details and try again.";
+    }
+    const sanitized = parsed.message.replace(/\bmanifest\b/gi, "workspace");
     const code = rawCode ? `[${rawCode}] ` : "";
-    return `${code}${String(dto.message)}`;
+    return `${code}${sanitized}`;
   }
   return err instanceof Error ? err.message : String(err);
 }

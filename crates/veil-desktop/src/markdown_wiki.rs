@@ -3751,11 +3751,16 @@ fn manifest_has_case_insensitive_path(manifest: &WorkspaceManifest, target: &str
         .entries
         .keys()
         .any(|existing| existing.eq_ignore_ascii_case(target))
+        || manifest
+            .folders
+            .iter()
+            .any(|folder| folder.eq_ignore_ascii_case(target))
 }
 
 fn manifest_has_file_prefix_collision(manifest: &WorkspaceManifest, target_path: &str) -> bool {
-    // Reject creating `/A/B.md` if `/A` already exists as a file, or creating `/A.md`
-    // if `/A.md/Sub.md` somehow exists.
+    // Reject creating `/A/B.md` if `/A` already exists as a file, creating `/A.md`
+    // if `/A.md/Sub.md` or explicit folder `/A.md` exists, or creating under a
+    // case-mismatched explicit folder ancestor.
     let target_lower = target_path.to_ascii_lowercase();
     let target_prefix = format!("{target_lower}/");
     for existing in manifest.entries.keys() {
@@ -3766,6 +3771,41 @@ fn manifest_has_file_prefix_collision(manifest: &WorkspaceManifest, target_path:
         let ex_prefix = format!("{ex_lower}/");
         if target_lower.starts_with(&ex_prefix) {
             return true;
+        }
+        // Reject creating a page under a case-mismatched implicit ancestor folder
+        // (e.g. `/implicitonly/NewPage.md` when legacy `/ImplicitOnly/seed.md` exists).
+        let mut cursor = existing.as_str();
+        while let Some(idx) = cursor.rfind('/') {
+            if idx == 0 {
+                break;
+            }
+            cursor = &cursor[..idx];
+            let cur_prefix = format!("{}/", cursor.to_ascii_lowercase());
+            if target_lower.starts_with(&cur_prefix)
+                && !target_path.starts_with(&format!("{cursor}/"))
+            {
+                return true;
+            }
+        }
+    }
+    for folder in &manifest.folders {
+        let folder_lower = folder.to_ascii_lowercase();
+        if folder_lower == target_lower || folder_lower.starts_with(&target_prefix) {
+            return true;
+        }
+        let mut cursor = folder.as_str();
+        while !cursor.is_empty() {
+            let cur_lower = cursor.to_ascii_lowercase();
+            let cur_prefix = format!("{cur_lower}/");
+            if target_lower.starts_with(&cur_prefix)
+                && !target_path.starts_with(&format!("{cursor}/"))
+            {
+                return true;
+            }
+            match cursor.rfind('/') {
+                Some(idx) if idx > 0 => cursor = &cursor[..idx],
+                _ => break,
+            }
         }
     }
     false
@@ -4161,6 +4201,7 @@ pub async fn wiki_create_subpage_inner(
                 ));
             }
             if manifest_has_case_insensitive_path(manifest, &promoted_readme_path)
+                || manifest_has_file_prefix_collision(manifest, &promoted_readme_path)
                 || manifest_has_case_insensitive_path(manifest, &subpage_path)
                 || manifest_has_file_prefix_collision(manifest, &subpage_path)
             {
@@ -4884,6 +4925,7 @@ pub async fn wiki_create_subpage_inner(
                         ));
                     }
                     if manifest_has_case_insensitive_path(manifest, &promoted_readme_path)
+                        || manifest_has_file_prefix_collision(manifest, &promoted_readme_path)
                         || manifest_has_case_insensitive_path(manifest, &subpage_path)
                         || manifest_has_file_prefix_collision(manifest, &subpage_path)
                     {

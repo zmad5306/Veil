@@ -1293,7 +1293,7 @@ test("[High #1 / Reviewer 4 BLOCKING-1] DesktopWatermarkCoordinator fails closed
   mode = "rust_fail_closed_err";
   const gate2 = await coord.ensureMandatoryWatermarkReady(optionalDoc);
   assert.equal(gate2.ok, false, "Rust IPC error must fail closed even when doc.watermark_required === false");
-  assert.match(gate2.reason, /security_policy_violation|fail-closed/i);
+  assert.match(gate2.reason, /security policy|fail-closed/i);
   assert.deepEqual(purgedReasons, [
     "watermark_verification_failed",
     "watermark_verification_failed",
