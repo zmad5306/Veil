@@ -507,7 +507,7 @@ function makeOpenDocumentDto(overrides = {}) {
   };
 }
 
-function makeWatermarkSpec(docId) {
+function makeWatermarkSpec(docId, overrides = {}) {
   return {
     document_session_id: docId,
     watermark_required: true,
@@ -519,6 +519,7 @@ function makeWatermarkSpec(docId) {
     angle_deg: -30,
     density: "normal",
     color_mode: "auto",
+    ...overrides,
   };
 }
 
@@ -2829,4 +2830,539 @@ test("Regression (Fix 5): WorkspaceBrowserController Hub Dismiss/Escape, workspa
     env.restore();
   }
 });
+
+// ---------------------------------------------------------------------------
+// 10. Controller PR #197 Review Regression Suite (H-1..H-4, M-1..M-4, Lows)
+// ---------------------------------------------------------------------------
+
+test("Regression (M-2): EditorViewportController.applyRecoveredBuffer clears stale watermarkSpec on diverged docId when optional and fails closed when required", async () => {
+  const env = installMockDomEnv();
+  try {
+    // Case 1: Optional watermark (watermarkRequired = false)
+    const optionalCtrl = new EditorViewportController();
+    const docOld = makeOpenDocumentDto({
+      document_session_id: "doc-opt-old",
+      watermark_required: false,
+    });
+    const oldBuf = makeEditorBuffer({
+      document_session_id: "doc-opt-old",
+      content: { format: "txt", text: "Original" },
+    });
+    const oldSpec = makeWatermarkSpec("doc-opt-old", {
+      watermark_required: false,
+    });
+    const openedOpt = await optionalCtrl.openRecoveredBuffer(
+      { document: docOld, buffer: oldBuf, watermark_spec: oldSpec },
+      () => {},
+      { watermarkRequired: false },
+    );
+    assert.equal(openedOpt, true);
+
+    // Apply diverged buffer WITHOUT options.watermarkSpec -> must clear stale doc-opt-old spec, NOT false-positive mismatch lock
+    const newBuf = makeEditorBuffer({
+      document_session_id: "doc-opt-new",
+      dirty: true,
+      content: { format: "txt", text: "Recovered diverged draft" },
+    });
+    const appliedOpt = optionalCtrl.applyRecoveredBuffer(newBuf, () => {});
+    assert.equal(
+      appliedOpt,
+      true,
+      "optional watermark doc must apply diverged recovered buffer without false-positive Watermark Mismatch",
+    );
+    assert.equal(optionalCtrl.getActiveBuffer()?.document_session_id, "doc-opt-new");
+    const renderedOpt = optionalCtrl.renderCard(false, () => {});
+    assert.ok(renderedOpt);
+    assert.equal(
+      renderedOpt.textContent.includes("Watermark verification did not match"),
+      false,
+      "rendering after stale watermarkSpec clear must not fail-closed with Watermark Mismatch",
+    );
+    optionalCtrl.wipeForPurge("test_cleanup");
+
+    // Case 2: Mandatory watermark (watermarkRequired = true) without options.watermarkSpec on diverged docId -> must fail closed cleanly
+    let failClosedDocId = null;
+    const reqCtrl = new EditorViewportController();
+    const docReqOld = makeOpenDocumentDto({
+      document_session_id: "doc-req-old",
+      watermark_required: true,
+    });
+    const openedReq = await reqCtrl.openRecoveredBuffer(
+      {
+        document: docReqOld,
+        buffer: makeEditorBuffer({ document_session_id: "doc-req-old" }),
+        watermark_spec: makeWatermarkSpec("doc-req-old", {
+          watermark_required: true,
+        }),
+      },
+      () => {},
+      {
+        watermarkRequired: true,
+        onWatermarkFailClosed: (lockedId) => {
+          failClosedDocId = lockedId;
+        },
+      },
+    );
+    assert.equal(openedReq, true);
+
+    const appliedReq = reqCtrl.applyRecoveredBuffer(
+      makeEditorBuffer({
+        document_session_id: "doc-req-new",
+        dirty: true,
+        content: { format: "txt", text: "Should fail closed" },
+      }),
+      () => {},
+    );
+    assert.equal(
+      appliedReq,
+      false,
+      "mandatory watermark doc must fail closed when diverged recovered buffer omits watermarkSpec",
+    );
+    assert.equal(failClosedDocId, "doc-req-new");
+    reqCtrl.wipeForPurge("test_cleanup");
+  } finally {
+    env.restore();
+  }
+});
+
+test("Regression (H-4, M-4, M-3, Low): WorkspaceBrowserController vault-locked guard, resetRecoverableDrafts, Dismiss/Escape busy guards, Hub non-premature removal, and vault_unlocked=false snapshot resync", async () => {
+  const env = installMockDomEnv();
+  try {
+    let session = makeAuthenticatedSession({
+      session_id: "sess-A",
+      vault_unlocked: false,
+    });
+    let hostBusy = false;
+    let refreshSnapshotCalls = 0;
+    let resolveRecover;
+    let unlockResponseVaultUnlocked = false;
+    let listCalls = 0;
+
+    env.setTauriInvoke((cmd, args) => {
+      if (cmd === "browse_workspace_tree") {
+        return makeWorkspaceTree(args.request.workspace_id);
+      }
+      if (cmd === "list_recoverable_drafts") {
+        listCalls += 1;
+        return {
+          vault_unlocked: unlockResponseVaultUnlocked,
+          pruned_expired_count: 0,
+          drafts: [
+            {
+              draft_id: "drf_secret_1",
+              workspace_id: args.request.workspace_id,
+              resource_id: "res_secret_1",
+              updated_at: "2026-12-13T17:10:00Z",
+              saved_at: "2026-12-13T17:10:00Z",
+              ciphertext_bytes: 512,
+              kem_algorithm: "HybridPQ",
+              // Deliberately false even while sess.vault_unlocked is false to test H-4 defense-in-depth!
+              metadata_locked: false,
+              original_filename: "TopSecretMerger.docx",
+            },
+          ],
+        };
+      }
+      throw new Error(`Unexpected IPC command: ${cmd}`);
+    });
+
+    const browser = new WorkspaceBrowserController({
+      getSession: () => session,
+      isBusy: () => hostBusy,
+      runAction: async (fn) => fn(),
+      setBanner: () => {},
+      showToast: () => {},
+      runWithJitAuth: async (_opts, fn) => fn(),
+      refreshSnapshot: async () => {
+        refreshSnapshotCalls += 1;
+      },
+      onOpenDocument: async () => true,
+      onCloseDocument: async () => {},
+      onRecoverDraft: async () =>
+        new Promise((resolve) => {
+          resolveRecover = resolve;
+        }),
+      isDisplayProtectionBlocked: () => false,
+      requestRender: () => {},
+    });
+
+    await browser.openWorkspaceById("ws-1");
+    const hubEl = browser.renderHubWorkspace();
+    const bannerLocked = hubEl.querySelector('[data-wb-draft-recovery-banner="true"]');
+    assert.ok(bannerLocked);
+    // [H-4] Even when draft.metadata_locked === false, !sess.vault_unlocked MUST mask filename and show Unlock Veil
+    assert.equal(
+      bannerLocked.textContent.includes("TopSecretMerger.docx"),
+      false,
+      "H-4: Hub must mask draft filename whenever sess.vault_unlocked is false",
+    );
+    assert.ok(
+      bannerLocked.textContent.includes("Unlock Veil to view draft names"),
+      "H-4: Hub must show Unlock Veil prompt whenever sess.vault_unlocked is false",
+    );
+
+    // [Low] Clicking Unlock Veil when response.vault_unlocked === false must call refreshSnapshot() to resync
+    const unlockBtn = bannerLocked.querySelector('[data-wb-draft-unlock="true"]');
+    assert.ok(unlockBtn);
+    unlockBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(
+      refreshSnapshotCalls,
+      1,
+      "Low: handleUnlockToViewDrafts must call refreshSnapshot when response.vault_unlocked is false",
+    );
+
+    // Unlock vault so filename reveals
+    unlockResponseVaultUnlocked = true;
+    session = makeAuthenticatedSession({
+      session_id: "sess-A",
+      vault_unlocked: true,
+    });
+    await browser.refreshRecoverableDrafts();
+    const bannerUnlocked = hubEl.querySelector('[data-wb-draft-recovery-banner="true"]');
+    assert.ok(bannerUnlocked.textContent.includes("TopSecretMerger.docx"));
+
+    // [M-4] While Open & Recover is in flight, Dismiss button is disabled and Escape/click do NOT dismiss
+    const recoverBtn = bannerUnlocked.querySelector('[data-wb-draft-recover="res_secret_1"]');
+    recoverBtn.click();
+    const bannerDuringAction = hubEl.querySelector('[data-wb-draft-recovery-banner="true"]');
+    const dismissDuringAction = bannerDuringAction.querySelector('[data-wb-draft-dismiss="true"]');
+    assert.equal(
+      dismissDuringAction.disabled,
+      true,
+      "M-4: Dismiss button must be disabled while a Hub draft action is busy",
+    );
+    dismissDuringAction.dispatchEvent({ type: "click" });
+    bannerDuringAction.dispatchEvent({ type: "keydown", key: "Escape" });
+    assert.ok(
+      hubEl.querySelector('[data-wb-draft-recovery-banner="true"]'),
+      "M-4: Dismiss click and Escape must be ignored while draft action is busy",
+    );
+
+    // [M-3] Resolving onRecoverDraft with false (e.g. existingTab handoff) must NOT prematurely remove draft from Hub
+    resolveRecover(false);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(
+      browser.getRecoverableDrafts().length,
+      1,
+      "M-3: returning false from onRecoverDraft must not prematurely drop the draft from Hub",
+    );
+
+    // [M-4] When host.isBusy() flips true even after render, live guard blocks Dismiss click and Escape
+    const bannerIdle = hubEl.querySelector('[data-wb-draft-recovery-banner="true"]');
+    const dismissIdle = bannerIdle.querySelector('[data-wb-draft-dismiss="true"]');
+    hostBusy = true;
+    dismissIdle.click();
+    bannerIdle.dispatchEvent({ type: "keydown", key: "Escape" });
+    assert.ok(
+      hubEl.querySelector('[data-wb-draft-recovery-banner="true"]'),
+      "M-4: live isBusy() guard must block Dismiss and Escape when host becomes busy",
+    );
+    hostBusy = false;
+
+    // [H-4] resetRecoverableDrafts() (invoked on session-ID swap) clears drafts, dismissal, and DOM
+    const priorListCalls = listCalls;
+    browser.resetRecoverableDrafts();
+    assert.equal(browser.getRecoverableDrafts().length, 0);
+    assert.equal(
+      hubEl.querySelector('[data-wb-draft-recovery-banner="true"]'),
+      null,
+      "H-4: resetRecoverableDrafts must immediately clear Hub recovery banner DOM",
+    );
+    assert.equal(listCalls, priorListCalls);
+  } finally {
+    env.restore();
+  }
+});
+
+test("Regression (M-1 & Low): Wiki/LOK onViewportPurged fires after activeDoc clears (requires trackedDocId) and TabWorkspaceManager labels dirty-close 'Close Without Saving' when hasLocalDraft is true", async () => {
+  const env = installMockDomEnv();
+  try {
+    // [M-1] Reproduce why trackedDocId is required: inside onViewportPurged, getDisplayedDocumentSessionId() is ALREADY null
+    let wikiTrackedId = "doc-wiki-1";
+    const wikiDestroyedIds = [];
+    const wikiCtrl = new MarkdownWikiController({
+      onViewportOpen: (docId) => {
+        wikiTrackedId = docId;
+      },
+      onViewportPurged: () => {
+        assert.equal(
+          wikiCtrl.getDisplayedDocumentSessionId(),
+          null,
+          "MarkdownWikiController clears activeDocSessionId before calling onViewportPurged",
+        );
+        wikiDestroyedIds.push(wikiTrackedId);
+      },
+    });
+    wikiCtrl.openEditableBuffer(
+      {
+        document: makeOpenDocumentDto({
+          document_session_id: "doc-wiki-1",
+          original_filename: "Guide.md",
+          virtual_path: "/Guide.md",
+          mime_hint: "text/markdown",
+        }),
+        buffer: makeEditorBuffer({
+          document_session_id: "doc-wiki-1",
+          format: "markdown",
+          content: { format: "markdown", text: "# Initial" },
+        }),
+        watermark_spec: makeWatermarkSpec("doc-wiki-1"),
+      },
+      null,
+      "sess-1",
+    );
+    wikiCtrl.applyRecoveredBuffer(
+      makeEditorBuffer({
+        document_session_id: "doc-wiki-2",
+        format: "markdown",
+        dirty: true,
+        content: { format: "markdown", text: "# Diverged" },
+      }),
+      {
+        watermarkSpec: makeWatermarkSpec("doc-wiki-2"),
+        expectedSessionId: "sess-1",
+      },
+    );
+    assert.equal(wikiTrackedId, "doc-wiki-2");
+    wikiCtrl.purgeLocalOnly("test_purge");
+    assert.deepEqual(
+      wikiDestroyedIds,
+      ["doc-wiki-2"],
+      "M-1: trackedDocId updated in onViewportOpen ensures diverged doc-wiki-2 watermark is destroyed on purge",
+    );
+
+    // [Low] Dirty-close modal button label is "Close Without Saving" when hasLocalDraft === true, "Discard" when false
+    const tabMgr = new TabWorkspaceManager({
+      onStateChanged: () => {},
+      onCloseTabConfirmed: () => {},
+    });
+    const baseDesc = {
+      tabId: "doc-draft-yes",
+      documentSessionId: "doc-draft-yes",
+      workspaceId: "ws-1",
+      resourceId: "res-1",
+      filename: "Drafted.docx",
+      virtualPath: "/Drafted.docx",
+      mimeHint: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      iconKind: "doc",
+      kind: "editor",
+      accessMode: "editable",
+      dirty: true,
+      hasLocalDraft: true,
+      zoom: 1.0,
+      statusSummary: "Ready",
+      watermarkVerified: true,
+      tamperLocked: false,
+    };
+    const refsYes = tabMgr.createDocumentTabPane(baseDesc, env.doc.createElement("div"));
+    tabMgr.openOrFocusTab(baseDesc, refsYes.paneEl);
+    assert.equal(await tabMgr.requestCloseTab("doc-draft-yes"), "prompted");
+    const modalWithDraft = tabMgr.renderDirtyCloseModal();
+    assert.equal(
+      modalWithDraft.querySelector('[data-dirty-action="discard"]')?.textContent,
+      "Close Without Saving",
+      "Low: single-tab dirty-close action must say 'Close Without Saving' when hasLocalDraft === true",
+    );
+    await tabMgr.resolveDirtyClosePrompt("cancel");
+
+    const noDraftDesc = {
+      ...baseDesc,
+      tabId: "doc-draft-no",
+      documentSessionId: "doc-draft-no",
+      resourceId: "res-2",
+      filename: "UnsavedOnly.docx",
+      hasLocalDraft: false,
+    };
+    const refsNo = tabMgr.createDocumentTabPane(noDraftDesc, env.doc.createElement("div"));
+    tabMgr.openOrFocusTab(noDraftDesc, refsNo.paneEl);
+    assert.equal(await tabMgr.requestCloseTab("doc-draft-no"), "prompted");
+    const modalWithoutDraft = tabMgr.renderDirtyCloseModal();
+    assert.equal(
+      modalWithoutDraft.querySelector('[data-dirty-action="discard"]')?.textContent,
+      "Discard",
+      "single-tab dirty-close action keeps 'Discard' when hasLocalDraft === false",
+    );
+    await tabMgr.resolveDirtyClosePrompt("cancel");
+  } finally {
+    env.restore();
+  }
+});
+
+test("Regression (H-1, H-2, H-3, H-4, M-1, M-3, Low): Static wiring audit on main.ts verifies orphan cleanup, pinned expectedSessionId, diverged error recovery, modal mutual exclusion, session swap, watermark tracking, Hub guards & discard serialization", () => {
+  const mainSrc = fs.readFileSync(path.join(UI_ROOT, "src/main.ts"), "utf8");
+
+  // [H-1] Pinned expectedSessionId & orphan cleanup in executeRestoreTabDraft and handleRecoverDraftFromHub
+  const execRestoreStart = mainSrc.indexOf("async function executeRestoreTabDraft(");
+  const execRestoreEnd = mainSrc.indexOf("async function handleDiscardTabDraft(");
+  const execRestoreBody = mainSrc.slice(execRestoreStart, execRestoreEnd);
+  assert.ok(
+    execRestoreBody.includes("expected_session_id: expectedSessionId"),
+    "H-1: executeRestoreTabDraft must pass pinned expectedSessionId",
+  );
+  assert.equal(
+    execRestoreBody.includes("expected_session_id: state.session?.session_id"),
+    false,
+    "H-1: executeRestoreTabDraft must NOT pass live state.session?.session_id",
+  );
+  assert.ok(
+    execRestoreBody.includes("await closeOrphanedRestoredDocumentBestEffort(resp);"),
+    "H-1: executeRestoreTabDraft must close orphaned restored doc on post-await continuity failure",
+  );
+
+  // [H-2] applyRestoredDraftInPlace resets busy/error/banner on every failure path, closes diverged LOK worker on mount failure, and catch resolves entry.docId
+  const applyStart = mainSrc.indexOf("async function applyRestoredDraftInPlace(");
+  const applyEnd = mainSrc.indexOf("async function executeRestoreTabDraft(");
+  const applyBody = mainSrc.slice(applyStart, applyEnd);
+  assert.ok(
+    applyBody.includes("const failInPlaceRestore ="),
+    "H-2: applyRestoredDraftInPlace must reset busy, set error, and re-render banner on failure paths",
+  );
+  assert.ok(
+    applyBody.includes("closeDocumentSessionOnFailure: newDocId !== existingDocId"),
+    "H-2: diverged LOK mount failure must close orphaned newDocId worker",
+  );
+  assert.ok(
+    execRestoreBody.includes("const activeDocId = entry.docId;"),
+    "H-2: executeRestoreTabDraft catch block must resolve entry.docId for post-rekey cleanup",
+  );
+
+  // [H-3] draftConflictModal mutual exclusion & teardown across all openers/teardowns
+  const handleRestoreClickBody = mainSrc.slice(
+    mainSrc.indexOf("function handleRestoreTabDraftClick("),
+    mainSrc.indexOf("async function closeOrphanedRestoredDocumentBestEffort("),
+  );
+  for (const siblingClose of [
+    "state.settingsModalOpen = false;",
+    "contextualModal.close();",
+    'shareModal.close("draft_conflict_modal");',
+    'moveModal.close("draft_conflict_modal");',
+  ]) {
+    assert.ok(
+      handleRestoreClickBody.includes(siblingClose),
+      `H-3: handleRestoreTabDraftClick must close sibling modal (${siblingClose}) before opening draftConflictModal`,
+    );
+  }
+  const shareModalBody = mainSrc.slice(
+    mainSrc.indexOf("function openShareDocumentModal("),
+    mainSrc.indexOf("function openMoveItemModal("),
+  );
+  assert.ok(shareModalBody.includes("draftConflictModal.close(false);"), "H-3: openShareDocumentModal");
+  const moveModalBody = mainSrc.slice(
+    mainSrc.indexOf("function openMoveItemModal("),
+    mainSrc.indexOf("function handleShareDocumentTab("),
+  );
+  assert.ok(moveModalBody.includes("draftConflictModal.close(false);"), "H-3: openMoveItemModal");
+  const openCtxBody = mainSrc.slice(
+    mainSrc.indexOf("openContextualModal: (cfg) => {"),
+    mainSrc.indexOf("runWithJitAuth,", mainSrc.indexOf("openContextualModal: (cfg) => {")),
+  );
+  assert.ok(openCtxBody.includes("draftConflictModal.close(false);"), "H-3: openContextualModal");
+  const clearOpenDocsBody = mainSrc.slice(
+    mainSrc.indexOf("clearOpenDocumentSessions: () => {"),
+    mainSrc.indexOf("setErrorBanner: (message) => {"),
+  );
+  assert.ok(
+    clearOpenDocsBody.includes("draftConflictModal.close(false);") &&
+      clearOpenDocsBody.includes('draftAutosave.cancelAll("display_protection_failed");'),
+    "H-3: clearOpenDocumentSessions must close draftConflictModal and cancel draftAutosave",
+  );
+  const settingsModalBody = mainSrc.slice(
+    mainSrc.indexOf("function openSettingsModal("),
+    mainSrc.indexOf("function closeSettingsModal("),
+  );
+  assert.ok(settingsModalBody.includes("draftConflictModal.close(false);"), "H-3: openSettingsModal");
+  const reauthBody = mainSrc.slice(
+    mainSrc.indexOf("async function handleReauthenticate("),
+    mainSrc.indexOf("function startSessionHealthTimer("),
+  );
+  assert.ok(reauthBody.includes("draftConflictModal.close(false);"), "H-3: handleReauthenticate");
+  const deleteTabsBody = mainSrc.slice(
+    mainSrc.indexOf("async function closeDocumentTabsForDeletedPaths("),
+    mainSrc.indexOf("const isNotFound =", mainSrc.indexOf("async function closeDocumentTabsForDeletedPaths(")),
+  );
+  assert.ok(
+    deleteTabsBody.includes("if (draftConflictModal.getActiveDocumentSessionId() === docId)") &&
+      deleteTabsBody.includes("draftConflictModal.close(false);"),
+    "H-3: closeDocumentTabsForDeletedPaths must close draftConflictModal when its target doc is deleted",
+  );
+
+  // [H-4] refreshSnapshot session-ID swap clears inFlightDraftRestores, tabRecoveryState, banners & Hub drafts
+  const refreshBody = mainSrc.slice(
+    mainSrc.indexOf("if (prevSessionId && session.session_id !== prevSessionId) {"),
+    mainSrc.indexOf("const activeIds = new Set("),
+  );
+  for (const snippet of [
+    "inFlightDraftRestores.clear();",
+    "inFlightDraftDiscards.clear();",
+    "tabRecoveryState.clear();",
+    "tabWorkspace.clearAllRecoveryBanners();",
+    "workspaceBrowser.resetRecoverableDrafts();",
+  ]) {
+    assert.ok(refreshBody.includes(snippet), `H-4: refreshSnapshot session swap must include ${snippet}`);
+  }
+
+  // [M-1] Wiki & LOK per-tab controllers track trackedDocId updated on onViewportOpen and destroyed on onViewportPurged
+  const wikiCtrlBody = mainSrc.slice(
+    mainSrc.indexOf("function createPerTabWikiController("),
+    mainSrc.indexOf("function createPerTabLokController("),
+  );
+  const lokCtrlBody = mainSrc.slice(
+    mainSrc.indexOf("function createPerTabLokController("),
+    mainSrc.indexOf("type RegisterDocumentTabResult"),
+  );
+  for (const [name, body] of [
+    ["createPerTabWikiController", wikiCtrlBody],
+    ["createPerTabLokController", lokCtrlBody],
+  ]) {
+    assert.ok(body.includes("let trackedDocId = docId;"), `M-1: ${name} must declare trackedDocId`);
+    assert.ok(body.includes("trackedDocId = documentSessionId;"), `M-1: ${name} must update trackedDocId in onViewportOpen`);
+    assert.ok(body.includes("rekeyedIds.add(trackedDocId);"), `M-1: ${name} must destroy trackedDocId in onViewportPurged`);
+  }
+
+  // [M-3] handleRecoverDraftFromHub edge cases
+  const hubRecoverStart = mainSrc.indexOf("async function handleRecoverDraftFromHub(");
+  const hubRecoverEnd = mainSrc.indexOf("interface PersistentWorkspaceShellRefs");
+  const hubRecoverBody = mainSrc.slice(hubRecoverStart, hubRecoverEnd);
+  assert.ok(
+    hubRecoverBody.includes("expected_session_id: expectedSessionId"),
+    "H-1: handleRecoverDraftFromHub must pass pinned expectedSessionId",
+  );
+  assert.equal(
+    hubRecoverBody.includes("expected_session_id: state.session?.session_id"),
+    false,
+    "H-1: handleRecoverDraftFromHub must NOT pass live state.session?.session_id",
+  );
+  assert.ok(
+    hubRecoverBody.includes("const inFlightKey = `${draft.workspace_id}\\0${draft.resource_id}`;") &&
+      hubRecoverBody.includes("inFlightDocumentOpens.set(inFlightKey, recoverPromise);"),
+    "M-3: handleRecoverDraftFromHub must share inFlightDocumentOpens keying with handleOpenDocument",
+  );
+  assert.ok(
+    hubRecoverBody.includes("await closeOrphanedLokOnFailure(docId, true);"),
+    "M-3: RichOffice ineligible path must call closeOrphanedLokOnFailure(docId, true)",
+  );
+  assert.ok(
+    hubRecoverBody.includes('tabEditor.wipeForPurge("register_ineligible");') &&
+      hubRecoverBody.includes("wrapperEl.replaceChildren();"),
+    "M-3: Basic ineligible path must wipe tabEditor and clear wrapperEl",
+  );
+  assert.ok(
+    hubRecoverBody.includes("Unable to open the restored draft in this editor."),
+    "M-3: handleRecoverDraftFromHub must have an explicit else branch closing orphaned doc and surfacing an error",
+  );
+
+  // [Low] handleDiscardTabDraft serializes via inFlightDraftDiscards and re-arms autosave if still dirty
+  const discardBody = mainSrc.slice(
+    mainSrc.indexOf("async function handleDiscardTabDraft("),
+    mainSrc.indexOf("async function handleRecoverDraftFromHub("),
+  );
+  assert.ok(
+    discardBody.includes("inFlightDraftDiscards.add(docId);") &&
+      discardBody.includes("inFlightDraftDiscards.delete(docId);") &&
+      discardBody.includes("draftAutosave.notifyContentEdited(docId);"),
+    "Low: handleDiscardTabDraft must serialize against draftAutosave and re-arm if still dirty",
+  );
+});
+
 

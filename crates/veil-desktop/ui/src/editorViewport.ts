@@ -438,13 +438,52 @@ export class EditorViewportController {
         this.state.watermarkRequired,
       );
       if (violation) {
+        this.state.watermarkBlockedDocId = nextBuffer.document_session_id;
         this.lockViewportFailClosed(nextBuffer.document_session_id, violation);
         onRender();
         return false;
       }
+      if (
+        this.state.watermarkSpec &&
+        this.state.watermarkSpec.document_session_id !==
+          nextBuffer.document_session_id
+      ) {
+        this.destroyWatermark(false);
+        if (this.state.watermarkTamperLocked) {
+          onRender();
+          return false;
+        }
+      }
       this.state.watermarkSpec = options.watermarkSpec;
       this.state.watermarkError = null;
       this.state.watermarkBlockedDocId = null;
+    } else {
+      const specMismatched =
+        this.state.watermarkSpec !== null &&
+        this.state.watermarkSpec.document_session_id !==
+          nextBuffer.document_session_id;
+      const blockedDocMismatched =
+        this.state.watermarkBlockedDocId !== null &&
+        this.state.watermarkBlockedDocId !== nextBuffer.document_session_id;
+      if (specMismatched || blockedDocMismatched) {
+        this.destroyWatermark(false);
+        if (this.state.watermarkTamperLocked) {
+          onRender();
+          return false;
+        }
+        this.state.watermarkSpec = null;
+        this.state.watermarkError = null;
+        this.state.watermarkBlockedDocId = null;
+      }
+      if (this.state.watermarkRequired && !this.state.watermarkSpec) {
+        this.state.watermarkBlockedDocId = nextBuffer.document_session_id;
+        this.lockViewportFailClosed(
+          nextBuffer.document_session_id,
+          "Required watermark could not be verified with the server. Display has been blocked.",
+        );
+        onRender();
+        return false;
+      }
     }
     this.state.activeBuffer = nextBuffer;
     this.state.health = nextBuffer.runtime;

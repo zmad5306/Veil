@@ -542,6 +542,15 @@ export class WorkspaceBrowserController {
     await this.fetchRecoverableDraftsForWorkspace(wsId, sess.session_id);
   }
 
+  public resetRecoverableDrafts(): void {
+    this.draftRefreshGeneration += 1;
+    this.recoverableDrafts = [];
+    this.draftNoticeDismissedWorkspaceId = null;
+    this.draftUnlockBusy = false;
+    this.draftActionBusyResourceId = null;
+    this.updateDraftRecoveryBannerDom();
+  }
+
   public getDiscoveredWorkspaces(): DiscoveredWorkspaceDto[] {
     return this.discovered;
   }
@@ -3544,6 +3553,12 @@ export class WorkspaceBrowserController {
       return;
     }
 
+    const isDraftBannerBusy = (): boolean =>
+      this.host.isBusy() ||
+      this.draftUnlockBusy ||
+      this.draftActionBusyResourceId !== null;
+    const busyAny = isDraftBannerBusy();
+
     const banner = el("div", "wb-draft-recovery-banner");
     banner.setAttribute("role", "region");
     banner.setAttribute("aria-label", "Recoverable local drafts");
@@ -3551,6 +3566,9 @@ export class WorkspaceBrowserController {
     banner.addEventListener("keydown", (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
+        if (isDraftBannerBusy()) {
+          return;
+        }
         this.draftNoticeDismissedWorkspaceId = activeWsId;
         this.updateDraftRecoveryBannerDom();
       }
@@ -3571,21 +3589,24 @@ export class WorkspaceBrowserController {
 
     const dismissBtn = el("button", "btn btn-ghost btn-sm", "Dismiss");
     dismissBtn.type = "button";
+    dismissBtn.disabled = busyAny;
     dismissBtn.setAttribute("aria-label", "Dismiss draft recovery notice");
     dismissBtn.setAttribute("data-wb-draft-dismiss", "true");
     dismissBtn.addEventListener("click", () => {
+      if (isDraftBannerBusy()) {
+        return;
+      }
       this.draftNoticeDismissedWorkspaceId = activeWsId;
       this.updateDraftRecoveryBannerDom();
     });
     header.appendChild(dismissBtn);
     banner.appendChild(header);
 
-    const busyAny =
-      this.host.isBusy() ||
-      this.draftUnlockBusy ||
-      this.draftActionBusyResourceId !== null;
+    const isDraftMetadataLocked = (
+      draft: RecoverableDraftSummaryDto,
+    ): boolean => Boolean(draft.metadata_locked || !sess.vault_unlocked);
 
-    const anyLocked = closedDrafts.some((draft) => draft.metadata_locked);
+    const anyLocked = closedDrafts.some((draft) => isDraftMetadataLocked(draft));
     if (anyLocked) {
       const lockedRow = el("div", "wb-draft-locked-row");
       lockedRow.setAttribute("data-wb-draft-metadata-locked", "true");
@@ -3614,7 +3635,7 @@ export class WorkspaceBrowserController {
 
       const meta = el("div", "wb-draft-recovery-meta");
       let displayName = "Saved local draft";
-      if (!draft.metadata_locked) {
+      if (!isDraftMetadataLocked(draft)) {
         const treeEntry = this.tree?.entries.find(
           (entry) => entry.resource_id === draft.resource_id,
         );
@@ -3739,7 +3760,7 @@ export class WorkspaceBrowserController {
         listRecoverableDrafts({
           workspace_id: workspaceId,
           device_id: deviceId,
-          expected_session_id: this.host.getSession()?.session_id,
+          expected_session_id: expectedSessionId,
         });
       const response = this.host.runWithJitAuth
         ? await this.host.runWithJitAuth(
@@ -3768,6 +3789,9 @@ export class WorkspaceBrowserController {
         return;
       }
       this.recoverableDrafts = response.drafts ?? [];
+      if (response.vault_unlocked === false) {
+        await this.host.refreshSnapshot().catch(() => undefined);
+      }
     } catch (err) {
       if (isJitAuthCancelledError(err)) {
         return;

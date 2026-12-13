@@ -1969,11 +1969,15 @@ export class TabWorkspaceManager {
       void this.resolveDirtyClosePrompt("cancel");
     });
 
-    const discardBtn = el(
-      "button",
-      "btn btn-danger",
-      prompt.kind === "single_tab" ? "Discard" : "Discard & Close",
-    );
+    const discardLabel =
+      prompt.kind === "single_tab"
+        ? prompt.hasLocalDraft
+          ? "Close Without Saving"
+          : "Discard"
+        : (prompt.draftCount ?? 0) > 0
+          ? "Close Without Saving"
+          : "Discard & Close";
+    const discardBtn = el("button", "btn btn-danger", discardLabel);
     discardBtn.type = "button";
     discardBtn.disabled = prompt.busy;
     discardBtn.setAttribute("data-dirty-action", "discard");
