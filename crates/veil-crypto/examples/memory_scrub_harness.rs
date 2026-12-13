@@ -23,17 +23,19 @@ use std::process::ExitCode;
 use chrono::Utc;
 use fips203::ml_kem_768;
 use fips203::traits::{KeyGen as _, SerDes as _};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use veil_crypto::{
     BlobNamingKey, ChunkDecryptor, ChunkEncryptor, CipherSuite, ClientKeyPair, CryptoError,
     DocumentMetadata, DraftDeviceKeyPair, DraftEditorKind, DraftMetadata, DraftRecipientPublicKey,
-    DraftScope, EncryptedWorkspaceManifest, FileKeyEnvelope, HEADER_LEN, HybridClientKeyPair,
-    KEY_LEN, KdfParams, KeyWrapAlgorithm, MemoryLockPolicy, MlKem768SecretSeed, OpaqueBlobName,
-    PayloadKey, PurgeReason, PurgeRegistry, SealedBlob, SealedDraft, SecretBuffer,
-    SignalPurgeGuard, WorkspaceFileKeyEnvelope, WorkspaceId, WorkspaceKeyEnvelope,
-    WorkspaceManifest, WorkspaceWrappedDek, WrappedWorkspaceKeyLink, X25519SecretKey,
-    ZeroizingPlaintext, decrypt_bytes, encrypt_bytes_chunked, encrypt_stream,
-    record_termination_signal, resolve_workspace_key_version, rotate_stream,
+    DraftScope, Ed25519Signature, Ed25519SigningKey, Ed25519VerifyingKey,
+    EncryptedWorkspaceManifest, FileKeyEnvelope, HEADER_LEN, HybridClientKeyPair, KEY_LEN,
+    KdfParams, KeyWrapAlgorithm, MemoryLockPolicy, MlKem768SecretSeed, OpaqueBlobName,
+    PACKED_V3_KEYSTORE_PLAINTEXT_LEN, PayloadKey, PurgeReason, PurgeRegistry, SealedBlob,
+    SealedDraft, SecretBuffer, SignalPurgeGuard, WorkspaceFileKeyEnvelope, WorkspaceId,
+    WorkspaceKeyEnvelope, WorkspaceManifest, WorkspaceWrappedDek, WrappedWorkspaceKeyLink,
+    X25519SecretKey, ZeroizingPlaintext, decrypt_bytes, derive_hybrid_public_key_from_packed_v3,
+    ed25519_sign_with_packed_v3, ed25519_verifying_key_from_packed_v3, encrypt_bytes_chunked,
+    encrypt_stream, record_termination_signal, resolve_workspace_key_version, rotate_stream,
     unwrap_key_hybrid_with_policy,
 };
 use zeroize::{Zeroize as _, Zeroizing};
@@ -1620,7 +1622,327 @@ fn scenario_hybrid_pq_kem_scrubbing(
     Ok(())
 }
 
-/// Scenario 8 (Story #188): Post-Quantum Hybrid `SealedDraft` seal/open lifecycle,
+/// Derives two XOR-masked 32-byte sentinels for the RFC 8032 SHA-512 expanded Ed25519
+/// secret material (`clamped_scalar = az[0..32]` and `nonce_prefix = az[32..64]`),
+/// immediately zeroizing all raw bytes and scrubbing the stack frame before returning.
+#[inline(never)]
+fn derive_ed25519_expanded_sentinels(
+    seed_sentinel: &MaskedSentinel,
+) -> (MaskedSentinel, MaskedSentinel) {
+    let sentinels = {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        for (dst, &m) in seed.iter_mut().zip(seed_sentinel.masked.iter()) {
+            *dst = m ^ seed_sentinel.mask;
+        }
+        let mut az: Zeroizing<[u8; 64]> = Zeroizing::new(Sha512::digest(*seed).into());
+        az[0] &= 0xf8;
+        az[31] &= 0x7f;
+        az[31] |= 0x40;
+        let scalar = MaskedSentinel::from_raw_masked("ed25519_expanded_scalar", &az[..32], 0xB7);
+        let prefix = MaskedSentinel::from_raw_masked("ed25519_expanded_prefix", &az[32..], 0xC8);
+        (scalar, prefix)
+    };
+    scrub_harness_stack_frame();
+    sentinels
+}
+
+/// Materializes Keystore v3's 128-byte packed secret layout
+/// (`[0..32]` X25519 || `[32..64]` ML-KEM `d` || `[64..96]` ML-KEM `z` || `[96..128]` Ed25519 seed)
+/// directly into a single page-pinned [`SecretBuffer`].
+fn materialize_packed_v3_secret(
+    x25519: &MaskedSentinel,
+    mlkem_d: &MaskedSentinel,
+    mlkem_z: &MaskedSentinel,
+    ed25519_seed: &MaskedSentinel,
+    policy: MemoryLockPolicy,
+) -> Result<SecretBuffer, String> {
+    let mut buf = SecretBuffer::zeroed(PACKED_V3_KEYSTORE_PLAINTEXT_LEN, policy)
+        .map_err(|e| format!("failed to allocate 128-byte packed v3 SecretBuffer: {e}"))?;
+    let slice = buf.as_mut_slice();
+    for (dst, &m) in slice[0..32].iter_mut().zip(x25519.masked.iter()) {
+        *dst = m ^ x25519.mask;
+    }
+    for (dst, &m) in slice[32..64].iter_mut().zip(mlkem_d.masked.iter()) {
+        *dst = m ^ mlkem_d.mask;
+    }
+    for (dst, &m) in slice[64..96].iter_mut().zip(mlkem_z.masked.iter()) {
+        *dst = m ^ mlkem_z.mask;
+    }
+    for (dst, &m) in slice[96..128].iter_mut().zip(ed25519_seed.masked.iter()) {
+        *dst = m ^ ed25519_seed.mask;
+    }
+    Ok(buf)
+}
+
+/// Scenario 8: Ed25519 signing key (`Ed25519SigningKey`), strict RFC 8032 verification
+/// (`verify_strict` rejecting tampered messages, malleable `S >= L` signatures, and weak keys),
+/// packed 128-byte Keystore v3 single-page `SecretBuffer` (`1` page steady-state, `<= 3`
+/// simultaneous pinned pages), `PurgeRegistry` purge, and `/proc/self/mem` + Valgrind verification.
+#[allow(clippy::too_many_lines)]
+fn scenario_ed25519_signing_and_packed_v3_scrubbing(
+    policy: MemoryLockPolicy,
+    scan_memory: bool,
+) -> Result<(), VerificationFailure> {
+    println!(
+        "[Scenario 8] Ed25519 signing, strict verify, packed 128B Keystore v3 page budget & purge scrubbing"
+    );
+
+    let single_page_bytes = SecretBuffer::zeroed(1, MemoryLockPolicy::NoLock)
+        .map_err(|e| format!("failed to probe OS page size: {e}"))?
+        .allocated_bytes();
+
+    // Part A: Standalone Ed25519SigningKey lifecycle, strict verification, and scrubbing.
+    let ed_seed_sentinel =
+        MaskedSentinel::binary_32("ed25519_dpop_seed", b"veil-adr005-s8-ed25519-seed", 0x5E);
+    let (ed_scalar_sentinel, ed_prefix_sentinel) =
+        derive_ed25519_expanded_sentinels(&ed_seed_sentinel);
+
+    let dpop_msg = b"veil-v1-http-dpop\nPOST\n/v1/keys/rotate\ndev_s8\n1765369800\nnonce\n";
+
+    let registry_a = PurgeRegistry::new();
+    {
+        let seed_buf = ed_seed_sentinel.materialize_secret(policy)?;
+        if seed_buf.allocated_bytes() != single_page_bytes {
+            return Err(VerificationFailure::HarnessError(format!(
+                "expected Ed25519 seed buffer to occupy 1 OS page ({single_page_bytes}B), got {}B",
+                seed_buf.allocated_bytes()
+            )));
+        }
+        if policy == MemoryLockPolicy::Required
+            && !(seed_buf.is_locked() && seed_buf.is_core_dump_excluded())
+        {
+            return Err(VerificationFailure::HarnessError(
+                "Scenario 8 Ed25519 seed buffer was not locked and core-dump excluded".to_owned(),
+            ));
+        }
+        let sk = Ed25519SigningKey::from_secret_buffer(seed_buf)
+            .map_err(|e| format!("Ed25519SigningKey::from_secret_buffer failed: {e}"))?;
+        let vk = sk
+            .verifying_key()
+            .map_err(|e| format!("Ed25519SigningKey::verifying_key failed: {e}"))?;
+        let sig = sk
+            .sign(dpop_msg)
+            .map_err(|e| format!("Ed25519SigningKey::sign failed: {e}"))?;
+
+        vk.verify_strict(dpop_msg, &sig)
+            .map_err(|e| format!("Ed25519VerifyingKey::verify_strict rejected valid sig: {e}"))?;
+
+        // Tampered message must fail closed.
+        let mut tampered_msg = dpop_msg.to_vec();
+        tampered_msg[0] ^= 0x01;
+        if !matches!(
+            vk.verify_strict(&tampered_msg, &sig),
+            Err(CryptoError::InvalidSignature(_))
+        ) {
+            return Err(VerificationFailure::HarnessError(
+                "verify_strict accepted a tampered message".to_owned(),
+            ));
+        }
+
+        // Malleable non-canonical S' = S + L signature must fail closed under verify_strict.
+        let l_le: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9,
+            0xde, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x10,
+        ];
+        let mut malleable = *sig.as_bytes();
+        let mut carry = 0u16;
+        for i in 0..32 {
+            let sum = u16::from(malleable[32 + i]) + u16::from(l_le[i]) + carry;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                malleable[32 + i] = (sum & 0xff) as u8;
+            }
+            carry = sum >> 8;
+        }
+        let malleable_sig = Ed25519Signature::from_bytes(malleable);
+        if !matches!(
+            vk.verify_strict(dpop_msg, &malleable_sig),
+            Err(CryptoError::InvalidSignature(_))
+        ) {
+            return Err(VerificationFailure::HarnessError(
+                "verify_strict accepted a malleable non-canonical S >= L signature".to_owned(),
+            ));
+        }
+
+        // Small-order weak verifying key must be rejected fail-closed.
+        if !matches!(
+            Ed25519VerifyingKey::try_from_bytes([0u8; 32]),
+            Err(CryptoError::InvalidPublicKey(_))
+        ) {
+            return Err(VerificationFailure::HarnessError(
+                "Ed25519VerifyingKey accepted a small-order weak key".to_owned(),
+            ));
+        }
+
+        if scan_memory {
+            // Live 32B seed sentinel must be present; expanded SHA-512 scalar/prefix must ALREADY be scrubbed.
+            assert_positive_control("scenario-8-live-ed25519-seed", &[&ed_seed_sentinel])?;
+            assert_zero_residual(
+                "scenario-8-live-ed25519-expanded-scrubbed",
+                &[&ed_scalar_sentinel, &ed_prefix_sentinel],
+            )?;
+        }
+
+        let handle = registry_a.register_secret(sk);
+        let report = registry_a.on_file_close();
+        if report.purged_targets != 1 || !handle.is_purged() {
+            return Err(VerificationFailure::HarnessError(format!(
+                "expected 1 purged Ed25519SigningKey target, got {}",
+                report.purged_targets
+            )));
+        }
+        if !matches!(
+            handle.with_lock(|k| k.sign(dpop_msg)),
+            Err(CryptoError::SecretPurged)
+        ) {
+            return Err(VerificationFailure::HarnessError(
+                "expected SecretPurged when signing after purge".to_owned(),
+            ));
+        }
+    }
+
+    if scan_memory {
+        assert_zero_residual(
+            "scenario-8-post-purge-standalone-ed25519",
+            &[&ed_seed_sentinel, &ed_scalar_sentinel, &ed_prefix_sentinel],
+        )?;
+    }
+
+    // Part B: Packed 128-byte Keystore v3 single-SecretBuffer (1 OS page steady-state,
+    // <= 3 simultaneous pinned OS pages across hybrid unwrap & Ed25519 signing).
+    let v3_x25519 =
+        MaskedSentinel::binary_32("v3_packed_x25519", b"veil-adr005-s8-v3-x25519", 0x61);
+    let v3_mlkem_d =
+        MaskedSentinel::binary_32("v3_packed_mlkem_d", b"veil-adr005-s8-v3-mlkem-d", 0x62);
+    let v3_mlkem_z =
+        MaskedSentinel::binary_32("v3_packed_mlkem_z", b"veil-adr005-s8-v3-mlkem-z", 0x63);
+    let v3_ed_seed =
+        MaskedSentinel::binary_32("v3_packed_ed25519", b"veil-adr005-s8-v3-ed25519", 0x64);
+    let (v3_ed_scalar, v3_ed_prefix) = derive_ed25519_expanded_sentinels(&v3_ed_seed);
+    let v3_wkek_sentinel =
+        MaskedSentinel::binary_32("v3_packed_wkek", b"veil-adr005-s8-v3-wkek", 0x65);
+
+    let all_v3_sentinels: [&MaskedSentinel; 7] = [
+        &v3_x25519,
+        &v3_mlkem_d,
+        &v3_mlkem_z,
+        &v3_ed_seed,
+        &v3_ed_scalar,
+        &v3_ed_prefix,
+        &v3_wkek_sentinel,
+    ];
+
+    let registry_b = PurgeRegistry::new();
+    {
+        let packed = materialize_packed_v3_secret(
+            &v3_x25519,
+            &v3_mlkem_d,
+            &v3_mlkem_z,
+            &v3_ed_seed,
+            policy,
+        )?;
+        let steady_pages = packed.allocated_bytes() / single_page_bytes;
+        if steady_pages != 1 {
+            return Err(VerificationFailure::HarnessError(format!(
+                "expected 128B packed Keystore v3 SecretBuffer to consume 1 pinned OS page, got {steady_pages}"
+            )));
+        }
+        if policy == MemoryLockPolicy::Required
+            && !(packed.is_locked() && packed.is_core_dump_excluded())
+        {
+            return Err(VerificationFailure::HarnessError(
+                "Scenario 8 packed 128B Keystore v3 buffer was not locked and core-dump excluded"
+                    .to_owned(),
+            ));
+        }
+
+        let hybrid_pk = derive_hybrid_public_key_from_packed_v3(&packed)
+            .map_err(|e| format!("derive_hybrid_public_key_from_packed_v3 failed: {e}"))?;
+        let signing_vk = ed25519_verifying_key_from_packed_v3(&packed)
+            .map_err(|e| format!("ed25519_verifying_key_from_packed_v3 failed: {e}"))?;
+
+        let ws_env = {
+            let wkek = v3_wkek_sentinel.materialize_secret(policy)?;
+            let pinned_pages_with_wkek =
+                (packed.allocated_bytes() + wkek.allocated_bytes()) / single_page_bytes;
+            if pinned_pages_with_wkek > 3 {
+                return Err(VerificationFailure::HarnessError(format!(
+                    "simultaneous pinned pages exceeded 3-page budget: {pinned_pages_with_wkek}"
+                )));
+            }
+            WorkspaceKeyEnvelope::wrap_hybrid(
+                &wkek,
+                "ws_s8_v3",
+                "dev_s8_v3",
+                1,
+                KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+                &hybrid_pk,
+            )
+            .map_err(|e| format!("WorkspaceKeyEnvelope::wrap_hybrid failed: {e}"))?
+        };
+
+        let unwrapped_wkek = ws_env
+            .unwrap_hybrid_expected_from_packed_v3(&packed, "ws_s8_v3", "dev_s8_v3", 1, policy)
+            .map_err(|e| format!("unwrap_hybrid_expected_from_packed_v3 failed: {e}"))?;
+        let pinned_pages_after_unwrap =
+            (packed.allocated_bytes() + unwrapped_wkek.allocated_bytes()) / single_page_bytes;
+        if pinned_pages_after_unwrap > 3 {
+            return Err(VerificationFailure::HarnessError(format!(
+                "simultaneous pinned pages after packed unwrap exceeded 3-page budget: {pinned_pages_after_unwrap}"
+            )));
+        }
+
+        let v3_sig = ed25519_sign_with_packed_v3(&packed, dpop_msg)
+            .map_err(|e| format!("ed25519_sign_with_packed_v3 failed: {e}"))?;
+        signing_vk
+            .verify_strict(dpop_msg, &v3_sig)
+            .map_err(|e| format!("packed v3 Ed25519 verify_strict failed: {e}"))?;
+
+        if scan_memory {
+            assert_positive_control(
+                "scenario-8-live-packed-v3",
+                &[
+                    &v3_x25519,
+                    &v3_mlkem_d,
+                    &v3_mlkem_z,
+                    &v3_ed_seed,
+                    &v3_wkek_sentinel,
+                ],
+            )?;
+            assert_zero_residual(
+                "scenario-8-live-packed-v3-expanded-scrubbed",
+                &[&v3_ed_scalar, &v3_ed_prefix],
+            )?;
+        }
+
+        let h_packed = registry_b.register_secret(packed);
+        let h_wkek = registry_b.register_secret(unwrapped_wkek);
+        let report = registry_b.on_app_termination();
+        if report.purged_targets != 2 || !h_packed.is_purged() || !h_wkek.is_purged() {
+            return Err(VerificationFailure::HarnessError(format!(
+                "expected 2 purged targets in scenario 8 packed v3 cleanup, got {}",
+                report.purged_targets
+            )));
+        }
+        if !matches!(
+            h_packed.with_lock(|buf| ed25519_sign_with_packed_v3(buf, dpop_msg)),
+            Err(CryptoError::SecretPurged)
+        ) {
+            return Err(VerificationFailure::HarnessError(
+                "expected SecretPurged when signing from purged packed v3 buffer".to_owned(),
+            ));
+        }
+    }
+
+    if scan_memory {
+        assert_zero_residual("scenario-8-post-purge-packed-v3", &all_v3_sentinels)?;
+    }
+
+    Ok(())
+}
+
+/// Scenario 9 (Story #188): Post-Quantum Hybrid `SealedDraft` seal/open lifecycle,
 /// real CSPRNG per-snapshot DEK scrubbing, metadata + multi-chunk plaintext scrubbing,
 /// tamper/downgrade failure paths, `PurgeRegistry::on_file_close()`, and zero-residual
 /// `/proc/self/mem` + Valgrind verification.
@@ -1630,43 +1952,43 @@ fn scenario_sealed_draft_pq_hybrid_scrubbing(
     scan_memory: bool,
 ) -> Result<(), VerificationFailure> {
     println!(
-        "[Scenario 8] Post-Quantum Hybrid SealedDraft seal/open, CSPRNG DEK & metadata scrubbing"
+        "[Scenario 9] Post-Quantum Hybrid SealedDraft seal/open, CSPRNG DEK & metadata scrubbing"
     );
 
     let mlkem_d_sentinel = MaskedSentinel::binary_32(
         "draft_mlkem768_seed_d",
-        b"veil-s188-s8-mlkem768-seed-d",
+        b"veil-s188-s9-mlkem768-seed-d",
         0x43,
     );
     let mlkem_reject_z_sentinel = MaskedSentinel::binary_32(
         "draft_mlkem768_seed_z",
-        b"veil-s188-s8-mlkem768-seed-z",
+        b"veil-s188-s9-mlkem768-seed-z",
         0x59,
     );
     let (mlkem_dk_head_sentinel, mlkem_dk_mid_sentinel) =
         derive_mlkem_dk_slice_sentinels(&mlkem_d_sentinel, &mlkem_reject_z_sentinel);
     let x25519_sk_sentinel =
-        MaskedSentinel::binary_32("draft_x25519_sk", b"veil-s188-s8-x25519-sk", 0x6D);
+        MaskedSentinel::binary_32("draft_x25519_sk", b"veil-s188-s9-x25519-sk", 0x6D);
     let pt_small_sentinel =
-        MaskedSentinel::binary_32("draft_pt_small", b"veil-s188-s8-pt-small-32k", 0x7E);
+        MaskedSentinel::binary_32("draft_pt_small", b"veil-s188-s9-pt-small-32k", 0x7E);
     let pt_large_sentinel =
-        MaskedSentinel::binary_32("draft_pt_large", b"veil-s188-s8-pt-large-160k", 0x8F);
+        MaskedSentinel::binary_32("draft_pt_large", b"veil-s188-s9-pt-large-160k", 0x8F);
     let filename_sentinel = MaskedSentinel::ascii_token(
         "draft_filename",
-        b"veil-s188-s8-filename",
+        b"veil-s188-s9-filename",
         "draft_sec_",
         ".docx",
         0x35,
     );
     let vpath_sentinel = MaskedSentinel::ascii_token(
         "draft_vpath",
-        b"veil-s188-s8-vpath",
+        b"veil-s188-s9-vpath",
         "/Confidential/Drafts/doc_",
         ".docx",
         0x2B,
     );
 
-    let scope = DraftScope::new("usr_s8_draft", "dev_s8_pq", "ws_s8_draft", "res_s8_doc")
+    let scope = DraftScope::new("usr_s9_draft", "dev_s9_pq", "ws_s9_draft", "res_s9_doc")
         .map_err(|e| format!("DraftScope::new failed: {e}"))?;
     let now = Utc::now();
 
@@ -1693,7 +2015,7 @@ fn scenario_sealed_draft_pq_hybrid_scrubbing(
             vpath_sentinel.materialize_string()?,
             filename_sentinel.materialize_string()?,
             DraftEditorKind::RichOffice,
-            Some("blob_s8_base_01".to_owned()),
+            Some("blob_s9_base_01".to_owned()),
             3,
             2,
             now,
@@ -1815,7 +2137,7 @@ fn scenario_sealed_draft_pq_hybrid_scrubbing(
     if scan_memory {
         std::hint::black_box(&aes_wire);
         std::hint::black_box(&chacha_wire);
-        assert_zero_residual("scenario-8-post-seal-wire-live", &all_sentinels)?;
+        assert_zero_residual("scenario-9-post-seal-wire-live", &all_sentinels)?;
     }
 
     let registry = PurgeRegistry::new();
@@ -1852,7 +2174,7 @@ fn scenario_sealed_draft_pq_hybrid_scrubbing(
             || opened_chacha.plaintext.policy() != MemoryLockPolicy::NoLock
         {
             return Err(VerificationFailure::HarnessError(
-                "Scenario 8 opened draft plaintexts did not use bulk MemoryLockPolicy::NoLock"
+                "Scenario 9 opened draft plaintexts did not use bulk MemoryLockPolicy::NoLock"
                     .to_owned(),
             ));
         }
@@ -1861,7 +2183,7 @@ fn scenario_sealed_draft_pq_hybrid_scrubbing(
             && opened_chacha.plaintext.is_core_dump_excluded())
         {
             return Err(VerificationFailure::HarnessError(
-                "Scenario 8 opened draft plaintexts were not core-dump excluded on Linux"
+                "Scenario 9 opened draft plaintexts were not core-dump excluded on Linux"
                     .to_owned(),
             ));
         }
@@ -1911,7 +2233,7 @@ fn scenario_sealed_draft_pq_hybrid_scrubbing(
             // While OpenedDraft is live: per-snapshot CSPRNG DEKs and expanded ML-KEM DecapsKey
             // MUST already be scrubbed (0 residual bytes)!
             assert_zero_residual(
-                "scenario-8-live-ephemeral-dek-and-dk-scrubbed",
+                "scenario-9-live-ephemeral-dek-and-dk-scrubbed",
                 &[
                     &aes_dek_sentinel,
                     &chacha_dek_sentinel,
@@ -1921,7 +2243,7 @@ fn scenario_sealed_draft_pq_hybrid_scrubbing(
             )?;
             // Live secrets MUST be positively detected in process memory.
             assert_positive_control(
-                "scenario-8-live-opened-drafts",
+                "scenario-9-live-opened-drafts",
                 &[
                     &mlkem_d_sentinel,
                     &mlkem_reject_z_sentinel,
@@ -1940,19 +2262,19 @@ fn scenario_sealed_draft_pq_hybrid_scrubbing(
         let report = registry.on_file_close();
         if report.purged_targets != 3 {
             return Err(VerificationFailure::HarnessError(format!(
-                "expected 3 purged targets in scenario 8, got {}",
+                "expected 3 purged targets in scenario 9, got {}",
                 report.purged_targets
             )));
         }
         if !(h_kp.is_purged() && h_aes.is_purged() && h_chacha.is_purged()) {
             return Err(VerificationFailure::HarnessError(
-                "expected all scenario 8 handles to report is_purged() == true".to_owned(),
+                "expected all scenario 9 handles to report is_purged() == true".to_owned(),
             ));
         }
         let post_purge_read = h_aes.with_lock(|d| d.plaintext.try_as_slice().map(<[u8]>::len));
         if post_purge_read != Err(CryptoError::SecretPurged) {
             return Err(VerificationFailure::HarnessError(format!(
-                "expected SecretPurged after purge in scenario 8, got {post_purge_read:?}"
+                "expected SecretPurged after purge in scenario 9, got {post_purge_read:?}"
             )));
         }
     }
@@ -1961,7 +2283,7 @@ fn scenario_sealed_draft_pq_hybrid_scrubbing(
         std::hint::black_box(&aes_wire);
         std::hint::black_box(&chacha_wire);
         std::hint::black_box(&classical_wire);
-        assert_zero_residual("scenario-8-post-close", &all_sentinels)?;
+        assert_zero_residual("scenario-9-post-close", &all_sentinels)?;
     }
 
     Ok(())
@@ -1997,8 +2319,9 @@ fn run(mode: RunMode) -> Result<(), VerificationFailure> {
             scenario_signal_and_termination_guards(policy, true)?;
             scenario_wkek_chain_and_wrapped_dek(policy, true)?;
             scenario_hybrid_pq_kem_scrubbing(policy, true)?;
+            scenario_ed25519_signing_and_packed_v3_scrubbing(policy, true)?;
             scenario_sealed_draft_pq_hybrid_scrubbing(policy, true)?;
-            println!("=== ALL 8 MEMORY-SCRUBBING SCENARIOS PASSED (0 residual secret bytes) ===");
+            println!("=== ALL 9 MEMORY-SCRUBBING SCENARIOS PASSED (0 residual secret bytes) ===");
             Ok(())
         }
         RunMode::Valgrind => {
@@ -2013,8 +2336,9 @@ fn run(mode: RunMode) -> Result<(), VerificationFailure> {
             scenario_signal_and_termination_guards(policy, false)?;
             scenario_wkek_chain_and_wrapped_dek(policy, false)?;
             scenario_hybrid_pq_kem_scrubbing(policy, false)?;
+            scenario_ed25519_signing_and_packed_v3_scrubbing(policy, false)?;
             scenario_sealed_draft_pq_hybrid_scrubbing(policy, false)?;
-            println!("=== ALL 8 VALGRIND LIFECYCLE SCENARIOS COMPLETED CLEANLY ===");
+            println!("=== ALL 9 VALGRIND LIFECYCLE SCENARIOS COMPLETED CLEANLY ===");
             Ok(())
         }
     }

@@ -461,16 +461,22 @@ async fn end_to_end_register_login_totp_device_enroll_whoami_and_zero_leakage() 
 
     let raw_keystore_disk_bytes = fs::read(&keystore_path).unwrap();
     let loaded_keystore = EncryptedDeviceKeystore::load(&keystore_path).unwrap();
-    assert_eq!(loaded_keystore.format_version, 2);
+    assert_eq!(loaded_keystore.format_version, 3);
     assert_eq!(loaded_keystore.algorithm, "x25519-mlkem768");
+    assert!(loaded_keystore.has_signing_key());
     let registry = PurgeRegistry::new();
     let unlocked_pair = loaded_keystore
         .unlock(&SecretText::new(keystore_passphrase), &registry)
         .unwrap();
     assert!(unlocked_pair.is_hybrid());
+    assert!(unlocked_pair.has_signing_key());
     assert_eq!(
         unlocked_pair.x25519_public_key().as_bytes(),
         &server_device.public_key_x25519
+    );
+    assert_eq!(
+        Some(unlocked_pair.ed25519_verifying_key().unwrap().as_bytes()),
+        server_device.public_key_ed25519.as_ref()
     );
     assert_eq!(
         unlocked_pair
@@ -504,25 +510,41 @@ async fn end_to_end_register_login_totp_device_enroll_whoami_and_zero_leakage() 
     )
     .unwrap();
     let aad = format!(
-        "veil-cli:device-keystore:v2:{}:{}:{}:{}:{}",
+        "veil-cli:device-keystore:v3:{}:{}:{}:{}:{}:{}:{}",
         loaded_keystore.user_id,
         loaded_keystore.device_id,
         loaded_keystore.algorithm,
         loaded_keystore.public_key_b64,
-        loaded_keystore.public_key_mlkem768_b64.as_deref().unwrap()
+        loaded_keystore.public_key_mlkem768_b64.as_deref().unwrap(),
+        loaded_keystore.signing_algorithm.as_deref().unwrap(),
+        loaded_keystore.public_key_signing_b64.as_deref().unwrap(),
     );
     let ct = BASE64_STANDARD
         .decode(&loaded_keystore.encrypted_private_key_b64)
         .unwrap();
     let raw_private_material = decrypt_bytes(&wrapping_key, aad.as_bytes(), &ct).unwrap();
     let raw_material_slice = raw_private_material.try_as_slice().unwrap();
-    assert_eq!(raw_material_slice.len(), 96);
+    assert_eq!(raw_material_slice.len(), 128);
     let raw_scalar_slice = &raw_material_slice[..32];
-    let raw_mlkem_seed_slice = &raw_material_slice[32..];
+    let raw_mlkem_seed_slice = &raw_material_slice[32..96];
+    let raw_ed25519_seed_slice = &raw_material_slice[96..128];
     let raw_scalar_b64 = BASE64_STANDARD.encode(raw_scalar_slice);
     let raw_scalar_hex = hex::encode(raw_scalar_slice);
     let raw_seed_b64 = BASE64_STANDARD.encode(raw_mlkem_seed_slice);
     let raw_seed_hex = hex::encode(raw_mlkem_seed_slice);
+    let raw_ed25519_b64 = BASE64_STANDARD.encode(raw_ed25519_seed_slice);
+    let raw_ed25519_hex = hex::encode(raw_ed25519_seed_slice);
+    assert!(
+        !raw_keystore_disk_bytes
+            .windows(raw_ed25519_seed_slice.len())
+            .any(|w| w == raw_ed25519_seed_slice),
+        "raw Ed25519 DPoP seed bytes must NEVER appear on disk"
+    );
+    assert!(
+        !String::from_utf8_lossy(&raw_keystore_disk_bytes).contains(&raw_ed25519_b64)
+            && !String::from_utf8_lossy(&raw_keystore_disk_bytes).contains(&raw_ed25519_hex),
+        "encoded Ed25519 DPoP seed must NEVER appear on disk"
+    );
 
     assert_ne!(
         server_device.public_key_x25519.as_slice(),
@@ -1186,10 +1208,17 @@ async fn human_readable_flow_and_device_revoke_leaks_zero_secrets() {
     assert!(list_out.stdout.contains("dev_eve_01"));
     non_enroll_stdout.push_str(&list_out.stdout);
 
+    let mut revoke_in = ScriptedSecretInput::from_stdin_lines([passphrase]);
     let revoke_out = harness
         .run(
-            &["device", "revoke", "--device-id", "dev_eve_01"],
-            &mut empty_in,
+            &[
+                "device",
+                "revoke",
+                "--device-id",
+                "dev_eve_01",
+                "--passphrase-stdin",
+            ],
+            &mut revoke_in,
         )
         .await
         .unwrap();
@@ -1200,8 +1229,17 @@ async fn human_readable_flow_and_device_revoke_leaks_zero_secrets() {
     assert!(status_out.stdout.contains("aes-256-gcm"));
     non_enroll_stdout.push_str(&status_out.stdout);
 
+    // Revoking the device bound to the active session cascade-revokes that server session
+    // (ADR-005 §3.4.2), so subsequent `veil logout` cleanly clears the local session file.
     let logout_out = harness.run(&["logout"], &mut empty_in).await.unwrap();
-    assert!(logout_out.stdout.contains("Logged out"));
+    assert!(
+        logout_out.stdout.contains("Logged out")
+            || logout_out
+                .stdout
+                .contains("Signed out locally (local session cleared)"),
+        "unexpected logout output after device revocation: {}",
+        logout_out.stdout
+    );
     non_enroll_stdout.push_str(&logout_out.stdout);
 
     assert_no_secrets_present(
@@ -1454,7 +1492,8 @@ async fn interactive_device_enroll_and_revoke_refresh_expired_and_missing_step_u
 
     harness.clock.advance_secs(30);
     let code_t2 = harness.generate_totp_code(&secret_base32);
-    let mut interactive_revoke = ScriptedSecretInput::from_interactive_lines([code_t2.as_str()]);
+    let mut interactive_revoke =
+        ScriptedSecretInput::from_interactive_lines([code_t2.as_str(), passphrase]);
     let revoke_dev = harness
         .run(
             &["--json", "device", "revoke", "--device-id", "dev_grace_01"],

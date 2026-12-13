@@ -25,6 +25,7 @@
 //!   or plaintext in `tracing::*` events or [`DesktopError`] messages.
 
 use core::fmt;
+use std::collections::HashSet;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -69,6 +70,10 @@ pub const DEFAULT_MAX_DRAFTS_PER_USER_DEVICE: usize = 64;
 
 /// Default encrypted draft time-to-live (7 days = 604,800 seconds).
 pub const DEFAULT_DRAFT_TTL_SECONDS: i64 = 7 * 24 * 60 * 60;
+
+/// Maximum tolerated forward clock skew (`updated_at > now`) before a persisted draft's outer
+/// timestamp is treated as expired/untrusted for TTL pruning and quota accounting (5 minutes).
+pub const MAX_DRAFT_FUTURE_CLOCK_SKEW_SECONDS: i64 = 5 * 60;
 
 /// Hard upper bound on entries inspected during a single `<config_dir>/drafts` directory scan
 /// (`DoS` protection against unbounded directory flooding).
@@ -148,6 +153,7 @@ pub fn recipient_public_key_for_device(
 ) -> DraftRecipientPublicKey<'_> {
     match device_keypair {
         UnlockedDeviceKeypair::Hybrid(kp) => DraftRecipientPublicKey::Hybrid(kp.public_key()),
+        UnlockedDeviceKeypair::HybridSigned(kp) => DraftRecipientPublicKey::Hybrid(kp.public_key()),
         UnlockedDeviceKeypair::Classical(kp) => {
             DraftRecipientPublicKey::ClassicalLegacyV1(kp.public_key())
         }
@@ -157,6 +163,9 @@ pub fn recipient_public_key_for_device(
 fn draft_device_keypair(device_keypair: &UnlockedDeviceKeypair) -> DraftDeviceKeyPair<'_> {
     match device_keypair {
         UnlockedDeviceKeypair::Hybrid(kp) => DraftDeviceKeyPair::Hybrid(kp.as_ref()),
+        UnlockedDeviceKeypair::HybridSigned(kp) => {
+            DraftDeviceKeyPair::HybridPackedV3(kp.packed_secret())
+        }
         UnlockedDeviceKeypair::Classical(kp) => {
             DraftDeviceKeyPair::ClassicalLegacyV1(kp.secret_key())
         }
@@ -228,6 +237,7 @@ pub struct EncryptedDraftStore {
     config: DraftStoreConfig,
     clock: CliClock,
     io_lock: Mutex<()>,
+    max_dir_scan_entries: usize,
 }
 
 impl fmt::Debug for EncryptedDraftStore {
@@ -269,7 +279,14 @@ impl EncryptedDraftStore {
             config,
             clock,
             io_lock: Mutex::new(()),
+            max_dir_scan_entries: MAX_DRAFT_DIR_SCAN_ENTRIES,
         })
+    }
+
+    #[cfg(test)]
+    fn with_max_dir_scan_entries(mut self, max_entries: usize) -> Self {
+        self.max_dir_scan_entries = max_entries;
+        self
     }
 
     /// Returns the active [`DraftStoreConfig`].
@@ -293,9 +310,10 @@ impl EncryptedDraftStore {
     /// Encrypts and atomically persists a local draft for
     /// `(user_id, device_id, workspace_id, resource_id)` to `recipient`.
     ///
-    /// Automatically prunes expired drafts before enforcing the per-`(user_id, device_id)`
-    /// quota, allows in-place overwrite when already at quota, and guarantees that an existing
-    /// valid `.vdraft` file is never corrupted if the write fails.
+    /// Automatically prunes expired drafts scoped to `(user_id, device_id)` before enforcing the
+    /// per-`(user_id, device_id)` quota, allows in-place overwrite when already at quota, fails
+    /// closed if the directory scan cap is exceeded so quota cannot be bypassed, and guarantees
+    /// that an existing valid `.vdraft` file is never corrupted if the write fails.
     #[allow(clippy::too_many_arguments)]
     pub fn put_draft(
         &self,
@@ -332,9 +350,12 @@ impl EncryptedDraftStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let anchored = ensure_secure_drafts_dir(&self.config.config_dir)?;
-        let _pruned = self.prune_expired_locked(&anchored, now)?;
+        // Scope pre-write auto-pruning strictly to `(user_id, device_id)` so another user's
+        // locked or hardlinked expired draft can never DoS this user's saves.
+        let _pruned = self.prune_expired_locked(&anchored, now, Some((user_id, device_id)))?;
 
         // Enforce bounded per-(user_id, device_id) draft quota while allowing in-place updates.
+        // Fails closed with SecurityPolicyViolation if directory scan truncated.
         let existing_other_count = self.count_active_other_drafts_locked(
             &anchored,
             user_id,
@@ -433,8 +454,9 @@ impl EncryptedDraftStore {
             return Ok(Vec::new());
         };
 
+        let scan = scan_vdraft_entries_bounded(&anchored.canonical_dir, self.max_dir_scan_entries)?;
         let mut headers = Vec::new();
-        for (draft_id, path) in scan_vdraft_entries(&anchored.canonical_dir)? {
+        for (draft_id, path) in scan.vdraft_entries {
             match read_draft_header_nofollow(&path, self.config.max_draft_file_bytes()) {
                 Ok(Some(header)) => {
                     if !header_matches_filename(&header, &draft_id) {
@@ -484,7 +506,8 @@ impl EncryptedDraftStore {
     ///
     /// Returns `Ok(None)` if the draft does not exist or has expired (securely deleting an
     /// expired draft without decrypting it). Fails closed on symlinks, non-regular files,
-    /// swapped files, wrong device keys, PQ downgrade attempts, or AEAD authentication failure.
+    /// hardlinks, swapped files, wrong device keys, PQ downgrade attempts, or AEAD
+    /// authentication failure.
     pub fn load_and_open_draft(
         &self,
         user_id: &UserId,
@@ -630,9 +653,13 @@ impl EncryptedDraftStore {
         Ok(removed)
     }
 
-    /// Securely overwrites and deletes ALL encrypted drafts belonging to `user_id` across
-    /// every device stored under `<config_dir>/drafts`, leaving all other users' drafts
-    /// completely untouched.
+    /// Securely overwrites and deletes ALL encrypted drafts (and orphaned crash `.vdraft.tmp`
+    /// files whose outer header belongs to `user_id`) across every device stored under
+    /// `<config_dir>/drafts`, leaving all other users' drafts completely untouched.
+    ///
+    /// Continues scrubbing all remaining matching entries even if an individual file fails to
+    /// remove, and fails closed at the end (prioritizing [`DesktopError::SecurityPolicyViolation`])
+    /// if any removal failed or if the directory scan hit the bounded scan cap.
     pub fn delete_all_for_user(&self, user_id: &UserId) -> Result<usize, DesktopError> {
         let _guard = self
             .io_lock
@@ -643,17 +670,46 @@ impl EncryptedDraftStore {
             return Ok(0);
         };
 
+        let scan = scan_vdraft_entries_bounded(&anchored.canonical_dir, self.max_dir_scan_entries)?;
         let mut deleted_count = 0usize;
-        for (draft_id, path) in scan_vdraft_entries(&anchored.canonical_dir)? {
+        let mut retained_err: Option<DesktopError> = None;
+        let mut handled_tmp_ids = HashSet::new();
+
+        for (draft_id, path) in scan.vdraft_entries {
             match read_draft_header_nofollow(&path, self.config.max_draft_file_bytes()) {
                 Ok(Some(header)) if header.user_id == user_id.as_str() => {
-                    if secure_remove_regular_file_in_anchored_dir(&anchored, &path)? {
-                        deleted_count = deleted_count.saturating_add(1);
+                    match secure_remove_regular_file_in_anchored_dir(&anchored, &path) {
+                        Ok(true) => deleted_count = deleted_count.saturating_add(1),
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                draft_id = %draft_id,
+                                error_kind = err.kind_label(),
+                                "failed to remove encrypted draft during user draft wipe"
+                            );
+                            record_retained_error(&mut retained_err, err);
+                        }
                     }
+                    handled_tmp_ids.insert(draft_id.clone());
                     let tmp_path = draft_tmp_path(&anchored.canonical_dir, &draft_id);
-                    let _ = remove_regular_tmp_if_present(&anchored, &tmp_path);
+                    if let Err(err) = remove_regular_tmp_if_present(&anchored, &tmp_path) {
+                        tracing::warn!(
+                            draft_id = %draft_id,
+                            error_kind = err.kind_label(),
+                            "failed to remove sibling temporary draft during user draft wipe"
+                        );
+                        record_retained_error(&mut retained_err, err);
+                    }
                 }
                 Ok(_) => {}
+                Err(err @ DesktopError::SecurityPolicyViolation(_)) => {
+                    tracing::warn!(
+                        draft_id = %draft_id,
+                        error_kind = err.kind_label(),
+                        "policy-rejected encrypted draft encountered during user draft wipe"
+                    );
+                    record_retained_error(&mut retained_err, err);
+                }
                 Err(err) => {
                     tracing::warn!(
                         draft_id = %draft_id,
@@ -664,17 +720,95 @@ impl EncryptedDraftStore {
             }
         }
 
+        // Scrub any orphaned `.vdraft.tmp` files (e.g. power loss during initial put_draft)
+        // whose outer header matches `user_id`.
+        self.wipe_orphaned_tmp_entries_for_user(
+            &anchored,
+            user_id,
+            scan.tmp_entries,
+            &handled_tmp_ids,
+            &mut deleted_count,
+            &mut retained_err,
+        );
+
+        if scan.truncated {
+            record_retained_error(
+                &mut retained_err,
+                DesktopError::SecurityPolicyViolation(
+                    "encrypted drafts directory exceeded bounded scan limit; user draft wipe may be incomplete"
+                        .to_owned(),
+                ),
+            );
+        }
+
         tracing::debug!(
             user_id = %user_id,
             deleted_count,
-            "deleted all local encrypted drafts for user"
+            had_error = retained_err.is_some(),
+            "completed local encrypted draft wipe for user"
         );
+
+        if let Some(err) = retained_err {
+            return Err(err);
+        }
 
         Ok(deleted_count)
     }
 
-    /// Scans `<config_dir>/drafts` and securely removes every encrypted draft whose
-    /// `updated_at` timestamp has reached or exceeded the configured TTL.
+    fn wipe_orphaned_tmp_entries_for_user(
+        &self,
+        anchored: &AnchoredDraftsDir,
+        user_id: &UserId,
+        tmp_entries: Vec<(String, PathBuf)>,
+        handled_tmp_ids: &HashSet<String>,
+        deleted_count: &mut usize,
+        retained_err: &mut Option<DesktopError>,
+    ) {
+        for (draft_id, tmp_path) in tmp_entries {
+            if handled_tmp_ids.contains(&draft_id) {
+                continue;
+            }
+            match read_draft_header_nofollow(&tmp_path, self.config.max_draft_file_bytes()) {
+                Ok(Some(header)) if header.user_id == user_id.as_str() => {
+                    match secure_remove_regular_file_in_anchored_dir(anchored, &tmp_path) {
+                        Ok(true) => *deleted_count = deleted_count.saturating_add(1),
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                draft_id = %draft_id,
+                                error_kind = err.kind_label(),
+                                "failed to remove orphaned temporary draft during user draft wipe"
+                            );
+                            record_retained_error(retained_err, err);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err @ DesktopError::SecurityPolicyViolation(_)) => {
+                    tracing::warn!(
+                        draft_id = %draft_id,
+                        error_kind = err.kind_label(),
+                        "policy-rejected temporary draft encountered during user draft wipe"
+                    );
+                    record_retained_error(retained_err, err);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        draft_id = %draft_id,
+                        error_kind = err.kind_label(),
+                        "skipping unreadable orphaned temporary draft during user draft wipe"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Scans `<config_dir>/drafts` and securely removes every encrypted draft (and orphaned
+    /// crash `.vdraft.tmp` file) whose timestamp has reached or exceeded the configured TTL
+    /// (or exceeds the forward clock-skew tolerance).
+    ///
+    /// Continues pruning all remaining entries on per-file errors and fails closed at the end
+    /// (prioritizing [`DesktopError::SecurityPolicyViolation`]).
     pub fn prune_expired(&self) -> Result<usize, DesktopError> {
         let now = (self.clock)();
         let _guard = self
@@ -686,25 +820,65 @@ impl EncryptedDraftStore {
             return Ok(0);
         };
 
-        self.prune_expired_locked(&anchored, now)
+        self.prune_expired_locked(&anchored, now, None)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn prune_expired_locked(
         &self,
         anchored: &AnchoredDraftsDir,
         now: DateTime<Utc>,
+        scope_filter: Option<(&UserId, &DeviceId)>,
     ) -> Result<usize, DesktopError> {
+        let scan = scan_vdraft_entries_bounded(&anchored.canonical_dir, self.max_dir_scan_entries)?;
         let mut pruned = 0usize;
-        for (draft_id, path) in scan_vdraft_entries(&anchored.canonical_dir)? {
+        let mut retained_err: Option<DesktopError> = None;
+        let mut handled_tmp_ids = HashSet::new();
+
+        for (draft_id, path) in scan.vdraft_entries {
             match read_draft_header_nofollow(&path, self.config.max_draft_file_bytes()) {
-                Ok(Some(header)) if is_expired(header.updated_at, now, self.config.ttl) => {
-                    if secure_remove_regular_file_in_anchored_dir(anchored, &path)? {
-                        pruned = pruned.saturating_add(1);
+                Ok(Some(header)) => {
+                    if let Some((uid, did)) = scope_filter
+                        && (header.user_id != uid.as_str() || header.device_id != did.as_str())
+                    {
+                        continue;
                     }
-                    let tmp_path = draft_tmp_path(&anchored.canonical_dir, &draft_id);
-                    let _ = remove_regular_tmp_if_present(anchored, &tmp_path);
+                    if is_expired(header.updated_at, now, self.config.ttl) {
+                        match secure_remove_regular_file_in_anchored_dir(anchored, &path) {
+                            Ok(true) => pruned = pruned.saturating_add(1),
+                            Ok(false) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    draft_id = %draft_id,
+                                    error_kind = err.kind_label(),
+                                    "failed to remove expired encrypted draft during TTL prune"
+                                );
+                                record_retained_error(&mut retained_err, err);
+                            }
+                        }
+                        handled_tmp_ids.insert(draft_id.clone());
+                        let tmp_path = draft_tmp_path(&anchored.canonical_dir, &draft_id);
+                        if let Err(err) = remove_regular_tmp_if_present(anchored, &tmp_path) {
+                            tracing::warn!(
+                                draft_id = %draft_id,
+                                error_kind = err.kind_label(),
+                                "failed to remove sibling temporary draft during TTL prune"
+                            );
+                            record_retained_error(&mut retained_err, err);
+                        }
+                    }
                 }
-                Ok(_) => {}
+                Ok(None) => {}
+                Err(err @ DesktopError::SecurityPolicyViolation(_)) => {
+                    tracing::warn!(
+                        draft_id = %draft_id,
+                        error_kind = err.kind_label(),
+                        "policy-rejected encrypted draft encountered during TTL prune"
+                    );
+                    if scope_filter.is_none() {
+                        record_retained_error(&mut retained_err, err);
+                    }
+                }
                 Err(err) => {
                     tracing::warn!(
                         draft_id = %draft_id,
@@ -715,12 +889,99 @@ impl EncryptedDraftStore {
             }
         }
 
+        // Scrub expired or stale orphaned `.vdraft.tmp` files left behind by mid-write crashes.
+        for (draft_id, tmp_path) in scan.tmp_entries {
+            if handled_tmp_ids.contains(&draft_id) {
+                continue;
+            }
+            let should_prune = match open_regular_file_nofollow_read(&tmp_path) {
+                Ok(Some((file, meta))) => {
+                    let max_u64 =
+                        u64::try_from(self.config.max_draft_file_bytes()).unwrap_or(u64::MAX);
+                    let header_res = if meta.len() <= max_u64 {
+                        let scan_limit =
+                            u64::try_from(MAX_DRAFT_HEADER_SCAN_BYTES).unwrap_or(u64::MAX);
+                        let mut bounded = file.take(scan_limit);
+                        SealedDraft::read_header_from_reader(&mut bounded).ok()
+                    } else {
+                        drop(file);
+                        None
+                    };
+                    if let Some(header) = header_res {
+                        if let Some((uid, did)) = scope_filter
+                            && (header.user_id != uid.as_str() || header.device_id != did.as_str())
+                        {
+                            false
+                        } else {
+                            is_expired(header.updated_at, now, self.config.ttl)
+                        }
+                    } else if scope_filter.is_none() {
+                        meta.modified().is_ok_and(|mtime| {
+                            is_expired(DateTime::<Utc>::from(mtime), now, self.config.ttl)
+                        })
+                    } else {
+                        false
+                    }
+                }
+                Ok(None) => false,
+                Err(err @ DesktopError::SecurityPolicyViolation(_)) => {
+                    tracing::warn!(
+                        draft_id = %draft_id,
+                        error_kind = err.kind_label(),
+                        "policy-rejected temporary draft encountered during TTL prune"
+                    );
+                    if scope_filter.is_none() {
+                        record_retained_error(&mut retained_err, err);
+                    }
+                    false
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        draft_id = %draft_id,
+                        error_kind = err.kind_label(),
+                        "skipping unreadable temporary draft during TTL prune"
+                    );
+                    false
+                }
+            };
+
+            if should_prune {
+                match secure_remove_regular_file_in_anchored_dir(anchored, &tmp_path) {
+                    Ok(true) => pruned = pruned.saturating_add(1),
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            draft_id = %draft_id,
+                            error_kind = err.kind_label(),
+                            "failed to remove expired orphaned temporary draft during TTL prune"
+                        );
+                        record_retained_error(&mut retained_err, err);
+                    }
+                }
+            }
+        }
+
+        if scan.truncated {
+            record_retained_error(
+                &mut retained_err,
+                DesktopError::SecurityPolicyViolation(
+                    "encrypted drafts directory exceeded bounded scan limit during TTL prune"
+                        .to_owned(),
+                ),
+            );
+        }
+
         if pruned > 0 {
             tracing::debug!(
                 pruned_count = pruned,
                 "pruned expired local encrypted drafts"
             );
         }
+
+        if let Some(err) = retained_err {
+            return Err(err);
+        }
+
         Ok(pruned)
     }
 
@@ -732,8 +993,15 @@ impl EncryptedDraftStore {
         excluding_draft_id: &str,
         now: DateTime<Utc>,
     ) -> Result<usize, DesktopError> {
+        let scan = scan_vdraft_entries_bounded(&anchored.canonical_dir, self.max_dir_scan_entries)?;
+        if scan.truncated {
+            return Err(DesktopError::SecurityPolicyViolation(
+                "encrypted drafts directory exceeded bounded scan limit; cannot verify draft quota"
+                    .to_owned(),
+            ));
+        }
         let mut count = 0usize;
-        for (draft_id, path) in scan_vdraft_entries(&anchored.canonical_dir)? {
+        for (draft_id, path) in scan.vdraft_entries {
             if draft_id == excluding_draft_id {
                 continue;
             }
@@ -748,6 +1016,19 @@ impl EncryptedDraftStore {
             }
         }
         Ok(count)
+    }
+}
+
+fn record_retained_error(slot: &mut Option<DesktopError>, err: DesktopError) {
+    match slot {
+        None => *slot = Some(err),
+        Some(existing) => {
+            if !matches!(existing, DesktopError::SecurityPolicyViolation(_))
+                && matches!(err, DesktopError::SecurityPolicyViolation(_))
+            {
+                *existing = err;
+            }
+        }
     }
 }
 
@@ -778,7 +1059,8 @@ struct AnchoredDraftsDir {
 }
 
 fn is_expired(updated_at: DateTime<Utc>, now: DateTime<Utc>, ttl: Duration) -> bool {
-    now.signed_duration_since(updated_at) >= ttl
+    let age = now.signed_duration_since(updated_at);
+    age >= ttl || age < -Duration::seconds(MAX_DRAFT_FUTURE_CLOCK_SKEW_SECONDS)
 }
 
 fn header_matches_filename(header: &DraftHeader, file_stem: &str) -> bool {
@@ -802,13 +1084,25 @@ fn draft_tmp_path(drafts_dir: &Path, draft_id: &str) -> PathBuf {
     drafts_dir.join(format!("{draft_id}{DRAFT_TMP_SUFFIX}"))
 }
 
-fn scan_vdraft_entries(drafts_dir: &Path) -> Result<Vec<(String, PathBuf)>, DesktopError> {
-    let mut entries = Vec::new();
+struct DraftDirScan {
+    vdraft_entries: Vec<(String, PathBuf)>,
+    tmp_entries: Vec<(String, PathBuf)>,
+    truncated: bool,
+}
+
+fn scan_vdraft_entries_bounded(
+    drafts_dir: &Path,
+    max_entries: usize,
+) -> Result<DraftDirScan, DesktopError> {
+    let mut vdraft_entries = Vec::new();
+    let mut tmp_entries = Vec::new();
+    let mut truncated = false;
     let read_dir = fs::read_dir(drafts_dir)?;
     for (scanned, entry_res) in read_dir.enumerate() {
-        if scanned >= MAX_DRAFT_DIR_SCAN_ENTRIES {
+        if scanned >= max_entries {
+            truncated = true;
             tracing::warn!(
-                max_entries = MAX_DRAFT_DIR_SCAN_ENTRIES,
+                max_entries,
                 "reached bounded encrypted drafts directory scan limit"
             );
             break;
@@ -820,16 +1114,21 @@ fn scan_vdraft_entries(drafts_dir: &Path) -> Result<Vec<(String, PathBuf)>, Desk
         let Some(name_str) = file_name.to_str() else {
             continue;
         };
-        // Ignore `.vdraft.tmp` staging files and any non-`.vdraft` files.
-        let Some(stem) = name_str.strip_suffix(".vdraft") else {
-            continue;
-        };
-        if !is_valid_opaque_draft_id(stem) {
-            continue;
+        if let Some(stem) = name_str.strip_suffix(".vdraft") {
+            if is_valid_opaque_draft_id(stem) {
+                vdraft_entries.push((stem.to_owned(), drafts_dir.join(name_str)));
+            }
+        } else if let Some(stem) = name_str.strip_suffix(DRAFT_TMP_SUFFIX)
+            && is_valid_opaque_draft_id(stem)
+        {
+            tmp_entries.push((stem.to_owned(), drafts_dir.join(name_str)));
         }
-        entries.push((stem.to_owned(), drafts_dir.join(name_str)));
     }
-    Ok(entries)
+    Ok(DraftDirScan {
+        vdraft_entries,
+        tmp_entries,
+        truncated,
+    })
 }
 
 fn is_symlink_or_reparse(meta: &Metadata) -> bool {
@@ -1105,6 +1404,15 @@ fn open_regular_file_nofollow_read(path: &Path) -> Result<Option<(File, Metadata
                 .to_owned(),
         ));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() != 1 {
+            return Err(DesktopError::SecurityPolicyViolation(
+                "refusing to read hardlinked file in encrypted drafts store".to_owned(),
+            ));
+        }
+    }
     Ok(Some((file, meta)))
 }
 
@@ -1153,6 +1461,57 @@ fn read_draft_header_nofollow(
     Ok(Some(header))
 }
 
+fn rename_with_windows_retry(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        const MAX_ATTEMPTS: usize = 5;
+        for attempt in 0..MAX_ATTEMPTS {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if err.kind() == io::ErrorKind::PermissionDenied
+                        && attempt + 1 < MAX_ATTEMPTS =>
+                {
+                    let backoff_ms = 10u64.saturating_mul(u64::try_from(attempt + 1).unwrap_or(1));
+                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        fs::rename(from, to)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(from, to)
+    }
+}
+
+fn validate_existing_final_draft_target(path: &Path) -> Result<(), DesktopError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                return Err(DesktopError::SecurityPolicyViolation(
+                    "refusing to overwrite symbolic link or non-regular file in encrypted drafts store"
+                        .to_owned(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if meta.nlink() != 1 {
+                    return Err(DesktopError::SecurityPolicyViolation(
+                        "refusing to overwrite hardlinked file in encrypted drafts store"
+                            .to_owned(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(DesktopError::Io(err)),
+    }
+}
+
 fn write_draft_file_atomic(
     anchored: &AnchoredDraftsDir,
     draft_id: &str,
@@ -1167,19 +1526,8 @@ fn write_draft_file_atomic(
     let final_path = draft_file_path(&anchored.canonical_dir, draft_id);
     let tmp_path = draft_tmp_path(&anchored.canonical_dir, draft_id);
 
-    // Reject symlink/reparse/non-regular destination before staging.
-    match fs::symlink_metadata(&final_path) {
-        Ok(meta) => {
-            if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
-                return Err(DesktopError::SecurityPolicyViolation(
-                    "refusing to overwrite symbolic link or non-regular file in encrypted drafts store"
-                        .to_owned(),
-                ));
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(DesktopError::Io(err)),
-    }
+    // Reject symlink/reparse/non-regular/hardlinked destination before staging.
+    validate_existing_final_draft_target(&final_path)?;
 
     // Reject symlink/reparse/non-regular `.tmp` path; safely recover from a stale regular `.tmp`.
     match fs::symlink_metadata(&tmp_path) {
@@ -1219,6 +1567,15 @@ fn write_draft_file_atomic(
                 "temporary draft handle is not a regular non-symlinked file".to_owned(),
             ));
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if handle_meta.nlink() != 1 {
+                return Err(DesktopError::SecurityPolicyViolation(
+                    "temporary draft handle is unexpectedly hardlinked".to_owned(),
+                ));
+            }
+        }
 
         // Enforce owner-only ACLs directly on the open handle BEFORE writing any bytes.
         #[cfg(unix)]
@@ -1248,19 +1605,11 @@ fn write_draft_file_atomic(
             &anchored.dir_handle,
             &anchored.canonical_dir,
         )?;
-        match fs::symlink_metadata(&final_path) {
-            Ok(meta) if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() => {
-                return Err(DesktopError::SecurityPolicyViolation(
-                    "refusing to replace symbolic link or non-regular file in encrypted drafts store"
-                        .to_owned(),
-                ));
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(DesktopError::Io(err)),
-        }
+        validate_existing_final_draft_target(&final_path)?;
 
-        fs::rename(&tmp_path, &final_path)?;
+        // Atomically replace `final_path` via rename (unlinking the old directory entry and
+        // installing the freshly fsynced `.vdraft.tmp` inode without modifying any prior inode).
+        rename_with_windows_retry(&tmp_path, &final_path)?;
         #[cfg(unix)]
         {
             let _ = anchored.dir_handle.sync_all();
@@ -1355,16 +1704,7 @@ fn secure_remove_regular_file_in_anchored_dir(
         }
     }
 
-    let mut remaining = handle_meta.len();
-    if remaining > 0 {
-        let zeros = vec![0u8; 64 * 1024].into_boxed_slice();
-        while remaining > 0 {
-            let chunk = usize::try_from(remaining.min(zeros.len() as u64)).unwrap_or(zeros.len());
-            file.write_all(&zeros[..chunk])?;
-            remaining -= chunk as u64;
-        }
-        file.sync_all()?;
-    }
+    scrub_open_regular_file(&mut file, handle_meta.len())?;
     drop(file);
 
     verify_dir_identity(
@@ -1394,10 +1734,32 @@ fn secure_remove_regular_file_in_anchored_dir(
     }
 
     match fs::remove_file(path) {
-        Ok(()) => Ok(true),
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                let _ = anchored.dir_handle.sync_all();
+            }
+            Ok(true)
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(DesktopError::Io(err)),
     }
+}
+
+fn scrub_open_regular_file(file: &mut File, file_len: u64) -> Result<(), DesktopError> {
+    let max_scrub_bytes =
+        u64::try_from(veil_crypto::draft::MAX_SEALED_DRAFT_WIRE_BYTES).unwrap_or(u64::MAX);
+    let mut remaining = file_len.min(max_scrub_bytes);
+    if remaining > 0 {
+        let zeros = vec![0u8; 64 * 1024].into_boxed_slice();
+        while remaining > 0 {
+            let chunk = usize::try_from(remaining.min(zeros.len() as u64)).unwrap_or(zeros.len());
+            file.write_all(&zeros[..chunk])?;
+            remaining -= chunk as u64;
+        }
+        file.sync_all()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1648,5 +2010,134 @@ mod tests {
 
         assert!(store.delete_draft(&user, &dev, &ws, &res).unwrap());
         assert!(!store.delete_draft(&user, &dev, &ws, &res).unwrap());
+    }
+
+    #[test]
+    fn unit_scan_truncation_fails_closed_in_put_delete_all_and_prune() {
+        let dir = tempdir().unwrap();
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 12, 0, 0).unwrap();
+        let clock_state = Arc::new(Mutex::new(t0));
+        let clock_clone = Arc::clone(&clock_state);
+        let clock: CliClock = Arc::new(move || *clock_clone.lock().unwrap());
+
+        let mut cfg = DraftStoreConfig::new(dir.path().to_path_buf());
+        cfg.ttl = Duration::seconds(60);
+        let store = EncryptedDraftStore::with_config_and_clock(cfg, clock)
+            .unwrap()
+            .with_max_dir_scan_entries(6);
+
+        let (user, dev, ws, res1) = test_ids();
+        let res2 = ResourceId::new("res_unit_doc2").unwrap();
+        let kp = hybrid_keypair();
+        let registry = PurgeRegistry::new();
+        let pt = SecretBuffer::with_policy(b"truncation test", MemoryLockPolicy::NoLock).unwrap();
+        let meta = DraftMetadata::for_plaintext(
+            "/Notes/Trunc.md",
+            "Trunc.md",
+            DraftEditorKind::MarkdownWiki,
+            None,
+            0,
+            1,
+            t0,
+            &pt,
+        )
+        .unwrap();
+
+        // Persist 1 valid draft before flooding the drafts/ directory past the bounded cap (6).
+        let hdr1 = store
+            .put_draft_with_keypair(
+                &user,
+                &dev,
+                &ws,
+                &res1,
+                &kp,
+                &meta,
+                &pt,
+                CipherSuite::Aes256Gcm,
+                &registry,
+            )
+            .unwrap();
+        let draft1_path = draft_file_path(&store.drafts_dir(), &hdr1.draft_id);
+        assert!(draft1_path.is_file());
+
+        // Add 10 junk files so total directory entries (11) > max_dir_scan_entries (6).
+        for idx in 0..10 {
+            fs::write(store.drafts_dir().join(format!("junk_{idx:02}.txt")), b"x").unwrap();
+        }
+
+        // H-1: put_draft MUST fail closed with SecurityPolicyViolation when scan is truncated.
+        assert!(matches!(
+            store.put_draft_with_keypair(
+                &user,
+                &dev,
+                &ws,
+                &res2,
+                &kp,
+                &meta,
+                &pt,
+                CipherSuite::Aes256Gcm,
+                &registry,
+            ),
+            Err(DesktopError::SecurityPolicyViolation(_))
+        ));
+
+        // H-1: delete_all_for_user MUST fail closed with SecurityPolicyViolation on truncation.
+        assert!(matches!(
+            store.delete_all_for_user(&user),
+            Err(DesktopError::SecurityPolicyViolation(_))
+        ));
+
+        // H-1: prune_expired MUST fail closed with SecurityPolicyViolation on truncation.
+        *clock_state.lock().unwrap() = t0 + Duration::seconds(120);
+        assert!(matches!(
+            store.prune_expired(),
+            Err(DesktopError::SecurityPolicyViolation(_))
+        ));
+    }
+
+    #[test]
+    fn unit_is_expired_enforces_future_clock_skew_and_retained_error_prioritizes_policy() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 12, 0, 0).unwrap();
+        let ttl = Duration::seconds(DEFAULT_DRAFT_TTL_SECONDS);
+
+        // Within tolerance (up to +300s future skew) -> NOT expired.
+        assert!(!is_expired(t0, t0, ttl));
+        assert!(!is_expired(
+            t0 + Duration::seconds(MAX_DRAFT_FUTURE_CLOCK_SKEW_SECONDS),
+            t0,
+            ttl,
+        ));
+        // Beyond tolerance (+301s or far-future year) -> EXPIRED.
+        assert!(is_expired(
+            t0 + Duration::seconds(MAX_DRAFT_FUTURE_CLOCK_SKEW_SECONDS + 1),
+            t0,
+            ttl,
+        ));
+        assert!(is_expired(t0 + Duration::days(3650), t0, ttl));
+
+        // record_retained_error prioritizes SecurityPolicyViolation over Io/InvalidInput.
+        let mut slot = None;
+        record_retained_error(
+            &mut slot,
+            DesktopError::Io(io::Error::new(io::ErrorKind::PermissionDenied, "locked")),
+        );
+        assert!(matches!(slot, Some(DesktopError::Io(_))));
+        record_retained_error(
+            &mut slot,
+            DesktopError::SecurityPolicyViolation("hardlink".to_owned()),
+        );
+        assert!(matches!(
+            slot,
+            Some(DesktopError::SecurityPolicyViolation(ref msg)) if msg == "hardlink"
+        ));
+        // Subsequent errors do not overwrite the first SecurityPolicyViolation.
+        record_retained_error(
+            &mut slot,
+            DesktopError::SecurityPolicyViolation("second".to_owned()),
+        );
+        assert!(matches!(
+            slot,
+            Some(DesktopError::SecurityPolicyViolation(ref msg)) if msg == "hardlink"
+        ));
     }
 }

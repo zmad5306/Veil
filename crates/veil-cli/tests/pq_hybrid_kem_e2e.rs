@@ -32,7 +32,7 @@ use veil_cli::envelope_codec::{
 };
 use veil_cli::{
     Cli, CliClock, CliError, EncryptedDeviceKeystore, KEYSTORE_FORMAT_VERSION_V1,
-    KEYSTORE_FORMAT_VERSION_V2, ScriptedSecretInput, SecretText, SessionStore,
+    KEYSTORE_FORMAT_VERSION_V3, ScriptedSecretInput, SecretText, SessionStore,
     WORKSPACE_MANIFEST_RESOURCE_ID, run_cli_with_io_and_clock,
 };
 use veil_core::{DeviceId, ResourceId, WorkspaceId};
@@ -403,7 +403,7 @@ impl PqCliHarness {
                 BASE64_STANDARD.decode(mlkem_b64).unwrap().len(),
                 ML_KEM_768_PUBLIC_KEY_LEN
             );
-            assert_eq!(ks.format_version, KEYSTORE_FORMAT_VERSION_V2);
+            assert_eq!(ks.format_version, KEYSTORE_FORMAT_VERSION_V3);
         }
 
         EnrolledUser {
@@ -421,7 +421,7 @@ async fn pq_native_team_workspace_wkek_restricted_add_member_and_edit_e2e() {
     let h = PqCliHarness::spawn(false).await;
     let mut admin = h.bootstrap_admin().await;
 
-    // Default enrollment creates v2 Hybrid X25519 + ML-KEM-768 devices.
+    // Default enrollment creates v3 Hybrid X25519 + ML-KEM-768 + Ed25519 DPoP devices.
     let user_b = h
         .enroll_user(
             "pq_owner_b",
@@ -445,8 +445,10 @@ async fn pq_native_team_workspace_wkek_restricted_add_member_and_edit_e2e() {
 
     // 1. User B creates workspace with `--require-pq` and mounts it.
     h.advance_totp_window();
-    let mut create_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user_b.totp_secret)]);
+    let mut create_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&user_b.totp_secret),
+        user_b.passphrase.clone(),
+    ]);
     let ws_json = h
         .run_cli(
             &user_b.config_dir,
@@ -457,6 +459,7 @@ async fn pq_native_team_workspace_wkek_restricted_add_member_and_edit_e2e() {
                 "PQ Native Vault",
                 "--require-pq",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_in,
         )
@@ -468,8 +471,10 @@ async fn pq_native_team_workspace_wkek_restricted_add_member_and_edit_e2e() {
         .await;
 
     h.advance_totp_window();
-    let mut mount_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user_b.totp_secret)]);
+    let mut mount_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&user_b.totp_secret),
+        user_b.passphrase.clone(),
+    ]);
     let _ = h
         .run_cli(
             &user_b.config_dir,
@@ -479,6 +484,7 @@ async fn pq_native_team_workspace_wkek_restricted_add_member_and_edit_e2e() {
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut mount_in,
         )
@@ -912,8 +918,31 @@ async fn mixed_fleet_legacy_v1_pq_v2_interop_and_one_step_rotate_wkek_upgrade() 
     );
     assert!(v1_envs[0].kem_ciphertext.is_none());
 
-    // 2. User B enrolls a new v2 PQ hybrid device (`dev_b_pq_v2`) on the same account!
+    // 2. User B enrolls a new v3 PQ hybrid+DPoP device (`dev_b_pq_v2`) in its own config_dir/session
+    //    so legacy v1 `dev_b_classic_v1` keeps its own unbound mixed-fleet session!
+    let pq_config_dir = h.work_dir.path().join("cfg_legacy_b_pq_v3");
+    fs::create_dir_all(&pq_config_dir).unwrap();
     let pq_passphrase = "PqDevicePass!2026";
+    h.advance_totp_window();
+    let mut login_pq_in = ScriptedSecretInput::from_stdin_lines([
+        "LegacyOwner!2026".to_owned(),
+        h.generate_totp_code(&user_b.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &pq_config_dir,
+            &[
+                "login",
+                "--email",
+                "legacy_owner_b@veil.test",
+                "--password-stdin",
+                "--totp-stdin",
+            ],
+            &mut login_pq_in,
+        )
+        .await
+        .unwrap();
+
     h.advance_totp_window();
     let mut enroll_pq_in = ScriptedSecretInput::from_stdin_lines([
         pq_passphrase.to_owned(),
@@ -921,7 +950,7 @@ async fn mixed_fleet_legacy_v1_pq_v2_interop_and_one_step_rotate_wkek_upgrade() 
     ]);
     let enroll_pq_json = h
         .run_cli(
-            &user_b.config_dir,
+            &pq_config_dir,
             &[
                 "device",
                 "enroll",
@@ -985,16 +1014,19 @@ async fn mixed_fleet_legacy_v1_pq_v2_interop_and_one_step_rotate_wkek_upgrade() 
 
     // 4. Revoke legacy classical device and run 1-step `workspace rotate-wkek --require-pq` from `dev_b_pq_v2`.
     h.advance_totp_window();
-    let mut revoke_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user_b.totp_secret)]);
+    let mut revoke_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&user_b.totp_secret),
+        pq_passphrase.to_owned(),
+    ]);
     let _ = h
         .run_cli(
-            &user_b.config_dir,
+            &pq_config_dir,
             &[
                 "device",
                 "revoke",
                 "--device-id",
                 &user_b.device_id,
+                "--passphrase-stdin",
                 "--totp-stdin",
             ],
             &mut revoke_in,
@@ -1009,7 +1041,7 @@ async fn mixed_fleet_legacy_v1_pq_v2_interop_and_one_step_rotate_wkek_upgrade() 
     ]);
     let rot_json = h
         .run_cli(
-            &user_b.config_dir,
+            &pq_config_dir,
             &[
                 "workspace",
                 "rotate-wkek",
@@ -1056,7 +1088,7 @@ async fn mixed_fleet_legacy_v1_pq_v2_interop_and_one_step_rotate_wkek_upgrade() 
     ]);
     let _ = h
         .run_cli(
-            &user_b.config_dir,
+            &pq_config_dir,
             &[
                 "open",
                 "--workspace-id",
@@ -1130,8 +1162,10 @@ async fn fail_closed_require_pq_server_policy_and_kem_ciphertext_tamper_rejectio
 
     // PQ owner creates workspace & mounts.
     h.advance_totp_window();
-    let mut pq_ws_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&pq_owner.totp_secret)]);
+    let mut pq_ws_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&pq_owner.totp_secret),
+        pq_owner.passphrase.clone(),
+    ]);
     let ws_id = h
         .run_cli(
             &pq_owner.config_dir,
@@ -1142,6 +1176,7 @@ async fn fail_closed_require_pq_server_policy_and_kem_ciphertext_tamper_rejectio
                 "Strict PQ Workspace",
                 "--require-pq",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut pq_ws_in,
         )
@@ -1154,8 +1189,10 @@ async fn fail_closed_require_pq_server_policy_and_kem_ciphertext_tamper_rejectio
     h.assign_role(&mut admin, &ws_id, &pq_owner.user_id, "owner")
         .await;
     h.advance_totp_window();
-    let mut mount_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&pq_owner.totp_secret)]);
+    let mut mount_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&pq_owner.totp_secret),
+        pq_owner.passphrase.clone(),
+    ]);
     let _ = h
         .run_cli(
             &pq_owner.config_dir,
@@ -1165,6 +1202,7 @@ async fn fail_closed_require_pq_server_policy_and_kem_ciphertext_tamper_rejectio
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut mount_in,
         )
@@ -1279,9 +1317,15 @@ async fn fail_closed_require_pq_server_policy_and_kem_ciphertext_tamper_rejectio
         .unlock(&SecretText::new(&classic_user.passphrase), &registry)
         .unwrap();
 
+    let pq_device_id = DeviceId::new(&pq_owner.device_id).unwrap();
+    let pq_keypair_handle = registry.register_secret(pq_keypair);
+
     // Retrieve the live server WKEK envelope via VeilApiClient and tamper 1 byte of kem_ciphertext_b64.
     let mut owner_session = store.load_for_server(&h.server_url).unwrap();
-    let api = veil_cli::VeilApiClient::new(&h.server_url).unwrap();
+    let api = veil_cli::VeilApiClient::new(&h.server_url)
+        .unwrap()
+        .with_clock(h.cli_clock())
+        .with_dpop_signer(pq_device_id.clone(), pq_keypair_handle.clone());
     let retrieved = veil_cli::ephemeral_retrieve_verified(
         &api,
         &store,
@@ -1289,7 +1333,7 @@ async fn fail_closed_require_pq_server_policy_and_kem_ciphertext_tamper_rejectio
         None,
         &WorkspaceId::new(&ws_id).unwrap(),
         &ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap(),
-        &DeviceId::new(&pq_owner.device_id).unwrap(),
+        &pq_device_id,
         None,
         h.clock.now(),
     )
@@ -1307,15 +1351,16 @@ async fn fail_closed_require_pq_server_policy_and_kem_ciphertext_tamper_rejectio
 
     // Untampered unwrap succeeds.
     assert!(
-        unwrap_workspace_key_from_server(
-            live_env,
-            &pq_keypair,
-            &ws_id,
-            &pq_owner.device_id,
-            retrieved.current_key_version,
-            MemoryLockPolicy::NoLock,
-        )
-        .is_ok()
+        pq_keypair_handle
+            .with_lock(|kp| unwrap_workspace_key_from_server(
+                live_env,
+                kp,
+                &ws_id,
+                &pq_owner.device_id,
+                retrieved.current_key_version,
+                MemoryLockPolicy::NoLock,
+            ))
+            .is_ok()
     );
 
     // Classical v1 keystore fails closed on hybrid envelope.
@@ -1340,27 +1385,27 @@ async fn fail_closed_require_pq_server_policy_and_kem_ciphertext_tamper_rejectio
     kem_bytes[0] ^= 0x80;
     tampered.kem_ciphertext_b64 = Some(BASE64_STANDARD.encode(&kem_bytes));
     assert!(matches!(
-        unwrap_workspace_key_from_server(
+        pq_keypair_handle.with_lock(|kp| unwrap_workspace_key_from_server(
             &tampered,
-            &pq_keypair,
+            kp,
             &ws_id,
             &pq_owner.device_id,
             retrieved.current_key_version,
             MemoryLockPolicy::NoLock,
-        ),
+        )),
         Err(CliError::Crypto(CryptoError::AuthenticationFailed))
     ));
     // Also verify tampered hybrid file envelope fails closed when unwrapped via unwrap_file_dek_from_server.
     assert!(matches!(
-        unwrap_file_dek_from_server(
+        pq_keypair_handle.with_lock(|kp| unwrap_file_dek_from_server(
             &tampered,
-            &pq_keypair,
+            kp,
             &ws_id,
             WORKSPACE_MANIFEST_RESOURCE_ID,
             &pq_owner.device_id,
             retrieved.current_key_version,
             MemoryLockPolicy::NoLock,
-        ),
+        )),
         Err(CliError::Crypto(CryptoError::AuthenticationFailed))
     ));
 
@@ -1649,8 +1694,29 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
         )
         .await;
 
-    // Enroll a second active PQ device for Alice so omitting/revoking `dev_alice_pin_v2` in
-    // `GET /v1/devices` still leaves another active device returned by the malicious server.
+    // Enroll a second active PQ device for Alice on a fresh unbound session (ADR-005 §3.1.5)
+    // so omitting/revoking `dev_alice_pin_v2` in `GET /v1/devices` still leaves another active
+    // device returned by the malicious server.
+    let second_dev_config = h.work_dir.path().join("cfg_alice_pin_second");
+    h.advance_totp_window();
+    let mut second_login_in = ScriptedSecretInput::from_stdin_lines([
+        "AlicePinPw!2026".to_owned(),
+        h.generate_totp_code(&alice.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &second_dev_config,
+            &[
+                "login",
+                "--email",
+                "alice_pin@veil.test",
+                "--password-stdin",
+                "--totp-stdin",
+            ],
+            &mut second_login_in,
+        )
+        .await
+        .unwrap();
     h.advance_totp_window();
     let mut second_dev_in = ScriptedSecretInput::from_stdin_lines([
         "AlicePinSecondKs!2026".to_owned(),
@@ -1658,7 +1724,7 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
     ]);
     let _ = h
         .run_cli(
-            &alice.config_dir,
+            &second_dev_config,
             &[
                 "device",
                 "enroll",
@@ -1675,8 +1741,10 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
     // Create a legitimate workspace using `dev_alice_pin_v2` while server is honest so
     // add-device, rotate-wkek, and encrypt can be tested under malicious server responses.
     h.advance_totp_window();
-    let mut ws_create_input =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&alice.totp_secret)]);
+    let mut ws_create_input = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&alice.totp_secret),
+        alice.passphrase.clone(),
+    ]);
     let ws_id = h
         .run_cli(
             &alice.config_dir,
@@ -1688,6 +1756,7 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
                 "--device-id",
                 "dev_alice_pin_v2",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_create_input,
         )
@@ -1700,8 +1769,10 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
     h.assign_role(&mut admin, &ws_id, &alice.user_id, "owner")
         .await;
     h.advance_totp_window();
-    let mut mount_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&alice.totp_secret)]);
+    let mut mount_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&alice.totp_secret),
+        alice.passphrase.clone(),
+    ]);
     let _ = h
         .run_cli(
             &alice.config_dir,
@@ -1713,6 +1784,7 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
                 "--device-id",
                 "dev_alice_pin_v2",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut mount_in,
         )
@@ -1720,6 +1792,27 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
         .unwrap();
 
     // --- Item #2 (PR #121): Down-level server response to `veil device enroll` fails closed & writes ZERO keystore file ---
+    // Log in on a fresh unbound session (ADR-005 §3.1.5) before enabling the downgrade attack.
+    let bad_enroll_config = h.work_dir.path().join("cfg_alice_pin_downgrade");
+    h.advance_totp_window();
+    let mut bad_login_in = ScriptedSecretInput::from_stdin_lines([
+        "AlicePinPw!2026".to_owned(),
+        h.generate_totp_code(&alice.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &bad_enroll_config,
+            &[
+                "login",
+                "--email",
+                "alice_pin@veil.test",
+                "--password-stdin",
+                "--totp-stdin",
+            ],
+            &mut bad_login_in,
+        )
+        .await
+        .unwrap();
     attack_mode.store(ATTACK_DOWNGRADE_ENROLL, Ordering::SeqCst);
     h.advance_totp_window();
     let mut bad_enroll_in = ScriptedSecretInput::from_stdin_lines([
@@ -1728,7 +1821,7 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
     ]);
     let enroll_err = h
         .run_cli(
-            &alice.config_dir,
+            &bad_enroll_config,
             &[
                 "device",
                 "enroll",
@@ -1745,9 +1838,9 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
         matches!(enroll_err, CliError::CapabilityDenied(_)),
         "expected CapabilityDenied on downgraded enroll response, got {enroll_err:?}"
     );
-    let alice_store = SessionStore::new(alice.config_dir.clone());
+    let bad_enroll_store = SessionStore::new(bad_enroll_config);
     assert!(
-        !alice_store
+        !bad_enroll_store
             .device_keystore_path(&DeviceId::new("dev_downgraded_never_saved").unwrap())
             .exists(),
         "mismatched/downgraded enroll MUST write zero local keystore file"
@@ -1771,8 +1864,10 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
 
         // 1a. `workspace create`
         h.advance_totp_window();
-        let mut create_in =
-            ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&alice.totp_secret)]);
+        let mut create_in = ScriptedSecretInput::from_stdin_lines([
+            h.generate_totp_code(&alice.totp_secret),
+            alice.passphrase.clone(),
+        ]);
         let create_err = h
             .run_cli(
                 &alice.config_dir,
@@ -1784,6 +1879,7 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
                     "--device-id",
                     "dev_alice_pin_v2",
                     "--totp-stdin",
+                    "--passphrase-stdin",
                 ],
                 &mut create_in,
             )
@@ -1990,8 +2086,10 @@ async fn cli_require_pq_preflights_rotate_wkek_and_enforces_team_pool_and_rotate
 
     // Owner creates PQ workspace and onboards both Bob (PQ Editor) and Carol (legacy classical Editor).
     h.advance_totp_window();
-    let mut create_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&owner_pq.totp_secret)]);
+    let mut create_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&owner_pq.totp_secret),
+        owner_pq.passphrase.clone(),
+    ]);
     let ws_id = h
         .run_cli(
             &owner_pq.config_dir,
@@ -2001,6 +2099,7 @@ async fn cli_require_pq_preflights_rotate_wkek_and_enforces_team_pool_and_rotate
                 "--name",
                 "Mixed Fleet Preflight Vault",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_in,
         )
@@ -2013,8 +2112,10 @@ async fn cli_require_pq_preflights_rotate_wkek_and_enforces_team_pool_and_rotate
     h.assign_role(&mut admin, &ws_id, &owner_pq.user_id, "owner")
         .await;
     h.advance_totp_window();
-    let mut mount_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&owner_pq.totp_secret)]);
+    let mut mount_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&owner_pq.totp_secret),
+        owner_pq.passphrase.clone(),
+    ]);
     let _ = h
         .run_cli(
             &owner_pq.config_dir,
@@ -2024,6 +2125,7 @@ async fn cli_require_pq_preflights_rotate_wkek_and_enforces_team_pool_and_rotate
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut mount_in,
         )

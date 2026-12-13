@@ -1100,8 +1100,13 @@ test("Wave 1 branding, CSP, storage, and light-first CSS token static audits pas
     );
   }
 
-  // Node-testable Wave 1 modules must NOT import .css files
-  for (const mod of ["icons.ts", "workspaceHubModel.ts", "workspaceBrowser.ts"]) {
+  // Node-testable Wave 1 & Story #181 modules must NOT import .css files
+  for (const mod of [
+    "icons.ts",
+    "workspaceHubModel.ts",
+    "workspaceBrowser.ts",
+    "moveModal.ts",
+  ]) {
     const src = fs.readFileSync(path.join(UI_SRC_DIR, mod), "utf8");
     assert.doesNotMatch(
       src,
@@ -1113,6 +1118,7 @@ test("Wave 1 branding, CSP, storage, and light-first CSS token static audits pas
   // Zero bare hardcoded hex/rgba literals in component CSS files outside styles.css token blocks & watermarkOverlay.css fallbacks
   const componentCssFiles = [
     "workspaceBrowser.css",
+    "moveModal.css",
     "editorViewport.css",
     "editorSaveControls.css",
     "viewerPanel.css",
@@ -1385,8 +1391,48 @@ test("Iteration 2 regressions: Wiki composer survival/Escape/error preservation,
     pdfRowAfter.dispatch("dblclick");
     assert.equal(openedDocs.length, openedBeforeDbl + 1);
 
-    // 5. Disabled View-only context menu buttons ignore synthetic click dispatch
+    // 5. Editable workspace allows Rename/Move/Delete on format_view_only PDFs,
+    //    while capability_view_only items disable CRUD and ignore synthetic clicks
     pdfRowAfter.dispatch("contextmenu");
+    const pdfRenameBtn = findAll(
+      root,
+      (n) => n.getAttribute("data-context-action") === "rename",
+    )[0];
+    const pdfMoveBtn = findAll(
+      root,
+      (n) => n.getAttribute("data-context-action") === "move",
+    )[0];
+    const pdfDeleteBtn = findAll(
+      root,
+      (n) => n.getAttribute("data-context-action") === "delete",
+    )[0];
+    assert.ok(pdfRenameBtn && pdfMoveBtn && pdfDeleteBtn);
+    assert.equal(
+      pdfRenameBtn.disabled,
+      false,
+      "format_view_only PDF in editable workspace must allow Rename",
+    );
+    assert.equal(
+      pdfMoveBtn.disabled,
+      false,
+      "format_view_only PDF in editable workspace must allow Move",
+    );
+    assert.equal(
+      pdfDeleteBtn.disabled,
+      false,
+      "format_view_only PDF in editable workspace must allow Delete",
+    );
+    controller.closeTransientMenus();
+
+    controller.navigateToFolder("/Q4 Board Packet");
+    const capReadOnlyRow = findAll(
+      root,
+      (n) =>
+        n.tagName === "TR" &&
+        collectText(n).includes("Board_Deck.pptx"),
+    )[0];
+    assert.ok(capReadOnlyRow, "expected capability_view_only Board_Deck.pptx row");
+    capReadOnlyRow.dispatch("contextmenu");
     const renameBtn = findAll(
       root,
       (n) => n.getAttribute("data-context-action") === "rename",
@@ -1401,6 +1447,7 @@ test("Iteration 2 regressions: Wiki composer survival/Escape/error preservation,
       "disabled Rename context action must ignore synthetic clicks",
     );
     controller.closeTransientMenus();
+    controller.navigateToFolder("/");
 
     // 6. Single-clicking a Grid card updates .is-selected IN PLACE so dblclick works
     controller.setViewMode("grid");
@@ -2424,16 +2471,26 @@ test("[#149] createFolderInCurrentFolder preserves currentFolderPath for nested 
     children: [],
   });
   const session = createSampleSession();
-  const createdPaths = [];
+  const createdRequests = [];
+  let wikiCreateCalls = 0;
   const mockTauriInternals = {
     invoke: async (cmd, payload) => {
       if (cmd === "browse_workspace_tree") return tree;
       if (cmd === "get_workspace_sync_state") return tree.sync_snapshot;
       if (cmd === "wiki_create_page") {
-        createdPaths.push(payload?.request?.virtual_path);
+        wikiCreateCalls += 1;
+        throw new Error("wiki_create_page must never be called for folder creation");
+      }
+      if (cmd === "create_workspace_folder") {
+        const req = payload?.request;
+        createdRequests.push(req);
+        const parent = req.parent_folder_path === "/" ? "" : req.parent_folder_path;
+        const folderPath = `${parent}/${req.folder_name}`;
         return {
-          resource_id: `res_folder_${createdPaths.length}`,
-          virtual_path: payload?.request?.virtual_path,
+          workspace_id: req.workspace_id,
+          folder_path: folderPath,
+          created_folders: [folderPath],
+          manifest_revision: tree.manifest_revision + createdRequests.length,
         };
       }
       if (cmd === "plugin:event|listen") return 1;
@@ -2504,18 +2561,38 @@ test("[#149] createFolderInCurrentFolder preserves currentFolderPath for nested 
     findAll(modal, (n) => n.tagName === "FORM")[0].dispatch("submit");
     await new Promise((r) => setTimeout(r, 20));
 
+    assert.equal(
+      wikiCreateCalls,
+      0,
+      "creating a folder must never invoke wiki_create_page or create Readme.md",
+    );
     assert.deepEqual(
-      createdPaths,
-      ["/Projects/Board Materials/Readme.md"],
-      "creating a folder inside /Projects must produce /Projects/Board Materials/Readme.md",
+      createdRequests.map((r) => ({
+        parent: r.parent_folder_path,
+        name: r.folder_name,
+      })),
+      [{ parent: "/Projects", name: "Board Materials" }],
+      "creating a folder inside /Projects must call create_workspace_folder with parent /Projects",
+    );
+    assert.equal(
+      controller.getCurrentFolderPath(),
+      "/Projects",
+      "creating a folder inside /Projects must preserve currentFolderPath",
     );
 
-    // At root folder "/", creating folder "Archive" produces "/Archive/Readme.md"
+    // Navigate back to root "/" and create folder "Archive"
+    controller.navigateToFolder("/");
     await controller.createFolderInCurrentFolder("Archive");
-    assert.deepEqual(createdPaths, [
-      "/Projects/Board Materials/Readme.md",
-      "/Archive/Readme.md",
-    ]);
+    assert.deepEqual(
+      createdRequests.map((r) => ({
+        parent: r.parent_folder_path,
+        name: r.folder_name,
+      })),
+      [
+        { parent: "/Projects", name: "Board Materials" },
+        { parent: "/", name: "Archive" },
+      ],
+    );
   } finally {
     restoreDoc();
     if (prevWindow === undefined) {

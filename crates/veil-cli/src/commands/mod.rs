@@ -270,8 +270,9 @@ pub(crate) fn load_device_keystore(
 }
 
 /// Prompts for the local device keystore passphrase, unlocks the [`UnlockedDeviceKeypair`]
-/// (v2 hybrid `X25519 + ML-KEM-768` or v1 classical `X25519`) into swap-pinned memory
-/// registered with `ctx.registry`, and immediately purges the passphrase.
+/// (v3 hybrid PQ + Ed25519 `DPoP`, v2 hybrid `X25519 + ML-KEM-768`, or v1 classical `X25519`)
+/// into swap-pinned memory registered with `ctx.registry`, attaches it as the active `DPoP`
+/// signer on `ctx.api`, and immediately purges the passphrase.
 pub(crate) fn unlock_device_keypair(
     ctx: &mut CommandContext<'_>,
     session: &LocalSession,
@@ -279,6 +280,39 @@ pub(crate) fn unlock_device_keypair(
     passphrase_stdin: bool,
 ) -> Result<SharedSecretHandle<UnlockedDeviceKeypair>, CliError> {
     let keystore = load_device_keystore(ctx, session, device_id)?;
+    unlock_loaded_device_keypair(ctx, device_id, &keystore, passphrase_stdin)
+}
+
+/// Unlocks the local device keystore for `device_id` and attaches it as the active `DPoP`
+/// signer on `ctx.api` **only** when the local keystore is a v3 keystore carrying an Ed25519
+/// `DPoP` signing key (`keystore.has_signing_key()`).
+///
+/// For legacy v1/v2 keystores, returns `Ok(None)` without prompting for a passphrase so
+/// commands that do not unwrap envelopes remain backward-compatible during Phase 1/2 rollouts.
+pub(crate) fn unlock_device_keypair_if_v3(
+    ctx: &mut CommandContext<'_>,
+    session: &LocalSession,
+    device_id: &DeviceId,
+    passphrase_stdin: bool,
+) -> Result<Option<SharedSecretHandle<UnlockedDeviceKeypair>>, CliError> {
+    let keystore = load_device_keystore(ctx, session, device_id)?;
+    if !keystore.has_signing_key() {
+        return Ok(None);
+    }
+    Ok(Some(unlock_loaded_device_keypair(
+        ctx,
+        device_id,
+        &keystore,
+        passphrase_stdin,
+    )?))
+}
+
+fn unlock_loaded_device_keypair(
+    ctx: &mut CommandContext<'_>,
+    device_id: &DeviceId,
+    keystore: &EncryptedDeviceKeystore,
+    passphrase_stdin: bool,
+) -> Result<SharedSecretHandle<UnlockedDeviceKeypair>, CliError> {
     let passphrase =
         ctx.input
             .read_secret("Device keystore passphrase: ", passphrase_stdin, ctx.stderr)?;
@@ -291,7 +325,9 @@ pub(crate) fn unlock_device_keypair(
     let unlock_res = passphrase_handle.with_lock(|pw| keystore.unlock(pw, &ctx.registry));
     passphrase_handle.purge_now();
     let keypair = unlock_res?;
-    Ok(ctx.registry.register_secret(keypair))
+    let handle = ctx.registry.register_secret(keypair);
+    ctx.api.set_dpop_signer(device_id.clone(), handle.clone());
+    Ok(handle)
 }
 
 /// Mounted blind storage handle backed by `Arc<dyn StorageBackend>`.

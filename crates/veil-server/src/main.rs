@@ -156,6 +156,12 @@ fn print_help() {
     println!(
         "    VEIL_REQUIRE_PQ_HYBRID_KEM              Reject classical x25519 enrollments/envelopes when true (default: false)"
     );
+    println!(
+        "    VEIL_REQUIRE_DEVICE_POP                 Require Ed25519 per-request DPoP proofs on all sensitive routes (default: false)"
+    );
+    println!(
+        "    VEIL_DPOP_MAX_SKEW_SECS                 Max allowed DPoP clock skew in seconds, clamped to 15..=300 (default: 60)"
+    );
 }
 
 fn init_tracing() {

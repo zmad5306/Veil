@@ -13,12 +13,12 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{
     ConnectInfo, DefaultBodyLimit, Extension, FromRequestParts, Path, Query, Request, State,
 };
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -30,6 +30,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
+use veil_core::crypto::{
+    ED25519_SIGNATURE_LEN, Ed25519Signature, Ed25519VerifyingKey, sha256_digest,
+};
+use veil_core::dpop::{
+    DEVICE_SELF_POP_KEM_ALG_X25519, DEVICE_SELF_POP_KEM_ALG_X25519_MLKEM768, DPOP_NONCE_LEN,
+    build_device_self_pop_transcript,
+};
 use veil_core::storage::BlobId;
 use veil_core::{
     DeviceId, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, ResourceId, UserId,
@@ -46,16 +53,23 @@ use crate::capability::{
     ExchangeSessionManager, ExchangeSessionStore, SignedCapabilityClaim,
 };
 use crate::config::ServerConfig;
+use crate::dpop::{
+    DEFAULT_DPOP_MAX_BODY_BYTES, DEVICE_ID_HEADER, DPOP_HEADER, DpopNonceStore,
+    InMemoryDpopNonceStore, VerifiedDevicePop, ensure_unique_auth_and_dpop_headers,
+    extract_optional_trimmed_step_up_bytes, extract_trimmed_bearer_bytes, require_device_pop,
+    verify_http_dpop_proof,
+};
 use crate::error::ServerError;
 use crate::health::HealthStatus;
 use crate::keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceTrustPosture,
     HardwareIsolationPosture, OpaqueResourceRecord, WRAP_NONCE_LEN, WRAP_TAG_LEN,
     WorkspaceWrappedDekRecord, WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord,
-    decode_and_validate_kem_ciphertext_b64, decode_and_validate_mlkem768_b64,
-    decode_and_validate_x25519_b64, parse_cipher_suite_input, parse_device_algorithm_input,
-    parse_symmetric_wrap_algorithm_input, parse_wrap_algorithm_input, validate_classification_tags,
-    validate_device_label, validate_workspace_wrapped_dek, validate_wrapped_envelope,
+    decode_and_validate_ed25519_b64, decode_and_validate_kem_ciphertext_b64,
+    decode_and_validate_mlkem768_b64, decode_and_validate_x25519_b64, parse_cipher_suite_input,
+    parse_device_algorithm_input, parse_symmetric_wrap_algorithm_input, parse_wrap_algorithm_input,
+    validate_classification_tags, validate_device_label, validate_workspace_wrapped_dek,
+    validate_wrapped_envelope,
 };
 use crate::policy::{
     AbacCondition, AbacEffect, AbacRule, AccessMode, CapabilityConstraints, EvaluationContext,
@@ -67,8 +81,8 @@ use crate::store::{
     AtomicRoleAssignmentRequest, AtomicRoleRevocationRequest, AuditStore, Clock,
     DEFAULT_DEVICE_LIST_LIMIT, IdentityStore, InMemoryAuditStore, InMemoryKeyVaultStore,
     InMemoryPolicyStore, KeyVaultStore, MAX_DEVICE_LIST_LIMIT, PolicyStore, PostgresAuditStore,
-    PostgresExchangeSessionStore, PostgresIdentityStore, PostgresKeyVaultStore,
-    PostgresPolicyStore, StatusTransitionResult,
+    PostgresDpopNonceStore, PostgresExchangeSessionStore, PostgresIdentityStore,
+    PostgresKeyVaultStore, PostgresPolicyStore, StatusTransitionResult,
 };
 use crate::totp::{StepUpAssertionResponse, StepUpClaims, TotpEnrollmentPayload, TotpService};
 
@@ -357,6 +371,8 @@ pub struct AppState {
     pub capability_signer: Arc<CapabilitySigner>,
     /// Short-lived single-use ephemeral key-exchange session store.
     pub exchange_sessions: Arc<dyn ExchangeSessionStore>,
+    /// Multi-replica single-use `DPoP` nonce replay cache (ADR-005 §3.3.2, §4.1).
+    pub dpop_nonces: Arc<dyn DpopNonceStore>,
     /// Bounded per-source fixed-window rate limiter protecting public auth endpoints.
     auth_rate_limiter: Arc<BoundedWindowLimiter<AuthRateLimitKey>>,
     /// Bounded per-principal fixed-window throttler protecting `audit_log` from denial floods.
@@ -376,6 +392,7 @@ impl fmt::Debug for AppState {
             .field("totp", &self.totp)
             .field("capability_signer", &self.capability_signer)
             .field("exchange_sessions", &self.exchange_sessions)
+            .field("dpop_nonces", &self.dpop_nonces)
             .field("auth_rate_limiter", &self.auth_rate_limiter)
             .field("audit_denial_throttler", &self.audit_denial_throttler)
             .finish()
@@ -384,8 +401,8 @@ impl fmt::Debug for AppState {
 
 impl AppState {
     /// Constructs a wired [`AppState`] using default in-memory policy, key-vault,
-    /// audit, and exchange-session stores alongside the supplied [`IdentityStore`]
-    /// and [`Clock`].
+    /// audit, exchange-session, and `DPoP` nonce stores alongside the supplied
+    /// [`IdentityStore`] and [`Clock`].
     pub fn new(
         config: Arc<ServerConfig>,
         store: Arc<dyn IdentityStore>,
@@ -404,8 +421,9 @@ impl AppState {
         )
     }
 
-    /// Constructs a fully wired [`AppState`] with explicit store implementations
-    /// and a bounded in-memory [`ExchangeSessionManager`].
+    /// Constructs a fully wired [`AppState`] with explicit store implementations,
+    /// a bounded in-memory [`ExchangeSessionManager`], and a bounded in-memory
+    /// [`InMemoryDpopNonceStore`].
     pub fn with_stores(
         config: Arc<ServerConfig>,
         store: Arc<dyn IdentityStore>,
@@ -431,7 +449,7 @@ impl AppState {
     }
 
     /// Constructs a fully wired [`AppState`] with explicit store implementations
-    /// including a custom [`ExchangeSessionStore`].
+    /// including a custom [`ExchangeSessionStore`] and default in-memory [`InMemoryDpopNonceStore`].
     #[allow(clippy::too_many_arguments)]
     pub fn with_all_stores(
         config: Arc<ServerConfig>,
@@ -442,6 +460,37 @@ impl AppState {
         exchange_sessions: Arc<dyn ExchangeSessionStore>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ServerError> {
+        Self::with_all_stores_and_dpop(
+            config,
+            store,
+            policy_store,
+            key_vault,
+            audit_store,
+            exchange_sessions,
+            Arc::new(InMemoryDpopNonceStore::new()),
+            clock,
+        )
+    }
+
+    /// Constructs a fully wired [`AppState`] with explicit store implementations
+    /// including custom [`ExchangeSessionStore`] and [`DpopNonceStore`] backends.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_all_stores_and_dpop(
+        config: Arc<ServerConfig>,
+        store: Arc<dyn IdentityStore>,
+        policy_store: Arc<dyn PolicyStore>,
+        key_vault: Arc<dyn KeyVaultStore>,
+        audit_store: Arc<dyn AuditStore>,
+        exchange_sessions: Arc<dyn ExchangeSessionStore>,
+        dpop_nonces: Arc<dyn DpopNonceStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, ServerError> {
+        if let (Some(mem_identity), Some(mem_key_vault)) = (
+            store.as_in_memory_identity_store(),
+            key_vault.as_in_memory_key_vault_store(),
+        ) {
+            mem_identity.link_key_vault(mem_key_vault);
+        }
         let auth = Arc::new(AuthService::new(
             Arc::clone(&config),
             Arc::clone(&store),
@@ -476,14 +525,15 @@ impl AppState {
             totp,
             capability_signer,
             exchange_sessions,
+            dpop_nonces,
             auth_rate_limiter,
             audit_denial_throttler,
         })
     }
 
     /// Constructs a production PostgreSQL-backed [`AppState`] sharing the
-    /// migrated `PgPool` across identity, policy, key-vault, audit, and
-    /// multi-replica ephemeral exchange-session stores.
+    /// migrated `PgPool` across identity, policy, key-vault, audit,
+    /// multi-replica ephemeral exchange-session, and `DPoP` nonce stores.
     pub fn with_postgres(
         config: Arc<ServerConfig>,
         identity_store: Arc<PostgresIdentityStore>,
@@ -499,17 +549,19 @@ impl AppState {
         let audit_store: Arc<dyn AuditStore> = Arc::new(PostgresAuditStore::new(pool.clone()));
         let exchange_sessions: Arc<dyn ExchangeSessionStore> =
             Arc::new(PostgresExchangeSessionStore::with_limits(
-                pool,
+                pool.clone(),
                 config.max_exchange_sessions,
                 config.max_exchange_sessions_per_user,
             ));
-        Self::with_all_stores(
+        let dpop_nonces: Arc<dyn DpopNonceStore> = Arc::new(PostgresDpopNonceStore::new(pool));
+        Self::with_all_stores_and_dpop(
             config,
             identity_store,
             policy_store,
             key_vault,
             audit_store,
             exchange_sessions,
+            dpop_nonces,
             clock,
         )
     }
@@ -526,7 +578,7 @@ fn canonicalize_ip(ip: IpAddr) -> IpAddr {
 }
 
 /// Trims ASCII horizontal whitespace (SP / HTAB) from a raw HTTP header byte slice.
-fn trim_http_ows(mut bytes: &[u8]) -> &[u8] {
+pub(crate) fn trim_http_ows(mut bytes: &[u8]) -> &[u8] {
     while let Some((&first, rest)) = bytes.split_first() {
         if first == b' ' || first == b'\t' {
             bytes = rest;
@@ -698,6 +750,7 @@ struct RefreshRequest {
 }
 
 const MAX_LOGOUT_BODY_BYTES: usize = 4 * 1024;
+const MAX_REFRESH_BODY_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct LogoutRequest {
@@ -737,6 +790,14 @@ struct DeviceEnrollRequest {
     #[serde(default)]
     public_key_mlkem768_b64: Option<String>,
     #[serde(default)]
+    public_key_ed25519_b64: Option<String>,
+    #[serde(default)]
+    device_self_pop_ts_unix_secs: Option<i64>,
+    #[serde(default)]
+    device_self_pop_nonce_b64: Option<String>,
+    #[serde(default)]
+    device_self_pop_sig_b64: Option<String>,
+    #[serde(default)]
     label: Option<String>,
 }
 
@@ -759,6 +820,8 @@ struct DeviceKeyResponse {
     public_key_b64: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     public_key_mlkem768_b64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_key_ed25519_b64: Option<String>,
     algorithm: DevicePublicKeyAlgorithm,
     trust_posture: DeviceTrustPosture,
     hardware_isolation_posture: HardwareIsolationPosture,
@@ -777,6 +840,7 @@ impl From<&DevicePublicKeyRecord> for DeviceKeyResponse {
             user_id: rec.user_id.as_str().to_owned(),
             public_key_b64: rec.public_key_b64(),
             public_key_mlkem768_b64: rec.public_key_mlkem768_b64(),
+            public_key_ed25519_b64: rec.public_key_ed25519_b64(),
             algorithm: rec.algorithm,
             trust_posture: rec.trust_posture,
             hardware_isolation_posture: rec.hardware_isolation_posture,
@@ -1215,6 +1279,8 @@ struct UserDevicePublicKeyItem {
     public_key_b64: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     public_key_mlkem768_b64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_key_ed25519_b64: Option<String>,
     algorithm: DevicePublicKeyAlgorithm,
     trust_posture: DeviceTrustPosture,
     hardware_isolation_posture: HardwareIsolationPosture,
@@ -1229,6 +1295,7 @@ impl From<&DevicePublicKeyRecord> for UserDevicePublicKeyItem {
             user_id: rec.user_id.as_str().to_owned(),
             public_key_b64: rec.public_key_b64(),
             public_key_mlkem768_b64: rec.public_key_mlkem768_b64(),
+            public_key_ed25519_b64: rec.public_key_ed25519_b64(),
             algorithm: rec.algorithm,
             trust_posture: rec.trust_posture,
             hardware_isolation_posture: rec.hardware_isolation_posture,
@@ -1480,7 +1547,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/auth/register", post(register_handler))
         .route("/v1/auth/login", post(login_handler))
-        .route("/v1/auth/refresh", post(refresh_handler))
+        .route(
+            "/v1/auth/refresh",
+            post(refresh_handler).layer(DefaultBodyLimit::max(MAX_REFRESH_BODY_BYTES)),
+        )
         .route(
             "/v1/auth/logout",
             post(logout_handler).layer(DefaultBodyLimit::max(MAX_LOGOUT_BODY_BYTES)),
@@ -1568,6 +1638,10 @@ fn admin_routes(state: &AppState) -> Router<AppState> {
         .route("/v1/admin/audit-log", get(admin_list_audit_log_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
+            require_device_pop,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
             require_totp_step_up,
         ))
         .route_layer(middleware::from_fn(require_admin))
@@ -1577,10 +1651,11 @@ fn admin_routes(state: &AppState) -> Router<AppState> {
         ))
 }
 
+#[allow(clippy::too_many_lines)]
 fn sensitive_routes(state: &AppState) -> Router<AppState> {
     // Sensitive operational flows gated behind protocol-level TOTP step-up MFA
-    // (Stories #16, #19, #21, #22): key envelope lifecycle, ephemeral key exchange,
-    // key rotation, sharing, revocation, and device key management.
+    // and per-request Ed25519 DPoP (Stories #16, #19, #21, #22, #182): key envelope
+    // lifecycle, ephemeral key exchange, key rotation, sharing, revocation, and device revocation.
     let sensitive_user_routes = Router::new()
         .route(
             "/v1/workspaces/{workspace_id}/resources/{resource_id}/envelopes",
@@ -1611,11 +1686,27 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
             "/v1/users/{user_id}/devices/public-keys",
             get(get_user_device_public_keys_handler),
         )
-        .route("/v1/devices/enroll", post(enroll_device_handler))
         .route(
             "/v1/devices/{device_id}/revoke",
             post(revoke_device_handler),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_device_pop,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_totp_step_up,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_session,
+        ));
+
+    // Device enrollment uses inline `device_self_pop_sig_b64` verification (ADR-005 §3.3.3)
+    // because the newly enrolling device has no `device_public_keys` row yet.
+    let enroll_device_routes = Router::new()
+        .route("/v1/devices/enroll", post(enroll_device_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_totp_step_up,
@@ -1626,7 +1717,7 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
         ));
 
     // Workspace membership role routes allow Global Admin OR Workspace Owner/Admin
-    // (`PolicyAction::WorkspaceManage`) with mandatory fresh TOTP step-up MFA.
+    // (`PolicyAction::WorkspaceManage`) with mandatory fresh TOTP step-up MFA + DPoP.
     let sensitive_workspace_role_routes = Router::new()
         .route(
             "/v1/policies/{workspace_id}/roles",
@@ -1642,6 +1733,10 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
+            require_device_pop,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
             require_totp_step_up,
         ))
         .route_layer(middleware::from_fn_with_state(
@@ -1649,7 +1744,7 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
             require_session,
         ));
 
-    // Sensitive administrative policy endpoints require Admin role + fresh TOTP step-up MFA (#18).
+    // Sensitive administrative policy endpoints require Admin role + fresh TOTP step-up MFA + DPoP (#18, #182).
     let sensitive_policy_routes = Router::new()
         .route(
             "/v1/policies/{workspace_id}",
@@ -1665,6 +1760,10 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
+            require_device_pop,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
             require_totp_step_up,
         ))
         .route_layer(middleware::from_fn(require_admin))
@@ -1675,6 +1774,7 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
 
     Router::new()
         .merge(sensitive_user_routes)
+        .merge(enroll_device_routes)
         .merge(sensitive_workspace_role_routes)
         .merge(sensitive_policy_routes)
 }
@@ -1746,6 +1846,8 @@ pub async fn require_totp_step_up(
     mut request: Request,
     next: Next,
 ) -> Result<Response, ServerError> {
+    ensure_unique_auth_and_dpop_headers(request.headers())?;
+
     let mut claims = request
         .extensions()
         .get::<SessionClaims>()
@@ -1773,6 +1875,7 @@ pub async fn require_totp_step_up(
 }
 
 fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Result<&str, ServerError> {
+    ensure_unique_auth_and_dpop_headers(headers)?;
     let auth_header = headers
         .get(header::AUTHORIZATION)
         .ok_or(ServerError::SessionInvalid)?;
@@ -1926,10 +2029,67 @@ async fn login_handler(
 
 async fn refresh_handler(
     State(state): State<AppState>,
-    Json(payload): Json<RefreshRequest>,
+    observed_ip: ObservedClientIp,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
 ) -> Result<Json<IssuedSession>, ServerError> {
-    let session = state.auth.refresh_session(&payload.refresh_token).await?;
-    Ok(Json(session))
+    enforce_auth_rate_limit(&state, observed_ip)?;
+    ensure_unique_auth_and_dpop_headers(&headers)?;
+
+    let body = axum::body::to_bytes(body, MAX_REFRESH_BODY_BYTES)
+        .await
+        .map_err(|err| {
+            ServerError::PayloadTooLarge(format!(
+                "request body exceeded maximum allowed size of {MAX_REFRESH_BODY_BYTES} bytes: {err}"
+            ))
+        })?;
+
+    let payload: RefreshRequest =
+        serde_json::from_slice(&body).map_err(|_| ServerError::BadRequest {
+            code: "INVALID_REQUEST",
+            message: "invalid refresh request payload".to_owned(),
+        })?;
+
+    let (account, session) = state
+        .auth
+        .inspect_refresh_session(&payload.refresh_token)
+        .await?;
+
+    let device_id_name = HeaderName::from_static(DEVICE_ID_HEADER);
+    let dpop_name = HeaderName::from_static(DPOP_HEADER);
+    let has_device_id = headers.contains_key(&device_id_name);
+    let has_dpop = headers.contains_key(&dpop_name);
+
+    let dpop_verified = if session.device_id.is_some() || has_device_id || has_dpop {
+        let step_up_bytes = extract_optional_trimmed_step_up_bytes(&headers)?;
+        // ADR-005 §3.3.1: on `POST /v1/auth/refresh`, `Authorization` is absent, so
+        // `raw_access_token_utf8` is `b""` (`SHA-256(b"")`) while the refresh token
+        // is cryptographically bound via `SHA-256(raw_request_body_bytes)`.
+        let _verified = verify_http_dpop_proof(
+            &state,
+            &method,
+            &uri,
+            &headers,
+            b"",
+            step_up_bytes,
+            &body,
+            session.session_id,
+            &session.user_id,
+            session.device_id.as_ref(),
+        )
+        .await?;
+        true
+    } else {
+        false
+    };
+
+    let rotated = state
+        .auth
+        .rotate_verified_refresh_session(&account, &session, &payload.refresh_token, !dpop_verified)
+        .await?;
+    Ok(Json(rotated))
 }
 
 async fn me_handler(
@@ -1999,10 +2159,70 @@ async fn rotate_credentials_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     observed_ip: ObservedClientIp,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
-    Json(payload): Json<RotateCredentialsRequest>,
+    body: Body,
 ) -> Result<Json<CredentialRotationResult>, ServerError> {
+    ensure_unique_auth_and_dpop_headers(&headers)?;
     enforce_auth_rate_limit(&state, observed_ip)?;
+
+    let body = axum::body::to_bytes(body, DEFAULT_DPOP_MAX_BODY_BYTES)
+        .await
+        .map_err(|err| {
+            ServerError::PayloadTooLarge(format!(
+                "request body exceeded maximum allowed size of {DEFAULT_DPOP_MAX_BODY_BYTES} bytes: {err}"
+            ))
+        })?;
+
+    let device_id_name = HeaderName::from_static(DEVICE_ID_HEADER);
+    let dpop_name = HeaderName::from_static(DPOP_HEADER);
+    let has_device_id = headers.contains_key(&device_id_name);
+    let has_dpop = headers.contains_key(&dpop_name);
+
+    match (has_device_id, has_dpop) {
+        (true, true) => {
+            let bearer_bytes = extract_trimmed_bearer_bytes(&headers)?;
+            let step_up_bytes = extract_optional_trimmed_step_up_bytes(&headers)?;
+            let _verified = verify_http_dpop_proof(
+                &state,
+                &method,
+                &uri,
+                &headers,
+                bearer_bytes,
+                step_up_bytes,
+                &body,
+                claims.session_id,
+                &claims.user_id,
+                claims.device_id.as_ref(),
+            )
+            .await?;
+        }
+        (true, false) | (false, true) => {
+            return Err(ServerError::DpopProofMissing);
+        }
+        (false, false) => {
+            // ADR-005 §3.3.3: `POST /v1/auth/rotate-credentials` MUST require valid DPoP
+            // whenever `VEIL_REQUIRE_DEVICE_POP=true`, OR `sessions.device_id IS NOT NULL`,
+            // OR the account has `>= 1` active device with `public_key_ed25519 IS NOT NULL`.
+            if state.config.require_device_pop || claims.device_id.is_some() {
+                return Err(ServerError::DpopProofMissing);
+            }
+            let summary = state
+                .key_vault
+                .summarize_user_active_dpop_devices(&claims.user_id)
+                .await?;
+            if summary.active_ed25519_devices >= 1 {
+                return Err(ServerError::DpopProofMissing);
+            }
+        }
+    }
+
+    let payload: RotateCredentialsRequest =
+        serde_json::from_slice(&body).map_err(|_| ServerError::BadRequest {
+            code: "INVALID_REQUEST",
+            message: "invalid rotate-credentials request payload".to_owned(),
+        })?;
 
     let totp_enrolled = state
         .store
@@ -2311,11 +2531,21 @@ async fn admin_update_device_hardware_posture_handler(
 // Client Device Public-Key Registry Handlers (Story #21)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_lines)]
 async fn enroll_device_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
+    headers: HeaderMap,
     Json(payload): Json<DeviceEnrollRequest>,
 ) -> Result<Json<DeviceKeyResponse>, ServerError> {
+    ensure_unique_auth_and_dpop_headers(&headers)?;
+
+    // ADR-005 §3.1.5: enrolling a new device requires a fresh unbound session so stolen
+    // Bearer + TOTP from a device-bound session cannot inject an active attacker device.
+    if claims.device_id.is_some() {
+        return Err(ServerError::DpopSessionDeviceMismatch);
+    }
+
     let device_id = DeviceId::new(payload.device_id)?;
     let public_key_x25519 = decode_and_validate_x25519_b64(&payload.public_key_b64)?;
     let algorithm = match payload.algorithm.as_deref() {
@@ -2358,6 +2588,155 @@ async fn enroll_device_handler(
     let label = validate_device_label(payload.label)?;
     let now = state.clock.now();
 
+    let public_key_ed25519 = if let Some(pk_ed25519_b64) = payload.public_key_ed25519_b64.as_deref()
+    {
+        let pk_ed25519 = decode_and_validate_ed25519_b64(pk_ed25519_b64)?;
+        let ts_unix_secs = payload.device_self_pop_ts_unix_secs.ok_or_else(|| {
+            ServerError::DpopProofInvalid(
+                "device_self_pop_ts_unix_secs is required when public_key_ed25519_b64 is set"
+                    .to_owned(),
+            )
+        })?;
+        let nonce_b64 = payload
+            .device_self_pop_nonce_b64
+            .as_deref()
+            .ok_or_else(|| {
+                ServerError::DpopProofInvalid(
+                    "device_self_pop_nonce_b64 is required when public_key_ed25519_b64 is set"
+                        .to_owned(),
+                )
+            })?;
+        let sig_b64 = payload.device_self_pop_sig_b64.as_deref().ok_or_else(|| {
+            ServerError::DpopProofInvalid(
+                "device_self_pop_sig_b64 is required when public_key_ed25519_b64 is set".to_owned(),
+            )
+        })?;
+
+        if ts_unix_secs < 0 {
+            return Err(ServerError::DpopProofInvalid(
+                "device_self_pop_ts_unix_secs must be non-negative".to_owned(),
+            ));
+        }
+        let max_skew_u64 = u64::try_from(state.config.dpop_max_skew_secs).unwrap_or(60);
+        if now.timestamp().abs_diff(ts_unix_secs) > max_skew_u64 {
+            return Err(ServerError::DpopClockSkewExceeded {
+                server_time_utc: now,
+            });
+        }
+
+        let nonce_vec = BASE64_STANDARD.decode(nonce_b64.trim()).map_err(|_| {
+            ServerError::DpopProofInvalid(
+                "device_self_pop_nonce_b64 is not valid standard Base64".to_owned(),
+            )
+        })?;
+        let nonce: [u8; DPOP_NONCE_LEN] = nonce_vec.try_into().map_err(|_| {
+            ServerError::DpopProofInvalid(format!(
+                "device_self_pop_nonce_b64 must decode to exactly {DPOP_NONCE_LEN} bytes"
+            ))
+        })?;
+
+        let sig_vec = BASE64_STANDARD.decode(sig_b64.trim()).map_err(|_| {
+            ServerError::DpopProofInvalid(
+                "device_self_pop_sig_b64 is not valid standard Base64".to_owned(),
+            )
+        })?;
+        let sig_bytes: [u8; ED25519_SIGNATURE_LEN] = sig_vec.try_into().map_err(|_| {
+            ServerError::DpopProofInvalid(format!(
+                "device_self_pop_sig_b64 must decode to exactly {ED25519_SIGNATURE_LEN} bytes"
+            ))
+        })?;
+
+        let bearer_bytes = extract_trimmed_bearer_bytes(&headers)?;
+        let step_up_bytes = extract_optional_trimmed_step_up_bytes(&headers)?;
+        let access_token_sha256 = sha256_digest(bearer_bytes);
+        let step_up_sha256 = sha256_digest(step_up_bytes);
+
+        let kem_alg_wire_id = match algorithm {
+            DevicePublicKeyAlgorithm::X25519 => DEVICE_SELF_POP_KEM_ALG_X25519,
+            DevicePublicKeyAlgorithm::X25519MlKem768 => DEVICE_SELF_POP_KEM_ALG_X25519_MLKEM768,
+        };
+        let transcript = build_device_self_pop_transcript(
+            claims.user_id.as_str(),
+            device_id.as_str(),
+            kem_alg_wire_id,
+            &public_key_x25519,
+            public_key_mlkem768.as_deref().unwrap_or(&[]),
+            &pk_ed25519,
+            &access_token_sha256,
+            &step_up_sha256,
+            ts_unix_secs,
+            &nonce,
+        );
+
+        // ADR-005 §3.3.2 & §3.3.3 Anti-Exhaustion DoS invariant:
+        // Run `verify_strict` strictly BEFORE touching `DpopNonceStore` so forged
+        // enrollment proofs never consume nonce-store capacity.
+        let verifying_key = Ed25519VerifyingKey::try_from_bytes(pk_ed25519).map_err(|err| {
+            ServerError::DpopProofInvalid(format!("invalid Ed25519 public key: {err}"))
+        })?;
+        verifying_key
+            .verify_strict(&transcript, &Ed25519Signature::from_bytes(sig_bytes))
+            .map_err(|_| {
+                ServerError::DpopProofInvalid(
+                    "device_self_pop_sig_b64 Ed25519 verification failed".to_owned(),
+                )
+            })?;
+
+        // Pre-check per-user device quota BEFORE duplicate `device_id` existence (preserving
+        // anti-probing order) and BEFORE nonce insertion so abusive accounts cannot burn
+        // `DpopNonceStore` capacity by re-submitting existing `device_id`s or exceeding quota.
+        let existing_devices = state.key_vault.list_user_devices(&claims.user_id).await?;
+        if existing_devices.len() >= state.config.max_devices_per_user {
+            return Err(ServerError::Conflict {
+                code: "DEVICE_QUOTA_EXCEEDED",
+                message: format!(
+                    "account has reached the maximum of {} registered devices",
+                    state.config.max_devices_per_user
+                ),
+            });
+        }
+        if state.key_vault.find_device_key(&device_id).await?.is_some() {
+            return Err(ServerError::Conflict {
+                code: "DEVICE_ID_CONFLICT",
+                message: "device_id is already registered".to_owned(),
+            });
+        }
+
+        let nonce_hash = sha256_digest(&nonce);
+        let ttl_secs = state.config.dpop_max_skew_secs.saturating_mul(2);
+        let expires_at = DateTime::from_timestamp(ts_unix_secs.saturating_add(ttl_secs), 0)
+            .unwrap_or_else(|| now + TimeDelta::seconds(ttl_secs));
+        state
+            .dpop_nonces
+            .check_and_insert_nonce(&device_id, nonce_hash, expires_at, now)
+            .await?;
+
+        Some(pk_ed25519)
+    } else {
+        if payload.device_self_pop_ts_unix_secs.is_some()
+            || payload.device_self_pop_nonce_b64.is_some()
+            || payload.device_self_pop_sig_b64.is_some()
+        {
+            return Err(ServerError::DpopProofInvalid(
+                "device_self_pop_* fields require public_key_ed25519_b64".to_owned(),
+            ));
+        }
+        // ADR-005 §3.3.3 & §4.2 Phase 2 one-way downgrade ratchet:
+        // Never permit legacy (non-Ed25519) device enrollment when strict DPoP is enabled
+        // or once the account has ratcheted to 100% active v3 devices.
+        if state.config.require_device_pop {
+            return Err(ServerError::DpopProofMissing);
+        }
+        let summary = state
+            .key_vault
+            .summarize_user_active_dpop_devices(&claims.user_id)
+            .await?;
+        if summary.active_devices >= 1 && summary.active_devices == summary.active_ed25519_devices {
+            return Err(ServerError::DpopProofMissing);
+        }
+        None
+    };
+
     // Server-controlled postures: self-service enrollment always starts as
     // `trust_posture = Trusted` and `hardware_isolation_posture = SoftwareOnly`
     // and can never self-assert `Managed` or hardware-enclave postures.
@@ -2369,6 +2748,7 @@ async fn enroll_device_handler(
         user_id: claims.user_id.clone(),
         public_key_x25519,
         public_key_mlkem768,
+        public_key_ed25519,
         algorithm,
         trust_posture: DeviceTrustPosture::Trusted,
         hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
@@ -2379,6 +2759,17 @@ async fn enroll_device_handler(
     };
 
     let persisted = state.key_vault.register_device_key(record).await?;
+
+    // Bind an unbound session to the newly enrolled v3 Ed25519 device (ADR-005 §3.3.3).
+    // If the session is already bound to another device (enrolling a second device from an
+    // existing bound session), keep the existing session binding intact.
+    if persisted.public_key_ed25519.is_some() && claims.device_id.is_none() {
+        state
+            .store
+            .bind_session_device(claims.session_id, &claims.user_id, &persisted.device_id)
+            .await?;
+    }
+
     let mut audit_meta = json!({
         "algorithm": persisted.algorithm.as_db_str(),
         "trust_posture": persisted.trust_posture.as_db_str(),
@@ -2392,6 +2783,15 @@ async fn enroll_device_handler(
         obj.insert(
             "public_key_mlkem768_sha256".to_owned(),
             serde_json::Value::String(mlkem_fp),
+        );
+    }
+    if let (Some(ed25519_fp), Some(obj)) = (
+        persisted.public_key_ed25519_fingerprint_hex(),
+        audit_meta.as_object_mut(),
+    ) {
+        obj.insert(
+            "public_key_ed25519_sha256".to_owned(),
+            serde_json::Value::String(ed25519_fp),
         );
     }
 
@@ -2433,6 +2833,7 @@ async fn list_devices_handler(
 async fn revoke_device_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
     observed_ip: ObservedClientIp,
     Path(raw_device_id): Path<String>,
 ) -> Result<Json<DeviceRevokeResponse>, ServerError> {
@@ -2482,6 +2883,18 @@ async fn revoke_device_handler(
         return Err(ServerError::NotFound("device key not found".to_owned()));
     }
 
+    // Defense-in-depth alongside `require_device_pop` Trigger (2): never revoke a
+    // v3 Ed25519 device (self-service or GlobalAdmin) without a verified DPoP proof.
+    if verified_pop.is_none()
+        && existing.public_key_ed25519.is_some()
+        && (existing.user_id == claims.user_id || claims.role == AccountRole::Admin)
+    {
+        return Err(ServerError::DpopProofMissing);
+    }
+
+    // Both `PostgresKeyVaultStore::revoke_device_key` and linked
+    // `InMemoryKeyVaultStore::revoke_device_key` atomically cascade-revoke bound
+    // sessions and step-up assertions in strict Level 4 -> Level 5 order.
     let result = state.key_vault.revoke_device_key(&device_id, now).await?;
 
     state
@@ -2594,6 +3007,7 @@ async fn authorize_workspace_role_manager(
     actor: &SessionClaims,
     step_up: &StepUpClaims,
     client_ip: Option<IpAddr>,
+    pop_device: Option<&DevicePublicKeyRecord>,
     workspace_id: &WorkspaceId,
     now: DateTime<Utc>,
 ) -> Result<WorkspaceRoleManagerPrivilege, ServerError> {
@@ -2609,7 +3023,7 @@ async fn authorize_workspace_role_manager(
         actor,
         step_up,
         client_ip,
-        None,
+        pop_device,
         PolicyAction::WorkspaceManage,
         &scope,
         Vec::new(),
@@ -2641,7 +3055,7 @@ async fn authorize_workspace_role_manager(
             let _ = audit_policy_denial(
                 state,
                 actor,
-                None,
+                pop_device,
                 &scope,
                 PolicyAction::WorkspaceManage,
                 reason,
@@ -2659,19 +3073,28 @@ async fn assign_workspace_role_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
     observed_ip: ObservedClientIp,
     Path(raw_workspace_id): Path<String>,
     Json(payload): Json<AssignRoleRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
     let client_ip = observed_ip.abac_client_ip();
+    let pop_device = verified_pop.as_ref().map(|Extension(pop)| &pop.device);
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let target_user_id = UserId::new(payload.user_id)?;
     let resource_id = payload.resource_id.map(ResourceId::new).transpose()?;
     let now = state.clock.now();
 
-    let privilege =
-        authorize_workspace_role_manager(&state, &actor, &step_up, client_ip, &workspace_id, now)
-            .await?;
+    let privilege = authorize_workspace_role_manager(
+        &state,
+        &actor,
+        &step_up,
+        client_ip,
+        pop_device,
+        &workspace_id,
+        now,
+    )
+    .await?;
 
     if resource_id
         .as_ref()
@@ -2735,6 +3158,7 @@ async fn assign_workspace_role_handler(
                     "role": persisted.role.as_db_str(),
                 }),
             )
+            .with_device(pop_device.map(|d| d.device_id.clone()))
             .with_workspace(Some(workspace_id))
             .with_resource(resource_id),
         )
@@ -2750,16 +3174,25 @@ async fn list_workspace_roles_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
     observed_ip: ObservedClientIp,
     Path(raw_workspace_id): Path<String>,
     Query(query): Query<IncludeAllQuery>,
 ) -> Result<Json<WorkspaceRolesListResponse>, ServerError> {
     let client_ip = observed_ip.abac_client_ip();
+    let pop_device = verified_pop.as_ref().map(|Extension(pop)| &pop.device);
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let now = state.clock.now();
-    let _ =
-        authorize_workspace_role_manager(&state, &actor, &step_up, client_ip, &workspace_id, now)
-            .await?;
+    let _ = authorize_workspace_role_manager(
+        &state,
+        &actor,
+        &step_up,
+        client_ip,
+        pop_device,
+        &workspace_id,
+        now,
+    )
+    .await?;
 
     let roles = state
         .policy_store
@@ -2804,11 +3237,13 @@ async fn revoke_workspace_role_delete_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
     observed_ip: ObservedClientIp,
     Path((raw_workspace_id, raw_user_id)): Path<(String, String)>,
     Query(query): Query<RoleScopeQuery>,
 ) -> Result<Json<RoleRevokeResponse>, ServerError> {
     let client_ip = observed_ip.abac_client_ip();
+    let pop_device = verified_pop.as_ref().map(|Extension(pop)| &pop.device);
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let target_user_id = UserId::new(raw_user_id)?;
     let resource_id = query.resource_id.map(ResourceId::new).transpose()?;
@@ -2817,6 +3252,7 @@ async fn revoke_workspace_role_delete_handler(
         &actor,
         &step_up,
         client_ip,
+        pop_device,
         RoleRevokeTarget {
             workspace_id,
             resource_id,
@@ -2831,11 +3267,13 @@ async fn revoke_workspace_role_post_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
     observed_ip: ObservedClientIp,
     Path(raw_workspace_id): Path<String>,
     Json(payload): Json<RevokeRoleRequest>,
 ) -> Result<Json<RoleRevokeResponse>, ServerError> {
     let client_ip = observed_ip.abac_client_ip();
+    let pop_device = verified_pop.as_ref().map(|Extension(pop)| &pop.device);
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let target_user_id = UserId::new(payload.user_id)?;
     let resource_id = payload.resource_id.map(ResourceId::new).transpose()?;
@@ -2844,6 +3282,7 @@ async fn revoke_workspace_role_post_handler(
         &actor,
         &step_up,
         client_ip,
+        pop_device,
         RoleRevokeTarget {
             workspace_id,
             resource_id,
@@ -2860,6 +3299,7 @@ async fn execute_role_revocation(
     actor: &SessionClaims,
     step_up: &StepUpClaims,
     client_ip: Option<IpAddr>,
+    pop_device: Option<&DevicePublicKeyRecord>,
     target: RoleRevokeTarget,
 ) -> Result<Json<RoleRevokeResponse>, ServerError> {
     let RoleRevokeTarget {
@@ -2869,9 +3309,16 @@ async fn execute_role_revocation(
         workspace_only,
     } = target;
     let now = state.clock.now();
-    let privilege =
-        authorize_workspace_role_manager(state, actor, step_up, client_ip, &workspace_id, now)
-            .await?;
+    let privilege = authorize_workspace_role_manager(
+        state,
+        actor,
+        step_up,
+        client_ip,
+        pop_device,
+        &workspace_id,
+        now,
+    )
+    .await?;
 
     if workspace_only && resource_id.is_some() {
         return Err(ServerError::BadRequest {
@@ -2919,7 +3366,7 @@ async fn execute_role_revocation(
             actor,
             step_up,
             client_ip,
-            None,
+            pop_device,
             PolicyAction::KeyRevoke,
             &revoke_scope,
             resource_tags,
@@ -2969,7 +3416,7 @@ async fn execute_role_revocation(
                     actor,
                     step_up,
                     client_ip,
-                    None,
+                    pop_device,
                     PolicyAction::KeyRevoke,
                     &PolicyScope::Resource {
                         workspace_id: workspace_id.clone(),
@@ -3032,6 +3479,7 @@ async fn execute_role_revocation(
                     "workspace_only": workspace_only,
                 }),
             )
+            .with_device(pop_device.map(|d| d.device_id.clone()))
             .with_workspace(Some(workspace_id.clone()))
             .with_resource(resource_id.clone()),
         )
@@ -3377,20 +3825,48 @@ async fn verify_recipient_accounts_active(
     Ok(())
 }
 
-/// Verifies that `device_id` exists, belongs to `claims.user_id`, and has
-/// `DeviceKeyStatus::Active`. Any failure is recorded in the tamper-evident
-/// `AuditStore` and fails closed with `403 Forbidden`.
-#[allow(clippy::too_many_arguments)]
+/// Verifies that `device_id` exists, belongs to `claims.user_id`, has
+/// `DeviceKeyStatus::Active`, and matches any `DPoP`-verified caller device
+/// (`403 DPOP_DEVICE_MISMATCH` on mismatch). Any failure is recorded in the
+/// tamper-evident `AuditStore` and fails closed.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn verify_caller_active_device(
     state: &AppState,
     claims: &SessionClaims,
     device_id: &DeviceId,
+    verified_pop: Option<&VerifiedDevicePop>,
     workspace_id: Option<&WorkspaceId>,
     resource_id: Option<&ResourceId>,
     action_name: &'static str,
     client_ip: Option<IpAddr>,
     now: DateTime<Utc>,
 ) -> Result<DevicePublicKeyRecord, ServerError> {
+    if let Some(pop) = verified_pop {
+        if pop.device.device_id != *device_id {
+            append_denied_audit_event(
+                state,
+                NewAuditEvent::new(
+                    now,
+                    claims.user_id.clone(),
+                    action_name,
+                    "deny",
+                    "DPOP_DEVICE_MISMATCH",
+                    json!({
+                        "claimed_device_id": device_id.as_str(),
+                        "dpop_device_id": pop.device.device_id.as_str(),
+                        "client_ip": client_ip.map(|ip| ip.to_string()),
+                    }),
+                )
+                .with_device(Some(pop.device.device_id.clone()))
+                .with_workspace(workspace_id.cloned())
+                .with_resource(resource_id.cloned()),
+            )
+            .await?;
+            return Err(ServerError::DpopDeviceMismatch);
+        }
+        return Ok(pop.device.clone());
+    }
+
     let Some(device) = state.key_vault.find_device_key(device_id).await? else {
         append_denied_audit_event(
             state,
@@ -3465,6 +3941,12 @@ async fn verify_caller_active_device(
             code: "DEVICE_REVOKED",
             message: "target device key has been revoked".to_owned(),
         });
+    }
+
+    // Defense-in-depth Phase 2 ratchet check: a device with an enrolled Ed25519 DPoP key
+    // can never be claimed without verified `X-Veil-DPoP`.
+    if device.public_key_ed25519.is_some() {
+        return Err(ServerError::DpopProofMissing);
     }
 
     Ok(device)
@@ -3630,6 +4112,7 @@ async fn execute_envelope_retrieval(
     state: &AppState,
     claims: &SessionClaims,
     step_up: &StepUpClaims,
+    verified_pop: Option<&VerifiedDevicePop>,
     client_ip: Option<IpAddr>,
     params: EnvelopeRetrievalParams,
 ) -> Result<Json<KeyEnvelopeAccessResponse>, ServerError> {
@@ -3642,11 +4125,12 @@ async fn execute_envelope_retrieval(
     let is_manifest = is_workspace_manifest_resource_id(params.resource_id.as_str());
     let scope = manifest_or_resource_scope(&params.workspace_id, &params.resource_id, is_manifest);
 
-    // Step 2: Verify target device belongs to authenticated user and is Active.
+    // Step 2: Verify target device belongs to authenticated user, is Active, and matches DPoP.
     let device = verify_caller_active_device(
         state,
         claims,
         &params.device_id,
+        verified_pop,
         Some(&params.workspace_id),
         Some(&params.resource_id),
         action_name,
@@ -3990,6 +4474,7 @@ async fn resolve_required_caller_device(
     state: &AppState,
     claims: &SessionClaims,
     raw_device_id: String,
+    verified_pop: Option<&VerifiedDevicePop>,
     workspace_id: Option<&WorkspaceId>,
     resource_id: Option<&ResourceId>,
     action_name: &'static str,
@@ -4001,6 +4486,7 @@ async fn resolve_required_caller_device(
         state,
         claims,
         &dev_id,
+        verified_pop,
         workspace_id,
         resource_id,
         action_name,
@@ -4061,10 +4547,12 @@ async fn create_exchange_session_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
     observed_ip: ObservedClientIp,
     Json(payload): Json<CreateExchangeSessionRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
     let client_ip = observed_ip.abac_client_ip();
+    let pop_ref = verified_pop.as_ref().map(|Extension(pop)| pop);
     let workspace_id = WorkspaceId::new(payload.workspace_id)?;
     let resource_id = ResourceId::new(payload.resource_id)?;
     let device_id = DeviceId::new(payload.device_id)?;
@@ -4087,6 +4575,7 @@ async fn create_exchange_session_handler(
         &state,
         &claims,
         &device_id,
+        pop_ref,
         Some(&workspace_id),
         Some(&resource_id),
         "key_exchange_session",
@@ -4167,11 +4656,13 @@ async fn get_key_envelopes_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
     observed_ip: ObservedClientIp,
     Path(raw_resource_id): Path<String>,
     Query(query): Query<RetrieveEnvelopesQuery>,
 ) -> Result<Json<KeyEnvelopeAccessResponse>, ServerError> {
     let client_ip = observed_ip.abac_client_ip();
+    let pop_ref = verified_pop.as_ref().map(|Extension(pop)| pop);
     let resource_id = ResourceId::new(raw_resource_id)?;
     let workspace_id = WorkspaceId::new(query.workspace_id)?;
     let device_id = DeviceId::new(query.device_id)?;
@@ -4180,6 +4671,7 @@ async fn get_key_envelopes_handler(
         &state,
         &claims,
         &step_up,
+        pop_ref,
         client_ip,
         EnvelopeRetrievalParams {
             workspace_id,
@@ -4196,10 +4688,12 @@ async fn retrieve_key_envelopes_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
     observed_ip: ObservedClientIp,
     Json(payload): Json<RetrieveEnvelopesRequest>,
 ) -> Result<Json<KeyEnvelopeAccessResponse>, ServerError> {
     let client_ip = observed_ip.abac_client_ip();
+    let pop_ref = verified_pop.as_ref().map(|Extension(pop)| pop);
     let workspace_id = WorkspaceId::new(payload.workspace_id)?;
     let resource_id = ResourceId::new(payload.resource_id)?;
     let device_id = DeviceId::new(payload.device_id)?;
@@ -4214,6 +4708,7 @@ async fn retrieve_key_envelopes_handler(
         &state,
         &claims,
         &step_up,
+        pop_ref,
         client_ip,
         EnvelopeRetrievalParams {
             workspace_id,
@@ -4335,11 +4830,13 @@ async fn create_resource_envelopes_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
     observed_ip: ObservedClientIp,
     Path((raw_workspace_id, raw_resource_id)): Path<(String, String)>,
     Json(payload): Json<CreateResourceEnvelopesRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
     let client_ip = observed_ip.abac_client_ip();
+    let pop_ref = verified_pop.as_ref().map(|Extension(pop)| pop);
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let resource_id = ResourceId::new(raw_resource_id)?;
     let current_blob_id = parse_blob_id(payload.current_blob_id, "current_blob_id")?;
@@ -4396,6 +4893,7 @@ async fn create_resource_envelopes_handler(
         &state,
         &claims,
         payload.device_id,
+        pop_ref,
         Some(&workspace_id),
         Some(&resource_id),
         "key_wrap_create",
@@ -4588,11 +5086,13 @@ async fn share_resource_envelopes_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
     observed_ip: ObservedClientIp,
     Path((raw_workspace_id, raw_resource_id)): Path<(String, String)>,
     Json(payload): Json<ShareResourceEnvelopesRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
     let client_ip = observed_ip.abac_client_ip();
+    let pop_ref = verified_pop.as_ref().map(|Extension(pop)| pop);
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let resource_id = ResourceId::new(raw_resource_id)?;
     let is_manifest = is_workspace_manifest_resource_id(resource_id.as_str());
@@ -4602,6 +5102,7 @@ async fn share_resource_envelopes_handler(
         &state,
         &claims,
         payload.device_id,
+        pop_ref,
         Some(&workspace_id),
         Some(&resource_id),
         "key_share",
@@ -4697,10 +5198,12 @@ async fn rotate_keys_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
     observed_ip: ObservedClientIp,
     Json(payload): Json<KeyRotateRequest>,
 ) -> Result<Json<KeyRotateResponse>, ServerError> {
     let client_ip = observed_ip.abac_client_ip();
+    let pop_ref = verified_pop.as_ref().map(|Extension(pop)| pop);
     let workspace_id = WorkspaceId::new(payload.workspace_id)?;
     let resource_id = ResourceId::new(payload.resource_id)?;
     let new_blob_id = parse_blob_id(payload.new_blob_id, "new_blob_id")?;
@@ -4733,6 +5236,7 @@ async fn rotate_keys_handler(
         &state,
         &claims,
         payload.device_id,
+        pop_ref,
         Some(&workspace_id),
         Some(&resource_id),
         "key_rotate",
@@ -4988,15 +5492,18 @@ async fn rotate_keys_handler(
     }))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn revoke_resource_envelopes_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
     observed_ip: ObservedClientIp,
     Path((raw_workspace_id, raw_resource_id)): Path<(String, String)>,
     Json(payload): Json<RevokeResourceEnvelopesRequest>,
 ) -> Result<Json<RevokeResourceEnvelopesResponse>, ServerError> {
     let client_ip = observed_ip.abac_client_ip();
+    let pop_ref = verified_pop.as_ref().map(|Extension(pop)| pop);
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let resource_id = ResourceId::new(raw_resource_id)?;
     let recipient_user_id = payload.recipient_user_id.map(UserId::new).transpose()?;
@@ -5030,6 +5537,7 @@ async fn revoke_resource_envelopes_handler(
         &state,
         &claims,
         payload.device_id,
+        pop_ref,
         Some(&workspace_id),
         Some(&resource_id),
         "key_revoke",
@@ -5154,15 +5662,18 @@ async fn ensure_target_in_workspace(
     ))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn get_user_device_public_keys_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
     observed_ip: ObservedClientIp,
     Path(raw_user_id): Path<String>,
     Query(query): Query<UserDeviceKeysQuery>,
 ) -> Result<Json<UserDevicePublicKeysResponse>, ServerError> {
     let client_ip = observed_ip.abac_client_ip();
+    let pop_ref = verified_pop.as_ref().map(|Extension(pop)| pop);
     let (limit, offset) = parse_device_pagination(query.limit, query.offset)?;
     let target_user_id = UserId::new(raw_user_id)?;
     let workspace_id = query.workspace_id.map(WorkspaceId::new).transpose()?;
@@ -5173,6 +5684,7 @@ async fn get_user_device_public_keys_handler(
         &state,
         &claims,
         query.device_id,
+        pop_ref,
         workspace_id.as_ref(),
         resource_id.as_ref(),
         "key_share",

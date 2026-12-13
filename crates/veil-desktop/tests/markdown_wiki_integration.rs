@@ -191,6 +191,7 @@ struct WikiTestHarness {
     http: Client,
     sync_root: TempDir,
     work_dir: TempDir,
+    passphrases: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>,
     _server_handle: tokio::task::JoinHandle<()>,
 }
 
@@ -242,6 +243,7 @@ impl WikiTestHarness {
             http: Client::new(),
             sync_root: tempfile::tempdir().unwrap(),
             work_dir: tempfile::tempdir().unwrap(),
+            passphrases: std::sync::Mutex::new(std::collections::HashMap::new()),
             _server_handle: server_handle,
         }
     }
@@ -416,6 +418,10 @@ impl WikiTestHarness {
         passphrase: &str,
     ) -> (String, String) {
         let mut reg_in = ScriptedSecretInput::from_stdin_lines([password]);
+        self.passphrases
+            .lock()
+            .unwrap()
+            .insert(config_dir.to_path_buf(), passphrase.to_owned());
         let reg = self
             .run_cli(
                 config_dir,
@@ -563,13 +569,27 @@ impl WikiTestHarness {
     }
 
     async fn create_workspace(&self, cli_cfg: &Path, totp_secret: &str, name: &str) -> String {
+        let passphrase = self
+            .passphrases
+            .lock()
+            .unwrap()
+            .get(cli_cfg)
+            .cloned()
+            .expect("provisioned passphrase for cli_cfg");
         self.advance_totp_window();
         let code = self.generate_totp_code(totp_secret);
-        let mut input = ScriptedSecretInput::from_stdin_lines([code]);
+        let mut input = ScriptedSecretInput::from_stdin_lines([code, passphrase]);
         let out = self
             .run_cli(
                 cli_cfg,
-                &["workspace", "create", "--name", name, "--totp-stdin"],
+                &[
+                    "workspace",
+                    "create",
+                    "--name",
+                    name,
+                    "--totp-stdin",
+                    "--passphrase-stdin",
+                ],
                 &mut input,
             )
             .await;
@@ -1992,17 +2012,47 @@ async fn wiki_leaf_promotion_does_not_resurrect_revoked_parent_collaborator() {
         .unwrap();
     let alice_step_up = step_up["step_up_token"].as_str().unwrap();
 
+    let revoke_path = format!("/v1/workspaces/{ws_id}/resources/{parent_res_id}/revoke");
+    let revoke_payload = serde_json::to_vec(&json!({
+        "recipient_user_id": charlie_id,
+        "device_id": "dev_promo_alice"
+    }))
+    .unwrap();
+    let alice_store = SessionStore::new(alice_cfg.clone());
+    let alice_dev_id = veil_core::DeviceId::new("dev_promo_alice").unwrap();
+    let alice_keystore =
+        veil_cli::EncryptedDeviceKeystore::load(&alice_store.device_keystore_path(&alice_dev_id))
+            .unwrap();
+    let alice_reg = veil_crypto::PurgeRegistry::new();
+    let alice_keypair = alice_keystore
+        .unlock(&SecretText::new(alice_pass), &alice_reg)
+        .unwrap();
+    let dpop_ts = harness.clock.now().timestamp();
+    let dpop_nonce = [0x42u8; veil_core::dpop::DPOP_NONCE_LEN];
+    let dpop_nonce_b64 = veil_core::dpop::encode_b64url_nopad(&dpop_nonce);
+    let dpop_transcript = veil_core::dpop::build_http_dpop_transcript(
+        "POST",
+        &revoke_path,
+        "dev_promo_alice",
+        &dpop_ts.to_string(),
+        &dpop_nonce_b64,
+        alice_cli_session.access_token.expose_secret().as_bytes(),
+        alice_step_up.as_bytes(),
+        &revoke_payload,
+    );
+    let dpop_sig = alice_keypair.sign_ed25519(&dpop_transcript).unwrap();
+    let dpop_header =
+        veil_core::dpop::format_dpop_proof_header(dpop_ts, &dpop_nonce, &dpop_sig).unwrap();
+
     let revoke_resp = harness
         .http
-        .post(harness.url(&format!(
-            "/v1/workspaces/{ws_id}/resources/{parent_res_id}/revoke"
-        )))
+        .post(harness.url(&revoke_path))
         .bearer_auth(alice_cli_session.access_token.expose_secret())
         .header(STEP_UP_HEADER, alice_step_up)
-        .json(&json!({
-            "recipient_user_id": charlie_id,
-            "device_id": "dev_promo_alice"
-        }))
+        .header(veil_cli::DEVICE_ID_HEADER, "dev_promo_alice")
+        .header(veil_cli::DPOP_HEADER, dpop_header)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(revoke_payload)
         .send()
         .await
         .unwrap();

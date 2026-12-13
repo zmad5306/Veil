@@ -1703,13 +1703,14 @@ impl EditorIoService {
         if let Some(pw_handle) = passphrase_handle {
             pw_handle.purge_now();
         }
+        let dpop_api = state.api_client_for_keypair(&device_id, resolved_keypair.handle());
 
         // Step 3: Live Editable capability verification against veil-server (offline-verifying
         // the pinned Ed25519 signature) so revoked or downgraded ViewOnly principals fail closed.
         let retrieved = {
             let session_snapshot = save_ctx.session_handle.with_lock(|s| s.clone());
             let res = ephemeral_retrieve_verified(
-                state.api_client(),
+                &dpop_api,
                 state.session_store(),
                 &session_snapshot,
                 state.pinned_capability_key_fingerprint(),
@@ -1761,7 +1762,7 @@ impl EditorIoService {
         let unwrapped = {
             let session_snapshot = save_ctx.session_handle.with_lock(|s| s.clone());
             let res = unwrap_document_dek_dual_mode(
-                state.api_client(),
+                &dpop_api,
                 state.session_store(),
                 &session_snapshot,
                 state.pinned_capability_key_fingerprint(),
@@ -1913,7 +1914,6 @@ impl EditorIoService {
                 resolved_keypair.handle(),
             )
             .await?;
-            resolved_keypair.release_if_ephemeral();
             current_dek_handle.purge_now();
 
             state.verify_save_session_continuity(
@@ -1937,6 +1937,42 @@ impl EditorIoService {
                         "unlocked workspace wk_version {} is older than document wk_version {prev_wk}",
                         mctx.wk_version
                     )));
+                }
+            }
+
+            if let Some(ref mctx) = manifest_ctx {
+                let pre_seal_live_path = read_live_manifest_path(
+                    backend.as_ref(),
+                    &op_registry,
+                    &crypto_ws_id,
+                    mctx,
+                    &old_blob_name,
+                    resource_id.as_str(),
+                    Some(doc_virtual_path.as_str()),
+                )
+                .await;
+                if let Err(err) = state.verify_save_session_continuity(
+                    expected_session_id,
+                    doc_id,
+                    initial_switch_epoch,
+                ) {
+                    mctx.purge_now();
+                    return Err(err);
+                }
+                let pre_seal_live_path = match pre_seal_live_path {
+                    Ok(path) => path,
+                    Err(err) => {
+                        mctx.purge_now();
+                        return Err(err);
+                    }
+                };
+                if pre_seal_live_path != doc_virtual_path {
+                    let healed_leaf =
+                        leaf_filename_from_virtual_path(&pre_seal_live_path).to_owned();
+                    save_ctx.metadata_handle.with_lock(|meta| {
+                        meta.virtual_path.clone_from(&pre_seal_live_path);
+                        meta.original_filename.clone_from(&healed_leaf);
+                    });
                 }
             }
 
@@ -1979,6 +2015,7 @@ impl EditorIoService {
 
                 collect_target_device_pubkeys(
                     state,
+                    &dpop_api,
                     &save_ctx.session_handle,
                     expected_session_id,
                     doc_id,
@@ -2171,13 +2208,55 @@ impl EditorIoService {
                 }));
             }
 
+            // Re-verify document presence in the live WorkspaceManifest right BEFORE calling
+            // `POST /v1/keys/rotate` so any concurrent delete fails closed with Conflict and
+            // rolls back `new_blob_addr` without rotating server keys for a deleted file.
+            if let Some(ref mctx) = manifest_ctx {
+                let pre_rotate_hint = save_ctx
+                    .metadata_handle
+                    .with_lock(|m| m.virtual_path.clone());
+                let pre_rotate_manifest_res = read_live_manifest_path(
+                    backend.as_ref(),
+                    &op_registry,
+                    &crypto_ws_id,
+                    mctx,
+                    &old_blob_name,
+                    resource_id.as_str(),
+                    Some(pre_rotate_hint.as_str()),
+                )
+                .await;
+                if let Err(err) = state.verify_save_session_continuity(
+                    expected_session_id,
+                    doc_id,
+                    initial_switch_epoch,
+                ) {
+                    rollback_uncommitted_blob(
+                        backend.as_ref(),
+                        &new_blob_addr,
+                        &committed_meta.version,
+                        manifest_ctx.as_ref(),
+                    )
+                    .await;
+                    return Err(err);
+                }
+                if let Err(err) = pre_rotate_manifest_res {
+                    rollback_uncommitted_blob(
+                        backend.as_ref(),
+                        &new_blob_addr,
+                        &committed_meta.version,
+                        manifest_ctx.as_ref(),
+                    )
+                    .await;
+                    return Err(err);
+                }
+            }
+
             // Step A2: Submit rotated wrapped DEK (O(1) WKEK->DEK or restricted per-device)
             // to veil-server; on ANY failure, immediately roll back and delete the uncommitted new blob!
             let rotate_res = {
                 let session_snapshot = save_ctx.session_handle.with_lock(|s| s.clone());
                 let res = if let Some(ref wwd) = rotated_workspace_dek {
-                    state
-                        .api_client()
+                    dpop_api
                         .rotate_workspace_wrapped_dek(
                             &session_snapshot.access_token,
                             session_snapshot.step_up_token.as_ref(),
@@ -2191,8 +2270,7 @@ impl EditorIoService {
                         )
                         .await
                 } else {
-                    state
-                        .api_client()
+                    dpop_api
                         .rotate_keys_checked(
                             &session_snapshot.access_token,
                             session_snapshot.step_up_token.as_ref(),
@@ -2209,6 +2287,7 @@ impl EditorIoService {
                 drop(session_snapshot);
                 res
             };
+            resolved_keypair.release_if_ephemeral();
 
             let rotate_resp = match rotate_res {
                 Ok(resp) => resp,
@@ -2226,11 +2305,14 @@ impl EditorIoService {
             let committed_wk_version = rotate_resp.wk_version.or(target_wk_version);
 
             // Step A3: Update WorkspaceManifest with optimistic-concurrency retry.
-            // Because `POST /v1/keys/rotate` has already committed on `veil-server`, if manifest
-            // update fails we MUST still synchronize local `DesktopAppState` & `EditorRuntimeManager`
-            // (or close/purge if `close_after_save`) before returning the manifest error so the
-            // active editor session is never wedged in permanent `Conflict`.
+            // Resolve the live manifest path by matching `old_blob_name` + `res:<live_path> == resource_id`
+            // on every retry so concurrent renames/moves never resurrect stale paths and concurrent
+            // deletes fail closed with `DesktopError::Conflict`.
             let updated_manifest_rev = if let Some(mctx) = manifest_ctx {
+                let hint_virtual_path = save_ctx
+                    .metadata_handle
+                    .with_lock(|m| m.virtual_path.clone());
+                let mut committed_live_path: Option<String> = None;
                 let rev_res = update_workspace_manifest_with_retry(
                     backend.as_ref(),
                     &op_registry,
@@ -2238,9 +2320,15 @@ impl EditorIoService {
                     &mctx,
                     save_ts,
                     |manifest| {
-                        manifest.record_entry(&doc_virtual_path, new_blob_name.clone())?;
+                        let live_path = resolve_live_manifest_path_in_manifest(
+                            manifest,
+                            &old_blob_name,
+                            resource_id.as_str(),
+                            Some(hint_virtual_path.as_str()),
+                        )?;
+                        manifest.record_entry(&live_path, new_blob_name.clone())?;
                         manifest.custom_attributes.insert(
-                            manifest_resource_attr_key(&doc_virtual_path),
+                            manifest_resource_attr_key(&live_path),
                             resource_id.as_str().to_owned(),
                         );
                         if !is_workspace_wrapped {
@@ -2250,13 +2338,26 @@ impl EditorIoService {
                                 &surviving_collaborators,
                             );
                         }
+                        committed_live_path = Some(live_path);
                         Ok(())
                     },
                 )
                 .await;
                 mctx.purge_now();
                 match rev_res {
-                    Ok(rev) => Some(rev),
+                    Ok(rev) => {
+                        if let Some(live_path) = committed_live_path {
+                            let live_leaf = leaf_filename_from_virtual_path(&live_path).to_owned();
+                            save_ctx.metadata_handle.with_lock(|meta| {
+                                meta.virtual_path.clone_from(&live_path);
+                                meta.original_filename.clone_from(&live_leaf);
+                            });
+                            if let Some((editor, _)) = editor_sync {
+                                let _ = editor.sync_session_path(doc_id, &live_path, &live_leaf);
+                            }
+                        }
+                        Some(rev)
+                    }
                     Err(manifest_err) => {
                         if request.close_after_save {
                             if let Some((editor, _)) = editor_sync {
@@ -2663,10 +2764,11 @@ pub(crate) async fn unlock_manifest_with_mode(
     requested_mode: Option<CapabilityAccessMode>,
 ) -> Result<Option<UnlockedManifestContext>, DesktopError> {
     let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+    let dpop_api = state.api_client_for_keypair(device_id, keypair_handle);
     let retrieve_res = {
         let session_snapshot = session_handle.with_lock(|s| s.clone());
         let res = ephemeral_retrieve_verified(
-            state.api_client(),
+            &dpop_api,
             state.session_store(),
             &session_snapshot,
             state.pinned_capability_key_fingerprint(),
@@ -2760,6 +2862,162 @@ pub(crate) async fn read_tracked_collaborators(
     Ok(shares)
 }
 
+fn leaf_filename_from_virtual_path(virtual_path: &str) -> &str {
+    virtual_path
+        .rsplit('/')
+        .next()
+        .filter(|seg| !seg.is_empty())
+        .unwrap_or(virtual_path)
+}
+
+/// Resolves a document's authoritative live virtual path inside `manifest` by matching
+/// `expected_blob_name` in `manifest.entries`, strictly verifying against
+/// `res:<live_path> == resource_id` whenever a `res:` attribute is present.
+///
+/// Fails closed with [`DesktopError::Conflict`] if the document is no longer present in the
+/// manifest (e.g., deleted concurrently) or if `res:<path>` belongs to a different resource.
+fn resolve_live_manifest_path_in_manifest(
+    manifest: &WorkspaceManifest,
+    expected_blob_name: &OpaqueBlobName,
+    resource_id: &str,
+    hint_path: Option<&str>,
+) -> Result<String, DesktopError> {
+    let mut verified_matches: Vec<&str> = Vec::new();
+    let mut resource_id_recovery_matches: Vec<&str> = Vec::new();
+    let mut legacy_unattributed_matches: Vec<&str> = Vec::new();
+
+    for (path, blob) in &manifest.entries {
+        let res_key = manifest_resource_attr_key(path);
+        let blob_matches = blob.as_str() == expected_blob_name.as_str();
+        match manifest.custom_attributes.get(&res_key) {
+            Some(mapped_res) if mapped_res == resource_id => {
+                if blob_matches {
+                    verified_matches.push(path.as_str());
+                } else {
+                    // Handles recovery after a prior key rotation committed on veil-server
+                    // but failed transiently while updating the manifest: the live entry still
+                    // exists under `res:<live_path> == resource_id` with the previous blob ID.
+                    resource_id_recovery_matches.push(path.as_str());
+                }
+            }
+            None if blob_matches => {
+                legacy_unattributed_matches.push(path.as_str());
+            }
+            Some(_) | None => {}
+        }
+    }
+
+    for candidates in [
+        &verified_matches,
+        &resource_id_recovery_matches,
+        &legacy_unattributed_matches,
+    ] {
+        if let Some(hint) = hint_path
+            && candidates.contains(&hint)
+        {
+            return Ok(hint.to_owned());
+        }
+        if let Some(first) = candidates.first() {
+            return Ok((*first).to_owned());
+        }
+    }
+
+    Err(DesktopError::Conflict(
+        "document is no longer present in workspace manifest (deleted or replaced concurrently)"
+            .to_owned(),
+    ))
+}
+
+async fn read_live_manifest_path(
+    backend: &dyn StorageBackend,
+    registry: &PurgeRegistry,
+    crypto_ws_id: &veil_crypto::WorkspaceId,
+    mctx: &UnlockedManifestContext,
+    expected_blob_name: &OpaqueBlobName,
+    resource_id: &str,
+    hint_path: Option<&str>,
+) -> Result<String, DesktopError> {
+    let (manifest_bytes, _) = backend
+        .get_blob(&mctx.manifest_addr)
+        .await?
+        .into_bytes_bounded(crate::state::MAX_MANIFEST_BLOB_BYTES)
+        .await?;
+    let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
+    let manifest = mctx
+        .wkek_handle
+        .with_lock(|key| encrypted.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT))?;
+    let manifest_handle = registry.register_secret(manifest);
+    let resolved = manifest_handle.with_lock(|m| {
+        resolve_live_manifest_path_in_manifest(m, expected_blob_name, resource_id, hint_path)
+    });
+    manifest_handle.purge_now();
+    resolved
+}
+
+/// Best-effort reconciliation of a document's authoritative `(virtual_path, original_filename)`
+/// from the encrypted `WorkspaceManifest` during `open_document_session_with_mode`.
+///
+/// After a zero-copy rename or move updates `WorkspaceManifest` without rewriting the blob's
+/// inner `DocumentMetadata`, reopening the document heals its active `(virtual_path,
+/// original_filename)` from the manifest so format detection, relative wiki links, and
+/// subsequent saves all operate on the current authoritative path.
+///
+/// Degrades gracefully (`Ok(None)`) when no workspace manifest exists or the caller holds
+/// restricted document-only access without workspace manifest access, while still failing
+/// closed on session lock/purge.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_authoritative_manifest_path_for_open(
+    state: &DesktopAppState,
+    op_registry: &PurgeRegistry,
+    session_handle: &SharedSecretHandle<LocalSession>,
+    core_ws_id: &WorkspaceId,
+    storage_ws_id: &veil_storage::WorkspaceId,
+    crypto_ws_id: &veil_crypto::WorkspaceId,
+    device_id: &DeviceId,
+    keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
+    backend: &dyn StorageBackend,
+    blob_name: &OpaqueBlobName,
+    resource_id: &str,
+    fallback_virtual_path: &str,
+) -> Result<Option<(String, String)>, DesktopError> {
+    let mctx = match unlock_manifest_with_mode(
+        state,
+        op_registry,
+        session_handle,
+        core_ws_id,
+        storage_ws_id,
+        device_id,
+        keypair_handle,
+        None,
+    )
+    .await
+    {
+        Ok(Some(mctx)) => mctx,
+        Err(DesktopError::SessionLocked(msg)) => return Err(DesktopError::SessionLocked(msg)),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+
+    let resolved = read_live_manifest_path(
+        backend,
+        op_registry,
+        crypto_ws_id,
+        &mctx,
+        blob_name,
+        resource_id,
+        Some(fallback_virtual_path),
+    )
+    .await;
+    mctx.purge_now();
+
+    match resolved {
+        Ok(live_path) => {
+            let live_filename = leaf_filename_from_virtual_path(&live_path).to_owned();
+            Ok(Some((live_path, live_filename)))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 pub(crate) async fn update_workspace_manifest_with_retry<F>(
     backend: &dyn StorageBackend,
     registry: &PurgeRegistry,
@@ -2843,6 +3101,7 @@ pub(crate) async fn rollback_uncommitted_blob(
 #[allow(clippy::too_many_arguments)]
 async fn collect_target_device_pubkeys(
     state: &DesktopAppState,
+    api: &veil_cli::VeilApiClient,
     session_handle: &SharedSecretHandle<LocalSession>,
     expected_session_id: Uuid,
     doc_id: Uuid,
@@ -2861,6 +3120,7 @@ async fn collect_target_device_pubkeys(
 > {
     collect_target_device_pubkeys_with_guard(
         state,
+        api,
         session_handle,
         core_ws_id,
         Some(resource_id),
@@ -2875,6 +3135,7 @@ async fn collect_target_device_pubkeys(
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(crate) async fn collect_target_device_pubkeys_with_guard<F>(
     state: &DesktopAppState,
+    api: &veil_cli::VeilApiClient,
     session_handle: &SharedSecretHandle<LocalSession>,
     core_ws_id: &WorkspaceId,
     resource_id: Option<&ResourceId>,
@@ -2901,10 +3162,7 @@ where
     verify_continuity()?;
     let own_devices = {
         let session_snapshot = session_handle.with_lock(|s| s.clone());
-        let res = state
-            .api_client()
-            .list_devices(&session_snapshot.access_token)
-            .await;
+        let res = api.list_devices(&session_snapshot.access_token).await;
         drop(session_snapshot);
         res?
     };
@@ -2937,8 +3195,7 @@ where
         let user_id = UserId::new(raw_user_id)?;
         let resp = {
             let session_snapshot = session_handle.with_lock(|s| s.clone());
-            let res = state
-                .api_client()
+            let res = api
                 .get_user_device_public_keys(
                     &session_snapshot.access_token,
                     session_snapshot.step_up_token.as_ref(),
@@ -2977,8 +3234,7 @@ where
         verify_continuity()?;
         let lookup_res = {
             let session_snapshot = session_handle.with_lock(|s| s.clone());
-            let res = state
-                .api_client()
+            let res = api
                 .get_user_device_public_keys(
                     &session_snapshot.access_token,
                     session_snapshot.step_up_token.as_ref(),

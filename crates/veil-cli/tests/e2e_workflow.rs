@@ -613,7 +613,7 @@ async fn full_three_tier_alice_bob_lifecycle_rotation_sharing_and_revocation() {
     // Alice creates an opaque workspace (with confidential display name).
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice.totp_secret);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice.passphrase.clone()]);
     let ws_out = harness
         .run_cli(
             &alice.config_dir,
@@ -624,6 +624,7 @@ async fn full_three_tier_alice_bob_lifecycle_rotation_sharing_and_revocation() {
                 "--name",
                 "Board_MA_Acquisition_2026",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -641,7 +642,8 @@ async fn full_three_tier_alice_bob_lifecycle_rotation_sharing_and_revocation() {
 
     harness.advance_totp_window();
     let mount_code = harness.generate_totp_code(&alice.totp_secret);
-    let mut mount_in = ScriptedSecretInput::from_stdin_lines([mount_code]);
+    let mut mount_in =
+        ScriptedSecretInput::from_stdin_lines([mount_code, alice.passphrase.clone()]);
     let mount_out = harness
         .run_cli(
             &alice.config_dir,
@@ -652,6 +654,7 @@ async fn full_three_tier_alice_bob_lifecycle_rotation_sharing_and_revocation() {
                 "--workspace-id",
                 &workspace_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut mount_in,
         )
@@ -1271,7 +1274,7 @@ async fn cross_workspace_blob_transplant_on_disk_fails_aead_authentication() {
     for name in ["Workspace_Alpha", "Workspace_Beta"] {
         harness.advance_totp_window();
         let code = harness.generate_totp_code(&alice.totp_secret);
-        let mut inp = ScriptedSecretInput::from_stdin_lines([code]);
+        let mut inp = ScriptedSecretInput::from_stdin_lines([code, alice.passphrase.clone()]);
         let out = harness
             .run_cli(
                 &alice.config_dir,
@@ -1282,6 +1285,7 @@ async fn cross_workspace_blob_transplant_on_disk_fails_aead_authentication() {
                     "--name",
                     name,
                     "--totp-stdin",
+                    "--passphrase-stdin",
                 ],
                 &mut inp,
             )
@@ -1406,7 +1410,8 @@ async fn list_reports_vfs_dehydrated_placeholders_and_conflicts_without_hydratin
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice.totp_secret);
-    let mut create_input = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut create_input =
+        ScriptedSecretInput::from_stdin_lines([ws_code, alice.passphrase.clone()]);
     let ws_id = harness
         .run_cli(
             &alice.config_dir,
@@ -1417,6 +1422,7 @@ async fn list_reports_vfs_dehydrated_placeholders_and_conflicts_without_hydratin
                 "--name",
                 "VFS_Workspace",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_input,
         )
@@ -1522,7 +1528,8 @@ async fn open_rejects_expired_capability_claim_offline() {
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice.totp_secret);
-    let mut create_input = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut create_input =
+        ScriptedSecretInput::from_stdin_lines([ws_code, alice.passphrase.clone()]);
     let ws_id = harness
         .run_cli(
             &alice.config_dir,
@@ -1533,6 +1540,7 @@ async fn open_rejects_expired_capability_claim_offline() {
                 "--name",
                 "Expiry_Test_WS",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_input,
         )
@@ -1629,7 +1637,8 @@ async fn capability_key_tofu_pinning_rejects_unexpected_server_key_substitution(
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice.totp_secret);
-    let mut create_input = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut create_input =
+        ScriptedSecretInput::from_stdin_lines([ws_code, alice.passphrase.clone()]);
     let ws_id = harness
         .run_cli(
             &alice.config_dir,
@@ -1640,6 +1649,7 @@ async fn capability_key_tofu_pinning_rejects_unexpected_server_key_substitution(
                 "--name",
                 "Pin_Test_WS",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_input,
         )
@@ -1772,14 +1782,36 @@ async fn multi_device_deferred_workspace_create_syncs_all_active_devices() {
         )
         .await;
 
-    // Enroll a second active device for Alice in the same config_dir.
+    // Enroll a second active device for Alice in its own config_dir (independent device-bound session).
+    let second_config_dir = harness.work_dir.path().join("cfg_alice_desktop");
+    fs::create_dir_all(&second_config_dir).unwrap();
     let second_passphrase = "AliceDesktopPassphrase!2026";
+    harness.advance_totp_window();
+    let dev2_login_code = harness.generate_totp_code(&alice.totp_secret);
+    let mut dev2_login_in =
+        ScriptedSecretInput::from_stdin_lines(["AliceMdevPassword!2026", &dev2_login_code]);
+    harness
+        .run_cli(
+            &second_config_dir,
+            &[
+                "--json",
+                "login",
+                "--email",
+                "alice_mdev@veil.test",
+                "--password-stdin",
+                "--totp-stdin",
+            ],
+            &mut dev2_login_in,
+        )
+        .await
+        .unwrap();
+
     harness.advance_totp_window();
     let dev2_code = harness.generate_totp_code(&alice.totp_secret);
     let mut dev2_in = ScriptedSecretInput::from_stdin_lines([second_passphrase, &dev2_code]);
     harness
         .run_cli(
-            &alice.config_dir,
+            &second_config_dir,
             &[
                 "--json",
                 "device",
@@ -1799,7 +1831,7 @@ async fn multi_device_deferred_workspace_create_syncs_all_active_devices() {
     // Create workspace prior to role assignment -> defers sync for BOTH active devices.
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice.totp_secret);
-    let mut create_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut create_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice.passphrase.clone()]);
     let create_json = harness
         .run_cli(
             &alice.config_dir,
@@ -1810,6 +1842,7 @@ async fn multi_device_deferred_workspace_create_syncs_all_active_devices() {
                 "--name",
                 "MultiDevice_WS",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_in,
         )
@@ -1826,7 +1859,8 @@ async fn multi_device_deferred_workspace_create_syncs_all_active_devices() {
         .await;
     harness.advance_totp_window();
     let mount_code = harness.generate_totp_code(&alice.totp_secret);
-    let mut mount_in = ScriptedSecretInput::from_stdin_lines([mount_code]);
+    let mut mount_in =
+        ScriptedSecretInput::from_stdin_lines([mount_code, alice.passphrase.clone()]);
     let mount_json = harness
         .run_cli(
             &alice.config_dir,
@@ -1837,6 +1871,7 @@ async fn multi_device_deferred_workspace_create_syncs_all_active_devices() {
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut mount_in,
         )
@@ -1846,16 +1881,20 @@ async fn multi_device_deferred_workspace_create_syncs_all_active_devices() {
     assert_eq!(mount_json["pending_envelope_synced"], true);
 
     // BOTH devices (`dev_alice_laptop` and `dev_alice_desktop`) must independently decrypt the manifest!
-    for (dev_id, passphrase) in [
-        ("dev_alice_laptop", alice.passphrase.as_str()),
-        ("dev_alice_desktop", second_passphrase),
+    for (cfg_dir, dev_id, passphrase) in [
+        (
+            &alice.config_dir,
+            "dev_alice_laptop",
+            alice.passphrase.as_str(),
+        ),
+        (&second_config_dir, "dev_alice_desktop", second_passphrase),
     ] {
         harness.advance_totp_window();
         let list_code = harness.generate_totp_code(&alice.totp_secret);
         let mut list_in = ScriptedSecretInput::from_stdin_lines([passphrase, &list_code]);
         let list_json = harness
             .run_cli(
-                &alice.config_dir,
+                cfg_dir,
                 &[
                     "--json",
                     "list",
@@ -1901,7 +1940,7 @@ async fn abac_edit_denied_editor_falls_back_to_view_only_and_blocks_export() {
     // Alice creates workspace, gets Owner role, mounts, encrypts a document, and shares with Editor.
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice.totp_secret);
-    let mut create_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut create_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice.passphrase.clone()]);
     let ws_json = harness
         .run_cli(
             &alice.config_dir,
@@ -1912,6 +1951,7 @@ async fn abac_edit_denied_editor_falls_back_to_view_only_and_blocks_export() {
                 "--name",
                 "AbacEditDeniedWS",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_in,
         )
@@ -1929,7 +1969,7 @@ async fn abac_edit_denied_editor_falls_back_to_view_only_and_blocks_export() {
 
     harness.advance_totp_window();
     let m_code = harness.generate_totp_code(&alice.totp_secret);
-    let mut m_in = ScriptedSecretInput::from_stdin_lines([m_code]);
+    let mut m_in = ScriptedSecretInput::from_stdin_lines([m_code, alice.passphrase.clone()]);
     harness
         .run_cli(
             &alice.config_dir,
@@ -1940,6 +1980,7 @@ async fn abac_edit_denied_editor_falls_back_to_view_only_and_blocks_export() {
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut m_in,
         )

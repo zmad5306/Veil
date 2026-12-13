@@ -58,6 +58,11 @@ pub const ML_KEM_768_SEED_LEN: usize = 64;
 /// Length in bytes of an ML-KEM-768 shared secret (NIST FIPS 203).
 pub const ML_KEM_768_SHARED_SECRET_LEN: usize = fips203::SSK_LEN;
 
+/// Total byte length of Keystore v3's single swap-pinned `SecretBuffer` plaintext layout:
+/// `[0..32]` X25519 scalar || `[32..96]` ML-KEM-768 `(d || z)` seed || `[96..128]` Ed25519 seed.
+pub const PACKED_V3_KEYSTORE_PLAINTEXT_LEN: usize =
+    X25519_SECRET_KEY_LEN + ML_KEM_768_SEED_LEN + crate::signing::ED25519_SEED_LEN;
+
 /// Minimum salt length in bytes (128 bits) required for Argon2id master key derivation.
 pub const MIN_KDF_SALT_LEN: usize = 16;
 
@@ -185,10 +190,10 @@ pub fn derive_master_key(
 }
 
 /// Overwrites a 4 KiB stack frame with zeroes to scrub transient cryptographic intermediates
-/// (such as expanded FIPS 203 ML-KEM-768 decapsulation keys and HKDF/HMAC state) from the
-/// active call stack immediately after sensitive operations return.
+/// (such as expanded FIPS 203 ML-KEM-768 decapsulation keys, Ed25519 SHA-512 scalars, and
+/// HKDF/HMAC state) from the active call stack immediately after sensitive operations return.
 #[inline(never)]
-fn scrub_stack_frame() {
+pub fn scrub_stack_frame() {
     let mut scratch = [0u8; 4096];
     scratch.zeroize();
     std::hint::black_box(&scratch);
@@ -297,11 +302,8 @@ impl X25519SecretKey {
 
     /// Computes the corresponding [`X25519PublicKey`].
     pub fn public_key(&self) -> Result<X25519PublicKey, CryptoError> {
-        let mut raw = *self.scalar.try_as_array::<X25519_SECRET_KEY_LEN>()?;
-        let secret = StaticSecret::from(raw);
-        raw.zeroize();
-        let pubkey = DalekPublicKey::from(&secret);
-        Ok(X25519PublicKey::from_bytes(pubkey.to_bytes()))
+        let raw = self.scalar.try_as_array::<X25519_SECRET_KEY_LEN>()?;
+        Ok(derive_x25519_public_key_from_scalar(raw))
     }
 
     /// Performs contributory X25519 Diffie-Hellman key agreement, storing the 32-byte
@@ -311,19 +313,8 @@ impl X25519SecretKey {
         peer_public: &X25519PublicKey,
         policy: MemoryLockPolicy,
     ) -> Result<SecretBuffer, CryptoError> {
-        let mut raw = *self.scalar.try_as_array::<X25519_SECRET_KEY_LEN>()?;
-        let secret = StaticSecret::from(raw);
-        raw.zeroize();
-
-        let peer = DalekPublicKey::from(*peer_public.as_bytes());
-        let shared = secret.diffie_hellman(&peer);
-        if !shared.was_contributory() {
-            return Err(CryptoError::InvalidPublicKey(
-                "peer X25519 public key produced a non-contributory shared secret".to_owned(),
-            ));
-        }
-
-        SecretBuffer::with_policy(shared.as_bytes(), policy)
+        let raw = self.scalar.try_as_array::<X25519_SECRET_KEY_LEN>()?;
+        x25519_diffie_hellman_from_scalar(raw, peer_public, policy)
     }
 
     /// Returns `true` if the backing private key page is pinned in physical RAM.
@@ -391,6 +382,56 @@ impl fmt::Debug for X25519SecretKey {
             self.is_purged()
         )
     }
+}
+
+/// Derives an [`X25519PublicKey`] directly from a 32-byte X25519 secret scalar slice
+/// (such as `[0..32]` of Keystore v3's 128-byte [`SecretBuffer`]) without allocating
+/// additional pinned pages, immediately zeroizing transient stack copies and scrubbing
+/// the call stack frame.
+#[inline(never)]
+#[must_use]
+pub fn derive_x25519_public_key_from_scalar(
+    scalar: &[u8; X25519_SECRET_KEY_LEN],
+) -> X25519PublicKey {
+    let pk_bytes = {
+        let mut raw = *scalar;
+        let secret = StaticSecret::from(raw);
+        raw.zeroize();
+        let pubkey = DalekPublicKey::from(&secret);
+        drop(secret);
+        pubkey.to_bytes()
+    };
+    scrub_stack_frame();
+    X25519PublicKey::from_bytes(pk_bytes)
+}
+
+/// Performs contributory X25519 Diffie-Hellman directly from a 32-byte scalar slice
+/// without splitting or copying a packed [`SecretBuffer`], zeroizing transient stack
+/// copies and scrubbing the call stack frame before returning.
+#[inline(never)]
+fn x25519_diffie_hellman_from_scalar(
+    scalar: &[u8; X25519_SECRET_KEY_LEN],
+    peer_public: &X25519PublicKey,
+    policy: MemoryLockPolicy,
+) -> Result<SecretBuffer, CryptoError> {
+    let res = {
+        let mut raw = *scalar;
+        let secret = StaticSecret::from(raw);
+        raw.zeroize();
+
+        let peer = DalekPublicKey::from(*peer_public.as_bytes());
+        let shared = secret.diffie_hellman(&peer);
+        drop(secret);
+        if shared.was_contributory() {
+            SecretBuffer::with_policy(shared.as_bytes(), policy)
+        } else {
+            Err(CryptoError::InvalidPublicKey(
+                "peer X25519 public key produced a non-contributory shared secret".to_owned(),
+            ))
+        }
+    };
+    scrub_stack_frame();
+    res
 }
 
 /// Client asymmetric X25519 keypair keeping the private key in swap-pinned memory
@@ -768,53 +809,7 @@ impl MlKem768SecretSeed {
     /// scrubbing the transient stack frame.
     pub fn public_key(&self) -> Result<MlKem768PublicKey, CryptoError> {
         let seed_arr = self.seed.try_as_array::<ML_KEM_768_SEED_LEN>()?;
-        let ek_bytes = {
-            let mut d = Zeroizing::new([0u8; 32]);
-            let mut z = Zeroizing::new([0u8; 32]);
-            d.copy_from_slice(&seed_arr[..32]);
-            z.copy_from_slice(&seed_arr[32..]);
-
-            let (ek, dk) = ml_kem_768::KG::keygen_from_seed(*d, *z);
-            drop(dk);
-            ek.into_bytes()
-        };
-        scrub_stack_frame();
-        Ok(MlKem768PublicKey(ek_bytes))
-    }
-
-    /// Expands the 2,400-byte ML-KEM-768 decapsulation key strictly on demand, decapsulates
-    /// `ciphertext`, copies the 32-byte shared secret directly into a swap-pinned
-    /// [`SecretBuffer`], and immediately zeroizes `d`, `z`, `DecapsKey`, the temporary
-    /// shared-secret array, and the transient stack frame.
-    fn decapsulate(
-        &self,
-        ciphertext: &MlKem768Ciphertext,
-        policy: MemoryLockPolicy,
-    ) -> Result<SecretBuffer, CryptoError> {
-        let seed_arr = self.seed.try_as_array::<ML_KEM_768_SEED_LEN>()?;
-        let ct = ml_kem_768::CipherText::try_from_bytes(*ciphertext.as_bytes()).map_err(|err| {
-            CryptoError::EnvelopeValidationFailed(format!("invalid ML-KEM-768 ciphertext: {err}"))
-        })?;
-
-        let res = (|| {
-            let mut d = Zeroizing::new([0u8; 32]);
-            let mut z = Zeroizing::new([0u8; 32]);
-            d.copy_from_slice(&seed_arr[..32]);
-            z.copy_from_slice(&seed_arr[32..]);
-
-            let (ek, dk) = ml_kem_768::KG::keygen_from_seed(*d, *z);
-            drop(ek);
-
-            let ssk = dk.try_decaps(&ct).map_err(|err| {
-                CryptoError::KeyDerivationFailed(format!("ML-KEM-768 decapsulation failed: {err}"))
-            })?;
-            drop(dk);
-
-            let ssk_bytes = Zeroizing::new(ssk.into_bytes());
-            SecretBuffer::with_policy(ssk_bytes.as_slice(), policy)
-        })();
-        scrub_stack_frame();
-        res
+        Ok(derive_mlkem768_public_key_from_seed(seed_arr))
     }
 
     /// Returns `true` if the backing seed page is pinned in physical RAM.
@@ -892,6 +887,101 @@ pub struct HybridPublicKey {
     pub x25519: X25519PublicKey,
     /// Post-quantum ML-KEM-768 public encapsulation key (1,184 bytes, FIPS 203 §7.2 validated).
     pub ml_kem_768: MlKem768PublicKey,
+}
+
+/// Derives an [`MlKem768PublicKey`] directly from a 64-byte `(d || z)` seed slice
+/// (such as `[32..96]` of Keystore v3's 128-byte [`SecretBuffer`]), immediately
+/// zeroizing the expanded decapsulation key and scrubbing the transient stack frame.
+#[inline(never)]
+#[must_use]
+pub fn derive_mlkem768_public_key_from_seed(seed: &[u8; ML_KEM_768_SEED_LEN]) -> MlKem768PublicKey {
+    let ek_bytes = {
+        let mut d = Zeroizing::new([0u8; 32]);
+        let mut z = Zeroizing::new([0u8; 32]);
+        d.copy_from_slice(&seed[..32]);
+        z.copy_from_slice(&seed[32..]);
+
+        let (ek, dk) = ml_kem_768::KG::keygen_from_seed(*d, *z);
+        drop(dk);
+        ek.into_bytes()
+    };
+    scrub_stack_frame();
+    MlKem768PublicKey(ek_bytes)
+}
+
+/// Decapsulates an ML-KEM-768 ciphertext directly from a 64-byte `(d || z)` seed slice,
+/// returning `(shared_secret, SHA-256(ek))` while zeroizing the expanded decapsulation
+/// key and scrubbing the active stack frame immediately before returning.
+#[inline(never)]
+fn mlkem768_decapsulate_from_seed_with_pk_hash(
+    seed: &[u8; ML_KEM_768_SEED_LEN],
+    ciphertext: &MlKem768Ciphertext,
+    policy: MemoryLockPolicy,
+) -> Result<(SecretBuffer, [u8; 32]), CryptoError> {
+    let ct = ml_kem_768::CipherText::try_from_bytes(*ciphertext.as_bytes()).map_err(|err| {
+        CryptoError::EnvelopeValidationFailed(format!("invalid ML-KEM-768 ciphertext: {err}"))
+    })?;
+
+    let res = (|| {
+        let mut d = Zeroizing::new([0u8; 32]);
+        let mut z = Zeroizing::new([0u8; 32]);
+        d.copy_from_slice(&seed[..32]);
+        z.copy_from_slice(&seed[32..]);
+
+        let (ek, dk) = ml_kem_768::KG::keygen_from_seed(*d, *z);
+        let pk_sha256: [u8; 32] = Sha256::digest(ek.into_bytes()).into();
+
+        let ssk = dk.try_decaps(&ct).map_err(|err| {
+            CryptoError::KeyDerivationFailed(format!("ML-KEM-768 decapsulation failed: {err}"))
+        })?;
+        drop(dk);
+
+        let ssk_bytes = Zeroizing::new(ssk.into_bytes());
+        let ss = SecretBuffer::with_policy(ssk_bytes.as_slice(), policy)?;
+        Ok((ss, pk_sha256))
+    })();
+    scrub_stack_frame();
+    res
+}
+
+/// Borrows the `[0..32]` X25519 scalar and `[32..96]` ML-KEM-768 `(d || z)` seed directly
+/// from Keystore v3's single 128-byte [`SecretBuffer`] without allocating or copying pages.
+fn split_packed_v3_kem_slices(
+    packed_secret: &SecretBuffer,
+) -> Result<(&[u8; X25519_SECRET_KEY_LEN], &[u8; ML_KEM_768_SEED_LEN]), CryptoError> {
+    let slice = packed_secret.try_as_slice()?;
+    if slice.len() != PACKED_V3_KEYSTORE_PLAINTEXT_LEN {
+        return Err(CryptoError::InvalidKeyLength {
+            expected: PACKED_V3_KEYSTORE_PLAINTEXT_LEN,
+            actual: slice.len(),
+        });
+    }
+    let x25519_scalar: &[u8; X25519_SECRET_KEY_LEN] = slice[..X25519_SECRET_KEY_LEN]
+        .try_into()
+        .map_err(|_| CryptoError::InvalidKeyLength {
+            expected: X25519_SECRET_KEY_LEN,
+            actual: slice.len(),
+        })?;
+    let mlkem_end = X25519_SECRET_KEY_LEN + ML_KEM_768_SEED_LEN;
+    let mlkem_seed: &[u8; ML_KEM_768_SEED_LEN] = slice[X25519_SECRET_KEY_LEN..mlkem_end]
+        .try_into()
+        .map_err(|_| CryptoError::InvalidKeyLength {
+            expected: ML_KEM_768_SEED_LEN,
+            actual: slice.len().saturating_sub(X25519_SECRET_KEY_LEN),
+        })?;
+    Ok((x25519_scalar, mlkem_seed))
+}
+
+/// Derives `(X25519PublicKey, MlKem768PublicKey)` directly from Keystore v3's single
+/// 128-byte packed [`SecretBuffer`] (`[0..32]` X25519 || `[32..96]` ML-KEM-768 || `[96..128]`
+/// Ed25519) without splitting or allocating extra pinned keypair pages.
+pub fn derive_hybrid_public_key_from_packed_v3(
+    packed_secret: &SecretBuffer,
+) -> Result<HybridPublicKey, CryptoError> {
+    let (x25519_scalar, mlkem_seed) = split_packed_v3_kem_slices(packed_secret)?;
+    let x25519 = derive_x25519_public_key_from_scalar(x25519_scalar);
+    let ml_kem_768 = derive_mlkem768_public_key_from_seed(mlkem_seed);
+    Ok(HybridPublicKey { x25519, ml_kem_768 })
 }
 
 /// Hybrid post-quantum device keypair keeping both the 32-byte X25519 secret scalar and
@@ -1367,6 +1457,44 @@ pub fn unwrap_key_with_policy(
     aad: &[u8],
     policy: MemoryLockPolicy,
 ) -> Result<SecretBuffer, CryptoError> {
+    let scalar = client_privkey
+        .scalar
+        .try_as_array::<X25519_SECRET_KEY_LEN>()?;
+    unwrap_key_from_x25519_scalar_with_policy(
+        envelope,
+        scalar,
+        client_privkey.policy(),
+        aad,
+        policy,
+    )
+}
+
+/// Unwraps a classical X25519 `envelope` directly using `[0..32]` of Keystore v3's
+/// single 128-byte packed [`SecretBuffer`] (`[0..32]` X25519 || `[32..96]` ML-KEM-768 ||
+/// `[96..128]` Ed25519) without splitting or allocating extra pinned keypair pages.
+pub fn unwrap_key_from_packed_v3_with_policy(
+    envelope: &WrappedKeyEnvelope,
+    packed_secret: &SecretBuffer,
+    aad: &[u8],
+    policy: MemoryLockPolicy,
+) -> Result<SecretBuffer, CryptoError> {
+    let (x25519_scalar, _mlkem_seed) = split_packed_v3_kem_slices(packed_secret)?;
+    unwrap_key_from_x25519_scalar_with_policy(
+        envelope,
+        x25519_scalar,
+        packed_secret.policy(),
+        aad,
+        policy,
+    )
+}
+
+fn unwrap_key_from_x25519_scalar_with_policy(
+    envelope: &WrappedKeyEnvelope,
+    x25519_scalar: &[u8; X25519_SECRET_KEY_LEN],
+    key_policy: MemoryLockPolicy,
+    aad: &[u8],
+    policy: MemoryLockPolicy,
+) -> Result<SecretBuffer, CryptoError> {
     if envelope.algorithm.is_hybrid() || envelope.kem_ciphertext.is_some() {
         return Err(CryptoError::EnvelopeValidationFailed(format!(
             "classical unwrap_key_with_policy cannot unwrap hybrid envelope `{}` (use unwrap_key_hybrid_with_policy)",
@@ -1394,10 +1522,11 @@ pub fn unwrap_key_with_policy(
         return Err(CryptoError::AuthenticationFailed);
     }
 
-    let intermediate_policy = policy.strictest(client_privkey.policy());
+    let intermediate_policy = policy.strictest(key_policy);
     let ephemeral_public = X25519PublicKey::try_from_slice(&envelope.ephemeral_public_key)?;
-    let recipient_public = client_privkey.public_key()?;
-    let shared_secret = client_privkey.diffie_hellman(&ephemeral_public, intermediate_policy)?;
+    let recipient_public = derive_x25519_public_key_from_scalar(x25519_scalar);
+    let shared_secret =
+        x25519_diffie_hellman_from_scalar(x25519_scalar, &ephemeral_public, intermediate_policy)?;
 
     let wrapping_key = derive_kem_wrapping_key(
         &shared_secret,
@@ -1598,6 +1727,52 @@ pub fn unwrap_key_hybrid_with_policy(
     aad: &[u8],
     policy: MemoryLockPolicy,
 ) -> Result<SecretBuffer, CryptoError> {
+    let x25519_scalar = client_keypair
+        .x25519_secret_key()
+        .scalar
+        .try_as_array::<X25519_SECRET_KEY_LEN>()?;
+    let mlkem_seed = client_keypair
+        .ml_kem_768_seed()
+        .seed
+        .try_as_array::<ML_KEM_768_SEED_LEN>()?;
+    unwrap_key_hybrid_from_slices_with_policy(
+        envelope,
+        x25519_scalar,
+        mlkem_seed,
+        client_keypair.policy(),
+        aad,
+        policy,
+    )
+}
+
+/// Unwraps a hybrid `X25519 + ML-KEM-768` `envelope` directly using `[0..32]` (X25519) and
+/// `[32..96]` (ML-KEM-768 `(d || z)` seed) of Keystore v3's single 128-byte packed
+/// [`SecretBuffer`] without splitting or allocating extra pinned keypair pages.
+pub fn unwrap_key_hybrid_from_packed_v3_with_policy(
+    envelope: &WrappedKeyEnvelope,
+    packed_secret: &SecretBuffer,
+    aad: &[u8],
+    policy: MemoryLockPolicy,
+) -> Result<SecretBuffer, CryptoError> {
+    let (x25519_scalar, mlkem_seed) = split_packed_v3_kem_slices(packed_secret)?;
+    unwrap_key_hybrid_from_slices_with_policy(
+        envelope,
+        x25519_scalar,
+        mlkem_seed,
+        packed_secret.policy(),
+        aad,
+        policy,
+    )
+}
+
+fn unwrap_key_hybrid_from_slices_with_policy(
+    envelope: &WrappedKeyEnvelope,
+    x25519_scalar: &[u8; X25519_SECRET_KEY_LEN],
+    mlkem_seed: &[u8; ML_KEM_768_SEED_LEN],
+    key_policy: MemoryLockPolicy,
+    aad: &[u8],
+    policy: MemoryLockPolicy,
+) -> Result<SecretBuffer, CryptoError> {
     if !envelope.algorithm.is_hybrid() {
         return Err(CryptoError::EnvelopeValidationFailed(format!(
             "unwrap_key_hybrid_with_policy requires a hybrid KeyWrapAlgorithm, got `{}`",
@@ -1632,9 +1807,9 @@ pub fn unwrap_key_hybrid_with_policy(
     })?;
     let mlkem_ciphertext = MlKem768Ciphertext::try_from_slice(kem_ct_slice)?;
 
-    let intermediate_policy = policy.strictest(client_keypair.policy());
+    let intermediate_policy = policy.strictest(key_policy);
     let ephemeral_public = X25519PublicKey::try_from_slice(&envelope.ephemeral_public_key)?;
-    let recipient_x25519_public = client_keypair.x25519_secret_key().public_key()?;
+    let recipient_x25519_public = derive_x25519_public_key_from_scalar(x25519_scalar);
 
     let mut ikm = SecretBuffer::zeroed(
         ML_KEM_768_SHARED_SECRET_LEN + X25519_SECRET_KEY_LEN,
@@ -1642,26 +1817,29 @@ pub fn unwrap_key_hybrid_with_policy(
     )?;
 
     {
-        let ss_x25519 = client_keypair
-            .x25519_secret_key()
-            .diffie_hellman(&ephemeral_public, intermediate_policy)?;
+        let ss_x25519 = x25519_diffie_hellman_from_scalar(
+            x25519_scalar,
+            &ephemeral_public,
+            intermediate_policy,
+        )?;
         ikm.as_mut_slice()[ML_KEM_768_SHARED_SECRET_LEN..]
             .copy_from_slice(ss_x25519.try_as_slice()?);
         drop(ss_x25519);
     }
 
-    {
-        let ss_mlkem = client_keypair
-            .ml_kem_768_seed()
-            .decapsulate(&mlkem_ciphertext, intermediate_policy)?;
+    let pk_mlkem_sha256 = {
+        let (ss_mlkem, pk_sha256) = mlkem768_decapsulate_from_seed_with_pk_hash(
+            mlkem_seed,
+            &mlkem_ciphertext,
+            intermediate_policy,
+        )?;
         ikm.as_mut_slice()[..ML_KEM_768_SHARED_SECRET_LEN]
             .copy_from_slice(ss_mlkem.try_as_slice()?);
         drop(ss_mlkem);
-    }
+        pk_sha256
+    };
 
     let ct_mlkem_sha256: [u8; 32] = Sha256::digest(mlkem_ciphertext.as_bytes()).into();
-    let pk_mlkem_sha256: [u8; 32] =
-        Sha256::digest(client_keypair.public_key().ml_kem_768.as_bytes()).into();
 
     let wrapping_key = derive_hybrid_kem_wrapping_key(
         &ikm,
@@ -1938,6 +2116,102 @@ impl WorkspaceKeyEnvelope {
         }
         self.unwrap_hybrid(
             client_keypair,
+            expected_workspace_id,
+            expected_device_id,
+            policy,
+        )
+    }
+
+    fn validate_context_and_build_aad(
+        &self,
+        expected_workspace_id: &str,
+        expected_device_id: &str,
+    ) -> Result<Vec<u8>, CryptoError> {
+        if self.format_version != KEY_ENVELOPE_VERSION {
+            return Err(CryptoError::UnsupportedFormat(format!(
+                "unsupported WorkspaceKeyEnvelope version {} (expected {KEY_ENVELOPE_VERSION})",
+                self.format_version
+            )));
+        }
+        validate_non_empty_id("expected_workspace_id", expected_workspace_id)?;
+        validate_non_empty_id("expected_device_id", expected_device_id)?;
+        validate_expected_id("workspace_id", expected_workspace_id, &self.workspace_id)?;
+        validate_expected_id(
+            "recipient_device_id",
+            expected_device_id,
+            &self.recipient_device_id,
+        )?;
+        if self.wrapped_key.scope != EnvelopeScope::Workspace {
+            return Err(CryptoError::EnvelopeValidationFailed(format!(
+                "expected workspace envelope scope, got {}",
+                self.wrapped_key.scope
+            )));
+        }
+        if self.wrapped_key.key_version != self.workspace_key_version {
+            return Err(CryptoError::EnvelopeValidationFailed(
+                "workspace_key_version mismatch between outer descriptor and inner envelope"
+                    .to_owned(),
+            ));
+        }
+
+        Ok(build_workspace_context_aad(
+            self.format_version,
+            expected_workspace_id,
+            expected_device_id,
+            self.workspace_key_version,
+        ))
+    }
+
+    /// Unwraps a classical X25519 workspace key envelope directly from Keystore v3's
+    /// single 128-byte packed [`SecretBuffer`] without allocating extra keypair pages.
+    pub fn unwrap_from_packed_v3(
+        &self,
+        packed_secret: &SecretBuffer,
+        expected_workspace_id: &str,
+        expected_device_id: &str,
+        policy: MemoryLockPolicy,
+    ) -> Result<SecretBuffer, CryptoError> {
+        let aad = self.validate_context_and_build_aad(expected_workspace_id, expected_device_id)?;
+        unwrap_key_from_packed_v3_with_policy(&self.wrapped_key, packed_secret, &aad, policy)
+    }
+
+    /// Unwraps a hybrid `X25519 + ML-KEM-768` workspace key envelope directly from
+    /// Keystore v3's single 128-byte packed [`SecretBuffer`] without allocating extra
+    /// keypair pages.
+    pub fn unwrap_hybrid_from_packed_v3(
+        &self,
+        packed_secret: &SecretBuffer,
+        expected_workspace_id: &str,
+        expected_device_id: &str,
+        policy: MemoryLockPolicy,
+    ) -> Result<SecretBuffer, CryptoError> {
+        let aad = self.validate_context_and_build_aad(expected_workspace_id, expected_device_id)?;
+        unwrap_key_hybrid_from_packed_v3_with_policy(&self.wrapped_key, packed_secret, &aad, policy)
+    }
+
+    /// Fail-closed version-pinned hybrid unwrap directly from Keystore v3's single
+    /// 128-byte packed [`SecretBuffer`].
+    pub fn unwrap_hybrid_expected_from_packed_v3(
+        &self,
+        packed_secret: &SecretBuffer,
+        expected_workspace_id: &str,
+        expected_device_id: &str,
+        expected_workspace_key_version: u32,
+        policy: MemoryLockPolicy,
+    ) -> Result<SecretBuffer, CryptoError> {
+        if expected_workspace_key_version == 0 {
+            return Err(CryptoError::EnvelopeValidationFailed(
+                "expected workspace_key_version must be >= 1".to_owned(),
+            ));
+        }
+        if self.workspace_key_version != expected_workspace_key_version {
+            return Err(CryptoError::EnvelopeValidationFailed(format!(
+                "workspace_key_version mismatch: expected {expected_workspace_key_version}, envelope contained {}",
+                self.workspace_key_version
+            )));
+        }
+        self.unwrap_hybrid_from_packed_v3(
+            packed_secret,
             expected_workspace_id,
             expected_device_id,
             policy,
@@ -2228,6 +2502,117 @@ impl FileKeyEnvelope {
         }
         self.unwrap_hybrid(
             client_keypair,
+            expected_workspace_id,
+            expected_resource_id,
+            expected_device_id,
+            policy,
+        )
+    }
+
+    fn validate_context_and_build_aad(
+        &self,
+        expected_workspace_id: &str,
+        expected_resource_id: &str,
+        expected_device_id: &str,
+    ) -> Result<Vec<u8>, CryptoError> {
+        if self.format_version != KEY_ENVELOPE_VERSION {
+            return Err(CryptoError::UnsupportedFormat(format!(
+                "unsupported FileKeyEnvelope version {} (expected {KEY_ENVELOPE_VERSION})",
+                self.format_version
+            )));
+        }
+        validate_non_empty_id("expected_workspace_id", expected_workspace_id)?;
+        validate_non_empty_id("expected_resource_id", expected_resource_id)?;
+        validate_non_empty_id("expected_device_id", expected_device_id)?;
+        validate_expected_id("workspace_id", expected_workspace_id, &self.workspace_id)?;
+        validate_expected_id("resource_id", expected_resource_id, &self.resource_id)?;
+        validate_expected_id(
+            "recipient_device_id",
+            expected_device_id,
+            &self.recipient_device_id,
+        )?;
+        if self.wrapped_key.scope != EnvelopeScope::File {
+            return Err(CryptoError::EnvelopeValidationFailed(format!(
+                "expected file envelope scope, got {}",
+                self.wrapped_key.scope
+            )));
+        }
+        if self.wrapped_key.key_version != self.file_key_version {
+            return Err(CryptoError::EnvelopeValidationFailed(
+                "file_key_version mismatch between outer descriptor and inner envelope".to_owned(),
+            ));
+        }
+
+        Ok(build_file_context_aad(
+            self.format_version,
+            expected_workspace_id,
+            expected_resource_id,
+            expected_device_id,
+            self.payload_cipher_suite,
+            self.file_key_version,
+        ))
+    }
+
+    /// Unwraps a classical X25519 file key envelope directly from Keystore v3's single
+    /// 128-byte packed [`SecretBuffer`] without allocating extra keypair pages.
+    pub fn unwrap_from_packed_v3(
+        &self,
+        packed_secret: &SecretBuffer,
+        expected_workspace_id: &str,
+        expected_resource_id: &str,
+        expected_device_id: &str,
+        policy: MemoryLockPolicy,
+    ) -> Result<SecretBuffer, CryptoError> {
+        let aad = self.validate_context_and_build_aad(
+            expected_workspace_id,
+            expected_resource_id,
+            expected_device_id,
+        )?;
+        unwrap_key_from_packed_v3_with_policy(&self.wrapped_key, packed_secret, &aad, policy)
+    }
+
+    /// Unwraps a hybrid `X25519 + ML-KEM-768` file key envelope directly from Keystore v3's
+    /// single 128-byte packed [`SecretBuffer`] without allocating extra keypair pages.
+    pub fn unwrap_hybrid_from_packed_v3(
+        &self,
+        packed_secret: &SecretBuffer,
+        expected_workspace_id: &str,
+        expected_resource_id: &str,
+        expected_device_id: &str,
+        policy: MemoryLockPolicy,
+    ) -> Result<SecretBuffer, CryptoError> {
+        let aad = self.validate_context_and_build_aad(
+            expected_workspace_id,
+            expected_resource_id,
+            expected_device_id,
+        )?;
+        unwrap_key_hybrid_from_packed_v3_with_policy(&self.wrapped_key, packed_secret, &aad, policy)
+    }
+
+    /// Fail-closed version-pinned hybrid unwrap directly from Keystore v3's single
+    /// 128-byte packed [`SecretBuffer`].
+    pub fn unwrap_hybrid_expected_from_packed_v3(
+        &self,
+        packed_secret: &SecretBuffer,
+        expected_workspace_id: &str,
+        expected_resource_id: &str,
+        expected_device_id: &str,
+        expected_file_key_version: u32,
+        policy: MemoryLockPolicy,
+    ) -> Result<SecretBuffer, CryptoError> {
+        if expected_file_key_version == 0 {
+            return Err(CryptoError::EnvelopeValidationFailed(
+                "expected file_key_version must be >= 1".to_owned(),
+            ));
+        }
+        if self.file_key_version != expected_file_key_version {
+            return Err(CryptoError::EnvelopeValidationFailed(format!(
+                "file_key_version mismatch: expected {expected_file_key_version}, envelope contained {}",
+                self.file_key_version
+            )));
+        }
+        self.unwrap_hybrid_from_packed_v3(
+            packed_secret,
             expected_workspace_id,
             expected_resource_id,
             expected_device_id,
@@ -4840,5 +5225,128 @@ mod tests {
 
         assert_ne!(k_ws_v1, k_file_v1);
         assert_ne!(k_ws_v1, k_ws_v2);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn packed_v3_buffer_round_trips_classical_hybrid_and_signing_on_single_page() {
+        let policy = MemoryLockPolicy::BestEffort;
+        let single_page = SecretBuffer::zeroed(1, policy).unwrap().allocated_bytes();
+
+        let mut packed = SecretBuffer::zeroed(PACKED_V3_KEYSTORE_PLAINTEXT_LEN, policy).unwrap();
+        OsRng.fill_bytes(packed.as_mut_slice());
+        assert_eq!(packed.len(), 128);
+        assert_eq!(
+            packed.allocated_bytes(),
+            single_page,
+            "128B packed v3 SecretBuffer must fit inside 1 OS page"
+        );
+
+        let hybrid_pk = derive_hybrid_public_key_from_packed_v3(&packed).unwrap();
+        let signing_vk = crate::signing::ed25519_verifying_key_from_packed_v3(&packed).unwrap();
+
+        let wkek = generate_symmetric_key(policy).unwrap();
+        let dek = generate_symmetric_key(policy).unwrap();
+
+        let classical_ws = WorkspaceKeyEnvelope::wrap(
+            &wkek,
+            "ws_v3_test",
+            "dev_v3_test",
+            1,
+            KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+            &hybrid_pk.x25519,
+        )
+        .unwrap();
+        let unwrapped_classical_ws = classical_ws
+            .unwrap_from_packed_v3(&packed, "ws_v3_test", "dev_v3_test", policy)
+            .unwrap();
+        assert_eq!(unwrapped_classical_ws, wkek);
+
+        let hybrid_ws = WorkspaceKeyEnvelope::wrap_hybrid(
+            &wkek,
+            "ws_v3_test",
+            "dev_v3_test",
+            2,
+            KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+            &hybrid_pk,
+        )
+        .unwrap();
+        let unwrapped_hybrid_ws = hybrid_ws
+            .unwrap_hybrid_expected_from_packed_v3(&packed, "ws_v3_test", "dev_v3_test", 2, policy)
+            .unwrap();
+        assert_eq!(unwrapped_hybrid_ws, wkek);
+
+        let classical_file = FileKeyEnvelope::wrap(
+            &dek,
+            "ws_v3_test",
+            "res_v3_file",
+            "dev_v3_test",
+            CipherSuite::Aes256Gcm,
+            1,
+            KeyWrapAlgorithm::X25519HkdfSha256ChaCha20Poly1305,
+            &hybrid_pk.x25519,
+        )
+        .unwrap();
+        let unwrapped_classical_file = classical_file
+            .unwrap_from_packed_v3(&packed, "ws_v3_test", "res_v3_file", "dev_v3_test", policy)
+            .unwrap();
+        assert_eq!(unwrapped_classical_file, dek);
+
+        let hybrid_file = FileKeyEnvelope::wrap_hybrid(
+            &dek,
+            "ws_v3_test",
+            "res_v3_file",
+            "dev_v3_test",
+            CipherSuite::ChaCha20Poly1305,
+            3,
+            KeyWrapAlgorithm::X25519MlKem768HkdfSha256ChaCha20Poly1305,
+            &hybrid_pk,
+        )
+        .unwrap();
+        let unwrapped_hybrid_file = hybrid_file
+            .unwrap_hybrid_expected_from_packed_v3(
+                &packed,
+                "ws_v3_test",
+                "res_v3_file",
+                "dev_v3_test",
+                3,
+                policy,
+            )
+            .unwrap();
+        assert_eq!(unwrapped_hybrid_file, dek);
+
+        let sig = crate::signing::ed25519_sign_with_packed_v3(&packed, b"veil-v3-dpop").unwrap();
+        assert!(signing_vk.verify_strict(b"veil-v3-dpop", &sig).is_ok());
+
+        // Wrong-length buffer must fail closed.
+        let wrong_len = SecretBuffer::zeroed(96, policy).unwrap();
+        assert!(matches!(
+            derive_hybrid_public_key_from_packed_v3(&wrong_len),
+            Err(CryptoError::InvalidKeyLength {
+                expected: 128,
+                actual: 96
+            })
+        ));
+
+        // Purged packed buffer must fail closed for every operation.
+        packed.purge();
+        assert_eq!(
+            derive_hybrid_public_key_from_packed_v3(&packed),
+            Err(CryptoError::SecretPurged)
+        );
+        assert_eq!(
+            hybrid_file.unwrap_hybrid_from_packed_v3(
+                &packed,
+                "ws_v3_test",
+                "res_v3_file",
+                "dev_v3_test",
+                policy,
+            ),
+            Err(CryptoError::SecretPurged)
+        );
+        assert_eq!(
+            crate::signing::ed25519_sign_with_packed_v3(&packed, b"after-purge"),
+            Err(CryptoError::SecretPurged)
+        );
     }
 }

@@ -513,8 +513,10 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
 
     // Owner B creates workspace & mounts.
     h.advance_totp_window();
-    let mut create_ws_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user_b.totp_secret)]);
+    let mut create_ws_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&user_b.totp_secret),
+        user_b.passphrase.clone(),
+    ]);
     let ws_id = h
         .run_cli(
             &user_b.config_dir,
@@ -524,6 +526,7 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
                 "--name",
                 "Team Desk WS",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_ws_in,
         )
@@ -534,8 +537,10 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
     h.assign_role(&mut admin, &ws_id, &user_b.user_id, "owner")
         .await;
     h.advance_totp_window();
-    let mut m_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user_b.totp_secret)]);
+    let mut m_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&user_b.totp_secret),
+        user_b.passphrase.clone(),
+    ]);
     let _ = h
         .run_cli(
             &user_b.config_dir,
@@ -545,6 +550,7 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut m_in,
         )
@@ -949,8 +955,10 @@ async fn m4_signoff_cleanups_session_state_expiry_and_editor_io_watermark_fail_c
         .await;
 
     h.advance_totp_window();
-    let mut create_ws_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&owner.totp_secret)]);
+    let mut create_ws_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&owner.totp_secret),
+        owner.passphrase.clone(),
+    ]);
     let ws_id = h
         .run_cli(
             &owner.config_dir,
@@ -960,6 +968,7 @@ async fn m4_signoff_cleanups_session_state_expiry_and_editor_io_watermark_fail_c
                 "--name",
                 "M4 Cleanup WS",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_ws_in,
         )
@@ -970,8 +979,10 @@ async fn m4_signoff_cleanups_session_state_expiry_and_editor_io_watermark_fail_c
     h.assign_role(&mut admin, &ws_id, &owner.user_id, "owner")
         .await;
     h.advance_totp_window();
-    let mut m_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&owner.totp_secret)]);
+    let mut m_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&owner.totp_secret),
+        owner.passphrase.clone(),
+    ]);
     let _ = h
         .run_cli(
             &owner.config_dir,
@@ -981,6 +992,7 @@ async fn m4_signoff_cleanups_session_state_expiry_and_editor_io_watermark_fail_c
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut m_in,
         )
@@ -1118,8 +1130,10 @@ async fn restricted_save_preserves_device_key_wrapped_and_editor_cannot_promote_
 
     // Owner B creates & mounts workspace.
     h.advance_totp_window();
-    let mut create_ws_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&owner_b.totp_secret)]);
+    let mut create_ws_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&owner_b.totp_secret),
+        owner_b.passphrase.clone(),
+    ]);
     let ws_id = h
         .run_cli(
             &owner_b.config_dir,
@@ -1129,6 +1143,7 @@ async fn restricted_save_preserves_device_key_wrapped_and_editor_cannot_promote_
                 "--name",
                 "Restricted Non-Downgrade WS",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_ws_in,
         )
@@ -1140,8 +1155,10 @@ async fn restricted_save_preserves_device_key_wrapped_and_editor_cannot_promote_
         .await;
 
     h.advance_totp_window();
-    let mut mount_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&owner_b.totp_secret)]);
+    let mut mount_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&owner_b.totp_secret),
+        owner_b.passphrase.clone(),
+    ]);
     let _ = h
         .run_cli(
             &owner_b.config_dir,
@@ -1151,6 +1168,7 @@ async fn restricted_save_preserves_device_key_wrapped_and_editor_cannot_promote_
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut mount_in,
         )

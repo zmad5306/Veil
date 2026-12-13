@@ -144,6 +144,7 @@ const fn lok_error_reason_code(err: &DesktopError) -> &'static str {
         DesktopError::Serialization(_) => "serialization_error",
         DesktopError::Crypto(_) => "crypto_error",
         DesktopError::Conflict(_) => "storage_conflict",
+        DesktopError::FolderNotEmpty { .. } => "folder_not_empty",
         DesktopError::Storage(_) => "storage_error",
         DesktopError::Core(_) => "validation_error",
         DesktopError::Sandbox(_) => "sandbox_error",

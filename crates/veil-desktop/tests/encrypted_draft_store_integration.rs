@@ -24,16 +24,17 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, TimeZone as _, Utc};
 use tempfile::tempdir;
-use veil_cli::{CliClock, UnlockedDeviceKeypair};
+use veil_cli::{CliClock, HybridSignedDeviceKeypair, UnlockedDeviceKeypair};
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
-    CipherSuite, ClientKeyPair, CryptoError, HybridClientKeyPair, MemoryLockPolicy, PurgeRegistry,
-    SecretBuffer,
+    CipherSuite, ClientKeyPair, CryptoError, HybridClientKeyPair, MemoryLockPolicy,
+    PACKED_V3_KEYSTORE_PLAINTEXT_LEN, PurgeRegistry, SecretBuffer,
 };
 use veil_desktop::{
     DEFAULT_DRAFT_TTL_SECONDS, DEFAULT_MAX_DRAFTS_PER_USER_DEVICE, DRAFT_FILE_EXTENSION,
     DRAFT_TMP_SUFFIX, DesktopError, DraftEditorKind, DraftMetadata, DraftRecipientPublicKey,
-    DraftStoreConfig, EncryptedDraftStore, derive_opaque_draft_id, is_valid_opaque_draft_id,
+    DraftScope, DraftStoreConfig, EncryptedDraftStore, MAX_DRAFT_FUTURE_CLOCK_SKEW_SECONDS,
+    SealedDraft, derive_opaque_draft_id, is_valid_opaque_draft_id,
 };
 
 fn uid(raw: &str) -> UserId {
@@ -1423,4 +1424,667 @@ fn explicit_disk_scan_and_error_hygiene_prove_zero_plaintext_or_filename_leakage
             "host config path `{host_path}` leaked into Debug/error text: {text}"
         );
     }
+}
+
+fn hybrid_signed_v3_kp(seed_salt: u8) -> UnlockedDeviceKeypair {
+    let mut packed = SecretBuffer::zeroed(
+        PACKED_V3_KEYSTORE_PLAINTEXT_LEN,
+        MemoryLockPolicy::BestEffort,
+    )
+    .unwrap();
+    for (idx, byte) in packed.as_mut_slice().iter_mut().enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *byte = ((idx * 31) ^ usize::from(seed_salt)) as u8;
+        }
+    }
+    UnlockedDeviceKeypair::HybridSigned(Box::new(
+        HybridSignedDeviceKeypair::from_packed_secret_buffer(packed).unwrap(),
+    ))
+}
+
+#[test]
+fn keystore_v3_hybrid_signed_round_trip_anti_downgrade_and_purged_keypair() {
+    let dir = tempdir().unwrap();
+    let store = EncryptedDraftStore::new(dir.path().to_path_buf()).unwrap();
+    let registry = PurgeRegistry::new();
+    let user = uid("usr_v3_alice");
+    let dev = did("dev_v3_laptop");
+    let ws = wid("ws_v3_corp");
+    let res_aes = rid("res_v3_aes");
+    let res_chacha = rid("res_v3_chacha");
+    let res_downgrade = rid("res_v3_downgrade");
+    let now = Utc.with_ymd_and_hms(2026, 12, 13, 10, 0, 0).unwrap();
+
+    let mut kp_v3 = hybrid_signed_v3_kp(0x5A);
+
+    for (res, suite, body) in [
+        (
+            &res_aes,
+            CipherSuite::Aes256Gcm,
+            b"v3 AES-256-GCM draft".as_slice(),
+        ),
+        (
+            &res_chacha,
+            CipherSuite::ChaCha20Poly1305,
+            b"v3 ChaCha20-Poly1305 draft".as_slice(),
+        ),
+    ] {
+        let pt = pt_buf(body);
+        let meta = make_meta(
+            "/V3/Keystore.docx",
+            "Keystore.docx",
+            DraftEditorKind::RichOffice,
+            Some("blob_v3_001"),
+            &pt,
+            now,
+        );
+        let hdr = store
+            .put_draft_with_keypair(&user, &dev, &ws, res, &kp_v3, &meta, &pt, suite, &registry)
+            .unwrap();
+        assert!(hdr.kem_algorithm.is_hybrid());
+
+        let opened = store
+            .load_and_open_draft(&user, &dev, &ws, res, &kp_v3, &registry)
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened.plaintext.as_slice(), body);
+        assert_eq!(opened.metadata, meta);
+    }
+
+    assert_eq!(
+        store
+            .list_headers_for_user_device(&user, &dev)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Anti-downgrade: classical .vdraft sealed to v3's X25519 pubkey MUST fail closed.
+    let pt_down = pt_buf(b"downgrade attempt");
+    let meta_down = make_meta(
+        "/V3/Down.md",
+        "Down.md",
+        DraftEditorKind::MarkdownWiki,
+        None,
+        &pt_down,
+        now,
+    );
+    store
+        .put_draft(
+            &user,
+            &dev,
+            &ws,
+            &res_downgrade,
+            DraftRecipientPublicKey::ClassicalLegacyV1(kp_v3.x25519_public_key()),
+            &meta_down,
+            &pt_down,
+            CipherSuite::Aes256Gcm,
+            &registry,
+        )
+        .unwrap();
+    assert!(matches!(
+        store.load_and_open_draft(&user, &dev, &ws, &res_downgrade, &kp_v3, &registry),
+        Err(DesktopError::Crypto(CryptoError::EnvelopeValidationFailed(
+            _
+        )))
+    ));
+
+    // Purged v3 packed SecretBuffer MUST fail closed with SecretPurged.
+    if let UnlockedDeviceKeypair::HybridSigned(ref mut inner) = kp_v3 {
+        inner.purge();
+    }
+    assert!(matches!(
+        store.load_and_open_draft(&user, &dev, &ws, &res_aes, &kp_v3, &registry),
+        Err(DesktopError::Crypto(CryptoError::SecretPurged))
+    ));
+}
+
+#[test]
+fn partial_error_logout_wipe_and_cross_user_prune_isolation() {
+    let dir = tempdir().unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    let (clock_state, clock) = controllable_clock(t0);
+    let mut cfg = DraftStoreConfig::new(dir.path().to_path_buf());
+    cfg.ttl = Duration::seconds(60);
+    cfg.max_drafts_per_user_device = 2;
+    let store = EncryptedDraftStore::with_config_and_clock(cfg, clock).unwrap();
+
+    let registry = PurgeRegistry::new();
+    let kp_alice = hybrid_signed_v3_kp(0x11);
+    let kp_bob = hybrid_signed_v3_kp(0x22);
+    let alice = uid("usr_h2_alice");
+    let bob = uid("usr_h2_bob");
+    let dev = did("dev_h2");
+    let ws = wid("ws_h2");
+    let pt = pt_buf(b"h2 resilient wipe payload");
+    let meta = make_meta(
+        "/H2/Doc.md",
+        "Doc.md",
+        DraftEditorKind::MarkdownWiki,
+        None,
+        &pt,
+        t0,
+    );
+
+    // Part A: Partial-error logout wipe must scrub ALL remaining drafts of Alice even when
+    // one draft hits an error, while leaving Bob untouched.
+    let hdr_a1 = store
+        .put_draft_with_keypair(
+            &alice,
+            &dev,
+            &ws,
+            &rid("res_a1"),
+            &kp_alice,
+            &meta,
+            &pt,
+            CipherSuite::Aes256Gcm,
+            &registry,
+        )
+        .unwrap();
+    let hdr_a2 = store
+        .put_draft_with_keypair(
+            &alice,
+            &dev,
+            &ws,
+            &rid("res_a2"),
+            &kp_alice,
+            &meta,
+            &pt,
+            CipherSuite::Aes256Gcm,
+            &registry,
+        )
+        .unwrap();
+    let hdr_bob = store
+        .put_draft_with_keypair(
+            &bob,
+            &dev,
+            &ws,
+            &rid("res_bob"),
+            &kp_bob,
+            &meta,
+            &pt,
+            CipherSuite::Aes256Gcm,
+            &registry,
+        )
+        .unwrap();
+
+    let path_a1 = store
+        .drafts_dir()
+        .join(format!("{}.{DRAFT_FILE_EXTENSION}", hdr_a1.draft_id));
+    let path_a2 = store
+        .drafts_dir()
+        .join(format!("{}.{DRAFT_FILE_EXTENSION}", hdr_a2.draft_id));
+    let path_bob = store
+        .drafts_dir()
+        .join(format!("{}.{DRAFT_FILE_EXTENSION}", hdr_bob.draft_id));
+
+    // Make `res_a1` fail removal (hardlinked on Unix -> SecurityPolicyViolation;
+    // read-only on Windows -> Io(PermissionDenied)).
+    #[cfg(unix)]
+    let alias_a1 = {
+        let alias = dir.path().join("alias_a1.vdraft");
+        fs::hard_link(&path_a1, &alias).unwrap();
+        alias
+    };
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(&path_a1).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path_a1, perms).unwrap();
+    }
+
+    let wipe_res = store.delete_all_for_user(&alice);
+    #[cfg(unix)]
+    assert!(matches!(
+        wipe_res,
+        Err(DesktopError::SecurityPolicyViolation(_))
+    ));
+    #[cfg(not(unix))]
+    assert!(wipe_res.is_err());
+
+    // `res_a2` MUST have been scrubbed and deleted (no short-circuit on `res_a1` error)!
+    assert!(
+        !path_a2.exists(),
+        "res_a2 must be wiped despite error on res_a1"
+    );
+    // Bob's draft MUST remain completely untouched.
+    assert!(path_bob.is_file());
+
+    // Restore `res_a1` and clean it up cleanly.
+    #[cfg(unix)]
+    fs::remove_file(&alias_a1).unwrap();
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(&path_a1).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&path_a1, perms).unwrap();
+    }
+    assert_eq!(store.delete_all_for_user(&alice).unwrap(), 1);
+    assert!(!path_a1.exists());
+
+    // Part B: Cross-user prune isolation — Bob's locked/hardlinked expired draft MUST NOT DoS
+    // Alice's `put_draft`, while explicit `prune_expired()` stays fail-closed and still prunes
+    // other removable expired drafts.
+    let hdr_a_exp1 = store
+        .put_draft_with_keypair(
+            &alice,
+            &dev,
+            &ws,
+            &rid("res_a_exp1"),
+            &kp_alice,
+            &meta,
+            &pt,
+            CipherSuite::Aes256Gcm,
+            &registry,
+        )
+        .unwrap();
+    let hdr_a_exp2 = store
+        .put_draft_with_keypair(
+            &alice,
+            &dev,
+            &ws,
+            &rid("res_a_exp2"),
+            &kp_alice,
+            &meta,
+            &pt,
+            CipherSuite::Aes256Gcm,
+            &registry,
+        )
+        .unwrap();
+    let path_a_exp1 = store
+        .drafts_dir()
+        .join(format!("{}.{DRAFT_FILE_EXTENSION}", hdr_a_exp1.draft_id));
+    let path_a_exp2 = store
+        .drafts_dir()
+        .join(format!("{}.{DRAFT_FILE_EXTENSION}", hdr_a_exp2.draft_id));
+
+    let hdr_bob2 = store
+        .put_draft_with_keypair(
+            &bob,
+            &dev,
+            &ws,
+            &rid("res_bob_removable"),
+            &kp_bob,
+            &meta,
+            &pt,
+            CipherSuite::Aes256Gcm,
+            &registry,
+        )
+        .unwrap();
+    let path_bob2 = store
+        .drafts_dir()
+        .join(format!("{}.{DRAFT_FILE_EXTENSION}", hdr_bob2.draft_id));
+
+    // Lock/hardlink Bob's first draft and expire all drafts past TTL.
+    #[cfg(unix)]
+    let alias_bob = {
+        let alias = dir.path().join("alias_bob.vdraft");
+        fs::hard_link(&path_bob, &alias).unwrap();
+        alias
+    };
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(&path_bob).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path_bob, perms).unwrap();
+    }
+
+    *clock_state.lock().unwrap() = t0 + Duration::seconds(120);
+
+    // Alice is at quota (2/2) with expired drafts; `put_draft` MUST succeed by auto-pruning
+    // Alice's own expired drafts without being blocked by Bob's locked/hardlinked expired draft!
+    store
+        .put_draft_with_keypair(
+            &alice,
+            &dev,
+            &ws,
+            &rid("res_a_fresh"),
+            &kp_alice,
+            &meta,
+            &pt,
+            CipherSuite::Aes256Gcm,
+            &registry,
+        )
+        .unwrap();
+    assert!(!path_a_exp1.exists());
+    assert!(!path_a_exp2.exists());
+
+    // Explicit `prune_expired()` MUST fail closed on Bob's locked/hardlinked expired draft,
+    // while still pruning Bob's removable expired draft (`path_bob2`).
+    let prune_res = store.prune_expired();
+    #[cfg(unix)]
+    assert!(matches!(
+        prune_res,
+        Err(DesktopError::SecurityPolicyViolation(_))
+    ));
+    #[cfg(not(unix))]
+    assert!(prune_res.is_err());
+    // Bob's removable expired draft MUST still have been pruned despite error on `path_bob`.
+    assert!(!path_bob2.exists());
+
+    // Clean up Bob's lock/hardlink so tempdir teardown succeeds on all platforms.
+    #[cfg(unix)]
+    fs::remove_file(&alias_bob).unwrap();
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(&path_bob).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&path_bob, perms).unwrap();
+    }
+}
+
+#[test]
+fn orphaned_vdraft_tmp_wiped_on_logout_and_ttl_expiry() {
+    let dir = tempdir().unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    let (clock_state, clock) = controllable_clock(t0);
+    let mut cfg = DraftStoreConfig::new(dir.path().to_path_buf());
+    cfg.ttl = Duration::seconds(60);
+    let store = EncryptedDraftStore::with_config_and_clock(cfg, clock).unwrap();
+
+    let registry = PurgeRegistry::new();
+    let kp_alice = hybrid_signed_v3_kp(0x33);
+    let kp_bob = hybrid_signed_v3_kp(0x44);
+    let alice = uid("usr_tmp_alice");
+    let bob = uid("usr_tmp_bob");
+    let dev = did("dev_tmp");
+    let ws = wid("ws_tmp");
+    let res = rid("res_tmp_orphan");
+    let pt = pt_buf(b"orphaned first-write crash payload");
+    let meta = make_meta(
+        "/Crash/Orphan.docx",
+        "Orphan.docx",
+        DraftEditorKind::RichOffice,
+        None,
+        &pt,
+        t0,
+    );
+
+    fs::create_dir_all(store.drafts_dir()).unwrap();
+
+    // Plant complete sealed `.vdraft.tmp` files with NO sibling `.vdraft` for Alice and Bob.
+    let alice_scope =
+        DraftScope::new(alice.as_str(), dev.as_str(), ws.as_str(), res.as_str()).unwrap();
+    let alice_sealed = SealedDraft::seal(
+        &alice_scope,
+        &meta,
+        &pt,
+        DraftRecipientPublicKey::Hybrid(kp_alice.hybrid_public_key().unwrap()),
+        CipherSuite::Aes256Gcm,
+        t0,
+        MemoryLockPolicy::BestEffort,
+        &registry,
+    )
+    .unwrap();
+    let alice_tmp = store
+        .drafts_dir()
+        .join(format!("{}{DRAFT_TMP_SUFFIX}", alice_scope.draft_id));
+    fs::write(&alice_tmp, alice_sealed.to_bytes().unwrap()).unwrap();
+
+    let bob_scope = DraftScope::new(bob.as_str(), dev.as_str(), ws.as_str(), res.as_str()).unwrap();
+    let bob_sealed = SealedDraft::seal(
+        &bob_scope,
+        &meta,
+        &pt,
+        DraftRecipientPublicKey::Hybrid(kp_bob.hybrid_public_key().unwrap()),
+        CipherSuite::ChaCha20Poly1305,
+        t0,
+        MemoryLockPolicy::BestEffort,
+        &registry,
+    )
+    .unwrap();
+    let bob_tmp = store
+        .drafts_dir()
+        .join(format!("{}{DRAFT_TMP_SUFFIX}", bob_scope.draft_id));
+    fs::write(&bob_tmp, bob_sealed.to_bytes().unwrap()).unwrap();
+
+    // Header listing ignores `.vdraft.tmp`.
+    assert_eq!(
+        store.list_headers_for_user_device(&alice, &dev).unwrap(),
+        Vec::new()
+    );
+
+    // Logout wipe for Alice MUST scrub Alice's orphaned `.vdraft.tmp` and leave Bob's intact.
+    assert_eq!(store.delete_all_for_user(&alice).unwrap(), 1);
+    assert!(!alice_tmp.exists());
+    assert!(bob_tmp.is_file());
+
+    // Before TTL expires, Bob's orphaned `.vdraft.tmp` is not yet expired.
+    assert_eq!(store.prune_expired().unwrap(), 0);
+    assert!(bob_tmp.is_file());
+
+    // Once TTL expires, `prune_expired()` MUST scrub and remove Bob's orphaned `.vdraft.tmp`.
+    *clock_state.lock().unwrap() = t0 + Duration::seconds(60);
+    assert_eq!(store.prune_expired().unwrap(), 1);
+    assert!(!bob_tmp.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_hardlinked_non_expired_draft_rejected_on_read_and_overwrite() {
+    let dir = tempdir().unwrap();
+    let store = EncryptedDraftStore::new(dir.path().to_path_buf()).unwrap();
+    let registry = PurgeRegistry::new();
+    let kp = hybrid_signed_v3_kp(0x77);
+    let (user, dev, ws, res) = (
+        uid("usr_m3_hl"),
+        did("dev_m3_hl"),
+        wid("ws_m3_hl"),
+        rid("res_m3_hl"),
+    );
+    let pt = pt_buf(b"non-expired hardlink test");
+    let meta = make_meta(
+        "/M3/Hardlink.md",
+        "Hardlink.md",
+        DraftEditorKind::MarkdownWiki,
+        None,
+        &pt,
+        Utc::now(),
+    );
+
+    let hdr = store
+        .put_draft_with_keypair(
+            &user,
+            &dev,
+            &ws,
+            &res,
+            &kp,
+            &meta,
+            &pt,
+            CipherSuite::Aes256Gcm,
+            &registry,
+        )
+        .unwrap();
+    let draft_path = store
+        .drafts_dir()
+        .join(format!("{}.{DRAFT_FILE_EXTENSION}", hdr.draft_id));
+    let alias = dir.path().join("non_expired_alias.vdraft");
+    fs::hard_link(&draft_path, &alias).unwrap();
+    let original_bytes = fs::read(&alias).unwrap();
+
+    // M-3: `load_and_open_draft` MUST reject hardlinked non-expired file fail-closed.
+    assert!(matches!(
+        store.load_and_open_draft(&user, &dev, &ws, &res, &kp, &registry),
+        Err(DesktopError::SecurityPolicyViolation(_))
+    ));
+    // M-3: `put_draft` overwrite of hardlinked destination MUST fail closed without touching alias.
+    let pt2 = pt_buf(b"overwrite attempt");
+    let meta2 = make_meta(
+        "/M3/Hardlink.md",
+        "Hardlink.md",
+        DraftEditorKind::MarkdownWiki,
+        None,
+        &pt2,
+        Utc::now(),
+    );
+    assert!(matches!(
+        store.put_draft_with_keypair(
+            &user,
+            &dev,
+            &ws,
+            &res,
+            &kp,
+            &meta2,
+            &pt2,
+            CipherSuite::Aes256Gcm,
+            &registry,
+        ),
+        Err(DesktopError::SecurityPolicyViolation(_))
+    ));
+    assert_eq!(fs::read(&alias).unwrap(), original_bytes);
+    // Header listing skips the hardlinked file.
+    assert_eq!(
+        store.list_headers_for_user_device(&user, &dev).unwrap(),
+        Vec::new()
+    );
+
+    // Removing the hardlink restores nlink == 1 so read and overwrite succeed.
+    fs::remove_file(&alias).unwrap();
+    let opened = store
+        .load_and_open_draft(&user, &dev, &ws, &res, &kp, &registry)
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.plaintext.as_slice(), b"non-expired hardlink test");
+    store
+        .put_draft_with_keypair(
+            &user,
+            &dev,
+            &ws,
+            &res,
+            &kp,
+            &meta2,
+            &pt2,
+            CipherSuite::Aes256Gcm,
+            &registry,
+        )
+        .unwrap();
+}
+
+#[test]
+fn future_clock_skew_tolerance_and_far_future_timestamp_eviction() {
+    let dir = tempdir().unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+    let (clock_state, clock) = controllable_clock(t0);
+    let mut cfg = DraftStoreConfig::new(dir.path().to_path_buf());
+    cfg.max_drafts_per_user_device = 1;
+    let store = EncryptedDraftStore::with_config_and_clock(cfg, clock).unwrap();
+
+    let registry = PurgeRegistry::new();
+    let kp = hybrid_signed_v3_kp(0x88);
+    let (user, dev, ws, res1, res2) = (
+        uid("usr_m4_skew"),
+        did("dev_m4_skew"),
+        wid("ws_m4_skew"),
+        rid("res_m4_1"),
+        rid("res_m4_2"),
+    );
+    let pt = pt_buf(b"clock skew bounded draft");
+    let meta = make_meta(
+        "/M4/Skew.md",
+        "Skew.md",
+        DraftEditorKind::MarkdownWiki,
+        None,
+        &pt,
+        t0,
+    );
+
+    // Save draft at t0.
+    store
+        .put_draft_with_keypair(
+            &user,
+            &dev,
+            &ws,
+            &res1,
+            &kp,
+            &meta,
+            &pt,
+            CipherSuite::Aes256Gcm,
+            &registry,
+        )
+        .unwrap();
+
+    // Small benign backward clock step (within MAX_DRAFT_FUTURE_CLOCK_SKEW_SECONDS) is tolerated.
+    *clock_state.lock().unwrap() = t0 - Duration::seconds(MAX_DRAFT_FUTURE_CLOCK_SKEW_SECONDS);
+    assert_eq!(
+        store
+            .list_headers_for_user_device(&user, &dev)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(store.prune_expired().unwrap(), 0);
+    assert!(
+        store
+            .load_and_open_draft(&user, &dev, &ws, &res1, &kp, &registry)
+            .unwrap()
+            .is_some()
+    );
+
+    // Stepping further back past tolerance (draft appears > 5m in the future) treats it as expired:
+    // omitted from listing, cannot pin quota, and evicted on open / prune / put_draft.
+    *clock_state.lock().unwrap() = t0 - Duration::seconds(MAX_DRAFT_FUTURE_CLOCK_SKEW_SECONDS + 1);
+    assert_eq!(
+        store.list_headers_for_user_device(&user, &dev).unwrap(),
+        Vec::new()
+    );
+    // Quota is 1, yet `put_draft` for `res2` MUST succeed because far-future `res1` is auto-pruned!
+    store
+        .put_draft_with_keypair(
+            &user,
+            &dev,
+            &ws,
+            &res2,
+            &kp,
+            &meta,
+            &pt,
+            CipherSuite::Aes256Gcm,
+            &registry,
+        )
+        .unwrap();
+    let listed = store.list_headers_for_user_device(&user, &dev).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].resource_id, "res_m4_2");
+
+    // A draft whose outer timestamp is 10 years in the future is evicted by `prune_expired()`
+    // and refused without decryption by `load_and_open_draft()`.
+    *clock_state.lock().unwrap() = t0 + Duration::days(3650);
+    store
+        .put_draft_with_keypair(
+            &user,
+            &dev,
+            &ws,
+            &res2,
+            &kp,
+            &meta,
+            &pt,
+            CipherSuite::Aes256Gcm,
+            &registry,
+        )
+        .unwrap();
+    *clock_state.lock().unwrap() = t0;
+    assert!(
+        store
+            .load_and_open_draft(&user, &dev, &ws, &res2, &kp, &registry)
+            .unwrap()
+            .is_none()
+    );
+
+    // Re-plant far-future draft and confirm explicit `prune_expired()` removes it.
+    *clock_state.lock().unwrap() = t0 + Duration::days(3650);
+    store
+        .put_draft_with_keypair(
+            &user,
+            &dev,
+            &ws,
+            &res2,
+            &kp,
+            &meta,
+            &pt,
+            CipherSuite::Aes256Gcm,
+            &registry,
+        )
+        .unwrap();
+    *clock_state.lock().unwrap() = t0;
+    assert_eq!(store.prune_expired().unwrap(), 1);
 }

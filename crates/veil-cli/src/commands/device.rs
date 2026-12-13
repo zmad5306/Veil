@@ -1,11 +1,19 @@
 //! Client device X25519 key enrollment, listing, and revocation subcommands.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
+use rand::RngCore as _;
+use rand::rngs::OsRng;
 use serde::Serialize;
-use veil_core::{DeviceId, UserId};
+use veil_core::dpop::{
+    DPOP_NONCE_LEN, build_device_self_pop_transcript, device_self_pop_kem_alg_id,
+};
+use veil_core::{DeviceId, DeviceKeyAlgorithm, UserId};
+use veil_crypto::sha256_digest;
 
-use crate::client::{DeviceKeyDto, DeviceRevokeDto};
-use crate::commands::{CommandContext, sanitize_terminal_text};
+use crate::client::{DeviceKeyDto, DeviceRevokeDto, DeviceSelfPopProof};
+use crate::commands::{CommandContext, sanitize_terminal_text, unlock_device_keypair_if_v3};
 use crate::error::CliError;
 use crate::keystore::EncryptedDeviceKeystore;
 use crate::{DeviceEnrollArgs, DeviceRevokeArgs};
@@ -24,6 +32,9 @@ pub struct DeviceEnrollOutput {
     /// Registered 1,184-byte FIPS 203 ML-KEM-768 encapsulation key (standard Base64; present for hybrid devices).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_key_mlkem768_b64: Option<String>,
+    /// Registered 32-byte Ed25519 `DPoP` verifying key (`DPK_d`, standard Base64; present for v3 devices).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_key_ed25519_b64: Option<String>,
     /// Server-assigned device trust posture.
     pub trust_posture: String,
     /// Optional non-secret device label.
@@ -49,16 +60,17 @@ pub struct DeviceListOutput {
 
 /// Executes `veil device enroll --device-id <ID>`.
 ///
-/// By default, generates a fresh Post-Quantum Hybrid `X25519 + ML-KEM-768` (`version: 2`)
-/// keypair strictly inside swap-pinned [`veil_crypto::SecretBuffer`] memory, seals the
-/// 32-byte X25519 scalar + 64-byte FIPS 203 ML-KEM-768 `(d || z)` seed under an Argon2id key
-/// derived from the user's passphrase, immediately purges all in-memory secrets, enrolls ONLY
-/// the public keys with `POST /v1/devices/enroll` using a fresh TOTP step-up assertion, and
-/// atomically persists the encrypted keystore (`0o600`) only after server acceptance.
+/// By default, generates a fresh Post-Quantum Hybrid `X25519 + ML-KEM-768` + Ed25519 `DPoP`
+/// signing (`version: 3`) keypair strictly inside a single 128-byte swap-pinned
+/// [`veil_crypto::SecretBuffer`], seals it under an Argon2id key derived from the user's
+/// passphrase, signs the canonical `b"veil-v1-device-self-pop\0"` self-PoP transcript with
+/// `DSK_d`, **immediately purges all in-memory secrets before awaiting network I/O**, enrolls
+/// ONLY the public keys and self-PoP with `POST /v1/devices/enroll`, verifies server-returned
+/// public keys (including `DPK_d`), and atomically persists the encrypted keystore (`0o600`).
 ///
 /// Passing `--classical-only` generates a legacy `version: 1` (`x25519`) keystore strictly
 /// for backward-compatibility testing (rejected when the server enforces
-/// `VEIL_REQUIRE_PQ_HYBRID_KEM=true`).
+/// `VEIL_REQUIRE_PQ_HYBRID_KEM=true` or `VEIL_REQUIRE_DEVICE_POP=true`).
 #[allow(clippy::too_many_lines)]
 pub async fn enroll(
     ctx: &mut CommandContext<'_>,
@@ -100,44 +112,128 @@ pub async fn enroll(
         return Err(err);
     }
 
+    // Calibrate clock offset from `GET /v1/auth/me` (`server_time_utc`) before generating and
+    // signing the v3 self-PoP so laptops with clock skew enroll cleanly on the first attempt
+    // while still purging the unlocked keypair strictly BEFORE `POST /v1/devices/enroll`.
+    if !args.classical_only {
+        let _ = ctx.api.me(&session.access_token).await;
+    }
+
     // Generate device keypair in swap-pinned memory, seal private material with Argon2id + AEAD,
-    // and purge private key + wrapping key before making the network request.
-    let sealed_res = if args.classical_only {
-        EncryptedDeviceKeystore::generate_and_seal_classical(
+    // sign inline self-PoP (for v3), and purge ALL private key material BEFORE awaiting network I/O.
+    let (keystore, owned_self_pop) = if args.classical_only {
+        let sealed_res = EncryptedDeviceKeystore::generate_and_seal_classical(
             &user_id,
             &device_id,
             &passphrase,
             ctx.kdf_params,
             &ctx.registry,
-        )
+        );
+        passphrase.purge();
+        let ks = match sealed_res {
+            Ok(ks) => ks,
+            Err(err) => {
+                session.purge();
+                return Err(err);
+            }
+        };
+        (ks, None)
     } else {
-        EncryptedDeviceKeystore::generate_and_seal(
+        let sealed_res = EncryptedDeviceKeystore::generate_and_seal_v3_with_unlocked(
             &user_id,
             &device_id,
             &passphrase,
             ctx.kdf_params,
             &ctx.registry,
-        )
-    };
-    passphrase.purge();
-    let keystore = match sealed_res {
-        Ok(ks) => ks,
-        Err(err) => {
-            session.purge();
-            return Err(err);
-        }
+        );
+        passphrase.purge();
+        let (ks, unlocked_handle) = match sealed_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                session.purge();
+                return Err(err);
+            }
+        };
+
+        let ts_unix_secs = ctx.api.now_adjusted_unix_secs().max(0);
+        let mut nonce = [0u8; DPOP_NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce);
+
+        let access_sha = sha256_digest(
+            session
+                .access_token
+                .expose_secret()
+                .trim_matches(|c| c == ' ' || c == '\t')
+                .as_bytes(),
+        );
+        let step_up_sha = sha256_digest(session.step_up_token.as_ref().map_or(b"", |t| {
+            t.expose_secret()
+                .trim_matches(|c| c == ' ' || c == '\t')
+                .as_bytes()
+        }));
+
+        let sign_res: Result<(String, i64, String, String), CliError> =
+            unlocked_handle.with_lock(|kp| {
+                let hybrid_pk = kp.hybrid_public_key().ok_or_else(|| {
+                    CliError::Config("internal error: v3 keypair missing hybrid pubkey".to_owned())
+                })?;
+                let signing_pk = kp.ed25519_verifying_key().ok_or_else(|| {
+                    CliError::Config("internal error: v3 keypair missing Ed25519 pubkey".to_owned())
+                })?;
+                let transcript = build_device_self_pop_transcript(
+                    user_id.as_str(),
+                    device_id.as_str(),
+                    device_self_pop_kem_alg_id(DeviceKeyAlgorithm::X25519MlKem768),
+                    hybrid_pk.x25519.as_bytes(),
+                    hybrid_pk.ml_kem_768.as_bytes(),
+                    signing_pk.as_bytes(),
+                    &access_sha,
+                    &step_up_sha,
+                    ts_unix_secs,
+                    &nonce,
+                );
+                let sig = kp.sign_ed25519(&transcript)?;
+                Ok((
+                    BASE64_STANDARD.encode(signing_pk.as_bytes()),
+                    ts_unix_secs,
+                    BASE64_STANDARD.encode(nonce),
+                    BASE64_STANDARD.encode(sig.as_bytes()),
+                ))
+            });
+
+        // MANDATORY: purge unlocked v3 handle strictly BEFORE awaiting network I/O.
+        unlocked_handle.purge_now();
+
+        let self_pop = match sign_res {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                session.purge();
+                return Err(err);
+            }
+        };
+        (ks, Some(self_pop))
     };
 
-    // Transmit strictly public key material (never private scalars or ML-KEM seeds).
+    let self_pop_ref = owned_self_pop
+        .as_ref()
+        .map(|(pk_b64, ts, nonce_b64, sig_b64)| DeviceSelfPopProof {
+            public_key_ed25519_b64: pk_b64.as_str(),
+            ts_unix_secs: *ts,
+            nonce_b64: nonce_b64.as_str(),
+            sig_b64: sig_b64.as_str(),
+        });
+
+    // Transmit strictly public key material and inline self-PoP (never private keys).
     let enrolled = match ctx
         .api
-        .enroll_device_with_algorithm(
+        .enroll_device_with_self_pop(
             &session.access_token,
             session.step_up_token.as_ref(),
             &device_id,
             &keystore.public_key_b64,
             Some(&keystore.algorithm),
             keystore.public_key_mlkem768_b64.as_deref(),
+            self_pop_ref,
             args.label.as_deref(),
         )
         .await
@@ -150,7 +246,7 @@ pub async fn enroll(
     };
 
     // Verify the Orchestration Server persisted the exact locally generated device keys
-    // (including ML-KEM-768 encapsulation key for v2 hybrid devices) before writing any
+    // (including ML-KEM-768 and Ed25519 DPoP public keys for v3 devices) before writing any
     // local keystore file. Fail closed without saving a mismatched keystore on any downgrade
     // or substitution.
     if let Err(err) = verify_enrolled_device_matches_keystore(&enrolled, &keystore) {
@@ -175,6 +271,7 @@ pub async fn enroll(
         public_key_b64: enrolled.public_key_b64,
         algorithm: enrolled.algorithm,
         public_key_mlkem768_b64: enrolled.public_key_mlkem768_b64,
+        public_key_ed25519_b64: enrolled.public_key_ed25519_b64,
         trust_posture: enrolled.trust_posture,
         label: enrolled.label,
         status: enrolled.status,
@@ -220,6 +317,15 @@ fn verify_enrolled_device_matches_keystore(
     {
         return Err(CliError::CapabilityDenied(format!(
             "server enrollment response ML-KEM-768 public key mismatch for device `{}` (refusing to persist mismatched local keystore)",
+            keystore.device_id
+        )));
+    }
+    if keystore.has_signing_key()
+        && enrolled.public_key_ed25519_b64.as_deref().map(str::trim)
+            != keystore.public_key_signing_b64.as_deref().map(str::trim)
+    {
+        return Err(CliError::CapabilityDenied(format!(
+            "server enrollment response Ed25519 DPoP public key mismatch for v3 device `{}` (refusing to persist mismatched local keystore)",
             keystore.device_id
         )));
     }
@@ -395,6 +501,35 @@ pub async fn revoke(
         return Err(err);
     }
 
+    // Resolve caller device for per-request DPoP: explicit `--caller-device-id`, else
+    // `session.active_device_id`, else `--device-id` (self-revocation). Unlock only if a
+    // local v3 keystore exists for that caller device (preserving legacy v1/v2 & admin flows).
+    let caller_device_id = match args.caller_device_id.as_deref() {
+        Some(explicit) => DeviceId::new(explicit)?,
+        None => match session.active_device_id.as_deref() {
+            Some(active) => DeviceId::new(active)?,
+            None => device_id.clone(),
+        },
+    };
+    let caller_ks_path = ctx.store.device_keystore_path(&caller_device_id);
+    let dpop_handle = if caller_ks_path.exists() {
+        match unlock_device_keypair_if_v3(ctx, &session, &caller_device_id, args.passphrase_stdin) {
+            Ok(handle) => handle,
+            Err(err) => {
+                session.purge();
+                return Err(err);
+            }
+        }
+    } else if args.caller_device_id.is_some() {
+        session.purge();
+        return Err(CliError::Config(format!(
+            "local encrypted device keystore not found for caller `{caller_device_id}` at `{}`",
+            caller_ks_path.display()
+        )));
+    } else {
+        None
+    };
+
     let revoke_res = ctx
         .api
         .revoke_device(
@@ -403,6 +538,11 @@ pub async fn revoke(
             &device_id,
         )
         .await;
+
+    ctx.api.clear_dpop_signer();
+    if let Some(handle) = dpop_handle {
+        handle.purge_now();
+    }
 
     let revoked = match revoke_res {
         Ok(resp) => resp,

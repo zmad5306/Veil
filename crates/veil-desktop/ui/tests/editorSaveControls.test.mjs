@@ -332,7 +332,8 @@ test("[#38] Storage conflict surfaces dedicated conflict banner and Close trigge
       (n) => n.getAttribute("data-editor-save-conflict") === "true",
     )[0];
     assert.ok(conflictBanner, "conflict banner must render on storage_conflict");
-    assert.ok(conflictBanner.textContent.includes("storage_conflict"));
+    assert.match(conflictBanner.textContent, /already exists|changed elsewhere|conflict/i);
+    assert.ok(!conflictBanner.textContent.includes("[storage_conflict]"));
     assert.ok(conflictBanner.textContent.includes("local changes have been preserved"));
 
     const closeResp = await executeEditorIoClose("doc-session-38", callbacks);

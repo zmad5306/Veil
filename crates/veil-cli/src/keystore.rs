@@ -1,18 +1,21 @@
-//! Encrypted local device keystore (v2 Hybrid `X25519 + ML-KEM-768` and backward-compatible
-//! v1 classical `X25519`) backed by Argon2id (`derive_master_key`) and AEAD
-//! (`encrypt_bytes` / `decrypt_bytes`) over swap-pinned [`SecretBuffer`]s.
+//! Encrypted local device keystore (v3 Hybrid PQ + Ed25519 `DPoP` signing key, plus
+//! backward-compatible v2 Hybrid `X25519 + ML-KEM-768` and v1 classical `X25519`) backed by
+//! Argon2id (`derive_master_key`) and AEAD (`encrypt_bytes` / `decrypt_bytes`) over swap-pinned
+//! [`SecretBuffer`]s.
 //!
 //! # Zero-Knowledge & Memory-Hygiene Invariants
-//! - Client private scalars (32-byte X25519) and FIPS 203 ML-KEM-768 64-byte `(d || z)` seeds
-//!   are generated and manipulated strictly inside swap-pinned [`SecretBuffer`] pages via
-//!   `veil-crypto`.
-//! - Only public keys (32-byte X25519 and, for v2 hybrid devices, 1,184-byte ML-KEM-768) are
+//! - Client private scalars (32-byte X25519), FIPS 203 ML-KEM-768 64-byte `(d || z)` seeds, and
+//!   RFC 8032 Ed25519 32-byte `DPoP` seeds are generated and manipulated strictly inside
+//!   swap-pinned [`SecretBuffer`] pages via `veil-crypto`.
+//! - Keystore v3 packs all 128 bytes (`[0..32]` X25519 || `[32..96]` ML-KEM-768 || `[96..128]`
+//!   Ed25519) into a **single** [`SecretBuffer`] (**1 pinned OS page steady-state**), moved
+//!   zero-copy from AEAD decryption directly into [`HybridSignedDeviceKeypair`].
+//! - Only public keys (32-byte X25519, 1,184-byte ML-KEM-768, and 32-byte Ed25519 `DPK_d`) are
 //!   ever transmitted to the Orchestration Server.
 //! - Private key material is NEVER written to disk in plaintext; it is sealed with AES-256-GCM
 //!   under an Argon2id key derived from the user's passphrase, with domain-separated AAD binding
-//!   format version, `user_id`, `device_id`, algorithm, and public keys.
-//! - All secret buffers (combined 96B plaintext, keypairs, Argon2id key) are registered with a
-//!   [`PurgeRegistry`] and scrubbed before returning.
+//!   format version, `user_id`, `device_id`, algorithms, and all public keys.
+//! - All secret buffers are registered with a [`PurgeRegistry`] and scrubbed before returning.
 
 use core::fmt;
 use std::fs;
@@ -29,11 +32,15 @@ use veil_core::{
     DeviceKeyAlgorithm, UserId,
 };
 use veil_crypto::{
-    CipherSuite, ClientKeyPair, HybridClientKeyPair, HybridPublicKey, KdfParams,
-    ML_KEM_768_SEED_LEN, MemoryLockPolicy, MlKem768PublicKey, MlKem768SecretSeed, PayloadKey,
-    PurgeRegistry, Purgeable, SecretBuffer, X25519_PUBLIC_KEY_LEN, X25519_SECRET_KEY_LEN,
-    X25519PublicKey, X25519SecretKey, decrypt_bytes_with_policy, derive_master_key,
-    encrypt_bytes_pinned, generate_symmetric_key,
+    CipherSuite, ClientKeyPair, CryptoError, Ed25519Signature, Ed25519VerifyingKey,
+    FileKeyEnvelope, HybridClientKeyPair, HybridPublicKey, KdfParams, ML_KEM_768_SEED_LEN,
+    MemoryLockPolicy, MlKem768PublicKey, MlKem768SecretSeed, PACKED_V3_KEYSTORE_PLAINTEXT_LEN,
+    PayloadKey, PurgeRegistry, Purgeable, SIGNING_ALGORITHM_ED25519, SecretBuffer,
+    SharedSecretHandle, WorkspaceKeyEnvelope, X25519_PUBLIC_KEY_LEN, X25519_SECRET_KEY_LEN,
+    X25519PublicKey, X25519SecretKey, decrypt_bytes_with_policy,
+    derive_hybrid_public_key_from_packed_v3, derive_master_key, ed25519_sign_with_packed_v3,
+    ed25519_verifying_key_from_packed_v3, encrypt_bytes_pinned, generate_symmetric_key,
+    inspect_header,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -44,16 +51,20 @@ use crate::session::write_secure_file_atomic;
 /// Legacy classical X25519 on-disk encrypted device keystore schema version.
 pub const KEYSTORE_FORMAT_VERSION_V1: u16 = 1;
 
-/// Post-Quantum Hybrid `X25519 + ML-KEM-768` on-disk encrypted device keystore schema version.
+/// Legacy Post-Quantum Hybrid `X25519 + ML-KEM-768` on-disk encrypted device keystore schema version.
 pub const KEYSTORE_FORMAT_VERSION_V2: u16 = 2;
 
-/// Current default on-disk encrypted device keystore schema version (`v2` hybrid PQ).
-pub const KEYSTORE_FORMAT_VERSION: u16 = KEYSTORE_FORMAT_VERSION_V2;
+/// Post-Quantum Hybrid `X25519 + ML-KEM-768` + Ed25519 `DPoP` signing on-disk encrypted device
+/// keystore schema version (ADR-005 §3.1.2, single 128-byte [`SecretBuffer`]).
+pub const KEYSTORE_FORMAT_VERSION_V3: u16 = 3;
+
+/// Current default on-disk encrypted device keystore schema version (`v3` hybrid PQ + Ed25519 `DPoP`).
+pub const KEYSTORE_FORMAT_VERSION: u16 = KEYSTORE_FORMAT_VERSION_V3;
 
 /// Salt length in bytes (256 bits) for per-device Argon2id keystore encryption.
 pub const KEYSTORE_SALT_LEN: usize = 32;
 
-/// Canonical non-secret cryptographic posture label for a v2 hybrid PQ device.
+/// Canonical non-secret cryptographic posture label for a hybrid PQ device (v2/v3).
 pub const CRYPTO_POSTURE_PQ_HYBRID_X25519_MLKEM768: &str = "pq_hybrid_x25519_mlkem768";
 
 /// Canonical non-secret cryptographic posture label for a v1 legacy classical X25519 device.
@@ -62,26 +73,167 @@ pub const CRYPTO_POSTURE_CLASSICAL_X25519: &str = "classical_x25519";
 /// Total plaintext length sealed inside a v2 hybrid keystore (`32B X25519 || 64B ML-KEM-768 seed`).
 const HYBRID_KEYSTORE_PLAINTEXT_LEN: usize = X25519_SECRET_KEY_LEN + ML_KEM_768_SEED_LEN;
 
-/// Unlocked in-memory device keypair supporting both v2 Post-Quantum Hybrid
-/// (`X25519 + ML-KEM-768`) and legacy v1 classical (`X25519`) keystores.
+/// Total plaintext length sealed inside a v3 hybrid + Ed25519 `DPoP` keystore
+/// (`32B X25519 || 64B ML-KEM-768 seed || 32B Ed25519 seed = 128B`).
+const HYBRID_SIGNED_KEYSTORE_PLAINTEXT_LEN: usize = PACKED_V3_KEYSTORE_PLAINTEXT_LEN;
+
+/// Unlocked v3 device keypair storing all 128 bytes of secret material
+/// (`[0..32]` X25519 scalar || `[32..96]` ML-KEM-768 `(d || z)` seed || `[96..128]` Ed25519
+/// `DPoP` seed) inside a **single** swap-pinned [`SecretBuffer`] (**1 OS page steady-state**).
+///
+/// Intentionally omits `Clone` and `Serialize`, redacts all secrets in `Debug`, and zeroizes
+/// its pinned buffer on drop or [`Purgeable::purge`].
+pub struct HybridSignedDeviceKeypair {
+    secret: SecretBuffer,
+    public_key: HybridPublicKey,
+    signing_public_key: Ed25519VerifyingKey,
+}
+
+impl HybridSignedDeviceKeypair {
+    /// Wraps a 128-byte packed [`SecretBuffer`] zero-copy into a [`HybridSignedDeviceKeypair`],
+    /// transiently deriving and caching all three public keys (`X25519`, `ML-KEM-768`, `Ed25519`)
+    /// while scrubbing stack frames immediately.
+    pub fn from_packed_secret_buffer(secret: SecretBuffer) -> Result<Self, CliError> {
+        let len = secret.try_as_slice()?.len();
+        if len != HYBRID_SIGNED_KEYSTORE_PLAINTEXT_LEN {
+            return Err(CliError::Config(format!(
+                "decrypted v3 hybrid signed keystore length mismatch: expected {HYBRID_SIGNED_KEYSTORE_PLAINTEXT_LEN}, got {len}"
+            )));
+        }
+        let public_key = derive_hybrid_public_key_from_packed_v3(&secret)?;
+        let signing_public_key = ed25519_verifying_key_from_packed_v3(&secret)?;
+        Ok(Self {
+            secret,
+            public_key,
+            signing_public_key,
+        })
+    }
+
+    /// Returns the cached [`HybridPublicKey`] (`X25519` + `ML-KEM-768`).
+    #[must_use]
+    pub const fn public_key(&self) -> &HybridPublicKey {
+        &self.public_key
+    }
+
+    /// Returns the cached 32-byte [`X25519PublicKey`].
+    #[must_use]
+    pub const fn x25519_public_key(&self) -> &X25519PublicKey {
+        &self.public_key.x25519
+    }
+
+    /// Returns the cached 32-byte Ed25519 `DPoP` verifying key (`DPK_d`).
+    #[must_use]
+    pub const fn ed25519_verifying_key(&self) -> &Ed25519VerifyingKey {
+        &self.signing_public_key
+    }
+
+    /// Signs `message` with the device's Ed25519 `DPoP` signing key (`DSK_d`) directly from
+    /// `[96..128]` of the single packed [`SecretBuffer`], scrubbing transient stack frames
+    /// immediately and allocating zero additional pinned pages.
+    pub fn sign_ed25519(&self, message: &[u8]) -> Result<Ed25519Signature, CryptoError> {
+        ed25519_sign_with_packed_v3(&self.secret, message)
+    }
+
+    /// Returns a read-only reference to the single 128-byte packed [`SecretBuffer`].
+    #[must_use]
+    pub const fn packed_secret(&self) -> &SecretBuffer {
+        &self.secret
+    }
+
+    /// Returns the exact number of OS-allocated bytes occupied by the single packed [`SecretBuffer`].
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        self.secret.allocated_bytes()
+    }
+
+    /// Returns `true` if the underlying private key page is OS-locked against swap.
+    #[must_use]
+    pub fn is_locked(&self) -> bool {
+        self.secret.is_locked()
+    }
+
+    /// Returns the [`MemoryLockPolicy`] used to allocate this keypair.
+    #[must_use]
+    pub fn policy(&self) -> MemoryLockPolicy {
+        self.secret.policy()
+    }
+
+    /// Returns `true` if the underlying 128-byte secret buffer has been purged.
+    #[must_use]
+    pub fn is_purged(&self) -> bool {
+        self.secret.is_purged()
+    }
+
+    /// Immediately scrubs all 128 bytes of private key material in place.
+    pub fn purge(&mut self) {
+        self.secret.purge();
+    }
+}
+
+impl Zeroize for HybridSignedDeviceKeypair {
+    fn zeroize(&mut self) {
+        self.purge();
+    }
+}
+
+impl Drop for HybridSignedDeviceKeypair {
+    fn drop(&mut self) {
+        self.purge();
+    }
+}
+
+impl ZeroizeOnDrop for HybridSignedDeviceKeypair {}
+
+impl Purgeable for HybridSignedDeviceKeypair {
+    fn purge(&mut self) {
+        Self::purge(self);
+    }
+
+    fn is_purged(&self) -> bool {
+        Self::is_purged(self)
+    }
+}
+
+impl fmt::Debug for HybridSignedDeviceKeypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HybridSignedDeviceKeypair")
+            .field("algorithm", &DEVICE_KEY_ALGORITHM_X25519_MLKEM768)
+            .field("signing_algorithm", &SIGNING_ALGORITHM_ED25519)
+            .field("is_locked", &self.secret.is_locked())
+            .field("is_purged", &self.secret.is_purged())
+            .field("secret_material", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Unlocked in-memory device keypair supporting v3 Post-Quantum Hybrid + Ed25519 `DPoP`
+/// signing (`X25519 + ML-KEM-768 + Ed25519` in 1 pinned OS page), legacy v2 Post-Quantum Hybrid
+/// (`X25519 + ML-KEM-768`), and legacy v1 classical (`X25519`) keystores.
 ///
 /// Intentionally does NOT implement `Serialize` or `Clone`, redacts all secret
 /// material in `Debug`, and zeroizes all pinned buffers on drop or [`Purgeable::purge`].
 pub enum UnlockedDeviceKeypair {
     /// Legacy v1 classical X25519 device keypair.
     Classical(ClientKeyPair),
-    /// Post-Quantum Hybrid v2 `X25519 + ML-KEM-768` device keypair.
+    /// Legacy Post-Quantum Hybrid v2 `X25519 + ML-KEM-768` device keypair (no `DPoP` signing key).
     Hybrid(Box<HybridClientKeyPair>),
+    /// Post-Quantum Hybrid v3 `X25519 + ML-KEM-768` + Ed25519 `DPoP` signing device keypair
+    /// stored in a single 128-byte [`SecretBuffer`] (1 pinned OS page steady-state).
+    HybridSigned(Box<HybridSignedDeviceKeypair>),
 }
 
 impl UnlockedDeviceKeypair {
-    /// Returns the X25519 private key component (available on both classical and hybrid devices
-    /// so hybrid devices seamlessly unwrap pre-migration classical envelopes).
+    /// Returns the standalone [`X25519SecretKey`] when unlocked from a v1 or v2 keystore.
+    ///
+    /// Returns `None` for v3 [`Self::HybridSigned`] keypairs, which keep all 128 secret bytes in
+    /// one pinned [`SecretBuffer`] and unwrap via [`Self::unwrap_file_envelope`] /
+    /// [`Self::unwrap_workspace_envelope`].
     #[must_use]
-    pub fn x25519_secret_key(&self) -> &X25519SecretKey {
+    pub fn x25519_secret_key(&self) -> Option<&X25519SecretKey> {
         match self {
-            Self::Classical(kp) => kp.secret_key(),
-            Self::Hybrid(kp) => kp.x25519_secret_key(),
+            Self::Classical(kp) => Some(kp.secret_key()),
+            Self::Hybrid(kp) => Some(kp.x25519_secret_key()),
+            Self::HybridSigned(_) => None,
         }
     }
 
@@ -91,32 +243,217 @@ impl UnlockedDeviceKeypair {
         match self {
             Self::Classical(kp) => kp.public_key(),
             Self::Hybrid(kp) => &kp.public_key().x25519,
+            Self::HybridSigned(kp) => kp.x25519_public_key(),
         }
     }
 
-    /// Returns the underlying [`HybridClientKeyPair`] if this device is PQ-hybrid capable.
+    /// Returns the underlying v2 [`HybridClientKeyPair`] if this device unlocked a v2 keystore.
     #[must_use]
     pub fn hybrid_keypair(&self) -> Option<&HybridClientKeyPair> {
         match self {
-            Self::Classical(_) => None,
+            Self::Classical(_) | Self::HybridSigned(_) => None,
             Self::Hybrid(kp) => Some(kp.as_ref()),
         }
     }
 
-    /// Returns the [`HybridPublicKey`] if this device is PQ-hybrid capable.
+    /// Returns the underlying v3 [`HybridSignedDeviceKeypair`] if this device unlocked a v3 keystore.
+    #[must_use]
+    pub fn hybrid_signed_keypair(&self) -> Option<&HybridSignedDeviceKeypair> {
+        match self {
+            Self::HybridSigned(kp) => Some(kp.as_ref()),
+            Self::Classical(_) | Self::Hybrid(_) => None,
+        }
+    }
+
+    /// Returns the [`HybridPublicKey`] if this device is PQ-hybrid capable (v2 or v3).
     #[must_use]
     pub fn hybrid_public_key(&self) -> Option<&HybridPublicKey> {
         match self {
             Self::Classical(_) => None,
             Self::Hybrid(kp) => Some(kp.public_key()),
+            Self::HybridSigned(kp) => Some(kp.public_key()),
         }
     }
 
     /// Returns `true` if this unlocked device keypair supports Post-Quantum Hybrid
-    /// `X25519 + ML-KEM-768`.
+    /// `X25519 + ML-KEM-768` (v2 or v3).
     #[must_use]
     pub const fn is_hybrid(&self) -> bool {
-        matches!(self, Self::Hybrid(_))
+        matches!(self, Self::Hybrid(_) | Self::HybridSigned(_))
+    }
+
+    /// Returns `true` if this unlocked device keypair carries a v3 Ed25519 `DPoP` signing key.
+    #[must_use]
+    pub const fn has_signing_key(&self) -> bool {
+        matches!(self, Self::HybridSigned(_))
+    }
+
+    /// Returns the 32-byte Ed25519 `DPoP` verifying key (`DPK_d`) if unlocked from a v3 keystore.
+    #[must_use]
+    pub fn ed25519_verifying_key(&self) -> Option<&Ed25519VerifyingKey> {
+        match self {
+            Self::HybridSigned(kp) => Some(kp.ed25519_verifying_key()),
+            Self::Classical(_) | Self::Hybrid(_) => None,
+        }
+    }
+
+    /// Signs `message` using the device's v3 Ed25519 `DPoP` signing key (`DSK_d`).
+    ///
+    /// Fails closed with [`CryptoError::InvalidSignature`] if called on a legacy v1/v2 keystore,
+    /// or [`CryptoError::SecretPurged`] if the v3 keypair has been purged.
+    pub fn sign_ed25519(&self, message: &[u8]) -> Result<Ed25519Signature, CryptoError> {
+        match self {
+            Self::HybridSigned(kp) => kp.sign_ed25519(message),
+            Self::Classical(_) | Self::Hybrid(_) => Err(CryptoError::InvalidSignature(
+                "legacy v1/v2 device keystore does not contain an Ed25519 DPoP signing key"
+                    .to_owned(),
+            )),
+        }
+    }
+
+    /// Unwraps a [`FileKeyEnvelope`] (hybrid or classical) dispatching seamlessly across
+    /// v1 [`Self::Classical`], v2 [`Self::Hybrid`], and v3 [`Self::HybridSigned`] (using
+    /// zero-extra-page packed v3 unwrap helpers).
+    #[allow(clippy::too_many_arguments)]
+    pub fn unwrap_file_envelope(
+        &self,
+        envelope: &FileKeyEnvelope,
+        expected_workspace_id: &str,
+        expected_resource_id: &str,
+        expected_device_id: &str,
+        expected_key_version: u32,
+        policy: MemoryLockPolicy,
+    ) -> Result<SecretBuffer, CliError> {
+        if expected_key_version == 0 {
+            return Err(CliError::Crypto(CryptoError::EnvelopeValidationFailed(
+                "expected file_key_version must be >= 1".to_owned(),
+            )));
+        }
+        if envelope.file_key_version != expected_key_version {
+            return Err(CliError::Crypto(CryptoError::EnvelopeValidationFailed(
+                format!(
+                    "file_key_version mismatch: expected {expected_key_version}, envelope contained {}",
+                    envelope.file_key_version
+                ),
+            )));
+        }
+        if envelope.wrapped_key.algorithm.is_hybrid() {
+            match self {
+                Self::Hybrid(kp) => Ok(envelope.unwrap_hybrid_expected(
+                    kp,
+                    expected_workspace_id,
+                    expected_resource_id,
+                    expected_device_id,
+                    expected_key_version,
+                    policy,
+                )?),
+                Self::HybridSigned(kp) => Ok(envelope.unwrap_hybrid_expected_from_packed_v3(
+                    kp.packed_secret(),
+                    expected_workspace_id,
+                    expected_resource_id,
+                    expected_device_id,
+                    expected_key_version,
+                    policy,
+                )?),
+                Self::Classical(_) => Err(CliError::CapabilityDenied(format!(
+                    "device `{expected_device_id}` unlocked a legacy classical v1 keystore and cannot unwrap Post-Quantum Hybrid envelope `{}`",
+                    envelope.wrapped_key.algorithm
+                ))),
+            }
+        } else {
+            match self {
+                Self::Classical(kp) => Ok(envelope.unwrap(
+                    kp.secret_key(),
+                    expected_workspace_id,
+                    expected_resource_id,
+                    expected_device_id,
+                    policy,
+                )?),
+                Self::Hybrid(kp) => Ok(envelope.unwrap(
+                    kp.x25519_secret_key(),
+                    expected_workspace_id,
+                    expected_resource_id,
+                    expected_device_id,
+                    policy,
+                )?),
+                Self::HybridSigned(kp) => Ok(envelope.unwrap_from_packed_v3(
+                    kp.packed_secret(),
+                    expected_workspace_id,
+                    expected_resource_id,
+                    expected_device_id,
+                    policy,
+                )?),
+            }
+        }
+    }
+
+    /// Unwraps a [`WorkspaceKeyEnvelope`] (hybrid or classical) dispatching seamlessly across
+    /// v1 [`Self::Classical`], v2 [`Self::Hybrid`], and v3 [`Self::HybridSigned`] (using
+    /// zero-extra-page packed v3 unwrap helpers).
+    pub fn unwrap_workspace_envelope(
+        &self,
+        envelope: &WorkspaceKeyEnvelope,
+        expected_workspace_id: &str,
+        expected_device_id: &str,
+        expected_key_version: u32,
+        policy: MemoryLockPolicy,
+    ) -> Result<SecretBuffer, CliError> {
+        if expected_key_version == 0 {
+            return Err(CliError::Crypto(CryptoError::EnvelopeValidationFailed(
+                "expected workspace_key_version must be >= 1".to_owned(),
+            )));
+        }
+        if envelope.workspace_key_version != expected_key_version {
+            return Err(CliError::Crypto(CryptoError::EnvelopeValidationFailed(
+                format!(
+                    "workspace_key_version mismatch: expected {expected_key_version}, envelope contained {}",
+                    envelope.workspace_key_version
+                ),
+            )));
+        }
+        if envelope.wrapped_key.algorithm.is_hybrid() {
+            match self {
+                Self::Hybrid(kp) => Ok(envelope.unwrap_hybrid_expected(
+                    kp,
+                    expected_workspace_id,
+                    expected_device_id,
+                    expected_key_version,
+                    policy,
+                )?),
+                Self::HybridSigned(kp) => Ok(envelope.unwrap_hybrid_expected_from_packed_v3(
+                    kp.packed_secret(),
+                    expected_workspace_id,
+                    expected_device_id,
+                    expected_key_version,
+                    policy,
+                )?),
+                Self::Classical(_) => Err(CliError::CapabilityDenied(format!(
+                    "device `{expected_device_id}` unlocked a legacy classical v1 keystore and cannot unwrap Post-Quantum Hybrid envelope `{}`",
+                    envelope.wrapped_key.algorithm
+                ))),
+            }
+        } else {
+            match self {
+                Self::Classical(kp) => Ok(envelope.unwrap(
+                    kp.secret_key(),
+                    expected_workspace_id,
+                    expected_device_id,
+                    policy,
+                )?),
+                Self::Hybrid(kp) => Ok(envelope.unwrap(
+                    kp.x25519_secret_key(),
+                    expected_workspace_id,
+                    expected_device_id,
+                    policy,
+                )?),
+                Self::HybridSigned(kp) => Ok(envelope.unwrap_from_packed_v3(
+                    kp.packed_secret(),
+                    expected_workspace_id,
+                    expected_device_id,
+                    policy,
+                )?),
+            }
+        }
     }
 
     /// Returns the canonical [`DeviceKeyAlgorithm`] for this keypair.
@@ -124,7 +461,7 @@ impl UnlockedDeviceKeypair {
     pub const fn algorithm(&self) -> DeviceKeyAlgorithm {
         match self {
             Self::Classical(_) => DeviceKeyAlgorithm::X25519,
-            Self::Hybrid(_) => DeviceKeyAlgorithm::X25519MlKem768,
+            Self::Hybrid(_) | Self::HybridSigned(_) => DeviceKeyAlgorithm::X25519MlKem768,
         }
     }
 
@@ -133,7 +470,7 @@ impl UnlockedDeviceKeypair {
     pub const fn crypto_posture(&self) -> &'static str {
         match self {
             Self::Classical(_) => CRYPTO_POSTURE_CLASSICAL_X25519,
-            Self::Hybrid(_) => CRYPTO_POSTURE_PQ_HYBRID_X25519_MLKEM768,
+            Self::Hybrid(_) | Self::HybridSigned(_) => CRYPTO_POSTURE_PQ_HYBRID_X25519_MLKEM768,
         }
     }
 
@@ -143,6 +480,7 @@ impl UnlockedDeviceKeypair {
         match self {
             Self::Classical(kp) => kp.is_locked(),
             Self::Hybrid(kp) => kp.is_locked(),
+            Self::HybridSigned(kp) => kp.is_locked(),
         }
     }
 
@@ -152,6 +490,7 @@ impl UnlockedDeviceKeypair {
         match self {
             Self::Classical(kp) => kp.policy(),
             Self::Hybrid(kp) => kp.policy(),
+            Self::HybridSigned(kp) => kp.policy(),
         }
     }
 
@@ -161,6 +500,7 @@ impl UnlockedDeviceKeypair {
         match self {
             Self::Classical(kp) => kp.is_purged(),
             Self::Hybrid(kp) => kp.is_purged(),
+            Self::HybridSigned(kp) => kp.is_purged(),
         }
     }
 
@@ -169,6 +509,7 @@ impl UnlockedDeviceKeypair {
         match self {
             Self::Classical(kp) => kp.purge(),
             Self::Hybrid(kp) => kp.purge(),
+            Self::HybridSigned(kp) => kp.purge(),
         }
     }
 }
@@ -212,6 +553,13 @@ impl fmt::Debug for UnlockedDeviceKeypair {
                 .field("is_purged", &kp.is_purged())
                 .field("secret_material", &"[REDACTED]")
                 .finish(),
+            Self::HybridSigned(kp) => f
+                .debug_struct("UnlockedDeviceKeypair::HybridSigned")
+                .field("algorithm", &DEVICE_KEY_ALGORITHM_X25519_MLKEM768)
+                .field("signing_algorithm", &SIGNING_ALGORITHM_ED25519)
+                .field("is_purged", &kp.is_purged())
+                .field("secret_material", &"[REDACTED]")
+                .finish(),
         }
     }
 }
@@ -234,30 +582,39 @@ pub struct KeystoreKdfMetadata {
 /// Encrypted-at-rest local device keystore persisted at
 /// `<config-dir>/devices/<device-id>.keystore.json` with `0o600` permissions.
 ///
-/// Supports both:
-/// - `format_version == 2` (`algorithm == "x25519-mlkem768"`): seals 96 bytes
-///   (`32B X25519 scalar || 64B FIPS 203 ML-KEM-768 (d || z) seed`) and stores both public keys.
+/// Supports:
+/// - `format_version == 3` (`algorithm == "x25519-mlkem768"`, `signing_algorithm == Some("ed25519")`):
+///   seals 128 bytes (`32B X25519 scalar || 64B ML-KEM-768 (d || z) seed || 32B Ed25519 DPoP seed`)
+///   inside a single swap-pinned [`SecretBuffer`] (1 OS page steady-state).
+/// - `format_version == 2` (`algorithm == "x25519-mlkem768"`): legacy PQ hybrid keystore sealing
+///   96 bytes (`32B X25519 scalar || 64B ML-KEM-768 seed`) with no signing key.
 /// - `format_version == 1` (`algorithm == "x25519"`): legacy classical keystore sealing 32 bytes
-///   (`32B X25519 scalar`) with `public_key_mlkem768_b64: None`.
+///   (`32B X25519 scalar`) with no ML-KEM or signing key.
 ///
 /// Contains strictly public metadata, KDF parameters, and AEAD ciphertext —
 /// NEVER raw private key material.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedDeviceKeystore {
-    /// Schema format version (`KEYSTORE_FORMAT_VERSION_V1` or `KEYSTORE_FORMAT_VERSION_V2`).
+    /// Schema format version (`KEYSTORE_FORMAT_VERSION_V1`, `V2`, or `V3`).
     pub format_version: u16,
     /// Owning Veil account identifier bound into AEAD AAD.
     pub user_id: String,
     /// Validated Veil device identifier bound into AEAD AAD.
     pub device_id: String,
-    /// Asymmetric algorithm identifier (`"x25519-mlkem768"` for v2, `"x25519"` for v1).
+    /// Asymmetric KEM algorithm identifier (`"x25519-mlkem768"` for v2/v3, `"x25519"` for v1).
     pub algorithm: String,
     /// Standard Base64-encoded 32-byte X25519 public key (safe for server enrollment).
     pub public_key_b64: String,
     /// Standard Base64-encoded 1,184-byte FIPS 203 ML-KEM-768 encapsulation key
-    /// (present iff `format_version == 2` / `algorithm == "x25519-mlkem768"`).
+    /// (present iff `format_version` is `2` or `3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key_mlkem768_b64: Option<String>,
+    /// Device signing algorithm identifier (`Some("ed25519")` iff `format_version == 3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_algorithm: Option<String>,
+    /// Standard Base64-encoded 32-byte Ed25519 `DPoP` verifying key (`DPK_d`, present iff `format_version == 3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_signing_b64: Option<String>,
     /// Argon2id KDF parameters and random salt protecting the encrypted private key.
     pub kdf: KeystoreKdfMetadata,
     /// AEAD cipher suite protecting `encrypted_private_key_b64`.
@@ -269,12 +626,150 @@ pub struct EncryptedDeviceKeystore {
 }
 
 impl EncryptedDeviceKeystore {
-    /// Generates a fresh Post-Quantum Hybrid `X25519 + ML-KEM-768` device keypair (`version: 2`)
-    /// strictly inside swap-pinned [`SecretBuffer`] pages, seals the 96-byte private secret
-    /// (`32B X25519 scalar || 64B ML-KEM-768 (d || z) seed`) under an Argon2id key derived from
-    /// `passphrase` with v2 AAD binding version, `user_id`, `device_id`, `algorithm`, and both
-    /// public keys, immediately purges all in-memory secrets, and returns the encrypted keystore.
+    /// Generates a fresh Post-Quantum Hybrid `X25519 + ML-KEM-768` + Ed25519 `DPoP` signing
+    /// device keypair (`version: 3`) strictly inside a **single** 128-byte swap-pinned
+    /// [`SecretBuffer`] (`32B X25519 scalar || 64B ML-KEM-768 (d || z) seed || 32B Ed25519 seed`),
+    /// seals it under Argon2id + AES-256-GCM with v3 AAD, immediately purges all in-memory
+    /// secrets, and returns the encrypted keystore.
     pub fn generate_and_seal(
+        user_id: &UserId,
+        device_id: &DeviceId,
+        passphrase: &SecretText,
+        kdf_params: KdfParams,
+        registry: &PurgeRegistry,
+    ) -> Result<Self, CliError> {
+        let (ks, unlocked_handle) = Self::generate_and_seal_v3_with_unlocked(
+            user_id, device_id, passphrase, kdf_params, registry,
+        )?;
+        unlocked_handle.purge_now();
+        Ok(ks)
+    }
+
+    /// Generates and seals a v3 device keystore (`X25519 + ML-KEM-768 + Ed25519`) inside a
+    /// **single** 128-byte [`SecretBuffer`] (zero secret copies), returning both the sealed
+    /// keystore and a [`SharedSecretHandle`] to the unlocked [`UnlockedDeviceKeypair::HybridSigned`]
+    /// registered in `registry` so `device::enroll` can sign `device_self_pop_sig_b64` and
+    /// immediately purge the handle before awaiting network I/O.
+    pub fn generate_and_seal_v3_with_unlocked(
+        user_id: &UserId,
+        device_id: &DeviceId,
+        passphrase: &SecretText,
+        kdf_params: KdfParams,
+        registry: &PurgeRegistry,
+    ) -> Result<(Self, SharedSecretHandle<UnlockedDeviceKeypair>), CliError> {
+        if passphrase.is_empty() {
+            return Err(CliError::InvalidInput(
+                "keystore passphrase must not be empty".to_owned(),
+            ));
+        }
+
+        // Allocate the single 128-byte v3 secret buffer directly inside swap-pinned memory:
+        // [0..32]   = X25519 secret scalar
+        // [32..96]  = FIPS 203 ML-KEM-768 (d || z) seed
+        // [96..128] = RFC 8032 Ed25519 DPoP signing seed
+        let mut combined_buf = SecretBuffer::zeroed(
+            HYBRID_SIGNED_KEYSTORE_PLAINTEXT_LEN,
+            MemoryLockPolicy::BestEffort,
+        )?;
+        OsRng.fill_bytes(combined_buf.as_mut_slice());
+
+        // Move `combined_buf` zero-copy into `HybridSignedDeviceKeypair` (1 OS page steady-state).
+        let keypair = HybridSignedDeviceKeypair::from_packed_secret_buffer(combined_buf)?;
+        let public_key_b64 = BASE64_STANDARD.encode(keypair.x25519_public_key().as_bytes());
+        let public_key_mlkem768_b64 =
+            BASE64_STANDARD.encode(keypair.public_key().ml_kem_768.as_bytes());
+        let public_key_signing_b64 =
+            BASE64_STANDARD.encode(keypair.ed25519_verifying_key().as_bytes());
+
+        let unlocked_handle =
+            registry.register_secret(UnlockedDeviceKeypair::HybridSigned(Box::new(keypair)));
+
+        let mut salt = [0u8; KEYSTORE_SALT_LEN];
+        OsRng.fill_bytes(&mut salt);
+
+        let wrapping_secret = match derive_master_key(
+            passphrase.expose_secret().as_bytes(),
+            &salt,
+            &kdf_params,
+            MemoryLockPolicy::BestEffort,
+        ) {
+            Ok(secret) => secret,
+            Err(err) => {
+                unlocked_handle.purge_now();
+                return Err(err.into());
+            }
+        };
+        let wrapping_key = match PayloadKey::from_secret_buffer(wrapping_secret) {
+            Ok(key) => key,
+            Err(err) => {
+                unlocked_handle.purge_now();
+                return Err(err.into());
+            }
+        };
+        let wrapping_key_handle = registry.register_secret(wrapping_key);
+
+        let aad = keystore_v3_aad(
+            user_id.as_str(),
+            device_id.as_str(),
+            DEVICE_KEY_ALGORITHM_X25519_MLKEM768,
+            &public_key_b64,
+            &public_key_mlkem768_b64,
+            SIGNING_ALGORITHM_ED25519,
+            &public_key_signing_b64,
+        );
+
+        let ciphertext_res: Result<Vec<u8>, CliError> = unlocked_handle.with_lock(|unlocked| {
+            let packed = unlocked
+                .hybrid_signed_keypair()
+                .ok_or_else(|| {
+                    CliError::Config("internal error: expected HybridSigned keypair".to_owned())
+                })?
+                .packed_secret();
+            let secret_bytes = packed.try_as_slice()?;
+            Ok(wrapping_key_handle.with_lock(|key| {
+                encrypt_bytes_pinned(CipherSuite::Aes256Gcm, key, aad.as_bytes(), secret_bytes)
+            })?)
+        });
+
+        // Always scrub the Argon2id wrapping key immediately after sealing.
+        wrapping_key_handle.purge_now();
+
+        let ciphertext = match ciphertext_res {
+            Ok(ct) => ct,
+            Err(err) => {
+                unlocked_handle.purge_now();
+                return Err(err);
+            }
+        };
+
+        let ks = Self {
+            format_version: KEYSTORE_FORMAT_VERSION_V3,
+            user_id: user_id.as_str().to_owned(),
+            device_id: device_id.as_str().to_owned(),
+            algorithm: DEVICE_KEY_ALGORITHM_X25519_MLKEM768.to_owned(),
+            public_key_b64,
+            public_key_mlkem768_b64: Some(public_key_mlkem768_b64),
+            signing_algorithm: Some(SIGNING_ALGORITHM_ED25519.to_owned()),
+            public_key_signing_b64: Some(public_key_signing_b64),
+            kdf: KeystoreKdfMetadata {
+                algorithm: "argon2id".to_owned(),
+                salt_b64: BASE64_STANDARD.encode(salt),
+                memory_cost_kib: kdf_params.memory_cost_kib(),
+                time_cost: kdf_params.time_cost(),
+                parallelism: kdf_params.parallelism(),
+            },
+            cipher_suite: CipherSuite::Aes256Gcm,
+            encrypted_private_key_b64: BASE64_STANDARD.encode(ciphertext),
+            created_at: Utc::now(),
+        };
+        Ok((ks, unlocked_handle))
+    }
+
+    /// Generates a legacy Post-Quantum Hybrid `X25519 + ML-KEM-768` device keystore (`version: 2`,
+    /// without an Ed25519 `DPoP` signing key) strictly for backward-compatibility and rolling
+    /// upgrade testing.
+    #[allow(clippy::too_many_lines)]
+    pub fn generate_and_seal_v2(
         user_id: &UserId,
         device_id: &DeviceId,
         passphrase: &SecretText,
@@ -383,6 +878,8 @@ impl EncryptedDeviceKeystore {
             algorithm: DEVICE_KEY_ALGORITHM_X25519_MLKEM768.to_owned(),
             public_key_b64,
             public_key_mlkem768_b64: Some(public_key_mlkem768_b64),
+            signing_algorithm: None,
+            public_key_signing_b64: None,
             kdf: KeystoreKdfMetadata {
                 algorithm: "argon2id".to_owned(),
                 salt_b64: BASE64_STANDARD.encode(salt),
@@ -471,6 +968,8 @@ impl EncryptedDeviceKeystore {
             algorithm: DEVICE_KEY_ALGORITHM_X25519.to_owned(),
             public_key_b64,
             public_key_mlkem768_b64: None,
+            signing_algorithm: None,
+            public_key_signing_b64: None,
             kdf: KeystoreKdfMetadata {
                 algorithm: "argon2id".to_owned(),
                 salt_b64: BASE64_STANDARD.encode(salt),
@@ -492,7 +991,7 @@ impl EncryptedDeviceKeystore {
         write_secure_file_atomic(path, &bytes)
     }
 
-    /// Loads an encrypted device keystore (`version: 1` or `version: 2`) from `path`
+    /// Loads an encrypted device keystore (`version: 1`, `2`, or `3`) from `path`
     /// and validates format/algorithm/public-key metadata consistency fail-closed.
     pub fn load(path: &Path) -> Result<Self, CliError> {
         let bytes = fs::read(path)?;
@@ -504,7 +1003,8 @@ impl EncryptedDeviceKeystore {
     }
 
     /// Validates that `user_id`, `device_id`, `format_version`, `algorithm`,
-    /// `public_key_b64`, and `public_key_mlkem768_b64` are mutually consistent and parse cleanly.
+    /// `public_key_b64`, `public_key_mlkem768_b64`, `signing_algorithm`, and
+    /// `public_key_signing_b64` are mutually consistent and parse cleanly.
     pub fn validate_metadata(&self) -> Result<DeviceKeyAlgorithm, CliError> {
         let _ = UserId::new(&self.user_id)?;
         let _ = DeviceId::new(&self.device_id)?;
@@ -523,6 +1023,12 @@ impl EncryptedDeviceKeystore {
                             .to_owned(),
                     ));
                 }
+                if self.signing_algorithm.is_some() || self.public_key_signing_b64.is_some() {
+                    return Err(CliError::Config(
+                        "v1 classical device keystore must not contain signing key metadata"
+                            .to_owned(),
+                    ));
+                }
                 Ok(DeviceKeyAlgorithm::X25519)
             }
             KEYSTORE_FORMAT_VERSION_V2 => {
@@ -536,6 +1042,38 @@ impl EncryptedDeviceKeystore {
                     return Err(CliError::Config(
                         "v2 hybrid device keystore is missing required public_key_mlkem768_b64"
                             .to_owned(),
+                    ));
+                }
+                if self.signing_algorithm.is_some() || self.public_key_signing_b64.is_some() {
+                    return Err(CliError::Config(
+                        "v2 hybrid device keystore must not contain signing key metadata"
+                            .to_owned(),
+                    ));
+                }
+                Ok(DeviceKeyAlgorithm::X25519MlKem768)
+            }
+            KEYSTORE_FORMAT_VERSION_V3 => {
+                if self.algorithm != DEVICE_KEY_ALGORITHM_X25519_MLKEM768 {
+                    return Err(CliError::Config(format!(
+                        "v3 device keystore must use algorithm `{DEVICE_KEY_ALGORITHM_X25519_MLKEM768}`, got `{}`",
+                        self.algorithm
+                    )));
+                }
+                if self.mlkem768_public_key()?.is_none() {
+                    return Err(CliError::Config(
+                        "v3 hybrid device keystore is missing required public_key_mlkem768_b64"
+                            .to_owned(),
+                    ));
+                }
+                if self.signing_algorithm.as_deref() != Some(SIGNING_ALGORITHM_ED25519) {
+                    return Err(CliError::Config(format!(
+                        "v3 device keystore must use signing_algorithm `{SIGNING_ALGORITHM_ED25519}`, got `{:?}`",
+                        self.signing_algorithm
+                    )));
+                }
+                if self.signing_public_key()?.is_none() {
+                    return Err(CliError::Config(
+                        "v3 device keystore is missing required public_key_signing_b64".to_owned(),
                     ));
                 }
                 Ok(DeviceKeyAlgorithm::X25519MlKem768)
@@ -560,12 +1098,24 @@ impl EncryptedDeviceKeystore {
         }
     }
 
-    /// Returns `true` if this keystore is a `version: 2` hybrid `X25519 + ML-KEM-768` keystore.
+    /// Returns `true` if this keystore is a `version: 2` or `version: 3` hybrid
+    /// `X25519 + ML-KEM-768` keystore.
     #[must_use]
     pub fn is_hybrid(&self) -> bool {
-        self.format_version == KEYSTORE_FORMAT_VERSION_V2
-            && self.algorithm == DEVICE_KEY_ALGORITHM_X25519_MLKEM768
+        matches!(
+            self.format_version,
+            KEYSTORE_FORMAT_VERSION_V2 | KEYSTORE_FORMAT_VERSION_V3
+        ) && self.algorithm == DEVICE_KEY_ALGORITHM_X25519_MLKEM768
             && self.public_key_mlkem768_b64.is_some()
+    }
+
+    /// Returns `true` if this keystore is a `version: 3` keystore carrying an Ed25519 `DPoP`
+    /// signing key.
+    #[must_use]
+    pub fn has_signing_key(&self) -> bool {
+        self.format_version == KEYSTORE_FORMAT_VERSION_V3
+            && self.signing_algorithm.as_deref() == Some(SIGNING_ALGORITHM_ED25519)
+            && self.public_key_signing_b64.is_some()
     }
 
     /// Decodes and returns the 32-byte [`X25519PublicKey`] stored in this keystore.
@@ -589,7 +1139,18 @@ impl EncryptedDeviceKeystore {
         Ok(Some(MlKem768PublicKey::try_from_slice(&raw)?))
     }
 
-    /// Decodes and returns the [`HybridPublicKey`] if this is a v2 hybrid keystore.
+    /// Decodes and strictly validates the 32-byte [`Ed25519VerifyingKey`] (`DPK_d`) if present.
+    pub fn signing_public_key(&self) -> Result<Option<Ed25519VerifyingKey>, CliError> {
+        let Some(encoded) = self.public_key_signing_b64.as_deref() else {
+            return Ok(None);
+        };
+        let raw = BASE64_STANDARD.decode(encoded.trim()).map_err(|_| {
+            CliError::Config("keystore public_key_signing_b64 is invalid base64".to_owned())
+        })?;
+        Ok(Some(Ed25519VerifyingKey::try_from_slice(&raw)?))
+    }
+
+    /// Decodes and returns the [`HybridPublicKey`] if this is a v2 or v3 hybrid keystore.
     pub fn hybrid_public_key(&self) -> Result<Option<HybridPublicKey>, CliError> {
         match self.validate_metadata()? {
             DeviceKeyAlgorithm::X25519 => Ok(None),
@@ -597,7 +1158,7 @@ impl EncryptedDeviceKeystore {
                 let x25519 = self.public_key()?;
                 let ml_kem_768 = self.mlkem768_public_key()?.ok_or_else(|| {
                     CliError::Config(
-                        "v2 hybrid device keystore is missing required public_key_mlkem768_b64"
+                        "hybrid device keystore is missing required public_key_mlkem768_b64"
                             .to_owned(),
                     )
                 })?;
@@ -606,7 +1167,7 @@ impl EncryptedDeviceKeystore {
         }
     }
 
-    /// Unlocks this encrypted keystore (`version: 1` or `version: 2`) using `passphrase`
+    /// Unlocks this encrypted keystore (`version: 1`, `2`, or `3`) using `passphrase`
     /// and [`MemoryLockPolicy::BestEffort`], returning the recovered swap-pinned
     /// [`UnlockedDeviceKeypair`] and verifying that all derived public keys match the
     /// authenticated keystore metadata fail-closed.
@@ -621,6 +1182,10 @@ impl EncryptedDeviceKeystore {
     /// Unlocks this encrypted keystore using `passphrase` under the explicit
     /// [`MemoryLockPolicy`] across key derivation, AEAD decryption, and all recovered
     /// secret key buffers.
+    ///
+    /// For v3 keystores, moves the decrypted 128-byte [`SecretBuffer`] zero-copy into
+    /// [`HybridSignedDeviceKeypair`] (**1 pinned OS page steady-state**) and verifies all three
+    /// recomputed public keys (`X25519`, `ML-KEM-768`, `Ed25519`) fail-closed.
     ///
     /// When `policy == MemoryLockPolicy::Required`, any OS page-locking denial
     /// (`RLIMIT_MEMLOCK` / Windows working-set quota exhaustion) fails closed with
@@ -640,7 +1205,7 @@ impl EncryptedDeviceKeystore {
             )));
         }
 
-        let device_algorithm = self.validate_metadata()?;
+        let _device_algorithm = self.validate_metadata()?;
 
         let salt = BASE64_STANDARD
             .decode(self.kdf.salt_b64.trim())
@@ -655,12 +1220,19 @@ impl EncryptedDeviceKeystore {
             .map_err(|_| {
                 CliError::Config("keystore encrypted_private_key_b64 is invalid base64".to_owned())
             })?;
+        let header = inspect_header(&ciphertext)?;
+        if header.cipher_suite != self.cipher_suite {
+            return Err(CliError::Config(format!(
+                "keystore ciphertext cipher_suite {:?} does not match declared cipher_suite {:?}",
+                header.cipher_suite, self.cipher_suite
+            )));
+        }
 
-        let aad = match device_algorithm {
-            DeviceKeyAlgorithm::X25519 => {
+        let aad = match self.format_version {
+            KEYSTORE_FORMAT_VERSION_V1 => {
                 keystore_v1_aad(&self.user_id, &self.device_id, &self.public_key_b64)
             }
-            DeviceKeyAlgorithm::X25519MlKem768 => {
+            KEYSTORE_FORMAT_VERSION_V2 => {
                 let mlkem_b64 = self.public_key_mlkem768_b64.as_deref().ok_or_else(|| {
                     CliError::Config(
                         "v2 hybrid device keystore is missing required public_key_mlkem768_b64"
@@ -674,6 +1246,38 @@ impl EncryptedDeviceKeystore {
                     &self.public_key_b64,
                     mlkem_b64,
                 )
+            }
+            KEYSTORE_FORMAT_VERSION_V3 => {
+                let mlkem_b64 = self.public_key_mlkem768_b64.as_deref().ok_or_else(|| {
+                    CliError::Config(
+                        "v3 hybrid device keystore is missing required public_key_mlkem768_b64"
+                            .to_owned(),
+                    )
+                })?;
+                let signing_alg = self.signing_algorithm.as_deref().ok_or_else(|| {
+                    CliError::Config(
+                        "v3 device keystore is missing required signing_algorithm".to_owned(),
+                    )
+                })?;
+                let signing_pk_b64 = self.public_key_signing_b64.as_deref().ok_or_else(|| {
+                    CliError::Config(
+                        "v3 device keystore is missing required public_key_signing_b64".to_owned(),
+                    )
+                })?;
+                keystore_v3_aad(
+                    &self.user_id,
+                    &self.device_id,
+                    &self.algorithm,
+                    &self.public_key_b64,
+                    mlkem_b64,
+                    signing_alg,
+                    signing_pk_b64,
+                )
+            }
+            other => {
+                return Err(CliError::Config(format!(
+                    "unsupported device keystore version {other}"
+                )));
             }
         };
 
@@ -691,10 +1295,9 @@ impl EncryptedDeviceKeystore {
         wrapping_key_handle.purge_now();
         let decrypted = decrypted_res?;
 
-        let decrypted_slice = decrypted.try_as_slice()?;
-
-        match device_algorithm {
-            DeviceKeyAlgorithm::X25519 => {
+        match self.format_version {
+            KEYSTORE_FORMAT_VERSION_V1 => {
+                let decrypted_slice = decrypted.try_as_slice()?;
                 if decrypted_slice.len() != X25519_SECRET_KEY_LEN {
                     return Err(CliError::Config(format!(
                         "decrypted v1 keystore scalar length mismatch: expected {X25519_SECRET_KEY_LEN}, got {}",
@@ -717,7 +1320,8 @@ impl EncryptedDeviceKeystore {
 
                 Ok(UnlockedDeviceKeypair::Classical(keypair))
             }
-            DeviceKeyAlgorithm::X25519MlKem768 => {
+            KEYSTORE_FORMAT_VERSION_V2 => {
+                let decrypted_slice = decrypted.try_as_slice()?;
                 if decrypted_slice.len() != HYBRID_KEYSTORE_PLAINTEXT_LEN {
                     return Err(CliError::Config(format!(
                         "decrypted v2 hybrid keystore length mismatch: expected {HYBRID_KEYSTORE_PLAINTEXT_LEN}, got {}",
@@ -757,6 +1361,47 @@ impl EncryptedDeviceKeystore {
 
                 Ok(UnlockedDeviceKeypair::Hybrid(Box::new(keypair)))
             }
+            KEYSTORE_FORMAT_VERSION_V3 => {
+                // Zero-copy move of the decrypted 128-byte SecretBuffer directly into
+                // HybridSignedDeviceKeypair (1 pinned OS page steady-state; zero extra SecretBuffers).
+                let keypair = HybridSignedDeviceKeypair::from_packed_secret_buffer(decrypted)?;
+
+                let expected_x25519 = self.public_key()?;
+                let expected_mlkem = self.mlkem768_public_key()?.ok_or_else(|| {
+                    CliError::Config(
+                        "v3 hybrid device keystore is missing required public_key_mlkem768_b64"
+                            .to_owned(),
+                    )
+                })?;
+                let expected_signing = self.signing_public_key()?.ok_or_else(|| {
+                    CliError::Config(
+                        "v3 device keystore is missing required public_key_signing_b64".to_owned(),
+                    )
+                })?;
+
+                if keypair.x25519_public_key().as_bytes() != expected_x25519.as_bytes() {
+                    return Err(CliError::Config(
+                        "decrypted X25519 private key does not match stored public key".to_owned(),
+                    ));
+                }
+                if keypair.public_key().ml_kem_768.as_bytes() != expected_mlkem.as_bytes() {
+                    return Err(CliError::Config(
+                        "decrypted ML-KEM-768 seed does not match stored public_key_mlkem768"
+                            .to_owned(),
+                    ));
+                }
+                if keypair.ed25519_verifying_key().as_bytes() != expected_signing.as_bytes() {
+                    return Err(CliError::Config(
+                        "decrypted Ed25519 DPoP seed does not match stored public_key_signing_b64"
+                            .to_owned(),
+                    ));
+                }
+
+                Ok(UnlockedDeviceKeypair::HybridSigned(Box::new(keypair)))
+            }
+            other => Err(CliError::Config(format!(
+                "unsupported device keystore version {other}"
+            ))),
         }
     }
 
@@ -784,20 +1429,37 @@ fn keystore_v2_aad(
     )
 }
 
+fn keystore_v3_aad(
+    user_id: &str,
+    device_id: &str,
+    algorithm: &str,
+    public_key_b64: &str,
+    public_key_mlkem768_b64: &str,
+    signing_algorithm: &str,
+    public_key_signing_b64: &str,
+) -> String {
+    format!(
+        "veil-cli:device-keystore:v{KEYSTORE_FORMAT_VERSION_V3}:{user_id}:{device_id}:{algorithm}:{public_key_b64}:{public_key_mlkem768_b64}:{signing_algorithm}:{public_key_signing_b64}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
-    use veil_crypto::{CryptoError, ML_KEM_768_PUBLIC_KEY_LEN};
+    use veil_crypto::{
+        CryptoError, ED25519_PUBLIC_KEY_LEN, Ed25519SigningKey, ML_KEM_768_PUBLIC_KEY_LEN,
+    };
 
     use super::*;
 
     #[test]
-    fn keystore_v2_hybrid_roundtrip_and_tamper_rejection() {
+    #[allow(clippy::too_many_lines)]
+    fn keystore_v3_hybrid_signed_roundtrip_single_page_and_tamper_rejection() {
         let tmp = tempdir().unwrap();
-        let path = tmp.path().join("dev_hybrid_01.keystore.json");
+        let path = tmp.path().join("dev_v3_01.keystore.json");
         let registry = PurgeRegistry::new();
         let user_id = UserId::new("usr_alice").unwrap();
-        let device_id = DeviceId::new("dev_hybrid_01").unwrap();
+        let device_id = DeviceId::new("dev_v3_01").unwrap();
         let passphrase = SecretText::new("CorrectHorseBatteryStaple!42");
         let wrong_passphrase = SecretText::new("WrongPassphrase!999999");
         let fast_kdf = KdfParams::new(1024, 1, 1).unwrap();
@@ -810,15 +1472,23 @@ mod tests {
             &registry,
         )
         .unwrap();
-        assert_eq!(ks.format_version, KEYSTORE_FORMAT_VERSION_V2);
+        assert_eq!(ks.format_version, KEYSTORE_FORMAT_VERSION_V3);
+        assert_eq!(KEYSTORE_FORMAT_VERSION, KEYSTORE_FORMAT_VERSION_V3);
         assert_eq!(ks.algorithm, DEVICE_KEY_ALGORITHM_X25519_MLKEM768);
+        assert_eq!(
+            ks.signing_algorithm.as_deref(),
+            Some(SIGNING_ALGORITHM_ED25519)
+        );
         assert!(ks.is_hybrid());
+        assert!(ks.has_signing_key());
         assert_eq!(
             ks.crypto_posture().unwrap(),
             CRYPTO_POSTURE_PQ_HYBRID_X25519_MLKEM768
         );
         let mlkem_pk = ks.mlkem768_public_key().unwrap().unwrap();
         assert_eq!(mlkem_pk.as_bytes().len(), ML_KEM_768_PUBLIC_KEY_LEN);
+        let signing_pk = ks.signing_public_key().unwrap().unwrap();
+        assert_eq!(signing_pk.as_bytes().len(), ED25519_PUBLIC_KEY_LEN);
 
         ks.save(&path).unwrap();
 
@@ -832,6 +1502,227 @@ mod tests {
         let loaded = EncryptedDeviceKeystore::load(&path).unwrap();
         let mut unlocked = loaded.unlock(&passphrase, &registry).unwrap();
         assert!(unlocked.is_hybrid());
+        assert!(unlocked.has_signing_key());
+        assert!(unlocked.hybrid_keypair().is_none());
+        assert!(unlocked.x25519_secret_key().is_none());
+        assert_eq!(unlocked.algorithm(), DeviceKeyAlgorithm::X25519MlKem768);
+        assert_eq!(
+            unlocked.crypto_posture(),
+            CRYPTO_POSTURE_PQ_HYBRID_X25519_MLKEM768
+        );
+
+        // Single-SecretBuffer 1-OS-page steady-state guarantee (ADR-005 §3.1.2).
+        let one_os_page = SecretBuffer::zeroed(1, MemoryLockPolicy::NoLock)
+            .unwrap()
+            .allocated_bytes();
+        let hs = unlocked.hybrid_signed_keypair().unwrap();
+        assert_eq!(
+            hs.allocated_bytes(),
+            one_os_page,
+            "v3 HybridSignedDeviceKeypair must occupy exactly 1 OS page steady-state"
+        );
+
+        assert_eq!(
+            BASE64_STANDARD.encode(unlocked.x25519_public_key().as_bytes()),
+            loaded.public_key_b64
+        );
+        assert_eq!(
+            BASE64_STANDARD.encode(unlocked.hybrid_public_key().unwrap().ml_kem_768.as_bytes()),
+            loaded.public_key_mlkem768_b64.as_deref().unwrap()
+        );
+        assert_eq!(
+            BASE64_STANDARD.encode(unlocked.ed25519_verifying_key().unwrap().as_bytes()),
+            loaded.public_key_signing_b64.as_deref().unwrap()
+        );
+
+        // Sign and strictly verify with Ed25519 DPoP keypair.
+        let msg = b"veil-v1-http-dpop\nGET\n/v1/test\ndev_v3_01\n1700000000\nnonce";
+        let sig = unlocked.sign_ed25519(msg).unwrap();
+        unlocked
+            .ed25519_verifying_key()
+            .unwrap()
+            .verify_strict(msg, &sig)
+            .unwrap();
+        assert!(
+            unlocked
+                .ed25519_verifying_key()
+                .unwrap()
+                .verify_strict(b"tampered", &sig)
+                .is_err()
+        );
+
+        let debug_str = format!("{unlocked:?}");
+        assert!(debug_str.contains("[REDACTED]"));
+        assert!(!unlocked.is_purged());
+        unlocked.purge();
+        assert!(unlocked.is_purged());
+        assert!(matches!(
+            unlocked.sign_ed25519(msg).unwrap_err(),
+            CryptoError::SecretPurged
+        ));
+
+        // Wrong passphrase must fail AEAD authentication.
+        assert!(matches!(
+            loaded.unlock(&wrong_passphrase, &registry).unwrap_err(),
+            CliError::Crypto(CryptoError::AuthenticationFailed)
+        ));
+
+        // Transplanting device_id must fail AAD check.
+        let mut tampered_device = loaded.clone();
+        tampered_device.device_id = "dev_other_99".to_owned();
+        assert!(matches!(
+            tampered_device.unlock(&passphrase, &registry).unwrap_err(),
+            CliError::Crypto(CryptoError::AuthenticationFailed)
+        ));
+
+        // Swapping ML-KEM-768 public key with another valid key must fail AAD check.
+        let other_kp = HybridClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+        let mut tampered_mlkem = loaded.clone();
+        tampered_mlkem.public_key_mlkem768_b64 =
+            Some(BASE64_STANDARD.encode(other_kp.public_key().ml_kem_768.as_bytes()));
+        assert!(matches!(
+            tampered_mlkem.unlock(&passphrase, &registry).unwrap_err(),
+            CliError::Crypto(CryptoError::AuthenticationFailed)
+        ));
+
+        // Swapping Ed25519 signing public key with another valid key must fail AAD check.
+        let other_ed = Ed25519SigningKey::generate(MemoryLockPolicy::NoLock).unwrap();
+        let mut tampered_ed = loaded.clone();
+        tampered_ed.public_key_signing_b64 =
+            Some(BASE64_STANDARD.encode(other_ed.verifying_key().unwrap().as_bytes()));
+        assert!(matches!(
+            tampered_ed.unlock(&passphrase, &registry).unwrap_err(),
+            CliError::Crypto(CryptoError::AuthenticationFailed)
+        ));
+
+        // Downgrading format_version on v3 to v2 or v1 must fail closed.
+        let mut downgraded_v2 = loaded.clone();
+        downgraded_v2.format_version = KEYSTORE_FORMAT_VERSION_V2;
+        assert!(matches!(
+            downgraded_v2.unlock(&passphrase, &registry).unwrap_err(),
+            CliError::Config(_)
+        ));
+
+        let mut stripped_signing = loaded.clone();
+        stripped_signing.format_version = KEYSTORE_FORMAT_VERSION_V2;
+        stripped_signing.signing_algorithm = None;
+        stripped_signing.public_key_signing_b64 = None;
+        assert!(matches!(
+            stripped_signing.unlock(&passphrase, &registry).unwrap_err(),
+            CliError::Crypto(CryptoError::AuthenticationFailed)
+        ));
+
+        // Invalid signing_algorithm must fail metadata validation.
+        let mut bad_sig_alg = loaded.clone();
+        bad_sig_alg.signing_algorithm = Some("rsa".to_owned());
+        assert!(matches!(
+            bad_sig_alg.validate_metadata().unwrap_err(),
+            CliError::Config(_)
+        ));
+
+        // Corrupted plaintext length (96B instead of 128B under valid v3 AAD) must fail closed.
+        let mut bad_len_ks = loaded.clone();
+        let salt = BASE64_STANDARD.decode(&bad_len_ks.kdf.salt_b64).unwrap();
+        let wrapping_secret = derive_master_key(
+            passphrase.expose_secret().as_bytes(),
+            &salt,
+            &fast_kdf,
+            MemoryLockPolicy::NoLock,
+        )
+        .unwrap();
+        let wrapping_key = PayloadKey::from_secret_buffer(wrapping_secret).unwrap();
+        let aad = keystore_v3_aad(
+            &bad_len_ks.user_id,
+            &bad_len_ks.device_id,
+            &bad_len_ks.algorithm,
+            &bad_len_ks.public_key_b64,
+            bad_len_ks.public_key_mlkem768_b64.as_deref().unwrap(),
+            bad_len_ks.signing_algorithm.as_deref().unwrap(),
+            bad_len_ks.public_key_signing_b64.as_deref().unwrap(),
+        );
+        let short_ct = encrypt_bytes_pinned(
+            CipherSuite::Aes256Gcm,
+            &wrapping_key,
+            aad.as_bytes(),
+            &[9u8; HYBRID_KEYSTORE_PLAINTEXT_LEN],
+        )
+        .unwrap();
+        bad_len_ks.encrypted_private_key_b64 = BASE64_STANDARD.encode(short_ct);
+        assert!(matches!(
+            bad_len_ks.unlock(&passphrase, &registry).unwrap_err(),
+            CliError::Config(msg) if msg.contains("expected 128")
+        ));
+
+        // Mismatched Ed25519 seed inside valid 128B ciphertext must fail post-decrypt key check.
+        let mut mismatch_ks = loaded;
+        let mismatched_plain = [0x42u8; HYBRID_SIGNED_KEYSTORE_PLAINTEXT_LEN];
+        let mismatch_ct = encrypt_bytes_pinned(
+            CipherSuite::Aes256Gcm,
+            &wrapping_key,
+            aad.as_bytes(),
+            &mismatched_plain,
+        )
+        .unwrap();
+        mismatch_ks.encrypted_private_key_b64 = BASE64_STANDARD.encode(mismatch_ct);
+        assert!(matches!(
+            mismatch_ks.unlock(&passphrase, &registry).unwrap_err(),
+            CliError::Config(msg) if msg.contains("does not match stored")
+        ));
+    }
+
+    #[test]
+    fn keystore_v2_hybrid_roundtrip_and_tamper_rejection() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("dev_hybrid_01.keystore.json");
+        let registry = PurgeRegistry::new();
+        let user_id = UserId::new("usr_alice").unwrap();
+        let device_id = DeviceId::new("dev_hybrid_01").unwrap();
+        let passphrase = SecretText::new("CorrectHorseBatteryStaple!42");
+        let wrong_passphrase = SecretText::new("WrongPassphrase!999999");
+        let fast_kdf = KdfParams::new(1024, 1, 1).unwrap();
+
+        let ks = EncryptedDeviceKeystore::generate_and_seal_v2(
+            &user_id,
+            &device_id,
+            &passphrase,
+            fast_kdf,
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(ks.format_version, KEYSTORE_FORMAT_VERSION_V2);
+        assert_eq!(ks.algorithm, DEVICE_KEY_ALGORITHM_X25519_MLKEM768);
+        assert!(ks.is_hybrid());
+        assert!(!ks.has_signing_key());
+        assert!(ks.signing_algorithm.is_none());
+        assert!(ks.public_key_signing_b64.is_none());
+        assert_eq!(
+            ks.crypto_posture().unwrap(),
+            CRYPTO_POSTURE_PQ_HYBRID_X25519_MLKEM768
+        );
+        let mlkem_pk = ks.mlkem768_public_key().unwrap().unwrap();
+        assert_eq!(mlkem_pk.as_bytes().len(), ML_KEM_768_PUBLIC_KEY_LEN);
+
+        ks.save(&path).unwrap();
+        let raw_json = fs::read_to_string(&path).unwrap();
+        assert!(!raw_json.contains("signing_algorithm"));
+        assert!(!raw_json.contains("public_key_signing_b64"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = EncryptedDeviceKeystore::load(&path).unwrap();
+        let mut unlocked = loaded.unlock(&passphrase, &registry).unwrap();
+        assert!(unlocked.is_hybrid());
+        assert!(!unlocked.has_signing_key());
+        assert!(unlocked.ed25519_verifying_key().is_none());
+        assert!(matches!(
+            unlocked.sign_ed25519(b"msg").unwrap_err(),
+            CryptoError::InvalidSignature(_)
+        ));
         assert_eq!(unlocked.algorithm(), DeviceKeyAlgorithm::X25519MlKem768);
         assert_eq!(
             unlocked.crypto_posture(),
@@ -918,6 +1809,7 @@ mod tests {
         assert_eq!(ks.algorithm, DEVICE_KEY_ALGORITHM_X25519);
         assert!(ks.public_key_mlkem768_b64.is_none());
         assert!(!ks.is_hybrid());
+        assert!(!ks.has_signing_key());
         assert_eq!(
             ks.crypto_posture().unwrap(),
             CRYPTO_POSTURE_CLASSICAL_X25519
@@ -926,10 +1818,13 @@ mod tests {
         ks.save(&path).unwrap();
         let raw_json = fs::read_to_string(&path).unwrap();
         assert!(!raw_json.contains("public_key_mlkem768_b64"));
+        assert!(!raw_json.contains("signing_algorithm"));
+        assert!(!raw_json.contains("public_key_signing_b64"));
 
         let loaded = EncryptedDeviceKeystore::load(&path).unwrap();
         let unlocked = loaded.unlock(&passphrase, &registry).unwrap();
         assert!(!unlocked.is_hybrid());
+        assert!(!unlocked.has_signing_key());
         assert!(unlocked.hybrid_keypair().is_none());
         assert_eq!(unlocked.algorithm(), DeviceKeyAlgorithm::X25519);
         assert_eq!(unlocked.crypto_posture(), CRYPTO_POSTURE_CLASSICAL_X25519);
@@ -961,7 +1856,7 @@ mod tests {
         let passphrase = SecretText::new("CorruptLenPass!42");
         let fast_kdf = KdfParams::new(1024, 1, 1).unwrap();
 
-        let mut ks = EncryptedDeviceKeystore::generate_and_seal(
+        let mut ks = EncryptedDeviceKeystore::generate_and_seal_v2(
             &user_id,
             &device_id,
             &passphrase,
@@ -1027,15 +1922,32 @@ mod tests {
     }
 
     #[test]
-    fn keystore_unlock_with_policy_required_pins_both_v1_and_v2_keys() {
+    fn keystore_unlock_with_policy_required_pins_v1_v2_and_v3_keys() {
         let registry = PurgeRegistry::new();
         let user_id = UserId::new("usr_pin_req").unwrap();
+        let device_v3 = DeviceId::new("dev_pin_req_v3").unwrap();
         let device_v2 = DeviceId::new("dev_pin_req_v2").unwrap();
         let device_v1 = DeviceId::new("dev_pin_req_v1").unwrap();
         let passphrase = SecretText::new("StrictPinningPass!2026");
         let fast_kdf = KdfParams::new(1024, 1, 1).unwrap();
 
-        let ks_v2 = EncryptedDeviceKeystore::generate_and_seal(
+        let ks_v3 = EncryptedDeviceKeystore::generate_and_seal(
+            &user_id,
+            &device_v3,
+            &passphrase,
+            fast_kdf,
+            &registry,
+        )
+        .unwrap();
+        let mut unlocked_v3 = ks_v3
+            .unlock_with_policy(&passphrase, &registry, MemoryLockPolicy::Required)
+            .unwrap();
+        assert_eq!(unlocked_v3.policy(), MemoryLockPolicy::Required);
+        assert!(unlocked_v3.is_locked());
+        assert!(unlocked_v3.has_signing_key());
+        unlocked_v3.purge();
+
+        let ks_v2 = EncryptedDeviceKeystore::generate_and_seal_v2(
             &user_id,
             &device_v2,
             &passphrase,
@@ -1077,51 +1989,101 @@ mod tests {
         if std::env::var_os(CHILD_ENV).is_some() {
             let registry = PurgeRegistry::new();
             let user_id = UserId::new("usr_lock_denial").unwrap();
-            let device_id = DeviceId::new("dev_lock_denial").unwrap();
+            let device_v2 = DeviceId::new("dev_lock_denial_v2").unwrap();
+            let device_v3 = DeviceId::new("dev_lock_denial_v3").unwrap();
             let passphrase = SecretText::new("DenialPinningPass!2026");
             let fast_kdf = KdfParams::new(1024, 1, 1).unwrap();
 
-            let ks = EncryptedDeviceKeystore::generate_and_seal(
+            let ks_v2 = EncryptedDeviceKeystore::generate_and_seal_v2(
                 &user_id,
-                &device_id,
+                &device_v2,
                 &passphrase,
                 fast_kdf,
                 &registry,
             )
             .unwrap();
 
-            // Sweep all 6 lock allocation points during v2 hybrid unlock:
-            // 0: derive_master_key, 1: derive_stream_subkey, 2: external_aad,
-            // 3: decrypt output, 4: pinned_x25519, 5: pinned_mlkem_seed.
-            for fail_after in 0..=5usize {
+            // Sweep all 5 lock allocation points during legacy v2 hybrid unlock
+            // (external_aad uses MemoryLockPolicy::NoLock):
+            // 0: derive_master_key, 1: derive_stream_subkey, 2: decrypt output,
+            // 3: pinned_x25519, 4: pinned_mlkem_seed.
+            for fail_after in 0..=4usize {
                 let op_reg = PurgeRegistry::new();
                 let _deny = ScopedMemoryLockFailureGuard::fail_after(fail_after);
-                let err = ks
+                let err = ks_v2
                     .unlock_with_policy(&passphrase, &op_reg, MemoryLockPolicy::Required)
                     .unwrap_err();
                 assert!(
                     matches!(err, CliError::Crypto(CryptoError::MemoryLockFailed(_))),
-                    "fail_after={fail_after} must fail closed with MemoryLockFailed, got {err:?}"
+                    "v2 fail_after={fail_after} must fail closed with MemoryLockFailed, got {err:?}"
                 );
                 let report = op_reg.on_file_close();
                 assert_eq!(
                     report.purged_targets, 0,
-                    "wrapping key handle must already be purged on failure at fail_after={fail_after}"
+                    "v2 wrapping key handle must already be purged on failure at fail_after={fail_after}"
                 );
             }
 
-            // Explicit BestEffort under immediate pinning denial must succeed unpinned.
+            let ks_v3 = EncryptedDeviceKeystore::generate_and_seal(
+                &user_id,
+                &device_v3,
+                &passphrase,
+                fast_kdf,
+                &registry,
+            )
+            .unwrap();
+
+            // Sweep all 3 lock allocation points during v3 zero-copy single-SecretBuffer unlock
+            // (external_aad uses MemoryLockPolicy::NoLock, achieving ADR-005 §3.1.2's exact
+            // 2 pinned OS pages peak and 1 pinned OS page steady-state):
+            // 0: derive_master_key (wrapping_key = 1 page),
+            // 1: derive_stream_subkey (ephemeral subkey dropped inside CipherEngine::new -> peak 2 pages),
+            // 2: decrypt output (128B plaintext moved zero-copy into HybridSignedDeviceKeypair -> peak 2 pages, 1 steady-state).
+            for fail_after in 0..=2usize {
+                let op_reg = PurgeRegistry::new();
+                let _deny = ScopedMemoryLockFailureGuard::fail_after(fail_after);
+                let err = ks_v3
+                    .unlock_with_policy(&passphrase, &op_reg, MemoryLockPolicy::Required)
+                    .unwrap_err();
+                assert!(
+                    matches!(err, CliError::Crypto(CryptoError::MemoryLockFailed(_))),
+                    "v3 fail_after={fail_after} must fail closed with MemoryLockFailed, got {err:?}"
+                );
+                let report = op_reg.on_file_close();
+                assert_eq!(
+                    report.purged_targets, 0,
+                    "v3 wrapping key handle must already be purged on failure at fail_after={fail_after}"
+                );
+            }
+
+            // Confirm v3 allocates strictly 3 lock points (fail_after=3 succeeds, peak 2 live pages!).
+            {
+                let op_reg = PurgeRegistry::new();
+                let _deny = ScopedMemoryLockFailureGuard::fail_after(3);
+                let mut unlocked = ks_v3
+                    .unlock_with_policy(&passphrase, &op_reg, MemoryLockPolicy::Required)
+                    .unwrap();
+                assert!(unlocked.is_locked());
+                assert!(unlocked.has_signing_key());
+                unlocked.purge();
+            }
+
+            // Explicit BestEffort under immediate pinning denial must succeed unpinned for v3.
             {
                 let op_reg = PurgeRegistry::new();
                 let _deny = ScopedMemoryLockFailureGuard::fail_immediately();
-                let mut unlocked = ks
+                let mut unlocked = ks_v3
                     .unlock_with_policy(&passphrase, &op_reg, MemoryLockPolicy::BestEffort)
                     .unwrap();
                 assert_eq!(unlocked.policy(), MemoryLockPolicy::BestEffort);
                 assert!(!unlocked.is_locked());
                 assert_eq!(
                     unlocked.x25519_public_key().as_bytes(),
-                    ks.public_key().unwrap().as_bytes()
+                    ks_v3.public_key().unwrap().as_bytes()
+                );
+                assert_eq!(
+                    unlocked.ed25519_verifying_key().unwrap().as_bytes(),
+                    ks_v3.signing_public_key().unwrap().unwrap().as_bytes()
                 );
                 unlocked.purge();
             }
@@ -1139,6 +2101,110 @@ mod tests {
         assert!(
             status.success(),
             "isolated keystore memory-lock denial child test failed: {status}"
+        );
+    }
+
+    #[test]
+    fn unwrap_classical_envelopes_enforces_expected_key_version_unconditionally() {
+        let registry = PurgeRegistry::new();
+        let user_id = UserId::new("usr_cls_ver").unwrap();
+        let device_id = DeviceId::new("dev_cls_ver").unwrap();
+        let passphrase = SecretText::new("ClassicalVerPass!2026");
+        let ks_v3 = EncryptedDeviceKeystore::generate_and_seal(
+            &user_id,
+            &device_id,
+            &passphrase,
+            KdfParams::new(1024, 1, 1).unwrap(),
+            &registry,
+        )
+        .unwrap();
+        let mut unlocked = ks_v3.unlock(&passphrase, &registry).unwrap();
+        let x25519_pk = unlocked.x25519_public_key();
+        let alg = veil_crypto::KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm;
+        let pol = MemoryLockPolicy::BestEffort;
+
+        let dek = generate_symmetric_key(pol).unwrap();
+        let file_env = FileKeyEnvelope::wrap(
+            &dek,
+            "ws_cls",
+            "doc_cls",
+            device_id.as_str(),
+            CipherSuite::Aes256Gcm,
+            3,
+            alg,
+            x25519_pk,
+        )
+        .unwrap();
+        for bad_ver in [0, 2] {
+            let err = unlocked
+                .unwrap_file_envelope(
+                    &file_env,
+                    "ws_cls",
+                    "doc_cls",
+                    device_id.as_str(),
+                    bad_ver,
+                    pol,
+                )
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                CliError::Crypto(CryptoError::EnvelopeValidationFailed(_))
+            ));
+        }
+        let unwrapped_dek = unlocked
+            .unwrap_file_envelope(&file_env, "ws_cls", "doc_cls", device_id.as_str(), 3, pol)
+            .unwrap();
+        assert_eq!(
+            unwrapped_dek.try_as_slice().unwrap(),
+            dek.try_as_slice().unwrap()
+        );
+
+        let wk = generate_symmetric_key(pol).unwrap();
+        let ws_env =
+            WorkspaceKeyEnvelope::wrap(&wk, "ws_cls", device_id.as_str(), 4, alg, x25519_pk)
+                .unwrap();
+        for bad_ver in [0, 3] {
+            let err = unlocked
+                .unwrap_workspace_envelope(&ws_env, "ws_cls", device_id.as_str(), bad_ver, pol)
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                CliError::Crypto(CryptoError::EnvelopeValidationFailed(_))
+            ));
+        }
+        let unwrapped_wk = unlocked
+            .unwrap_workspace_envelope(&ws_env, "ws_cls", device_id.as_str(), 4, pol)
+            .unwrap();
+        assert_eq!(
+            unwrapped_wk.try_as_slice().unwrap(),
+            wk.try_as_slice().unwrap()
+        );
+        unlocked.purge();
+    }
+
+    #[test]
+    fn keystore_unlock_rejects_mismatched_ciphertext_cipher_suite() {
+        let registry = PurgeRegistry::new();
+        let user_id = UserId::new("usr_suite_mismatch").unwrap();
+        let device_id = DeviceId::new("dev_suite_mismatch").unwrap();
+        let passphrase = SecretText::new("SuiteMismatchPass!2026");
+        let fast_kdf = KdfParams::new(1024, 1, 1).unwrap();
+
+        let mut ks = EncryptedDeviceKeystore::generate_and_seal(
+            &user_id,
+            &device_id,
+            &passphrase,
+            fast_kdf,
+            &registry,
+        )
+        .unwrap();
+        // Mutate the JSON-declared cipher_suite away from the stream header's Aes256Gcm.
+        ks.cipher_suite = CipherSuite::ChaCha20Poly1305;
+
+        let err = ks.unlock(&passphrase, &registry).unwrap_err();
+        assert!(
+            matches!(err, CliError::Config(ref msg) if msg.contains("cipher_suite")),
+            "expected cipher_suite mismatch error, got {err:?}"
         );
     }
 }

@@ -46,11 +46,11 @@ pub use crate::capability::{
 };
 pub use crate::client::{
     AccountSummaryDto, CreateExchangeSessionResponseDto, CreateResourceEnvelopesResponseDto,
-    DeviceKeyDto, DeviceListDto, DeviceRevokeDto, IssuedSessionDto, KeyEnvelopeAccessResponseDto,
-    KeyRotateResponseDto, RoleRevokeResponseDto, STEP_UP_HEADER, SessionProfileDto,
-    ShareResourceEnvelopesResponseDto, StepUpAssertionDto, TotpEnrollmentDto,
-    UserDevicePublicKeyDto, UserDevicePublicKeysResponseDto, VeilApiClient,
-    WorkspaceRoleAssignmentDto, WorkspaceRolesListDto, WorkspaceWrappedDekDto,
+    DEVICE_ID_HEADER, DPOP_HEADER, DeviceKeyDto, DeviceListDto, DeviceRevokeDto,
+    DeviceSelfPopProof, IssuedSessionDto, KeyEnvelopeAccessResponseDto, KeyRotateResponseDto,
+    RoleRevokeResponseDto, STEP_UP_HEADER, SessionProfileDto, ShareResourceEnvelopesResponseDto,
+    StepUpAssertionDto, TotpEnrollmentDto, UserDevicePublicKeyDto, UserDevicePublicKeysResponseDto,
+    VeilApiClient, WorkspaceRoleAssignmentDto, WorkspaceRolesListDto, WorkspaceWrappedDekDto,
     WorkspaceWrappedDekInputDto, WrappedEnvelopeInputDto, WrappedKeyEnvelopeDto,
 };
 pub use crate::commands::{CliClock, CommandContext};
@@ -65,8 +65,9 @@ pub use crate::envelope_codec::{
 pub use crate::error::CliError;
 pub use crate::keystore::{
     CRYPTO_POSTURE_CLASSICAL_X25519, CRYPTO_POSTURE_PQ_HYBRID_X25519_MLKEM768,
-    EncryptedDeviceKeystore, KEYSTORE_FORMAT_VERSION, KEYSTORE_FORMAT_VERSION_V1,
-    KEYSTORE_FORMAT_VERSION_V2, KEYSTORE_SALT_LEN, KeystoreKdfMetadata, UnlockedDeviceKeypair,
+    EncryptedDeviceKeystore, HybridSignedDeviceKeypair, KEYSTORE_FORMAT_VERSION,
+    KEYSTORE_FORMAT_VERSION_V1, KEYSTORE_FORMAT_VERSION_V2, KEYSTORE_FORMAT_VERSION_V3,
+    KEYSTORE_SALT_LEN, KeystoreKdfMetadata, UnlockedDeviceKeypair,
 };
 pub use crate::secret::{ScriptedSecretInput, SecretInput, SecretText, StdioSecretInput};
 pub use crate::session::{
@@ -467,6 +468,15 @@ pub struct DeviceRevokeArgs {
     #[arg(long)]
     pub device_id: String,
 
+    /// Optional active local caller device identifier used to sign the `DPoP` request proof
+    /// (defaults to `session.active_device_id`, falling back to `--device-id`).
+    #[arg(long)]
+    pub caller_device_id: Option<String>,
+
+    /// Read the local device keystore passphrase from stdin (when caller keystore is v3 `DPoP`).
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
     /// Read a fresh TOTP code from stdin to obtain a step-up assertion before revoking.
     #[arg(long, default_value_t = false)]
     pub totp_stdin: bool,
@@ -529,6 +539,10 @@ pub struct WorkspaceCreateArgs {
     #[arg(long)]
     pub device_id: Option<String>,
 
+    /// Read the local device keystore passphrase from stdin (required for v3 `DPoP` keystores).
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
     /// Read a fresh TOTP code from stdin to obtain a step-up assertion.
     #[arg(long, default_value_t = false)]
     pub totp_stdin: bool,
@@ -544,6 +558,10 @@ pub struct WorkspaceMountArgs {
     /// Override the active local device identifier.
     #[arg(long)]
     pub device_id: Option<String>,
+
+    /// Read the local device keystore passphrase from stdin if syncing pending envelopes with a v3 keystore.
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
 
     /// Read a fresh TOTP code from stdin to obtain a step-up assertion if syncing pending envelopes.
     #[arg(long, default_value_t = false)]
@@ -1727,7 +1745,7 @@ where
         Some(dir) => dir,
         None => SessionStore::default_config_dir()?,
     };
-    let api = VeilApiClient::new(&server_url)?;
+    let api = VeilApiClient::new(&server_url)?.with_clock(Arc::clone(&clock));
     let store = SessionStore::new(config_dir);
     let registry = PurgeRegistry::new();
     let _purge_guard = registry.termination_guard();

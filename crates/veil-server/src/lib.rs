@@ -11,6 +11,7 @@ pub mod audit;
 pub mod auth;
 pub mod capability;
 pub mod config;
+pub mod dpop;
 pub mod error;
 pub mod health;
 pub mod http;
@@ -34,19 +35,28 @@ pub use capability::{
     EphemeralExchangeSession, ExchangeSessionBinding, ExchangeSessionManager, ExchangeSessionStore,
     MAX_CACHED_EXCHANGE_SESSIONS, SignedCapabilityClaim,
 };
-pub use config::{Argon2Config, ServerConfig, TlsConfig};
+pub use config::{
+    Argon2Config, DEFAULT_DPOP_MAX_SKEW_SECS, MAX_DPOP_MAX_SKEW_SECS, MIN_DPOP_MAX_SKEW_SECS,
+    ServerConfig, TlsConfig,
+};
+pub use dpop::{
+    DEFAULT_DPOP_MAX_BODY_BYTES, DEFAULT_MAX_DPOP_NONCES, DEVICE_ID_HEADER, DPOP_HEADER,
+    DpopNonceStore, InMemoryDpopNonceStore, VerifiedDevicePop, ensure_unique_auth_and_dpop_headers,
+    require_device_pop,
+};
 pub use error::{ErrorBody, ErrorEnvelope, ServerError};
 pub use health::HealthStatus;
 pub use http::{API_ROUTES, AppState, BOOTSTRAP_TOKEN_HEADER, STEP_UP_HEADER, build_router};
 pub use keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceRevocationResult,
-    DeviceTrustPosture, EpochWrapPosture, HardwareIsolationPosture, KeyRotationResult,
-    MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_KEY_LEN, OpaqueResourceRecord, RegisteredDeviceKey,
-    UserKeyRevocationResult, WorkspaceWrappedDekRecord, WrappedEnvelopeStatus,
-    WrappedKeyEnvelopeRecord, decode_and_validate_kem_ciphertext_b64,
-    decode_and_validate_mlkem768_b64, decode_and_validate_x25519_b64, parse_cipher_suite_input,
-    parse_device_algorithm_input, parse_symmetric_wrap_algorithm_input, parse_wrap_algorithm_input,
-    public_key_fingerprint_hex, validate_classification_tags, validate_device_record,
+    DeviceTrustPosture, ED25519_PUBLIC_KEY_LEN, EpochWrapPosture, HardwareIsolationPosture,
+    KeyRotationResult, MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_KEY_LEN, OpaqueResourceRecord,
+    RegisteredDeviceKey, UserKeyRevocationResult, WorkspaceWrappedDekRecord, WrappedEnvelopeStatus,
+    WrappedKeyEnvelopeRecord, decode_and_validate_ed25519_b64,
+    decode_and_validate_kem_ciphertext_b64, decode_and_validate_mlkem768_b64,
+    decode_and_validate_x25519_b64, parse_cipher_suite_input, parse_device_algorithm_input,
+    parse_symmetric_wrap_algorithm_input, parse_wrap_algorithm_input, public_key_fingerprint_hex,
+    validate_classification_tags, validate_device_record, validate_ed25519_public_key,
     validate_envelope_device_algorithm_compatibility, validate_mlkem768_public_key,
     validate_workspace_wrapped_dek, validate_wrapped_envelope, validate_x25519_public_key,
 };
@@ -58,12 +68,13 @@ pub use policy::{
 };
 pub use secret::{SecretBytes32, SecretString};
 pub use store::{
-    AtomicRoleAssignmentRequest, AtomicRoleRevocationRequest, AuditStore, Clock,
-    DEFAULT_DEVICE_LIST_LIMIT, DeviceListPage, IdentityStore, InMemoryAuditStore,
+    AccountDpopDeviceSummary, AtomicRoleAssignmentRequest, AtomicRoleRevocationRequest, AuditStore,
+    Clock, DEFAULT_DEVICE_LIST_LIMIT, DeviceListPage, IdentityStore, InMemoryAuditStore,
     InMemoryIdentityStore, InMemoryKeyVaultStore, InMemoryPolicyStore, KeyVaultStore,
     MAX_DEVICE_LIST_LIMIT, PasswordRotation, PolicyStore, PostgresAuditStore,
-    PostgresExchangeSessionStore, PostgresIdentityStore, PostgresKeyVaultStore,
-    PostgresPolicyStore, SessionCreationLimits, SystemClock, TestClock, TotpCommitOutcome,
+    PostgresDpopNonceStore, PostgresExchangeSessionStore, PostgresIdentityStore,
+    PostgresKeyVaultStore, PostgresPolicyStore, SessionCreationLimits, SystemClock, TestClock,
+    TotpCommitOutcome,
 };
 pub use totp::{
     EncryptedTotpSeed, StepUpAssertionResponse, StepUpClaims, TotpEnrollmentPayload,

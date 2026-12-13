@@ -425,6 +425,9 @@ pub struct WorkspaceEntriesDto {
     pub access_mode: CapabilityAccessMode,
     /// Decrypted virtual document entries correlated with VFS-safe blind storage metadata.
     pub entries: Vec<WorkspaceEntryDto>,
+    /// Decrypted explicit folder paths persisted in the encrypted workspace manifest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<String>,
     /// Opaque blobs on storage not indexed in the workspace manifest.
     #[serde(default)]
     pub unindexed_blobs: Vec<String>,

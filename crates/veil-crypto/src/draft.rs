@@ -36,19 +36,20 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::aead::{
     BULK_PAYLOAD_LOCK_POLICY, CipherSuite, KEY_LEN, NONCE_LEN, PayloadKey, TAG_LEN,
-    ZeroizingPlaintext, decrypt_slice_to_secret_buffer, encrypt_bytes,
+    ZeroizingPlaintext, decrypt_slice_to_secret_buffer, encrypt_bytes, inspect_header,
 };
 use crate::envelope::{
     EnvelopeScope, HybridClientKeyPair, HybridPublicKey, KEY_ENVELOPE_VERSION, KeyWrapAlgorithm,
     ML_KEM_768_CIPHERTEXT_LEN, WrapOptions, WrappedKeyEnvelope, X25519_PUBLIC_KEY_LEN,
-    X25519PublicKey, X25519SecretKey, generate_symmetric_key, unwrap_key_hybrid_with_policy,
+    X25519PublicKey, X25519SecretKey, generate_symmetric_key, scrub_stack_frame,
+    unwrap_key_hybrid_from_packed_v3_with_policy, unwrap_key_hybrid_with_policy,
     unwrap_key_with_policy, wrap_key_hybrid_with_options, wrap_key_with_options,
 };
 use crate::error::CryptoError;
 use crate::memory::{MemoryLockPolicy, PurgeRegistry, Purgeable, SecretBuffer, SharedSecretHandle};
 use crate::metadata::{
     MAX_ORIGINAL_FILENAME_BYTES, MAX_VIRTUAL_PATH_BYTES, MAX_VIRTUAL_PATH_SEGMENT_BYTES,
-    MAX_VIRTUAL_PATH_SEGMENTS,
+    MAX_VIRTUAL_PATH_SEGMENTS, contains_forbidden_control_or_bidi,
 };
 
 /// 4-byte wire magic prefix identifying an encrypted Veil local draft (`.vdraft`).
@@ -515,8 +516,11 @@ impl DraftRecipientPublicKey<'_> {
 /// all key material in [`fmt::Debug`].
 #[derive(Clone, Copy)]
 pub enum DraftDeviceKeyPair<'a> {
-    /// Post-quantum hybrid `X25519 + ML-KEM-768` device keypair.
+    /// Post-quantum hybrid `X25519 + ML-KEM-768` device keypair (Keystore v2).
     Hybrid(&'a HybridClientKeyPair),
+    /// Post-quantum hybrid `X25519 + ML-KEM-768` device keypair backed by Keystore v3's
+    /// single 128-byte packed swap-pinned [`SecretBuffer`] (`X25519 || ML-KEM d||z || Ed25519`).
+    HybridPackedV3(&'a SecretBuffer),
     /// Legacy v1 classical `X25519` device secret key.
     ClassicalLegacyV1(&'a X25519SecretKey),
 }
@@ -525,7 +529,7 @@ impl DraftDeviceKeyPair<'_> {
     /// Returns `true` iff this device keypair is post-quantum hybrid `X25519 + ML-KEM-768`.
     #[must_use]
     pub const fn is_hybrid(&self) -> bool {
-        matches!(self, Self::Hybrid(_))
+        matches!(self, Self::Hybrid(_) | Self::HybridPackedV3(_))
     }
 
     /// Returns the [`MemoryLockPolicy`] configured on the underlying secret key material.
@@ -533,6 +537,7 @@ impl DraftDeviceKeyPair<'_> {
     pub fn policy(&self) -> MemoryLockPolicy {
         match self {
             Self::Hybrid(kp) => kp.policy(),
+            Self::HybridPackedV3(packed) => packed.policy(),
             Self::ClassicalLegacyV1(sk) => sk.policy(),
         }
     }
@@ -545,6 +550,11 @@ impl fmt::Debug for DraftDeviceKeyPair<'_> {
                 .debug_struct("DraftDeviceKeyPair::Hybrid")
                 .field("is_locked", &kp.is_locked())
                 .field("is_purged", &kp.is_purged())
+                .finish(),
+            Self::HybridPackedV3(packed) => f
+                .debug_struct("DraftDeviceKeyPair::HybridPackedV3")
+                .field("is_locked", &packed.is_locked())
+                .field("is_purged", &packed.is_purged())
                 .finish(),
             Self::ClassicalLegacyV1(sk) => f
                 .debug_struct("DraftDeviceKeyPair::ClassicalLegacyV1")
@@ -610,12 +620,24 @@ impl fmt::Debug for OpenedDraft {
 /// Contains strictly opaque outer routing metadata, the KEM-wrapped per-snapshot 256-bit DEK,
 /// AEAD-encrypted [`DraftMetadata`], and AEAD-encrypted draft body — ZERO plaintext,
 /// filenames, virtual paths, or raw key material.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SealedDraft {
     header: DraftHeader,
     wrapped_dek: WrappedKeyEnvelope,
     encrypted_metadata: Vec<u8>,
     encrypted_body: Vec<u8>,
+}
+
+impl fmt::Debug for SealedDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedDraft")
+            .field("header", &self.header)
+            .field("wrapped_dek_algorithm", &self.wrapped_dek.algorithm)
+            .field("wrapped_dek_key_version", &self.wrapped_dek.key_version)
+            .field("encrypted_metadata_bytes", &self.encrypted_metadata.len())
+            .field("encrypted_body_bytes", &self.encrypted_body.len())
+            .finish()
+    }
 }
 
 /// RAII guard ensuring an ephemeral registered DEK is unconditionally purged before returning
@@ -769,6 +791,14 @@ impl SealedDraft {
             DraftDeviceKeyPair::Hybrid(kp) => {
                 unwrap_key_hybrid_with_policy(&self.wrapped_dek, kp, &wrap_aad, dek_policy)?
             }
+            DraftDeviceKeyPair::HybridPackedV3(packed) => {
+                unwrap_key_hybrid_from_packed_v3_with_policy(
+                    &self.wrapped_dek,
+                    packed,
+                    &wrap_aad,
+                    dek_policy,
+                )?
+            }
             DraftDeviceKeyPair::ClassicalLegacyV1(sk) => {
                 unwrap_key_with_policy(&self.wrapped_dek, sk, &wrap_aad, dek_policy)?
             }
@@ -862,6 +892,21 @@ impl SealedDraft {
             return Err(CryptoError::EnvelopeValidationFailed(
                 "SealedDraft ciphertext_bytes does not match encrypted payload lengths".to_owned(),
             ));
+        }
+        let expected_suite = expected_cipher_suite_for_kem(self.header.kem_algorithm);
+        let meta_stream_header = inspect_header(&self.encrypted_metadata)?;
+        if meta_stream_header.cipher_suite != expected_suite {
+            return Err(CryptoError::EnvelopeValidationFailed(format!(
+                "SealedDraft encrypted metadata cipher suite `{}` does not match header KEM algorithm `{}`",
+                meta_stream_header.cipher_suite, self.header.kem_algorithm
+            )));
+        }
+        let body_stream_header = inspect_header(&self.encrypted_body)?;
+        if body_stream_header.cipher_suite != expected_suite {
+            return Err(CryptoError::EnvelopeValidationFailed(format!(
+                "SealedDraft encrypted body cipher suite `{}` does not match header KEM algorithm `{}`",
+                body_stream_header.cipher_suite, self.header.kem_algorithm
+            )));
         }
         Ok(())
     }
@@ -1235,24 +1280,31 @@ impl SealedDraft {
     }
 }
 
-/// Overwrites a 4 KiB stack frame with zeroes to scrub transient `SHA-256` block buffers
-/// from the active call stack immediately after hashing plaintext.
-#[inline(never)]
-fn scrub_stack_frame() {
-    let mut scratch = [0u8; 4096];
-    scratch.zeroize();
-    std::hint::black_box(&scratch);
+const fn expected_cipher_suite_for_kem(algorithm: KeyWrapAlgorithm) -> CipherSuite {
+    match algorithm {
+        KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm
+        | KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm => CipherSuite::Aes256Gcm,
+        KeyWrapAlgorithm::X25519HkdfSha256ChaCha20Poly1305
+        | KeyWrapAlgorithm::X25519MlKem768HkdfSha256ChaCha20Poly1305 => {
+            CipherSuite::ChaCha20Poly1305
+        }
+    }
 }
 
-/// Computes `SHA-256(bytes)` inside a non-inlined frame and immediately scrubs the stack
+/// Runs `SHA-256(bytes)` inside a dedicated non-inlined callee frame so its `BlockBuffer`
+/// stack allocation is immediately overwritten by [`scrub_stack_frame`] at the same depth.
+#[inline(never)]
+fn sha256_inner(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+/// Computes `SHA-256(bytes)` via [`sha256_inner`] and immediately scrubs the reclaimed stack
 /// frame so partial plaintext blocks inside the `Sha256` state never linger on the stack.
 #[inline(never)]
 fn sha256_and_scrub(bytes: &[u8]) -> [u8; 32] {
-    let digest: [u8; 32] = {
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        hasher.finalize().into()
-    };
+    let digest = sha256_inner(bytes);
     scrub_stack_frame();
     digest
 }
@@ -1295,6 +1347,12 @@ fn validate_original_filename(filename: &str) -> Result<(), CryptoError> {
             "original_filename must not contain path separators or NUL bytes".to_owned(),
         ));
     }
+    if contains_forbidden_control_or_bidi(filename) {
+        return Err(CryptoError::InvalidMetadata(
+            "original_filename must not contain control or Unicode Bidi override characters"
+                .to_owned(),
+        ));
+    }
     Ok(())
 }
 
@@ -1313,6 +1371,11 @@ fn validate_virtual_path(path: &str) -> Result<(), CryptoError> {
     if path.ends_with('/') || path.contains('\0') || path.contains('\\') {
         return Err(CryptoError::InvalidMetadata(
             "virtual_path must not contain backslashes, NUL bytes, or trailing `/`".to_owned(),
+        ));
+    }
+    if contains_forbidden_control_or_bidi(path) {
+        return Err(CryptoError::InvalidMetadata(
+            "virtual_path must not contain control or Unicode Bidi override characters".to_owned(),
         ));
     }
     let mut segment_count = 0usize;
@@ -2457,5 +2520,206 @@ mod tests {
         assert!(handle.is_purged());
         let post_read = handle.with_lock(|d| d.plaintext.try_as_slice().map(<[u8]>::len));
         assert_eq!(post_read, Err(CryptoError::SecretPurged));
+    }
+
+    #[test]
+    fn hybrid_packed_v3_round_trip_anti_downgrade_purged_and_redacted_debug() {
+        use crate::envelope::{
+            PACKED_V3_KEYSTORE_PLAINTEXT_LEN, derive_hybrid_public_key_from_packed_v3,
+        };
+
+        let policy = MemoryLockPolicy::BestEffort;
+        let mut packed = SecretBuffer::zeroed(PACKED_V3_KEYSTORE_PLAINTEXT_LEN, policy).unwrap();
+        for (idx, b) in packed.as_mut_slice().iter_mut().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *b = ((idx * 53) ^ 0xA7) as u8;
+            }
+        }
+        let hybrid_pk = derive_hybrid_public_key_from_packed_v3(&packed).unwrap();
+        let device_kp = DraftDeviceKeyPair::HybridPackedV3(&packed);
+        assert!(device_kp.is_hybrid());
+        assert_eq!(device_kp.policy(), policy);
+
+        let dbg_str = format!("{device_kp:?}");
+        assert!(dbg_str.contains("HybridPackedV3"));
+        assert!(dbg_str.contains("is_locked"));
+        assert!(dbg_str.contains("is_purged"));
+
+        let registry = PurgeRegistry::new();
+        let scope = sample_scope();
+        let pt = sample_plaintext(b"keystore v3 zero-copy packed secret draft payload");
+        let meta = sample_metadata(&pt, Some("blob_v3_base".to_owned()));
+
+        for suite in [CipherSuite::Aes256Gcm, CipherSuite::ChaCha20Poly1305] {
+            let sealed = SealedDraft::seal(
+                &scope,
+                &meta,
+                &pt,
+                DraftRecipientPublicKey::Hybrid(&hybrid_pk),
+                suite,
+                Utc::now(),
+                policy,
+                &registry,
+            )
+            .unwrap();
+
+            // Custom SealedDraft::fmt::Debug must report lengths only, not raw ciphertext arrays.
+            let sealed_dbg = format!("{sealed:?}");
+            assert!(sealed_dbg.contains("encrypted_metadata_bytes"));
+            assert!(sealed_dbg.contains("encrypted_body_bytes"));
+            assert!(!sealed_dbg.contains("encrypted_body: ["));
+
+            let wire = sealed.to_bytes().unwrap();
+            let decoded = SealedDraft::from_bytes(&wire).unwrap();
+            let opened = decoded.open(&scope, device_kp, &registry).unwrap();
+            assert_eq!(opened.plaintext.as_slice(), pt.as_slice());
+            assert_eq!(opened.metadata, meta);
+        }
+
+        // Anti-downgrade: classical .vdraft wrapped to v3 X25519 pubkey MUST fail closed.
+        let classical_draft = SealedDraft::seal(
+            &scope,
+            &meta,
+            &pt,
+            DraftRecipientPublicKey::ClassicalLegacyV1(&hybrid_pk.x25519),
+            CipherSuite::Aes256Gcm,
+            Utc::now(),
+            policy,
+            &registry,
+        )
+        .unwrap();
+        assert!(matches!(
+            classical_draft.open(&scope, device_kp, &registry),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+
+        // Wrong-length packed buffer must fail closed.
+        let short_packed = SecretBuffer::zeroed(64, policy).unwrap();
+        let valid_v3_draft = SealedDraft::seal(
+            &scope,
+            &meta,
+            &pt,
+            DraftRecipientPublicKey::Hybrid(&hybrid_pk),
+            CipherSuite::Aes256Gcm,
+            Utc::now(),
+            policy,
+            &registry,
+        )
+        .unwrap();
+        assert!(matches!(
+            valid_v3_draft.open(
+                &scope,
+                DraftDeviceKeyPair::HybridPackedV3(&short_packed),
+                &registry,
+            ),
+            Err(CryptoError::InvalidKeyLength { .. })
+        ));
+
+        // Purged packed v3 SecretBuffer must fail closed with SecretPurged.
+        packed.purge();
+        let purged_dbg = format!("{:?}", DraftDeviceKeyPair::HybridPackedV3(&packed));
+        assert!(purged_dbg.contains("is_purged: true"));
+        assert!(matches!(
+            valid_v3_draft.open(
+                &scope,
+                DraftDeviceKeyPair::HybridPackedV3(&packed),
+                &registry
+            ),
+            Err(CryptoError::SecretPurged)
+        ));
+    }
+
+    #[test]
+    fn validate_open_preconditions_rejects_inner_stream_cipher_suite_mismatch() {
+        let kp = HybridClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+        let registry = PurgeRegistry::new();
+        let scope = sample_scope();
+        let pt = sample_plaintext(b"suite parity verification");
+        let meta = sample_metadata(&pt, None);
+
+        let sealed = SealedDraft::seal(
+            &scope,
+            &meta,
+            &pt,
+            DraftRecipientPublicKey::Hybrid(kp.public_key()),
+            CipherSuite::Aes256Gcm,
+            Utc::now(),
+            MemoryLockPolicy::BestEffort,
+            &registry,
+        )
+        .unwrap();
+
+        // StreamHeader layout: magic(4) | version(2) | suite_id(1) | ...
+        // Flipping suite_id (byte 6) from Aes256Gcm (1) to ChaCha20Poly1305 (2) must be
+        // rejected in validate_open_preconditions with EnvelopeValidationFailed.
+        let mut mismatched_meta = sealed.clone();
+        mismatched_meta.encrypted_metadata[6] = CipherSuite::ChaCha20Poly1305.id();
+        assert!(matches!(
+            mismatched_meta.open(&scope, DraftDeviceKeyPair::Hybrid(&kp), &registry),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+
+        let mut mismatched_body = sealed;
+        mismatched_body.encrypted_body[6] = CipherSuite::ChaCha20Poly1305.id();
+        assert!(matches!(
+            mismatched_body.open(&scope, DraftDeviceKeyPair::Hybrid(&kp), &registry),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn draft_metadata_rejects_control_and_unicode_bidi_characters() {
+        let pt = sample_plaintext(b"bidi check");
+        let now = Utc::now();
+
+        for bad_name in [
+            "invoice\u{202E}fdp.exe",
+            "report\u{2066}hidden.docx",
+            "memo\x07bell.txt",
+            "notes\x1B[31mred.md",
+            "del\x7Fchar.txt",
+        ] {
+            assert!(
+                matches!(
+                    DraftMetadata::for_plaintext(
+                        "/Docs/Clean.txt",
+                        bad_name,
+                        DraftEditorKind::Basic,
+                        None,
+                        0,
+                        1,
+                        now,
+                        &pt,
+                    ),
+                    Err(CryptoError::InvalidMetadata(_))
+                ),
+                "expected InvalidMetadata for filename `{bad_name:?}`"
+            );
+        }
+
+        for bad_path in [
+            "/Docs/\u{202E}fdp.exe",
+            "/Folder\u{2067}/Doc.md",
+            "/Docs/line\nbreak.md",
+            "/Docs/tab\tchar.md",
+        ] {
+            assert!(
+                matches!(
+                    DraftMetadata::for_plaintext(
+                        bad_path,
+                        "Clean.md",
+                        DraftEditorKind::MarkdownWiki,
+                        None,
+                        0,
+                        1,
+                        now,
+                        &pt,
+                    ),
+                    Err(CryptoError::InvalidMetadata(_))
+                ),
+                "expected InvalidMetadata for virtual_path `{bad_path:?}`"
+            );
+        }
     }
 }

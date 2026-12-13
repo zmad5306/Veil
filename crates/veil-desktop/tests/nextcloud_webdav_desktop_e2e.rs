@@ -959,7 +959,8 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
 
     h.advance_totp_window();
     let ws_code = h.generate_totp_code(&alice_totp);
-    let mut ws_input = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_input =
+        ScriptedSecretInput::from_stdin_lines([ws_code, alice_passphrase.to_owned()]);
     let ws_out = h
         .run_cli_with_env(
             &alice_cli_cfg,
@@ -976,6 +977,7 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
                 "--name",
                 "Direct WebDAV Vault",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &webdav_env,
             &mut ws_input,
@@ -1534,7 +1536,7 @@ async fn desktop_direct_webdav_bearer_token_auth_and_zero_secret_leakage() {
 
     h.advance_totp_window();
     let ws_code = h.generate_totp_code(&bob_totp);
-    let mut ws_input = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_input = ScriptedSecretInput::from_stdin_lines([ws_code, bob_passphrase.to_owned()]);
     let ws_out = h
         .run_cli_with_env(
             &bob_cli_cfg,
@@ -1551,6 +1553,7 @@ async fn desktop_direct_webdav_bearer_token_auth_and_zero_secret_leakage() {
                 "--name",
                 "Bearer WebDAV Vault",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &bearer_env,
             &mut ws_input,
@@ -1712,7 +1715,8 @@ async fn desktop_nextcloud_local_regression_works_with_sync_root() {
 
     h.advance_totp_window();
     let ws_code = h.generate_totp_code(&carol_totp);
-    let mut ws_input = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_input =
+        ScriptedSecretInput::from_stdin_lines([ws_code, carol_passphrase.to_owned()]);
     let ws_out = h
         .run_cli_with_env(
             &carol_cli_cfg,
@@ -1726,6 +1730,7 @@ async fn desktop_nextcloud_local_regression_works_with_sync_root() {
                 "--name",
                 "Local Sync Regression Vault",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &[],
             &mut ws_input,

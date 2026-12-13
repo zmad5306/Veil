@@ -542,26 +542,28 @@ async fn share_document_hybrid_pq_and_classical_end_to_end_unwrap_and_revoke_cas
             false,
         )
         .await;
-    let bob = h
+    let bob_classical_device = "dev_bob_v1";
+    let bob_classical_pass = "BobClassic!2026";
+    let mut bob = h
         .provision_user(
             "bob_recipient",
             "bob@veil.test",
             "BobRecip!2026",
-            "dev_bob_pq",
-            "BobPqPass!2026",
-            false,
+            bob_classical_device,
+            bob_classical_pass,
+            true,
         )
         .await;
-    let bob_classical_device = "dev_bob_v1";
-    let bob_classical_pass = "BobClassic!2026";
     h.enroll_additional_device(
         &bob.config_dir,
         &bob.totp_secret,
-        bob_classical_device,
-        bob_classical_pass,
-        true,
+        "dev_bob_pq",
+        "BobPqPass!2026",
+        false,
     )
     .await;
+    bob.device_id = "dev_bob_pq".to_owned();
+    bob.passphrase = "BobPqPass!2026".to_owned();
 
     let carol = h
         .provision_user(
@@ -577,8 +579,10 @@ async fn share_document_hybrid_pq_and_classical_end_to_end_unwrap_and_revoke_cas
     // 2. Alice creates a workspace (without `--require-pq` so both PQ & legacy classical devices
     //    can be wrapped side-by-side) and uploads a restricted per-device document.
     h.advance_totp_window();
-    let mut create_ws_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&alice.totp_secret)]);
+    let mut create_ws_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&alice.totp_secret),
+        alice.passphrase.clone(),
+    ]);
     let ws_id = h
         .run_cli(
             &alice.config_dir,
@@ -588,6 +592,7 @@ async fn share_document_hybrid_pq_and_classical_end_to_end_unwrap_and_revoke_cas
                 "--name",
                 "Story174 Sharing Workspace",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_ws_in,
         )
@@ -599,8 +604,10 @@ async fn share_document_hybrid_pq_and_classical_end_to_end_unwrap_and_revoke_cas
         .await;
 
     h.advance_totp_window();
-    let mut mount_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&alice.totp_secret)]);
+    let mut mount_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&alice.totp_secret),
+        alice.passphrase.clone(),
+    ]);
     let _ = h
         .run_cli(
             &alice.config_dir,
@@ -610,6 +617,7 @@ async fn share_document_hybrid_pq_and_classical_end_to_end_unwrap_and_revoke_cas
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut mount_in,
         )
@@ -901,8 +909,7 @@ async fn share_document_hybrid_pq_and_classical_end_to_end_unwrap_and_revoke_cas
     // 10. Non-owner/non-admin caller (Carol, workspace viewer) calling `list_document_access`
     //     fails closed with HTTP 403.
     let state_carol = h.desktop_state(&carol.config_dir);
-    h.login_and_unlock_desktop(&state_carol, &carol, false)
-        .await;
+    h.login_and_unlock_desktop(&state_carol, &carol, true).await;
     h.refresh_step_up(&state_carol, &carol).await;
     let denied_err = state_carol
         .list_document_access(ListDocumentAccessRequest {
@@ -1024,8 +1031,10 @@ async fn share_document_failure_preserves_preexisting_envelopes_for_workspace_me
         .await;
 
     h.advance_totp_window();
-    let mut create_ws_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&alice.totp_secret)]);
+    let mut create_ws_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&alice.totp_secret),
+        alice.passphrase.clone(),
+    ]);
     let ws_id = h
         .run_cli(
             &alice.config_dir,
@@ -1035,6 +1044,7 @@ async fn share_document_failure_preserves_preexisting_envelopes_for_workspace_me
                 "--name",
                 "Story174 Rollback Safety Workspace",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_ws_in,
         )
@@ -1048,8 +1058,10 @@ async fn share_document_failure_preserves_preexisting_envelopes_for_workspace_me
         .await;
 
     h.advance_totp_window();
-    let mut mount_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&alice.totp_secret)]);
+    let mut mount_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&alice.totp_secret),
+        alice.passphrase.clone(),
+    ]);
     let _ = h
         .run_cli(
             &alice.config_dir,
@@ -1059,6 +1071,7 @@ async fn share_document_failure_preserves_preexisting_envelopes_for_workspace_me
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut mount_in,
         )
@@ -1257,8 +1270,10 @@ async fn workspace_admin_sharing_with_workspace_owner_succeeds_under_daybreak_rb
         .await;
 
     h.advance_totp_window();
-    let mut create_ws_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&owner.totp_secret)]);
+    let mut create_ws_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&owner.totp_secret),
+        owner.passphrase.clone(),
+    ]);
     let ws_id = h
         .run_cli(
             &owner.config_dir,
@@ -1268,6 +1283,7 @@ async fn workspace_admin_sharing_with_workspace_owner_succeeds_under_daybreak_rb
                 "--name",
                 "Daybreak 179 RBAC Workspace",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_ws_in,
         )

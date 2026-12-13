@@ -62,7 +62,7 @@ use crate::editor_io::{
 use crate::editor_runtime::{DocxDocument, PptxDocument, PptxSlide, XlsxDocument, XlsxSheet};
 use crate::error::DesktopError;
 use crate::ooxml::{ZIP_METHOD_DEFLATE, serialize_docx, serialize_pptx, serialize_xlsx};
-use crate::state::DesktopAppState;
+use crate::state::{DesktopAppState, ResolvedDeviceKeypair};
 use crate::workspace_browser::{MAX_TREE_DEPTH, classify_virtual_file};
 
 // ---------------------------------------------------------------------------
@@ -284,73 +284,8 @@ pub struct CreatedDocumentDto {
 // Path, Folder, Filename & Reserved Manifest Validation
 // ---------------------------------------------------------------------------
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn contains_encoded_traversal_or_separator(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00")
-}
-
-fn percent_decode_once(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).ok()
-}
-
-fn decode_percent_strict_bounded(raw: &str) -> Result<String, String> {
-    if raw.contains('\\') || raw.chars().any(char::is_control) {
-        return Err("path contains forbidden backslash or control characters".to_owned());
-    }
-    if contains_encoded_traversal_or_separator(raw) {
-        return Err("path contains forbidden percent-encoded traversal or separator".to_owned());
-    }
-    let mut cur = raw.to_owned();
-    let mut converged = false;
-    for _ in 0..4 {
-        let decoded = percent_decode_once(&cur)
-            .ok_or_else(|| "path contains invalid UTF-8 percent-encoding".to_owned())?;
-        if decoded.contains('\\')
-            || decoded.chars().any(char::is_control)
-            || contains_encoded_traversal_or_separator(&decoded)
-        {
-            return Err(
-                "decoded path contains forbidden characters or encoded traversal".to_owned(),
-            );
-        }
-        if decoded == cur {
-            converged = true;
-            break;
-        }
-        cur = decoded;
-    }
-    if !converged {
-        let next = percent_decode_once(&cur)
-            .ok_or_else(|| "path contains invalid UTF-8 percent-encoding".to_owned())?;
-        if next != cur || contains_encoded_traversal_or_separator(&next) {
-            return Err("path contains excessive nested percent-encoding".to_owned());
-        }
-    }
-    Ok(cur)
+pub(crate) fn decode_percent_strict_bounded(raw: &str) -> Result<String, String> {
+    veil_crypto::decode_percent_strict_bounded(raw).map_err(|err| err.to_string())
 }
 
 /// Returns `true` if `name` collides with a reserved Veil workspace manifest identifier
@@ -358,120 +293,27 @@ fn decode_percent_strict_bounded(raw: &str) -> Result<String, String> {
 #[must_use]
 pub fn is_reserved_manifest_name(name: &str) -> bool {
     let trimmed = name.trim();
-    if is_workspace_manifest_resource_id(trimmed) {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "res_workspace_manifest"
-            | "__workspace_manifest__"
-            | "res_workspace_manifest.vblob"
-            | "__workspace_manifest__.vblob"
-            | "manifest.vblob"
-            | ".veil-manifest"
-            | "__veil_manifest__"
-    )
+    is_workspace_manifest_resource_id(trimmed) || veil_crypto::is_reserved_manifest_name(trimmed)
 }
 
-const fn is_forbidden_bidi_or_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
+pub(crate) fn contains_forbidden_control_or_bidi(value: &str) -> bool {
+    veil_crypto::contains_forbidden_control_or_bidi(value)
 }
 
-fn contains_forbidden_control_or_bidi(value: &str) -> bool {
-    value
-        .chars()
-        .any(|ch| ch.is_control() || is_forbidden_bidi_or_format_char(ch))
+pub(crate) fn is_windows_reserved_device_name(segment: &str) -> bool {
+    veil_crypto::is_windows_reserved_device_name(segment)
 }
 
-fn is_windows_reserved_device_name(segment: &str) -> bool {
-    let trimmed = segment.trim();
-    // On Windows, device names are reserved whether bare (`CON`), with any extension
-    // (`CON.docx`, `NUL.tar.gz`), or with trailing whitespace before the first dot (`CON .txt`).
-    let base = trimmed.split('.').next().unwrap_or(trimmed).trim_end();
-    let upper = base.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
-}
-
-fn validate_single_segment(raw_segment: &str, decoded_segment: &str) -> Result<(), DesktopError> {
-    if raw_segment.is_empty()
-        || raw_segment.trim().is_empty()
-        || raw_segment != raw_segment.trim()
-        || raw_segment.len() > MAX_DOCUMENT_SEGMENT_BYTES
-    {
+pub(crate) fn validate_single_segment(
+    raw_segment: &str,
+    _decoded_segment: &str,
+) -> Result<(), DesktopError> {
+    veil_crypto::validate_folder_segment(raw_segment)
+        .map_err(|err| DesktopError::InvalidInput(err.to_string()))?;
+    if raw_segment.len() > MAX_DOCUMENT_SEGMENT_BYTES {
         return Err(DesktopError::InvalidInput(format!(
             "path segment must be non-empty, trimmed, and <= {MAX_DOCUMENT_SEGMENT_BYTES} bytes"
         )));
-    }
-    let decoded_trimmed = decoded_segment.trim();
-    if decoded_trimmed.is_empty()
-        || decoded_trimmed == "."
-        || decoded_trimmed == ".."
-        || decoded_trimmed.starts_with('.')
-        || decoded_segment != decoded_trimmed
-    {
-        return Err(DesktopError::InvalidInput(
-            "path segment contains forbidden decoded whitespace, traversal, or leading-dot characters"
-                .to_owned(),
-        ));
-    }
-    for candidate in [raw_segment, decoded_segment] {
-        if candidate.is_empty()
-            || candidate == "."
-            || candidate == ".."
-            || candidate.starts_with('.')
-            || candidate.contains('/')
-            || candidate.contains('\\')
-            || candidate.contains(':')
-            || contains_forbidden_control_or_bidi(candidate)
-        {
-            return Err(DesktopError::InvalidInput(
-                "path segment contains forbidden traversal, separator, leading-dot, colon, bidi, or control characters"
-                    .to_owned(),
-            ));
-        }
-        if is_reserved_manifest_name(candidate) {
-            return Err(DesktopError::InvalidInput(
-                "path segment uses a reserved workspace manifest name".to_owned(),
-            ));
-        }
-        if is_windows_reserved_device_name(candidate) {
-            return Err(DesktopError::InvalidInput(
-                "path segment uses a reserved device name".to_owned(),
-            ));
-        }
     }
     Ok(())
 }
@@ -581,10 +423,9 @@ pub fn join_folder_and_filename(
         format!("{normalized_folder}/{validated_filename}")
     };
     let segment_count = virtual_path.trim_start_matches('/').split('/').count();
-    if segment_count > MAX_TREE_DEPTH + 1 {
+    if segment_count > MAX_TREE_DEPTH {
         return Err(DesktopError::InvalidInput(format!(
-            "document virtual path depth must be <= {}",
-            MAX_TREE_DEPTH + 1
+            "document virtual path depth must be <= {MAX_TREE_DEPTH}"
         )));
     }
     Ok((normalized_folder, validated_filename, virtual_path))
@@ -680,7 +521,10 @@ fn sanitize_basename_for_ipc(path: &Path) -> String {
     };
     let mut cleaned = String::new();
     for ch in raw.trim().chars() {
-        if ch.is_control() || is_forbidden_bidi_or_format_char(ch) || ch == '/' || ch == '\\' {
+        if contains_forbidden_control_or_bidi(ch.encode_utf8(&mut [0u8; 4]))
+            || ch == '/'
+            || ch == '\\'
+        {
             continue;
         }
         if cleaned.len() + ch.len_utf8() > MAX_DOCUMENT_SEGMENT_BYTES {
@@ -708,6 +552,10 @@ pub(crate) fn manifest_has_case_insensitive_path(
         .entries
         .keys()
         .any(|existing| existing.eq_ignore_ascii_case(target))
+        || manifest
+            .folders
+            .iter()
+            .any(|folder| folder.eq_ignore_ascii_case(target))
 }
 
 pub(crate) fn manifest_has_file_prefix_collision(
@@ -724,6 +572,43 @@ pub(crate) fn manifest_has_file_prefix_collision(
         let ex_prefix = format!("{ex_lower}/");
         if target_lower.starts_with(&ex_prefix) {
             return true;
+        }
+        // Reject creating a file under a case-mismatched implicit ancestor folder
+        // (e.g. `/implicitonly/NewDoc.docx` when legacy `/ImplicitOnly/seed.md` exists).
+        let mut cursor = existing.as_str();
+        while let Some(idx) = cursor.rfind('/') {
+            if idx == 0 {
+                break;
+            }
+            cursor = &cursor[..idx];
+            let cur_prefix = format!("{}/", cursor.to_ascii_lowercase());
+            if target_lower.starts_with(&cur_prefix)
+                && !target_path.starts_with(&format!("{cursor}/"))
+            {
+                return true;
+            }
+        }
+    }
+    for folder in &manifest.folders {
+        let folder_lower = folder.to_ascii_lowercase();
+        if folder_lower == target_lower || folder_lower.starts_with(&target_prefix) {
+            return true;
+        }
+        // Reject creating a file under a case-mismatched explicit folder (or any of its
+        // implicit ancestor folders), e.g. `/reports/doc.docx` when `/Reports/2026` exists.
+        let mut cursor = folder.as_str();
+        while !cursor.is_empty() {
+            let cur_lower = cursor.to_ascii_lowercase();
+            let cur_prefix = format!("{cur_lower}/");
+            if target_lower.starts_with(&cur_prefix)
+                && !target_path.starts_with(&format!("{cursor}/"))
+            {
+                return true;
+            }
+            match cursor.rfind('/') {
+                Some(idx) if idx > 0 => cursor = &cursor[..idx],
+                _ => break,
+            }
         }
     }
     false
@@ -802,6 +687,7 @@ pub(crate) struct PreparedWorkspaceCreateSession {
     initial_display_guard: Option<(Arc<DisplayProtectionManager>, u64)>,
     session_handle: SharedSecretHandle<LocalSession>,
     device_id: DeviceId,
+    resolved_keypair: ResolvedDeviceKeypair,
     mctx: UnlockedManifestContext,
     backend: Arc<dyn StorageBackend>,
     use_restricted: bool,
@@ -856,6 +742,7 @@ impl PreparedWorkspaceCreateSession {
         if let Some(pw_handle) = passphrase_handle {
             pw_handle.purge_now();
         }
+        let dpop_api = state.api_client_for_keypair(&device_id, resolved_keypair.handle());
 
         state.verify_workspace_mutation_continuity(
             active_session_id,
@@ -880,7 +767,6 @@ impl PreparedWorkspaceCreateSession {
             Some(CapabilityAccessMode::Editable),
         )
         .await?;
-        resolved_keypair.release_if_ephemeral();
 
         state.verify_workspace_mutation_continuity(
             active_session_id,
@@ -891,6 +777,7 @@ impl PreparedWorkspaceCreateSession {
         state.ensure_fresh_step_up(active_session_id)?;
 
         let Some(mctx) = mctx_opt else {
+            resolved_keypair.release_if_ephemeral();
             return Err(DesktopError::Config(
                 "workspace manifest not initialized on server".to_owned(),
             ));
@@ -911,6 +798,7 @@ impl PreparedWorkspaceCreateSession {
             let empty_tracked = BTreeSet::new();
             let collected = collect_target_device_pubkeys_with_guard(
                 state,
+                &dpop_api,
                 &session_handle,
                 &core_ws_id,
                 None,
@@ -953,6 +841,7 @@ impl PreparedWorkspaceCreateSession {
             initial_display_guard,
             session_handle,
             device_id,
+            resolved_keypair,
             mctx,
             backend,
             use_restricted,
@@ -1165,11 +1054,12 @@ impl PreparedWorkspaceCreateSession {
         }
 
         // Register opaque resource + wrapped DEK(s) with `veil-server`.
+        let dpop_api =
+            state.api_client_for_keypair(&self.device_id, self.resolved_keypair.handle());
         let create_env_res = {
             let session_snapshot = self.session_handle.with_lock(|s| s.clone());
             let res = if let Some(ref wwd) = workspace_wrapped_dek {
-                state
-                    .api_client()
+                dpop_api
                     .create_workspace_wrapped_resource(
                         &session_snapshot.access_token,
                         session_snapshot.step_up_token.as_ref(),
@@ -1183,8 +1073,7 @@ impl PreparedWorkspaceCreateSession {
                     )
                     .await
             } else {
-                state
-                    .api_client()
+                dpop_api
                     .create_resource_envelopes(
                         &session_snapshot.access_token,
                         session_snapshot.step_up_token.as_ref(),
@@ -1297,6 +1186,7 @@ impl PreparedWorkspaceCreateSession {
     }
 
     pub(crate) fn purge_now(&self) {
+        self.resolved_keypair.release_if_ephemeral();
         self.mctx.purge_now();
         self.op_registry.on_file_close();
     }
@@ -2132,12 +2022,41 @@ mod tests {
             "/res_workspace_manifest",
             "/__workspace_manifest__",
             "/manifest.vblob",
+            "/Reports.",
+            "/SpaceDot .",
+            "/Finance/Reports.",
+            "/Reports%2e",
+            "/Reports%20.",
         ] {
+            let err = normalize_target_folder_path(bad).unwrap_err();
             assert!(
-                normalize_target_folder_path(bad).is_err(),
-                "expected folder path `{bad}` to be rejected"
+                matches!(err, DesktopError::InvalidInput(_)),
+                "expected folder path `{bad}` to be rejected with InvalidInput, got: {err:?}"
+            );
+            assert!(
+                !err.to_string().contains("Reports") && !err.to_string().contains("SpaceDot"),
+                "error message must never echo decrypted paths: {err}"
             );
         }
+
+        // `join_folder_and_filename` enforces `MAX_TREE_DEPTH` (64 total segments matching
+        // `veil_crypto::MAX_VIRTUAL_PATH_SEGMENTS`), rejecting 64-segment folder + filename (65).
+        let depth_63_folder = format!(
+            "/{}",
+            (1..=63)
+                .map(|i| format!("z{i}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let (_, _, joined_64) = join_folder_and_filename(&depth_63_folder, "Fits.docx").unwrap();
+        assert_eq!(joined_64.trim_start_matches('/').split('/').count(), 64);
+
+        let depth_64_folder = format!("{depth_63_folder}/z64");
+        let err_65 = join_folder_and_filename(&depth_64_folder, "TooDeep.docx").unwrap_err();
+        assert!(
+            matches!(err_65, DesktopError::InvalidInput(_)),
+            "expected 65-segment virtual path to fail pre-flight with InvalidInput, got: {err_65:?}"
+        );
     }
 
     #[test]
@@ -2774,6 +2693,10 @@ mod tests {
             ),
             manifest_cipher: CipherSuite::Aes256Gcm,
         };
+        let test_kp = veil_cli::UnlockedDeviceKeypair::Classical(
+            veil_crypto::ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap(),
+        );
+        let test_kp_handle = op_registry.register_secret(test_kp);
         let prepared = PreparedWorkspaceCreateSession {
             op_registry,
             _purge_guard: purge_guard,
@@ -2787,6 +2710,7 @@ mod tests {
             initial_display_guard,
             session_handle,
             device_id: DeviceId::new("dev_unit_continuity").unwrap(),
+            resolved_keypair: ResolvedDeviceKeypair::from_test_handle(test_kp_handle, true),
             mctx,
             backend: Arc::new(InMemoryBlobStore::new()),
             use_restricted: false,
