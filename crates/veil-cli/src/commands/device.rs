@@ -557,6 +557,7 @@ pub async fn revoke(
         .await;
 
     ctx.api.clear_dpop_signer();
+    let used_v3_dpop = dpop_handle.is_some();
     if let Some(handle) = dpop_handle {
         handle.purge_now();
     }
@@ -569,18 +570,24 @@ pub async fn revoke(
         }
     };
 
-    if session.active_device_id.as_deref() == Some(device_id.as_str()) {
+    let is_active_device = session.active_device_id.as_deref() == Some(device_id.as_str());
+    let cleared_local_session = is_active_device && used_v3_dpop;
+    if cleared_local_session {
+        // M-5: The server atomically revoked all sessions bound to this v3/DPoP device; remove
+        // the local session file (matching `veil auth logout`) instead of saving revoked tokens.
+        let _ = ctx.store.clear();
+    } else if is_active_device {
         session.active_device_id = None;
         let _ = ctx.store.save(&session);
     }
     session.purge();
 
-    render_device_revoke_output(ctx, &revoked)?;
+    render_device_revoke_output(ctx, &revoked, cleared_local_session)?;
 
     Ok(revoked)
 }
 
-fn format_device_revoke_text(revoked: &DeviceRevokeDto) -> String {
+fn format_device_revoke_text(revoked: &DeviceRevokeDto, revoked_active_device: bool) -> String {
     let mut buf = String::new();
     let _ = writeln!(
         buf,
@@ -589,6 +596,12 @@ fn format_device_revoke_text(revoked: &DeviceRevokeDto) -> String {
         sanitize_terminal_text(&revoked.status),
         revoked.revoked_envelopes
     );
+    if revoked_active_device {
+        let _ = writeln!(
+            buf,
+            "Local CLI session cleared because this device was revoked; run `veil auth login` on an active device to continue."
+        );
+    }
 
     if revoked.affected_stale_workspace_ids.is_empty() {
         return buf;
@@ -636,11 +649,12 @@ fn format_device_revoke_text(revoked: &DeviceRevokeDto) -> String {
 fn render_device_revoke_output(
     ctx: &mut CommandContext<'_>,
     revoked: &DeviceRevokeDto,
+    revoked_active_device: bool,
 ) -> Result<(), CliError> {
     if ctx.json {
         ctx.write_json(revoked)?;
     } else {
-        let rendered = format_device_revoke_text(revoked);
+        let rendered = format_device_revoke_text(revoked, revoked_active_device);
         write!(ctx.stdout, "{rendered}")?;
         ctx.stdout.flush()?;
     }
@@ -668,13 +682,18 @@ mod tests {
     fn format_device_revoke_text_omits_stale_section_when_no_workspaces_affected() {
         let mut dto = sample_revoke_dto(vec![]);
         dto.revoked_envelopes = 0;
-        let text = format_device_revoke_text(&dto);
+        let text = format_device_revoke_text(&dto, false);
         assert_eq!(
             text,
             "Revoked device `dev_01` (status: revoked, revoked_envelopes: 0).\n"
         );
         assert!(!text.contains("rotate-wkek"));
         assert!(!text.contains("Affected stale workspaces"));
+        assert!(!text.contains("veil auth login"));
+
+        let self_text = format_device_revoke_text(&dto, true);
+        assert!(self_text.contains("Local CLI session cleared"));
+        assert!(self_text.contains("veil auth login"));
     }
 
     #[test]
@@ -683,7 +702,7 @@ mod tests {
             "ws_00000000-0000-4000-8000-000000000001",
             "ws_alpha_2",
         ]);
-        let text = format_device_revoke_text(&dto);
+        let text = format_device_revoke_text(&dto, false);
         assert!(
             text.starts_with("Revoked device `dev_01` (status: revoked, revoked_envelopes: 2).\n")
         );
@@ -709,7 +728,7 @@ mod tests {
             "not_ws_prefix",
             "ws_safe_1",
         ]);
-        let text = format_device_revoke_text(&dto);
+        let text = format_device_revoke_text(&dto, false);
         assert!(!text.contains('\x1b'));
         assert!(!text.contains('\u{202e}'));
         assert!(text.contains("\\x1b[31mred\\u{202e}evil"));
@@ -732,7 +751,7 @@ mod tests {
 
         // When every workspace ID is invalid or option-like, omit the rotate-wkek header entirely.
         let all_invalid = sample_revoke_dto(vec!["ws_bad; id", "--remove-member", "-h"]);
-        let all_invalid_text = format_device_revoke_text(&all_invalid);
+        let all_invalid_text = format_device_revoke_text(&all_invalid, false);
         assert!(!all_invalid_text.contains("Rotate WKEK for each affected workspace"));
         assert!(!all_invalid_text.contains("veil workspace rotate-wkek"));
     }

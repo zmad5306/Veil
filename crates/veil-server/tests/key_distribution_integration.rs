@@ -394,6 +394,14 @@ impl KeyVaultStore for SpyKeyVaultStore {
         self.inner.revoke_all_user_keys(user_id, now).await
     }
 
+    async fn revoke_account_and_all_keys(
+        &self,
+        user_id: &UserId,
+        now: DateTime<Utc>,
+    ) -> Result<veil_server::AccountRevocationResult, ServerError> {
+        self.inner.revoke_account_and_all_keys(user_id, now).await
+    }
+
     async fn find_workspace_current_wk_version(
         &self,
         workspace_id: &WorkspaceId,

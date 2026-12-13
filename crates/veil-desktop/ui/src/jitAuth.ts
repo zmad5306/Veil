@@ -17,6 +17,7 @@
 
 import {
   formatFriendlyAuthError,
+  isDpopDeviceRevokedError,
   isSessionEndedError,
   isTotpStepUpError,
   isVaultLockedError,
@@ -643,8 +644,10 @@ export class JitAuthCoordinator {
       if (gen !== this.promptGeneration || this.activePrompt !== prompt) {
         return;
       }
-      if (isSessionEndedError(err)) {
-        this.cancelActivePrompt("session_ended");
+      if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
+        this.cancelActivePrompt(
+          isDpopDeviceRevokedError(err) ? "dpop_device_revoked" : "session_ended",
+        );
         void this.deps.onSessionInvalidated?.();
         return;
       }
@@ -696,8 +699,10 @@ export class JitAuthCoordinator {
       if (gen !== this.promptGeneration || this.activePrompt !== prompt) {
         return;
       }
-      if (isSessionEndedError(err)) {
-        this.cancelActivePrompt("session_ended");
+      if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
+        this.cancelActivePrompt(
+          isDpopDeviceRevokedError(err) ? "dpop_device_revoked" : "session_ended",
+        );
         void this.deps.onSessionInvalidated?.();
         return;
       }

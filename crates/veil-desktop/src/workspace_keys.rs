@@ -159,6 +159,15 @@ pub struct RotateWorkspaceWkekResponseDto {
     pub all_pq_hybrid: bool,
     /// Workspace stale-WKEK posture after commit (`false` upon atomic commit).
     pub wkek_stale: bool,
+    /// Set to `true` when post-commit conditional delete of the superseded manifest blob
+    /// encountered a storage version conflict (retaining the old blob for reconciliation).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub superseded_manifest_conflict: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Strictly non-secret enrolled device summary returned inside [`AccountDevicesDto`].
@@ -336,40 +345,46 @@ fn sanitize_caller_device_verification_error(err: CliError) -> DesktopError {
     }
 }
 
-fn best_effort_update_workspace_state(
+async fn best_effort_update_workspace_state(
     state: &DesktopAppState,
     core_ws_id: &WorkspaceId,
     new_manifest_blob_id: &str,
     now: DateTime<Utc>,
 ) {
-    let ws_store = WorkspaceStateStore::from_session_store(state.session_store());
-    let updated_state = match ws_store.load_optional(core_ws_id) {
-        Ok(Some(mut st)) => {
-            st.manifest_blob_id = Some(new_manifest_blob_id.to_owned());
-            st
-        }
-        Ok(None) => LocalWorkspaceState {
-            version: WORKSPACE_STATE_VERSION,
-            workspace_id: core_ws_id.as_str().to_owned(),
-            manifest_resource_id: WORKSPACE_MANIFEST_RESOURCE_ID.to_owned(),
-            manifest_blob_id: Some(new_manifest_blob_id.to_owned()),
-            mounted_at: now,
-            pending_wkek_envelopes: Vec::new(),
-        },
-        Err(_) => {
+    let session_store = state.session_store().clone();
+    let ws_id = core_ws_id.clone();
+    let new_blob_id = new_manifest_blob_id.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        let ws_store = WorkspaceStateStore::from_session_store(&session_store);
+        let updated_state = match ws_store.load_optional(&ws_id) {
+            Ok(Some(mut st)) => {
+                st.manifest_blob_id = Some(new_blob_id);
+                st
+            }
+            Ok(None) => LocalWorkspaceState {
+                version: WORKSPACE_STATE_VERSION,
+                workspace_id: ws_id.as_str().to_owned(),
+                manifest_resource_id: WORKSPACE_MANIFEST_RESOURCE_ID.to_owned(),
+                manifest_blob_id: Some(new_blob_id),
+                mounted_at: now,
+                pending_wkek_envelopes: Vec::new(),
+            },
+            Err(_) => {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    "best-effort local workspace state load failed after WKEK rotation commit"
+                );
+                return;
+            }
+        };
+        if ws_store.save(&ws_id, &updated_state).is_err() {
             tracing::warn!(
-                workspace_id = %core_ws_id,
-                "best-effort local workspace state load failed after WKEK rotation commit"
+                workspace_id = %ws_id,
+                "best-effort local workspace state save failed after WKEK rotation commit"
             );
-            return;
         }
-    };
-    if ws_store.save(core_ws_id, &updated_state).is_err() {
-        tracing::warn!(
-            workspace_id = %core_ws_id,
-            "best-effort local workspace state save failed after WKEK rotation commit"
-        );
-    }
+    })
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -465,103 +480,9 @@ pub async fn rotate_workspace_wkek_inner(
         DesktopError::InvalidInput("workspace key version overflow during rotation".to_owned())
     })?;
 
-    // Unwrap old WKEK into swap-pinned SecretBuffer.
-    let caller_env = find_active_device_envelope(
-        &retrieved.envelopes,
-        device_id.as_str(),
-        previous_wk_version,
-    )?;
-    let (old_wkek_buf, manifest_cipher) = resolved_keypair.handle().with_lock(|kp| {
-        if kp.is_purged() {
-            return Err(DesktopError::SessionLocked(
-                "desktop session locked while unwrapping workspace key".to_owned(),
-            ));
-        }
-        unwrap_workspace_key_from_server(
-            caller_env,
-            kp,
-            core_ws_id.as_str(),
-            device_id.as_str(),
-            previous_wk_version,
-            lock_policy,
-        )
-        .map_err(DesktopError::from)
-    })?;
-    scrub_stack_frame();
-
-    let old_wkek_key = PayloadKey::from_secret_buffer(old_wkek_buf.try_clone()?)?;
-    let old_wkek_buf_handle = op_registry.register_secret(old_wkek_buf);
-    let old_wkek_key_handle = op_registry.register_secret(old_wkek_key);
-
-    // .await #2a/2b/2c: Mount blind storage & download current encrypted manifest blob.
-    continuity.verify(state)?;
-    let backend_res = state.resolve_mounted_storage_backend(&core_ws_id).await;
-    continuity.verify(state)?;
-    let backend = backend_res?;
-
-    let old_manifest_blob_id = BlobId::new(&retrieved.current_blob_id)?;
-    let old_manifest_addr = BlobAddress::new(storage_ws_id.clone(), old_manifest_blob_id);
-
-    continuity.verify(state)?;
-    let blob_res = backend.get_blob(&old_manifest_addr).await;
-    continuity.verify(state)?;
-    let blob_obj = blob_res?;
-
-    continuity.verify(state)?;
-    let bytes_res = blob_obj.into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES).await;
-    continuity.verify(state)?;
-    let (old_manifest_bytes, old_manifest_meta) = bytes_res?;
-
-    // Decrypt manifest, generate swap-pinned new WKEK, wrap chain link, and re-seal manifest.
-    let old_encrypted_manifest = EncryptedWorkspaceManifest::from_bytes(&old_manifest_bytes)?;
-    let manifest = old_wkek_key_handle.with_lock(|key| {
-        old_encrypted_manifest.open(&crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
-    })?;
-    old_wkek_key_handle.purge_now();
-    let manifest_handle = op_registry.register_secret(manifest);
-
-    let new_wkek_buf = generate_symmetric_key(lock_policy)?;
-    let new_wkek_key = PayloadKey::from_secret_buffer(new_wkek_buf.try_clone()?)?;
-    let new_wkek_buf_handle = op_registry.register_secret(new_wkek_buf);
-    let new_wkek_key_handle = op_registry.register_secret(new_wkek_key);
-
-    let chain_link = old_wkek_buf_handle.with_lock(|old_wkek| {
-        new_wkek_buf_handle.with_lock(|new_wkek| {
-            WrappedWorkspaceKeyLink::wrap(
-                old_wkek,
-                new_wkek,
-                core_ws_id.as_str(),
-                previous_wk_version,
-                new_wk_version,
-                manifest_cipher,
-            )
-        })
-    })?;
-    old_wkek_buf_handle.purge_now();
-    scrub_stack_frame();
-
-    let now = state.now();
-    let new_manifest_wire = manifest_handle.with_lock(|m| {
-        m.record_wkek_link(chain_link)?;
-        let effective_ts = now.max(m.created_at);
-        m.bump_revision(effective_ts)?;
-        let wire = new_wkek_key_handle.with_lock(|key| {
-            EncryptedWorkspaceManifest::seal(
-                &crypto_ws_id,
-                m,
-                manifest_cipher,
-                key,
-                WORKSPACE_MANIFEST_AAD_CONTEXT,
-            )?
-            .to_bytes()
-        })?;
-        Ok::<Vec<u8>, DesktopError>(wire)
-    })?;
-    manifest_handle.purge_now();
-    new_wkek_key_handle.purge_now();
-    scrub_stack_frame();
-
-    // .await #3: Fetch active workspace-level role roster.
+    // .await #2: Fetch active workspace-level role roster (M-3: strictly BEFORE downloading
+    // or decrypting the manifest and BEFORE generating plaintext `new_wkek` so ZERO network
+    // `.await` points occur while plaintext WKEK material is live in RAM).
     continuity.verify(state)?;
     let roles_res = {
         let mut session_snapshot = snapshot_session(&session_handle)?;
@@ -590,7 +511,7 @@ pub async fn rotate_workspace_wkek_inner(
     let mut seen_devices = BTreeSet::new();
     let mut target_devices: Vec<(String, String, RecipientDevicePublicKey)> = Vec::new();
 
-    // .await #4 (loop): Paginate caller's own enrolled devices & verify against local keystores.
+    // .await #3 (loop): Paginate caller's own enrolled devices & verify against local keystores.
     let mut aggregated_own_devices = Vec::new();
     let mut own_offset = 0u64;
     for page_idx in 0..MAX_DEVICE_KEY_PAGES {
@@ -623,14 +544,31 @@ pub async fn rotate_workspace_wkek_inner(
 
     // Pass `require_pq = false` here so we enforce full local keystore pinning while emitting
     // the exact `409 CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION` code in our preflight check.
-    let verified_caller_devices = collect_verified_caller_active_devices(
-        state.session_store(),
-        &caller_user_id,
-        &device_id,
-        &aggregated_own_devices,
-        false,
-    )
-    .map_err(sanitize_caller_device_verification_error)?;
+    // Offload local keystore file I/O to `spawn_blocking` (Low polish).
+    continuity.verify(state)?;
+    let verified_caller_devices = {
+        let store_for_task = state.session_store().clone();
+        let uid_for_task = caller_user_id.clone();
+        let dev_for_task = device_id.clone();
+        let own_for_task = aggregated_own_devices;
+        tokio::task::spawn_blocking(move || {
+            collect_verified_caller_active_devices(
+                &store_for_task,
+                &uid_for_task,
+                &dev_for_task,
+                &own_for_task,
+                false,
+            )
+        })
+        .await
+        .map_err(|_| {
+            DesktopError::SecurityPolicyViolation(
+                "failed to verify caller device keystore against server key directory".to_owned(),
+            )
+        })?
+        .map_err(sanitize_caller_device_verification_error)?
+    };
+    continuity.verify(state)?;
 
     for (uid, dev_id, pk) in verified_caller_devices {
         if seen_devices.insert(dev_id.clone()) {
@@ -638,7 +576,7 @@ pub async fn rotate_workspace_wkek_inner(
         }
     }
 
-    // .await #5 (loop): Paginate each other active workspace member's device public keys.
+    // .await #4 (loop): Paginate each other active workspace member's device public keys.
     for member_uid_str in &member_user_ids {
         if member_uid_str == &caller_user_id {
             continue;
@@ -721,15 +659,13 @@ pub async fn rotate_workspace_wkek_inner(
     }
 
     if target_devices.is_empty() {
-        new_wkek_buf_handle.purge_now();
-        scrub_stack_frame();
         return Err(DesktopError::Config(
             "no active enrolled devices available to wrap rotated workspace key".to_owned(),
         ));
     }
 
-    // Strict-PQ preflight: reject any active classical device BEFORE staging any manifest blob,
-    // returning exact `409 CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION` (opaque IDs only).
+    // Strict-PQ preflight: reject any active classical device BEFORE downloading/decrypting the
+    // manifest, generating `new_wkek`, or staging any manifest blob.
     if request.require_pq {
         let blocking_ids: Vec<String> = target_devices
             .iter()
@@ -737,8 +673,6 @@ pub async fn rotate_workspace_wkek_inner(
             .map(|(uid, dev_id, _)| format!("{uid}:{dev_id}"))
             .collect();
         if !blocking_ids.is_empty() {
-            new_wkek_buf_handle.purge_now();
-            scrub_stack_frame();
             return Err(DesktopError::Server {
                 status: 409,
                 code: CODE_CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION.to_owned(),
@@ -759,7 +693,104 @@ pub async fn rotate_workspace_wkek_inner(
         .len();
     let all_pq_hybrid = target_devices.iter().all(|(_, _, pk)| pk.is_hybrid());
 
-    // Wrap new_wkek for every collected active device.
+    // .await #5a/5b/5c: Mount blind storage & download current encrypted manifest blob BEFORE
+    // unwrapping `old_wkek` or generating `new_wkek`.
+    continuity.verify(state)?;
+    let backend_res = state.resolve_mounted_storage_backend(&core_ws_id).await;
+    continuity.verify(state)?;
+    let backend = backend_res?;
+
+    let old_manifest_blob_id = BlobId::new(&retrieved.current_blob_id)?;
+    let old_manifest_addr = BlobAddress::new(storage_ws_id.clone(), old_manifest_blob_id);
+
+    continuity.verify(state)?;
+    let blob_res = backend.get_blob(&old_manifest_addr).await;
+    continuity.verify(state)?;
+    let blob_obj = blob_res?;
+
+    continuity.verify(state)?;
+    let bytes_res = blob_obj.into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES).await;
+    continuity.verify(state)?;
+    let (old_manifest_bytes, old_manifest_meta) = bytes_res?;
+
+    // Synchronous zero-await crypto critical section (M-3):
+    // Unwrap old WKEK -> decrypt manifest -> generate swap-pinned new WKEK -> wrap chain link ->
+    // seal manifest -> wrap new WKEK for every preflighted device -> purge all plaintext WKEK RAM.
+    let caller_env = find_active_device_envelope(
+        &retrieved.envelopes,
+        device_id.as_str(),
+        previous_wk_version,
+    )?;
+    let (old_wkek_buf, manifest_cipher) = resolved_keypair.handle().with_lock(|kp| {
+        if kp.is_purged() {
+            return Err(DesktopError::SessionLocked(
+                "desktop session locked while unwrapping workspace key".to_owned(),
+            ));
+        }
+        unwrap_workspace_key_from_server(
+            caller_env,
+            kp,
+            core_ws_id.as_str(),
+            device_id.as_str(),
+            previous_wk_version,
+            lock_policy,
+        )
+        .map_err(DesktopError::from)
+    })?;
+    scrub_stack_frame();
+
+    let old_wkek_key = PayloadKey::from_secret_buffer(old_wkek_buf.try_clone()?)?;
+    let old_wkek_buf_handle = op_registry.register_secret(old_wkek_buf);
+    let old_wkek_key_handle = op_registry.register_secret(old_wkek_key);
+
+    let old_encrypted_manifest = EncryptedWorkspaceManifest::from_bytes(&old_manifest_bytes)?;
+    let manifest = old_wkek_key_handle.with_lock(|key| {
+        old_encrypted_manifest.open(&crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
+    })?;
+    old_wkek_key_handle.purge_now();
+    let manifest_handle = op_registry.register_secret(manifest);
+
+    let new_wkek_buf = generate_symmetric_key(lock_policy)?;
+    let new_wkek_key = PayloadKey::from_secret_buffer(new_wkek_buf.try_clone()?)?;
+    let new_wkek_buf_handle = op_registry.register_secret(new_wkek_buf);
+    let new_wkek_key_handle = op_registry.register_secret(new_wkek_key);
+
+    let chain_link = old_wkek_buf_handle.with_lock(|old_wkek| {
+        new_wkek_buf_handle.with_lock(|new_wkek| {
+            WrappedWorkspaceKeyLink::wrap(
+                old_wkek,
+                new_wkek,
+                core_ws_id.as_str(),
+                previous_wk_version,
+                new_wk_version,
+                manifest_cipher,
+            )
+        })
+    })?;
+    old_wkek_buf_handle.purge_now();
+    scrub_stack_frame();
+
+    let now = state.now();
+    let new_manifest_wire = manifest_handle.with_lock(|m| {
+        m.record_wkek_link(chain_link)?;
+        let effective_ts = now.max(m.created_at);
+        m.bump_revision(effective_ts)?;
+        let wire = new_wkek_key_handle.with_lock(|key| {
+            EncryptedWorkspaceManifest::seal(
+                &crypto_ws_id,
+                m,
+                manifest_cipher,
+                key,
+                WORKSPACE_MANIFEST_AAD_CONTEXT,
+            )?
+            .to_bytes()
+        })?;
+        Ok::<Vec<u8>, DesktopError>(wire)
+    })?;
+    manifest_handle.purge_now();
+    new_wkek_key_handle.purge_now();
+    scrub_stack_frame();
+
     let mut new_envelopes = Vec::with_capacity(wrapped_device_count);
     for (rec_user_id, rec_dev_id, rec_pk) in &target_devices {
         let wrapped = new_wkek_buf_handle.with_lock(|new_wkek| {
@@ -914,25 +945,36 @@ pub async fn rotate_workspace_wkek_inner(
     // Verify session & display continuity (step-up TTL is no longer needed post-commit).
     continuity.verify_session_and_display(state)?;
 
-    // Best-effort post-commit local state update (never fails an already-committed rotation).
-    best_effort_update_workspace_state(state, &core_ws_id, &rotate_resp.current_blob_id, now);
+    // Best-effort post-commit local state update (offloaded to spawn_blocking; never fails commit).
+    best_effort_update_workspace_state(state, &core_ws_id, &rotate_resp.current_blob_id, now).await;
 
-    // .await #9: Best-effort deletion of superseded old manifest blob (never fails commit).
+    // .await #9: Best-effort deletion of superseded old manifest blob (never fails commit),
+    // explicitly distinguishing `StorageError::Conflict` from transient offline errors (M-4).
     continuity.verify_session_and_display(state)?;
     let del_res = backend
         .delete_blob(&old_manifest_addr, Some(&old_manifest_meta.version))
         .await;
     continuity.verify_session_and_display(state)?;
-    match del_res {
-        Ok(()) | Err(StorageError::NotFound { .. }) => {}
+    let superseded_manifest_conflict = match del_res {
+        Ok(()) | Err(StorageError::NotFound { .. }) => false,
+        Err(StorageError::Conflict { .. }) => {
+            tracing::error!(
+                workspace_id = %core_ws_id,
+                opaque_blob_id = %retrieved.current_blob_id,
+                new_manifest_blob_id = %rotate_resp.current_blob_id,
+                "superseded manifest blob changed concurrently after WKEK rotation commit; retaining old blob (decryptable via key_chain) for reconciliation"
+            );
+            true
+        }
         Err(_) => {
             tracing::warn!(
                 workspace_id = %core_ws_id,
                 opaque_blob_id = %retrieved.current_blob_id,
                 "best-effort cleanup of superseded manifest blob failed after WKEK rotation commit"
             );
+            false
         }
-    }
+    };
 
     let response = RotateWorkspaceWkekResponseDto {
         workspace_id: core_ws_id.as_str().to_owned(),
@@ -942,6 +984,7 @@ pub async fn rotate_workspace_wkek_inner(
         recipient_user_count,
         all_pq_hybrid,
         wkek_stale: false,
+        superseded_manifest_conflict,
     };
 
     tracing::info!(
@@ -1077,12 +1120,15 @@ pub async fn revoke_account_device_inner(
     continuity.verify(state)?;
 
     // Require RAM-unlocked DPoP transport (returns `VaultLocked` when v3 vault is locked).
-    let dpop_api = state.require_dpop_or_legacy_api_client(active_session_id)?;
+    let dpop_api = state
+        .require_dpop_or_legacy_api_client(active_session_id)
+        .await?;
+    continuity.verify(state)?;
 
     // Detect self-revocation pre-`.await` against BOTH active_device_id AND unlocked_vault
     // device_id; post-`.await` re-checks atomically under `self.session` to close any
     // mid-flight `unlock_vault(target)` or `lock_session()` / expiry TOCTOU races.
-    let (_caller_user_id, active_device_id, unlocked_vault_device_id) =
+    let (caller_user_id, active_device_id, unlocked_vault_device_id) =
         state.authenticated_session_device_snapshot(active_session_id)?;
     let pre_revoked_current_device = active_device_id.as_deref() == Some(target_device_id.as_str())
         || unlocked_vault_device_id
@@ -1110,16 +1156,23 @@ pub async fn revoke_account_device_inner(
             let post_continuity = continuity.verify_session_and_display(state);
             // CRITICAL: Once the server has revoked `target_device_id`, ALWAYS atomically check
             // the live session slot (covering `Authenticated`, `Locked`, and `PendingTotp`) and
-            // purge local RAM credentials, unlocked vault, active documents, and watermark caches
-            // whenever either pre-await or post-await state matches `target_device_id`, even if
-            // `unlock_vault(target)`, access-token expiry, `lock_session()`, or display-protection
-            // failure raced mid-flight.
+            // purge local RAM credentials, unlocked vault, active documents, watermark caches,
+            // logout_epoch, and user drafts whenever either pre-await or post-await state matches
+            // `target_device_id`, even if `unlock_vault(target)`, access-token expiry,
+            // `lock_session()`, or display-protection failure raced mid-flight.
             let (post_purged, _purge_summary) = state.purge_session_for_revoked_device_if_matching(
                 active_session_id,
                 &target_device_id,
                 pre_revoked_current_device,
             );
             let revoked_current_device = pre_revoked_current_device || post_purged;
+            // H-3: Even when revoking a non-current local device, best-effort scrub any local
+            // `.vdraft` files belonging to `(caller_user_id, target_device_id)` on disk.
+            if !revoked_current_device {
+                state
+                    .wipe_user_device_drafts_best_effort(&caller_user_id, &target_device_id)
+                    .await;
+            }
             let _ = op_registry.on_file_close();
             scrub_stack_frame();
             post_continuity?;

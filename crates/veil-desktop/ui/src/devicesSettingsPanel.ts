@@ -15,6 +15,7 @@
 import { createNavIcon } from "./icons.ts";
 import {
   formatDpopError,
+  isDpopDeviceRevokedError,
   isDpopError,
   isForbiddenError,
   isSessionEndedError,
@@ -197,6 +198,14 @@ export class DevicesSettingsPanelController {
     return this.loading || this.revokingDeviceId !== null;
   }
 
+  /**
+   * Returns `true` strictly while a mutating device revocation is in flight.
+   * Read-only `list_account_devices` loads must NOT trap the user inside Settings (M-6).
+   */
+  isRevoking(): boolean {
+    return this.revokingDeviceId !== null;
+  }
+
   isConfirmingRemoval(): boolean {
     return this.confirmingDeviceId !== null;
   }
@@ -365,8 +374,10 @@ export class DevicesSettingsPanelController {
         return;
       }
       this.loading = false;
-      if (isSessionEndedError(err)) {
-        this.teardown("session_ended");
+      if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
+        this.teardown(
+          isDpopDeviceRevokedError(err) ? "dpop_device_revoked" : "session_ended",
+        );
         this.deps.onSessionEnded?.();
         return;
       }
@@ -481,7 +492,12 @@ export class DevicesSettingsPanelController {
 
       this.deps.onStateChanged();
       try {
-        await this.deps.onDeviceRevoked?.(response);
+        try {
+          await this.deps.onDeviceRevoked?.(response);
+        } catch {
+          // Best-effort secondary workspace refresh error must not overwrite
+          // revocation success or skip reloading the enrolled device list (M-8).
+        }
       } finally {
         if (this.isCurrentGeneration(generation)) {
           this.revokingDeviceId = null;
@@ -504,8 +520,10 @@ export class DevicesSettingsPanelController {
         this.deps.onStateChanged();
         return false;
       }
-      if (isSessionEndedError(err)) {
-        this.teardown("session_ended");
+      if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
+        this.teardown(
+          isDpopDeviceRevokedError(err) ? "dpop_device_revoked" : "session_ended",
+        );
         this.deps.onSessionEnded?.();
         return false;
       }
@@ -652,6 +670,17 @@ export class DevicesSettingsPanelController {
       });
       loadErrEl.appendChild(retryBtn);
       section.appendChild(loadErrEl);
+      return section;
+    }
+
+    if (this.deps.isDisplayProtectionBlocked?.()) {
+      const blockedEl = el(
+        "p",
+        "devices-empty-state",
+        "Device management is paused while screen capture protection is unavailable.",
+      );
+      blockedEl.setAttribute("data-devices-display-blocked", "true");
+      section.appendChild(blockedEl);
       return section;
     }
 

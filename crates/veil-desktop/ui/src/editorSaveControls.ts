@@ -246,6 +246,18 @@ export class EditorSaveControlsController {
   }
 
   /**
+   * Clears a stale workspace-key save error banner once the workspace keys have been refreshed (M-7).
+   */
+  clearStaleKeyError(onRender?: () => void): void {
+    if (!this.state.errorRequiresKeyRefresh) {
+      return;
+    }
+    this.state.error = null;
+    this.state.errorRequiresKeyRefresh = false;
+    onRender?.();
+  }
+
+  /**
    * Returns the latest committed save/rotation summary for the currently active editor document.
    */
   getLastSaveResponse(): EditorSaveDocumentResponseDto | null {

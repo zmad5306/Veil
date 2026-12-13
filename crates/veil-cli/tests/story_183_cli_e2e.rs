@@ -1913,16 +1913,19 @@ async fn t2_cli_device_revoke_self_revocation_clears_active_device_and_invalidat
     assert_eq!(rev_json["status"], json!("revoked"));
     assert_eq!(rev_json["affected_stale_workspace_ids"], json!([ws_id]));
 
-    // Reload local SessionStore and verify active_device_id was cleared to None.
-    let session = SessionStore::new(alice.config_dir.clone())
-        .load_for_server(&h.server_url)
-        .unwrap();
-    assert_eq!(
-        session.active_device_id, None,
-        "self-revocation must clear active_device_id in SessionStore"
+    // M-5: Reload local SessionStore and verify the revoked local session file was cleared
+    // (matching `veil auth logout`) instead of re-saving server-revoked bearer/refresh tokens.
+    let store = SessionStore::new(alice.config_dir.clone());
+    assert!(
+        store.load_optional().unwrap().is_none(),
+        "self-revocation must delete the local persisted session file"
+    );
+    assert!(
+        !store.session_path().exists(),
+        "session.json must not remain on disk after self-revocation"
     );
 
-    // Subsequent `workspace status` without --device-id fails closed (missing active device).
+    // Subsequent `workspace status` fails closed locally because no authenticated session remains.
     h.advance_totp_window();
     let mut no_dev_in = ScriptedSecretInput::from_stdin_lines([
         alice.passphrase.clone(),
@@ -1944,21 +1947,11 @@ async fn t2_cli_device_revoke_self_revocation_clears_active_device_and_invalidat
         .await
         .unwrap_err();
     assert!(
-        matches!(no_dev_err, CliError::Config(_)),
-        "expected CliError::Config when active_device_id is cleared, got: {no_dev_err:?}"
-    );
-
-    // Even with explicit --device-id dev_t2_3_only, the server rejects the revoked session/device.
-    let explicit_err = h.workspace_status(&alice, &ws_id, true).await.unwrap_err();
-    assert!(
         matches!(
-            explicit_err,
-            CliError::Server {
-                status: 401 | 403,
-                ..
-            }
+            no_dev_err,
+            CliError::NotAuthenticated(_) | CliError::Config(_)
         ),
-        "expected server 401/403 after self-revocation, got: {explicit_err:?}"
+        "expected auth/config error when local session was cleared, got: {no_dev_err:?}"
     );
 }
 

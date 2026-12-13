@@ -2399,19 +2399,25 @@ async fn admin_revoke_account_handler(
 ) -> Result<Json<AccountStatusResponse>, ServerError> {
     let user_id = UserId::new(raw_user_id)?;
     let now = state.clock.now();
-    let StatusTransitionResult {
-        status,
-        revoked_sessions,
-    } = state
-        .auth
-        .set_account_status(&actor, &user_id, AccountStatus::Revoked)
+    let revocation = state
+        .key_vault
+        .revoke_account_and_all_keys(&user_id, now)
         .await?;
-    let key_revocation = state.key_vault.revoke_all_user_keys(&user_id, now).await?;
-    let affected_stale_workspace_ids: Vec<String> = key_revocation
+    let affected_stale_workspace_ids: Vec<String> = revocation
         .affected_stale_workspace_ids
         .iter()
         .map(|ws| ws.as_str().to_owned())
         .collect();
+
+    tracing::info!(
+        actor_user_id = %actor.user_id,
+        target_user_id = %user_id,
+        new_status = AccountStatus::Revoked.as_db_str(),
+        revoked_sessions = revocation.revoked_sessions,
+        revoked_devices = revocation.revoked_devices,
+        revoked_envelopes = revocation.revoked_envelopes,
+        "atomically revoked account, sessions, devices, envelopes, and stale WKEKs"
+    );
 
     state
         .audit_store
@@ -2423,9 +2429,9 @@ async fn admin_revoke_account_handler(
             "ACCOUNT_REVOKED",
             json!({
                 "target_user_id": user_id.as_str(),
-                "revoked_sessions": revoked_sessions,
-                "revoked_devices": key_revocation.revoked_devices,
-                "revoked_envelopes": key_revocation.revoked_envelopes,
+                "revoked_sessions": revocation.revoked_sessions,
+                "revoked_devices": revocation.revoked_devices,
+                "revoked_envelopes": revocation.revoked_envelopes,
                 "affected_stale_workspace_ids": affected_stale_workspace_ids,
             }),
         ))
@@ -2433,10 +2439,10 @@ async fn admin_revoke_account_handler(
 
     Ok(Json(AccountStatusResponse {
         user_id: user_id.as_str().to_owned(),
-        status,
-        revoked_sessions,
-        revoked_devices: Some(key_revocation.revoked_devices),
-        revoked_envelopes: Some(key_revocation.revoked_envelopes),
+        status: AccountStatus::Revoked,
+        revoked_sessions: revocation.revoked_sessions,
+        revoked_devices: Some(revocation.revoked_devices),
+        revoked_envelopes: Some(revocation.revoked_envelopes),
         affected_stale_workspace_ids,
     }))
 }
@@ -4350,14 +4356,14 @@ async fn execute_envelope_retrieval(
         .await?);
     }
     let (current_wk_version, wkek_epoch_status, wkek_stale_reason, wkek_stale_since) =
-        if is_manifest {
+        if is_manifest && has_workspace_role {
             (
-                has_workspace_role.then_some(resource.current_key_version),
+                Some(resource.current_key_version),
                 Some(resource.wkek_epoch_status),
                 resource.wkek_stale_reason.clone(),
                 resource.wkek_stale_since,
             )
-        } else if has_workspace_role {
+        } else if !is_manifest && has_workspace_role {
             match state
                 .key_vault
                 .find_workspace_wkek_epoch_state(&params.workspace_id)
@@ -4853,34 +4859,6 @@ async fn user_has_active_workspace_role(
         .any(|r| r.resource_id.is_none() && r.revoked_at.is_none()))
 }
 
-async fn verify_manifest_recipients_are_workspace_members(
-    state: &AppState,
-    workspace_id: &WorkspaceId,
-    envelopes: &[WrappedKeyEnvelopeRecord],
-) -> Result<(), ServerError> {
-    let active_roles = state
-        .policy_store
-        .list_role_assignments(workspace_id, false)
-        .await?;
-    let active_members: std::collections::HashSet<&str> = active_roles
-        .iter()
-        .filter(|r| r.resource_id.is_none() && r.revoked_at.is_none())
-        .map(|r| r.user_id.as_str())
-        .collect();
-    for env in envelopes {
-        if !active_members.contains(env.recipient_user_id.as_str()) {
-            return Err(ServerError::Conflict {
-                code: "RECIPIENT_NOT_IN_WORKSPACE",
-                message: format!(
-                    "recipient user `{}` does not hold an active workspace-level role in workspace `{}`",
-                    env.recipient_user_id, workspace_id
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_lines)]
 async fn create_resource_envelopes_handler(
     State(state): State<AppState>,
@@ -5065,6 +5043,9 @@ async fn create_resource_envelopes_handler(
         ));
     }
 
+    // For manifest targets, active account status and active workspace-level membership are
+    // validated atomically inside `create_resource_with_envelopes` under the ADR-005 §3.4.1
+    // Level 1 -> Level 2 -> Level 3b -> Level 4 -> Level 5 lock hierarchy (H-2).
     let envelopes = parse_and_verify_envelope_batch(
         &state,
         &workspace_id,
@@ -5072,13 +5053,10 @@ async fn create_resource_envelopes_handler(
         payload.envelopes,
         Some(payload.key_version),
         state.config.require_pq_hybrid_kem,
-        true,
+        !is_manifest,
         now,
     )
     .await?;
-    if is_manifest {
-        verify_manifest_recipients_are_workspace_members(&state, &workspace_id, &envelopes).await?;
-    }
     let (created_resource, persisted_envelopes) = state
         .key_vault
         .create_resource_with_envelopes(resource, envelopes)
@@ -5197,6 +5175,9 @@ async fn share_resource_envelopes_handler(
 
     let resource = maybe_resource
         .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
+    // For manifest targets, active account status and active workspace-level membership are
+    // validated atomically inside `store_wrapped_envelopes_batch` under the ADR-005 §3.4.1
+    // Level 1 -> Level 2 -> Level 3b -> Level 4 -> Level 5 lock hierarchy (H-2).
     let envelopes = parse_and_verify_envelope_batch(
         &state,
         &workspace_id,
@@ -5204,13 +5185,10 @@ async fn share_resource_envelopes_handler(
         payload.envelopes,
         None,
         state.config.require_pq_hybrid_kem,
-        true,
+        !is_manifest,
         now,
     )
     .await?;
-    if is_manifest {
-        verify_manifest_recipients_are_workspace_members(&state, &workspace_id, &envelopes).await?;
-    }
 
     let persisted = state
         .key_vault
@@ -5426,6 +5404,7 @@ async fn rotate_keys_handler(
         .await?);
     }
 
+    let strict_pq = state.config.require_pq_hybrid_kem || payload.require_pq;
     let (result, key_mode) = if let Some(raw_wrapped_dek) = payload.workspace_wrapped_dek {
         let parsed_dek =
             parse_workspace_wrapped_dek_input(&workspace_id, &resource_id, raw_wrapped_dek, now)?;
@@ -5447,7 +5426,7 @@ async fn rotate_keys_handler(
                 payload.new_key_version,
                 payload.expected_current_key_version,
                 require_existing_team_pool,
-                state.config.require_pq_hybrid_kem,
+                strict_pq,
                 state.config.enforce_stale_wkek_on_revocation,
                 parsed_dek,
                 now,
@@ -5476,12 +5455,11 @@ async fn rotate_keys_handler(
         };
         (rotated, "workspace_wrapped_dek")
     } else {
-        let strict_pq = state.config.require_pq_hybrid_kem || payload.require_pq;
         // For manifest rotations, membership, active account status, strict-PQ classical blockers
         // (`409 CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION`), hybrid-wrap enforcement
         // (`400 PQ_HYBRID_KEM_REQUIRED`), and 100% roster completeness
         // (`409 ROTATION_ROSTER_INCOMPLETE`) are validated atomically inside `rotate_resource_keys`
-        // under the Level 1 -> Level 2 -> Level 4 lock hierarchy.
+        // under the Level 1 -> Level 2 -> Level 3b -> Level 4 -> Level 5 lock hierarchy.
         let envelopes = parse_and_verify_envelope_batch(
             &state,
             &workspace_id,
@@ -5540,7 +5518,7 @@ async fn rotate_keys_handler(
                     "revoked_previous_envelopes": result.revoked_previous_envelopes,
                     "revoked_previous_workspace_wrapped_deks": result.revoked_previous_workspace_wrapped_deks,
                     "stored_new_envelopes": result.stored_new_envelopes,
-                    "require_pq": state.config.require_pq_hybrid_kem || payload.require_pq,
+                    "require_pq": strict_pq,
                     "matched_rule_ids": matched_rule_ids,
                     "client_ip": client_ip.map(|ip| ip.to_string()),
                 }),

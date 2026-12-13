@@ -1565,6 +1565,7 @@ struct FaultHookState {
     deny_device_keys_403: std::sync::atomic::AtomicBool,
     share_manifest_override_code: std::sync::Mutex<Option<String>>,
     mutate_manifest_on_list_roles: std::sync::Mutex<Option<PathBuf>>,
+    mutate_manifest_on_rotate: std::sync::Mutex<Option<PathBuf>>,
     fail_nth_exchange_403: std::sync::Mutex<Option<(u32, String)>>,
 }
 
@@ -1687,6 +1688,14 @@ impl M5CliHarness {
                         if let Some(blob_path) = mutate_path {
                             let mut bytes = fs::read(&blob_path).unwrap();
                             bytes.extend_from_slice(b"_CONCURRENT_WRITE_PADDING");
+                            fs::write(&blob_path, bytes).unwrap();
+                        }
+                    }
+                    if method == axum::http::Method::POST && path == "/v1/keys/rotate" {
+                        let mutate_path = faults.mutate_manifest_on_rotate.lock().unwrap().take();
+                        if let Some(blob_path) = mutate_path {
+                            let mut bytes = fs::read(&blob_path).unwrap();
+                            bytes.extend_from_slice(b"_CONCURRENT_WRITE_DURING_ROTATE");
                             fs::write(&blob_path, bytes).unwrap();
                         }
                     }
@@ -2456,8 +2465,11 @@ async fn m5_followup_cli_403_fail_closed_409_codes_rotate_all_403_and_lost_updat
         "failed add-member must preserve pre-existing workspace role unchanged for member_c"
     );
 
-    // [Item 7] Concurrent lost-update window in `rotate-wkek`: mutate old manifest blob on disk
-    // while `rotate-wkek` is mid-flight -> MUST abort with StorageError::Conflict and leave wk_version=1!
+    // [Item 7 / M-3 / M-4]
+    // 1. M-3: Mutating the manifest blob during `GET /v1/policies/{ws}/roles` happens BEFORE
+    //    `rotate-wkek` downloads/decrypts the manifest (because roster preflight now runs strictly
+    //    before manifest download and WKEK generation) -> MUST fail closed with Crypto error and
+    //    leave wk_version=1!
     let old_manifest_disk_path = workspace_dir.join(&manifest_blob_v1);
     let orig_manifest_bytes = fs::read(&old_manifest_disk_path).unwrap();
     *faults.mutate_manifest_on_list_roles.lock().unwrap() = Some(old_manifest_disk_path.clone());
@@ -2486,12 +2498,15 @@ async fn m5_followup_cli_403_fail_closed_409_codes_rotate_all_403_and_lost_updat
     assert!(
         matches!(
             race_rot_err,
-            CliError::Storage(veil_storage::StorageError::Conflict { .. })
+            CliError::Crypto(_) | CliError::Storage(veil_storage::StorageError::Conflict { .. })
         ),
-        "expected StorageError::Conflict on concurrent manifest write during rotate-wkek, got: {race_rot_err:?}"
+        "expected fail-closed Crypto/Conflict error on mutated manifest during rotate-wkek, got: {race_rot_err:?}"
     );
-    // Restore clean manifest bytes on disk and now run `rotate-wkek` (v1 -> v2) cleanly!
+    // 2. Restore clean manifest bytes on disk, then mutate `old_manifest_disk_path` concurrently
+    //    during `POST /v1/keys/rotate` (M-4) -> rotation v1 -> v2 commits, conditional delete hits
+    //    StorageError::Conflict, old manifest is preserved on disk, and `superseded_manifest_conflict: true`!
     fs::write(&old_manifest_disk_path, orig_manifest_bytes).unwrap();
+    *faults.mutate_manifest_on_rotate.lock().unwrap() = Some(old_manifest_disk_path.clone());
     h.advance_totp_window();
     let mut rot_ok_in = ScriptedSecretInput::from_stdin_lines([
         owner.passphrase.clone(),
@@ -2517,6 +2532,15 @@ async fn m5_followup_cli_403_fail_closed_409_codes_rotate_all_403_and_lost_updat
         .unwrap()
         .json();
     assert_eq!(rot_ok_json["new_wk_version"], 2);
+    assert_eq!(
+        rot_ok_json["superseded_manifest_conflict"],
+        json!(true),
+        "M-4: concurrent modification of superseded manifest during rotate-wkek must set superseded_manifest_conflict=true"
+    );
+    assert!(
+        old_manifest_disk_path.exists(),
+        "M-4: conditional delete conflict must preserve concurrently modified superseded manifest blob"
+    );
 
     // [Item 6] Add an explicit ABAC Deny rule on `/Docs/A_Forbidden.txt` (`res_forbid`, sorted BEFORE
     // `/Docs/B_Allowed.txt`) and verify `veil workspace rotate-all` records `skipped_forbidden: 1`

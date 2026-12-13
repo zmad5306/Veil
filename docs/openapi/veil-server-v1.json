@@ -590,7 +590,7 @@
           "require_pq": {
             "type": "boolean",
             "default": false,
-            "description": "When true (or when VEIL_REQUIRE_PQ_HYBRID_KEM=true), atomically rejects manifest rotation with 409 CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION if any active workspace member holds an active classical x25519 device."
+            "description": "When true (or when VEIL_REQUIRE_PQ_HYBRID_KEM=true), atomically rejects manifest rotation with 409 CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION if any active workspace member holds an active classical x25519 device, rejects non-hybrid envelopes or non-PQ workspace WKEKs on workspace_wrapped_dek rotation with 400 PQ_HYBRID_KEM_REQUIRED."
           }
         }
       },
@@ -1277,9 +1277,9 @@
               }
             }
           },
-          "400": { "description": "Invalid opaque ID, key_version, or envelope structure" },
+          "400": { "description": "Invalid opaque ID, key_version, envelope structure, or PQ_HYBRID_KEM_REQUIRED under strict PQ policy" },
           "403": { "description": "Policy denied KeyWrapCreate or missing TOTP step-up" },
-          "409": { "description": "Resource exists, revoked/mismatched device, key version conflict, or workspace WKEK epoch stale (WKEK_EPOCH_STALE)" }
+          "409": { "description": "Resource exists, revoked/mismatched device, inactive recipient account, non-member manifest recipient (RECIPIENT_NOT_IN_WORKSPACE), key version conflict, or workspace WKEK epoch stale (WKEK_EPOCH_STALE)" }
         }
       }
     },

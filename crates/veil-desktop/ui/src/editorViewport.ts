@@ -350,6 +350,18 @@ export class EditorViewportController {
     onRender?.();
   }
 
+  clearStaleKeyError(): void {
+    this.saveControls.clearStaleKeyError(() => {
+      if (
+        this.saveControlsHostEl &&
+        this.lastSaveBarContext &&
+        this.state.activeBuffer
+      ) {
+        this.renderSaveControlsIntoHost();
+      }
+    });
+  }
+
   private clearSaveControlsHost(): void {
     this.saveControlsHostEl?.replaceChildren();
     this.saveControlsHostEl = null;

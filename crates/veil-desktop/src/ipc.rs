@@ -1270,6 +1270,7 @@ mod tests {
             recipient_user_count: 2,
             all_pq_hybrid: true,
             wkek_stale: false,
+            superseded_manifest_conflict: false,
         };
         let rot_val = serde_json::to_value(&rot_resp).expect("serialize rotate resp");
         let rot_keys: BTreeSet<&str> = rot_val

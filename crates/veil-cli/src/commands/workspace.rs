@@ -776,6 +776,15 @@ pub struct WorkspaceRotateWkekOutput {
     pub revoked_previous_envelopes: u64,
     /// Number of newly stored `WKEK` envelopes on `veil-server`.
     pub stored_new_envelopes: u64,
+    /// Set to `true` when conditional deletion of the superseded manifest blob observed a
+    /// storage version conflict (concurrent in-place manifest edit raced with rotation).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub superseded_manifest_conflict: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Non-secret summary emitted by `veil workspace rotate-all`.
@@ -1468,7 +1477,8 @@ async fn add_device_inner(
 /// 6. Wraps `new_wkek` ONCE per active device of remaining active workspace members (strictly
 ///    excluding removed members; always including caller's active devices), scrubs keys.
 /// 7. Commits atomically via `POST /v1/keys/rotate` on `res_workspace_manifest` with
-///    `expected_current_key_version` (deleting the new manifest blob on ANY server error!).
+///    `expected_current_key_version` (deleting the staged manifest blob ONLY on definitive 4xx
+///    server rejection!).
 /// 8. Updates local `WorkspaceStateStore` and deletes the superseded manifest blob only after
 ///    server commit succeeds.
 pub async fn rotate_wkek(
@@ -1569,10 +1579,13 @@ async fn collect_rotate_wkek_target_devices(
         {
             Ok(resp) => {
                 for dev in &resp.devices {
-                    if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-                        let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
-                        pk.ensure_pq_if_required(&dev.device_id, require_pq)?;
-                        target_devices.push((dev.user_id.clone(), dev.device_id.clone(), pk));
+                    if dev.status == "active" {
+                        let _ = DeviceId::new(&dev.device_id)?;
+                        if seen_devices.insert(dev.device_id.clone()) {
+                            let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
+                            pk.ensure_pq_if_required(&dev.device_id, require_pq)?;
+                            target_devices.push((dev.user_id.clone(), dev.device_id.clone(), pk));
+                        }
                     }
                 }
             }
@@ -1671,6 +1684,38 @@ async fn rotate_wkek_inner(
         CliError::InvalidInput("workspace wk_version overflow during WKEK rotation".to_owned())
     })?;
 
+    // Step 3b (M-3): Refresh remaining active workspace members' active devices (strictly
+    // excluding removed members, with local keystore pinning and `--require-pq` re-verified)
+    // STRICTLY BEFORE unwrapping `old_wkek`, downloading/decrypting the manifest, or generating
+    // `new_wkek` so ZERO network `.await` points occur while plaintext WKEK material is live.
+    let target_devices = collect_rotate_wkek_target_devices(
+        ctx,
+        session,
+        core_ws_id,
+        &manifest_res_id,
+        &device_id,
+        removed_set,
+        args.require_pq,
+    )
+    .await?;
+
+    // Step 4: Mount blind storage & download current encrypted WorkspaceManifest blob BEFORE
+    // unwrapping `old_wkek` or generating `new_wkek`.
+    let mounted = open_mounted_storage(ctx, core_ws_id).await?;
+    let backend = mounted.as_dyn();
+    let storage_ws_id = core_ws_id.to_storage_id()?;
+    let old_manifest_blob_id = BlobId::new(&retrieved.current_blob_id)?;
+    let old_manifest_addr = BlobAddress::new(storage_ws_id.clone(), old_manifest_blob_id);
+
+    let (old_manifest_bytes, old_manifest_meta) = backend
+        .get_blob(&old_manifest_addr)
+        .await?
+        .into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES)
+        .await?;
+
+    // Step 5 (Synchronous zero-await crypto critical section — M-3):
+    // Unwrap old_wkek -> decrypt manifest -> generate new_wkek -> wrap chain link -> seal
+    // manifest -> wrap new_wkek for every preflighted device -> purge all plaintext WKEK material.
     let caller_env = find_active_device_envelope(
         &retrieved.envelopes,
         device_id.as_str(),
@@ -1693,18 +1738,6 @@ async fn rotate_wkek_inner(
     let old_wkek_buf_handle = ctx.registry.register_secret(old_wkek_buf);
     let old_wkek_key_handle = ctx.registry.register_secret(old_wkek_key);
 
-    // Step 4: Fetch & decrypt current WorkspaceManifest blob.
-    let mounted = open_mounted_storage(ctx, core_ws_id).await?;
-    let backend = mounted.as_dyn();
-    let storage_ws_id = core_ws_id.to_storage_id()?;
-    let old_manifest_blob_id = BlobId::new(&retrieved.current_blob_id)?;
-    let old_manifest_addr = BlobAddress::new(storage_ws_id.clone(), old_manifest_blob_id);
-
-    let (old_manifest_bytes, old_manifest_meta) = backend
-        .get_blob(&old_manifest_addr)
-        .await?
-        .into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES)
-        .await?;
     let old_encrypted_manifest = EncryptedWorkspaceManifest::from_bytes(&old_manifest_bytes)?;
     let manifest = old_wkek_key_handle.with_lock(|key| {
         old_encrypted_manifest.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
@@ -1712,7 +1745,6 @@ async fn rotate_wkek_inner(
     old_wkek_key_handle.purge_now();
     let manifest_handle = ctx.registry.register_secret(manifest);
 
-    // Step 5: Generate fresh 256-bit new_wkek, wrap old_wkek into key_chain, and seal updated manifest.
     let new_wkek_buf = generate_symmetric_key(MemoryLockPolicy::BestEffort)?;
     let new_wkek_key = PayloadKey::from_secret_buffer(new_wkek_buf.try_clone()?)?;
     let new_wkek_buf_handle = ctx.registry.register_secret(new_wkek_buf);
@@ -1752,26 +1784,6 @@ async fn rotate_wkek_inner(
     })?;
     manifest_handle.purge_now();
     new_wkek_key_handle.purge_now();
-
-    // Step 6: Refresh remaining active workspace members' active devices (strictly excluding
-    // removed members, with local keystore pinning and `--require-pq` re-verified).
-    let target_devices = match collect_rotate_wkek_target_devices(
-        ctx,
-        session,
-        core_ws_id,
-        &manifest_res_id,
-        &device_id,
-        removed_set,
-        args.require_pq,
-    )
-    .await
-    {
-        Ok(devices) => devices,
-        Err(err) => {
-            new_wkek_buf_handle.purge_now();
-            return Err(err);
-        }
-    };
 
     let mut new_envelopes = Vec::with_capacity(target_devices.len());
     for (rec_user_id, rec_dev_id, rec_pk) in &target_devices {
@@ -1876,9 +1888,29 @@ async fn rotate_wkek_inner(
         },
     };
     let _ = ws_store.save(core_ws_id, &updated_state);
-    let _ = backend
+    let superseded_manifest_conflict = match backend
         .delete_blob(&old_manifest_addr, Some(&old_manifest_meta.version))
-        .await;
+        .await
+    {
+        Ok(()) | Err(veil_storage::StorageError::NotFound { .. }) => false,
+        Err(veil_storage::StorageError::Conflict { .. }) => {
+            tracing::error!(
+                workspace_id = %core_ws_id,
+                opaque_blob_id = %retrieved.current_blob_id,
+                new_manifest_blob_id = %rotate_resp.current_blob_id,
+                "superseded manifest blob changed concurrently after WKEK rotation commit; retaining old blob (decryptable via key_chain) for reconciliation"
+            );
+            true
+        }
+        Err(_) => {
+            tracing::warn!(
+                workspace_id = %core_ws_id,
+                opaque_blob_id = %retrieved.current_blob_id,
+                "best-effort cleanup of superseded manifest blob failed after WKEK rotation commit"
+            );
+            false
+        }
+    };
 
     let output = WorkspaceRotateWkekOutput {
         workspace_id: core_ws_id.as_str().to_owned(),
@@ -1895,6 +1927,7 @@ async fn rotate_wkek_inner(
         wrapped_devices: target_devices.len(),
         revoked_previous_envelopes: rotate_resp.revoked_previous_envelopes,
         stored_new_envelopes: rotate_resp.stored_new_envelopes,
+        superseded_manifest_conflict,
     };
 
     tracing::info!(
@@ -1932,6 +1965,12 @@ async fn rotate_wkek_inner(
             sanitize_terminal_text(&output.previous_manifest_blob_id),
             sanitize_terminal_text(&output.new_manifest_blob_id)
         )?;
+        if output.superseded_manifest_conflict {
+            writeln!(
+                ctx.stdout,
+                "  warning:         superseded manifest blob changed concurrently during rotation; old blob retained (decryptable via key_chain) for reconciliation"
+            )?;
+        }
         writeln!(
             ctx.stdout,
             "  removed_members: {}",

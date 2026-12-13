@@ -13,6 +13,7 @@
  */
 
 import {
+  isDpopDeviceRevokedError,
   isSessionEndedError,
   type DraftEditorKind,
   type OpenDocumentSessionDto,
@@ -471,8 +472,10 @@ export class DraftAutosaveManager {
       ) {
         return false;
       }
-      if (isSessionEndedError(err)) {
-        this.cancelAll("session_ended");
+      if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
+        this.cancelAll(
+          isDpopDeviceRevokedError(err) ? "dpop_device_revoked" : "session_ended",
+        );
         this.deps.onSessionEnded();
         return false;
       }

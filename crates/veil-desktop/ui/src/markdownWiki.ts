@@ -16,7 +16,11 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
-import { formatIpcError } from "./ipc.ts";
+import {
+  formatIpcError,
+  isWorkspaceKeysStaleError,
+  WORKSPACE_KEYS_STALE_ERROR_MESSAGE,
+} from "./ipc.ts";
 import {
   editorApplyEdit,
   editorOpenSession,
@@ -208,6 +212,7 @@ export interface MarkdownWikiCallbacks {
   onRequestCloseTab?: (documentSessionId: string) => void | Promise<void>;
   canRefreshWorkspaceKeys?: () => boolean;
   onRefreshWorkspaceKeys?: () => void;
+  onWorkspaceKeysStaleError?: (workspaceId: string) => void;
   ipc?: Partial<MarkdownWikiIpcDeps>;
 }
 
@@ -255,6 +260,7 @@ export class MarkdownWikiController {
   private readonly closeBtn: HTMLButtonElement;
   private readonly saveControlsHostEl: HTMLElement;
   private readonly promptHostEl: HTMLElement;
+  private readonly staleKeyBannerEl: HTMLElement;
   private readonly dlpAlertEl: HTMLElement;
 
   // Two-layer watermark host: `.wiki-surface-frame` has single content child `.wiki-surface-content`
@@ -369,6 +375,15 @@ export class MarkdownWikiController {
     // 3. Inline Action Prompt Bar (CSP-compliant, zero window.prompt())
     this.promptHostEl = el("div", "wiki-prompt-host wiki-hidden");
     this.cardEl.appendChild(this.promptHostEl);
+
+    // 3b. Inline Stale Workspace Keys Banner (M-9)
+    this.staleKeyBannerEl = el(
+      "div",
+      "banner banner-warning wiki-stale-key-banner wiki-hidden",
+    );
+    this.staleKeyBannerEl.setAttribute("role", "alert");
+    this.staleKeyBannerEl.setAttribute("data-wiki-stale-key-banner", "true");
+    this.cardEl.appendChild(this.staleKeyBannerEl);
 
     // 4. DLP Alert Strip (ViewOnly mode)
     this.dlpAlertEl = el("div", "banner banner-error wiki-hidden");
@@ -993,6 +1008,8 @@ export class MarkdownWikiController {
     this.saveControlsHostEl.replaceChildren();
     this.promptHostEl.replaceChildren();
     this.promptHostEl.classList.add("wiki-hidden");
+    this.staleKeyBannerEl.replaceChildren();
+    this.staleKeyBannerEl.classList.add("wiki-hidden");
     this.dlpAlertEl.textContent = "";
     this.dlpAlertEl.classList.add("wiki-hidden");
     this.breadcrumbsEl.replaceChildren();
@@ -1011,6 +1028,38 @@ export class MarkdownWikiController {
 
     this.cardEl.classList.add("wiki-card-hidden");
     this.callbacks.onViewportPurged?.();
+  }
+
+  public clearStaleKeyError(): void {
+    this.staleKeyBannerEl.replaceChildren();
+    this.staleKeyBannerEl.classList.add("wiki-hidden");
+    this.saveControls.clearStaleKeyError(() => {
+      this.renderSaveControls();
+    });
+  }
+
+  private showInlineStaleKeyBanner(): void {
+    this.staleKeyBannerEl.replaceChildren();
+    this.staleKeyBannerEl.appendChild(
+      el("span", "wiki-stale-key-text", WORKSPACE_KEYS_STALE_ERROR_MESSAGE),
+    );
+    if (
+      this.callbacks.canRefreshWorkspaceKeys?.() === true &&
+      typeof this.callbacks.onRefreshWorkspaceKeys === "function"
+    ) {
+      const refreshBtn = el(
+        "button",
+        "btn btn-secondary btn-sm",
+        "Refresh Workspace Keys",
+      );
+      refreshBtn.type = "button";
+      refreshBtn.setAttribute("data-wiki-action", "refresh-workspace-keys");
+      refreshBtn.addEventListener("click", () => {
+        this.callbacks.onRefreshWorkspaceKeys?.();
+      });
+      this.staleKeyBannerEl.appendChild(refreshBtn);
+    }
+    this.staleKeyBannerEl.classList.remove("wiki-hidden");
   }
 
   // -------------------------------------------------------------------------
@@ -2272,13 +2321,19 @@ export class MarkdownWikiController {
           if (seq !== this.loadSequence) {
             return;
           }
+          this.clearStaleKeyError();
           await this.callbacks.onPageCreated?.(resp);
         } catch (err) {
           if (seq !== this.loadSequence) {
             return;
           }
           if (!isJitAuthCancelledError(err)) {
-            this.callbacks.onError?.(formatIpcError(err));
+            if (isWorkspaceKeysStaleError(err)) {
+              this.showInlineStaleKeyBanner();
+              this.callbacks.onWorkspaceKeysStaleError?.(wsId);
+            } else {
+              this.callbacks.onError?.(formatIpcError(err));
+            }
           }
         }
       })();

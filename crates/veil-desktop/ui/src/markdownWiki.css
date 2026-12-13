@@ -75,6 +75,25 @@
   gap: 0.5rem;
 }
 
+.wiki-stale-key-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  padding: 0.55rem 0.75rem;
+  border-radius: 8px;
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  font-size: 0.84rem;
+}
+
+.wiki-stale-key-text {
+  flex: 1 1 260px;
+  line-height: 1.4;
+}
+
 /* Two-layer #44 watermark host */
 .wiki-surface-frame {
   position: relative;
@@ -709,6 +728,7 @@
 /* Fail-closed DLP print suppression */
 @media print {
   .wiki-card,
+  .wiki-stale-key-banner,
   .wiki-surface-frame,
   .wiki-surface-content,
   .wiki-editor-textarea,

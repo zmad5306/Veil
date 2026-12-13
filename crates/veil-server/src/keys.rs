@@ -554,8 +554,21 @@ impl OpaqueResourceRecord {
     }
 }
 
+/// Returns `true` if `reason` is one of the four canonical ADR-005 `wkek_stale_reason` constants.
+#[must_use]
+pub fn is_canonical_wkek_stale_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        WKEK_STALE_REASON_DEVICE_REVOKED
+            | WKEK_STALE_REASON_ACCOUNT_REVOKED
+            | WKEK_STALE_REASON_MEMBER_ROLE_REVOKED
+            | WKEK_STALE_REASON_ENVELOPE_REVOKED
+    )
+}
+
 /// Validates that an [`OpaqueResourceRecord`]'s `wkek_epoch_status`, `wkek_stale_reason`, and
-/// `wkek_stale_since` satisfy `chk_opaque_resources_wkek_stale_consistency` (Migration `0011`).
+/// `wkek_stale_since` satisfy `chk_opaque_resources_wkek_stale_consistency` (Migration `0011`),
+/// use a canonical ADR-005 reason constant, and never mark non-manifest resources as `stale`.
 pub fn validate_opaque_resource_wkek_state(
     resource: &OpaqueResourceRecord,
 ) -> Result<(), ServerError> {
@@ -569,14 +582,22 @@ pub fn validate_opaque_resource_wkek_state(
             }
         }
         WkekEpochStatus::Stale => {
+            if !is_workspace_manifest_resource_id(resource.resource_id.as_str()) {
+                return Err(ServerError::BadRequest {
+                    code: "INVALID_WKEK_EPOCH_STATE",
+                    message:
+                        "stale wkek_epoch_status is only permitted on workspace manifest resources"
+                            .to_owned(),
+                });
+            }
             let reason_valid = resource
                 .wkek_stale_reason
                 .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
+                .is_some_and(is_canonical_wkek_stale_reason);
             if !reason_valid || resource.wkek_stale_since.is_none() {
                 return Err(ServerError::BadRequest {
                     code: "INVALID_WKEK_EPOCH_STATE",
-                    message: "stale wkek_epoch_status requires non-empty wkek_stale_reason and wkek_stale_since".to_owned(),
+                    message: "stale wkek_epoch_status requires a canonical wkek_stale_reason and wkek_stale_since".to_owned(),
                 });
             }
         }
@@ -728,6 +749,22 @@ pub struct DeviceRevocationResult {
 /// Result of cascade-revoking all active devices and envelopes for a revoked user account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserKeyRevocationResult {
+    /// Number of active devices revoked.
+    pub revoked_devices: u64,
+    /// Number of active wrapped key envelopes revoked.
+    pub revoked_envelopes: u64,
+    /// Sorted, deduplicated workspace IDs whose active manifest epoch was marked `stale`
+    /// because this user held a manifest envelope at `current_key_version`.
+    pub affected_stale_workspace_ids: Vec<WorkspaceId>,
+}
+
+/// Result of atomically revoking a user account (`accounts.status = 'revoked'`),
+/// its active sessions and step-up assertions, all active devices and envelopes,
+/// and transitioning affected workspace manifests to `stale` in a single transaction (M-2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRevocationResult {
+    /// Number of active sessions revoked.
+    pub revoked_sessions: u64,
     /// Number of active devices revoked.
     pub revoked_devices: u64,
     /// Number of active wrapped key envelopes revoked.

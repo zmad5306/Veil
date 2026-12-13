@@ -13,6 +13,7 @@
 import { createFileTypeIcon, createNavIcon } from "./icons.ts";
 import {
   formatDpopError,
+  isDpopDeviceRevokedError,
   isDpopError,
   isForbiddenError,
   isRecipientNotInWorkspaceError,
@@ -478,8 +479,8 @@ export class MoveModalController {
         this.deps.onStateChanged();
         return false;
       }
-      if (isSessionEndedError(err)) {
-        this.close("session_ended");
+      if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
+        this.close(isDpopDeviceRevokedError(err) ? "dpop_device_revoked" : "session_ended");
         this.deps.onSessionEnded?.();
         return false;
       }

@@ -17,6 +17,7 @@ import {
   formatDpopError,
   formatFriendlyAuthError,
   formatIpcError,
+  isDpopDeviceRevokedError,
   isDpopError,
   isForbiddenError,
   isRecipientNotInWorkspaceError,
@@ -34,6 +35,8 @@ import {
   WORKSPACE_KEYS_STALE_ERROR_MESSAGE,
 } from "../src/ipc.ts";
 import { JitAuthCancelledError } from "../src/jitAuth.ts";
+import { LokEditorController } from "../src/lokCanvas.ts";
+import { MarkdownWikiController } from "../src/markdownWiki.ts";
 import {
   formatFriendlyMoveError,
   MoveModalController,
@@ -162,6 +165,21 @@ class MockNode {
       fn(evt);
     }
     return { prevented, stopped, evt };
+  }
+
+  getContext() {
+    return {
+      clearRect() {},
+      fillRect() {},
+      putImageData() {},
+      createImageData(w, h) {
+        return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+      },
+    };
+  }
+
+  getBoundingClientRect() {
+    return { width: 800, height: 600, top: 0, left: 0 };
   }
 }
 
@@ -1524,23 +1542,24 @@ test("[#183 Iter2 Fix1] parseIpcError unwraps JSON-stringified Error and raw JSO
   assert.equal(parseIpcError("{}"), null);
 });
 
-test("[#183 Iter2 Fix2] All real DPOP_* codes are mapped to plain English and excluded from isSessionEndedError/isForbiddenError across modals", async () => {
+test("[#183 Iter2 Fix2 + H-4] All real DPOP_* codes are mapped to plain English; transient DPOP errors stay in-modal while terminal DPOP_DEVICE_REVOKED / DPOP_SESSION_DEVICE_MISMATCH trigger teardown", async () => {
   const realDpopCases = [
-    { code: "DPOP_PROOF_MISSING", status: 401, expected: DPOP_VERIFICATION_ERROR_MESSAGE },
-    { code: "DPOP_PROOF_INVALID", status: 401, expected: DPOP_VERIFICATION_ERROR_MESSAGE },
-    { code: "DPOP_CLOCK_SKEW_EXCEEDED", status: 401, expected: DPOP_VERIFICATION_ERROR_MESSAGE },
-    { code: "DPOP_REPLAY_DETECTED", status: 401, expected: DPOP_VERIFICATION_ERROR_MESSAGE },
-    { code: "DPOP_DEVICE_REVOKED", status: 403, expected: DPOP_DEVICE_REVOKED_ERROR_MESSAGE },
-    { code: "DPOP_DEVICE_MISMATCH", status: 403, expected: DPOP_VERIFICATION_ERROR_MESSAGE },
-    { code: "DPOP_SESSION_DEVICE_MISMATCH", status: 403, expected: DPOP_VERIFICATION_ERROR_MESSAGE },
-    { code: "DPOP_NONCE_STORE_SATURATED", status: 503, expected: DPOP_VERIFICATION_ERROR_MESSAGE },
-    { code: "DPOP_FUTURE_EXTENSION", status: 401, expected: DPOP_VERIFICATION_ERROR_MESSAGE },
+    { code: "DPOP_PROOF_MISSING", status: 401, expected: DPOP_VERIFICATION_ERROR_MESSAGE, terminal: false },
+    { code: "DPOP_PROOF_INVALID", status: 401, expected: DPOP_VERIFICATION_ERROR_MESSAGE, terminal: false },
+    { code: "DPOP_CLOCK_SKEW_EXCEEDED", status: 401, expected: DPOP_VERIFICATION_ERROR_MESSAGE, terminal: false },
+    { code: "DPOP_REPLAY_DETECTED", status: 401, expected: DPOP_VERIFICATION_ERROR_MESSAGE, terminal: false },
+    { code: "DPOP_DEVICE_REVOKED", status: 403, expected: DPOP_DEVICE_REVOKED_ERROR_MESSAGE, terminal: true },
+    { code: "DPOP_DEVICE_MISMATCH", status: 403, expected: DPOP_VERIFICATION_ERROR_MESSAGE, terminal: false },
+    { code: "DPOP_SESSION_DEVICE_MISMATCH", status: 403, expected: DPOP_DEVICE_REVOKED_ERROR_MESSAGE, terminal: true },
+    { code: "DPOP_NONCE_STORE_SATURATED", status: 503, expected: DPOP_VERIFICATION_ERROR_MESSAGE, terminal: false },
+    { code: "DPOP_FUTURE_EXTENSION", status: 401, expected: DPOP_VERIFICATION_ERROR_MESSAGE, terminal: false },
   ];
 
-  for (const { code, status, expected } of realDpopCases) {
+  for (const { code, status, expected, terminal } of realDpopCases) {
     const dto = { code, message: `DPoP failure for dev_secret_99 at /tmp/key`, status };
     for (const wrapped of [dto, new Error(JSON.stringify(dto)), JSON.stringify(dto)]) {
       assert.equal(isDpopError(wrapped), true, `isDpopError failed for ${code}`);
+      assert.equal(isDpopDeviceRevokedError(wrapped), terminal, `isDpopDeviceRevokedError mismatch for ${code}`);
       assert.equal(isSessionEndedError(wrapped), false, `isSessionEndedError hijacked ${code}`);
       assert.equal(isSessionRefreshAuthError(wrapped), false, `isSessionRefreshAuthError hijacked ${code}`);
       assert.equal(isForbiddenError(wrapped), false, `isForbiddenError hijacked ${code}`);
@@ -1560,8 +1579,9 @@ test("[#183 Iter2 Fix2] All real DPOP_* codes are mapped to plain English and ex
     }
   }
 
-  // Controller-level verification: WorkspaceKeyRefreshModalController & DevicesSettingsPanelController
-  // MUST NOT close/teardown as session_ended or lock as permissionDenied on 401/403 DPOP_* errors.
+  // Controller-level verification:
+  // - Transient DPOP_* errors keep modals/panel open without permissionDenied lock.
+  // - Terminal DPOP_DEVICE_REVOKED / DPOP_SESSION_DEVICE_MISMATCH immediately close/teardown + call onSessionEnded (H-4).
   const restoreDoc = installMockDocument();
   try {
     let keyRefreshSessionEnded = 0;
@@ -1585,18 +1605,30 @@ test("[#183 Iter2 Fix2] All real DPOP_* codes are mapped to plain English and ex
       { code: "DPOP_CLOCK_SKEW_EXCEEDED", message: "DPoP skew", status: 401 },
       { code: "DPOP_REPLAY_DETECTED", message: "DPoP replay", status: 401 },
       { code: "DPOP_DEVICE_MISMATCH", message: "DPoP mismatch", status: 403 },
-      { code: "DPOP_DEVICE_REVOKED", message: "DPoP revoked", status: 403 },
     ]) {
       nextKeyErr = err;
       const ok = await keyModal.submitRefresh();
       assert.equal(ok, false);
-      assert.equal(keyModal.isOpen(), true, `modal must remain open for ${err.code}`);
-      assert.equal(keyRefreshSessionEnded, 0, `onSessionEnded must not fire for ${err.code}`);
+      assert.equal(keyModal.isOpen(), true, `modal must remain open for transient ${err.code}`);
+      assert.equal(keyRefreshSessionEnded, 0, `onSessionEnded must not fire for transient ${err.code}`);
       const dom = keyModal.renderModal();
       const errEl = findAll(dom, (n) => n.getAttribute("data-key-refresh-error") === "true")[0];
       assert.equal(errEl.textContent, formatDpopError(err));
       const confirmBtn = findAll(dom, (n) => n.getAttribute("data-key-refresh-action") === "confirm")[0];
       assert.equal(confirmBtn.disabled, false, `confirm button must not lock as permissionDenied for ${err.code}`);
+    }
+
+    for (const err of [
+      { code: "DPOP_DEVICE_REVOKED", message: "DPoP revoked", status: 403 },
+      { code: "DPOP_SESSION_DEVICE_MISMATCH", message: "DPoP session mismatch", status: 403 },
+    ]) {
+      keyModal.open({ workspaceId: "ws_1", workspaceDisplayName: "Eng" });
+      const before = keyRefreshSessionEnded;
+      nextKeyErr = err;
+      const ok = await keyModal.submitRefresh();
+      assert.equal(ok, false);
+      assert.equal(keyModal.isOpen(), false, `modal must close immediately on terminal ${err.code}`);
+      assert.equal(keyRefreshSessionEnded, before + 1, `onSessionEnded must fire on terminal ${err.code}`);
     }
 
     let panelSessionEnded = 0;
@@ -1648,16 +1680,28 @@ test("[#183 Iter2 Fix2] All real DPOP_* codes are mapped to plain English and ex
     for (const err of [
       { code: "DPOP_CLOCK_SKEW_EXCEEDED", message: "DPoP skew", status: 401 },
       { code: "DPOP_DEVICE_MISMATCH", message: "DPoP mismatch", status: 403 },
-      { code: "DPOP_DEVICE_REVOKED", message: "DPoP revoked", status: 403 },
     ]) {
       nextRevokeErr = err;
       const ok = await panel.confirmRemoveDevice("dev_old");
       assert.equal(ok, false);
-      assert.equal(panelSessionEnded, 0, `panel must not trigger session_ended on ${err.code}`);
-      assert.notEqual(panel.getDevices(), null, `panel must not teardown on ${err.code}`);
+      assert.equal(panelSessionEnded, 0, `panel must not trigger session_ended on transient ${err.code}`);
+      assert.notEqual(panel.getDevices(), null, `panel must not teardown on transient ${err.code}`);
       const dom = panel.renderPanel();
       const errEl = findAll(dom, (n) => n.getAttribute("data-devices-error") === "true")[0];
       assert.equal(errEl.textContent, formatDpopError(err));
+    }
+
+    for (const err of [
+      { code: "DPOP_DEVICE_REVOKED", message: "DPoP revoked", status: 403 },
+      { code: "DPOP_SESSION_DEVICE_MISMATCH", message: "DPoP session mismatch", status: 403 },
+    ]) {
+      await panel.activate();
+      const before = panelSessionEnded;
+      nextRevokeErr = err;
+      const ok = await panel.confirmRemoveDevice("dev_old");
+      assert.equal(ok, false);
+      assert.equal(panelSessionEnded, before + 1, `panel must trigger session_ended on terminal ${err.code}`);
+      assert.equal(panel.getDevices(), null, `panel must teardown immediately on terminal ${err.code}`);
     }
   } finally {
     restoreDoc();
@@ -2475,4 +2519,363 @@ test("[#183 T5] Error formatters handle non-coercible JS primitives, throwing to
     "formatFriendlyDeviceError(jsonWrappedStaleErr, revoke)",
   );
 });
+
+// ============================================================================
+// 8. Round-1 PR #198 Review Regression Tests (B-1, H-4, H-5, M-6, M-7, M-8, M-9)
+// ============================================================================
+
+test("[#183 Round-1 M-6 & M-8 & M-9] DevicesSettingsPanelController distinguishes isRevoking() from loading, isolates onDeviceRevoked failures, and shows display-protection-paused copy", async () => {
+  const restoreDoc = installMockDocument();
+  try {
+    let resolveList;
+    let resolveRevoke;
+    let listCalls = 0;
+    const toasts = [];
+    let blocked = true;
+
+    const panel = new DevicesSettingsPanelController({
+      listAccountDevices: async () => {
+        listCalls += 1;
+        if (listCalls === 1) {
+          return new Promise((resolve) => {
+            resolveList = resolve;
+          });
+        }
+        return {
+          current_device_id: "dev_cur",
+          devices: [
+            {
+              device_id: "dev_cur",
+              label: "This Laptop",
+              algorithm: "pq",
+              is_post_quantum: true,
+              status: "active",
+              is_current_device: true,
+              enrolled_at: "2026-10-01T00:00:00Z",
+              revoked_at: null,
+            },
+          ],
+        };
+      },
+      revokeAccountDevice: async (req) =>
+        new Promise((resolve) => {
+          resolveRevoke = () =>
+            resolve({
+              device_id: req.device_id,
+              status: "revoked",
+              revoked_at: "2026-12-13T12:00:00Z",
+              revoked_envelopes: 2,
+              affected_stale_workspace_ids: ["ws_1"],
+              revoked_current_device: false,
+            });
+        }),
+      runWithJitAuth: async (_opts, fn) => fn(),
+      getSession: () => createHealthyHealthInputs().session,
+      getDeviceId: () => "dev_cur",
+      getExpectedSessionId: () => "sess_183",
+      isDisplayProtectionBlocked: () => blocked,
+      resolveWorkspaceLabel: (id) => id,
+      onStateChanged: () => {},
+      onToast: (msg, tone) => toasts.push({ msg, tone }),
+      onSelfDeviceRevoked: () => {},
+      onDeviceRevoked: async () => {
+        throw new Error("secondary workspace tree refresh failed");
+      },
+      onRefreshAffectedWorkspaces: () => {},
+    });
+
+    // M-9: While display protection is blocked and devices === null, show paused copy instead of sign-in copy.
+    const blockedDom = panel.renderPanel();
+    const blockedText = collectText(blockedDom);
+    assert.ok(
+      blockedText.includes("screen capture protection is unavailable"),
+      `expected display-protection-paused copy, got: ${blockedText}`,
+    );
+    assert.equal(
+      blockedText.includes("Sign in to view and manage enrolled devices."),
+      false,
+      "must not show Sign in copy when authenticated user is blocked by display protection",
+    );
+
+    blocked = false;
+
+    // M-6: Slow listAccountDevices sets isBusy() === true, isRevoking() === false.
+    const loadPromise = panel.activate();
+    assert.equal(panel.isBusy(), true);
+    assert.equal(panel.isRevoking(), false, "read-only list load must not report isRevoking()");
+    resolveList({
+      current_device_id: "dev_cur",
+      devices: [
+        {
+          device_id: "dev_cur",
+          label: "This Laptop",
+          algorithm: "pq",
+          is_post_quantum: true,
+          status: "active",
+          is_current_device: true,
+          enrolled_at: "2026-10-01T00:00:00Z",
+          revoked_at: null,
+        },
+        {
+          device_id: "dev_old",
+          label: "Old Laptop",
+          algorithm: "legacy",
+          is_post_quantum: false,
+          status: "active",
+          is_current_device: false,
+          enrolled_at: "2026-09-01T00:00:00Z",
+          revoked_at: null,
+        },
+      ],
+    });
+    await loadPromise;
+    assert.equal(panel.isBusy(), false);
+    assert.equal(panel.isRevoking(), false);
+
+    // M-6 + M-8: During revocation, isRevoking() === true; throwing in onDeviceRevoked does NOT
+    // overwrite success or skip reloading the device list.
+    const revokePromise = panel.confirmRemoveDevice("dev_old");
+    assert.equal(panel.isBusy(), true);
+    assert.equal(panel.isRevoking(), true);
+    resolveRevoke();
+    const removed = await revokePromise;
+    assert.equal(removed, true, "committed revocation must still return true when onDeviceRevoked throws");
+    assert.equal(panel.isRevoking(), false);
+    assert.equal(listCalls, 2, "must still call listAccountDevices after onDeviceRevoked failure");
+    assert.equal(toasts.length, 1);
+    const postDom = panel.renderPanel();
+    assert.equal(
+      findAll(postDom, (n) => n.getAttribute("data-devices-error") === "true").length,
+      0,
+      "secondary onDeviceRevoked failure must not render a device-removal error banner",
+    );
+  } finally {
+    restoreDoc();
+  }
+});
+
+test("[#183 Round-1 H-5 & M-7] EditorSaveControlsController and LokEditorController support inline stale-key CTA and clearStaleKeyError()", async () => {
+  const restoreDoc = installMockDocument();
+  try {
+    // 1. EditorSaveControlsController.clearStaleKeyError() clears stale-key error but preserves unrelated errors.
+    const saveCtrl = new EditorSaveControlsController();
+    const buffer = {
+      document_session_id: "doc_m7",
+      workspace_id: "ws_m7",
+      resource_id: "res_m7",
+      original_filename: "Spec.txt",
+      virtual_path: "/Spec.txt",
+      editor_kind: "text",
+      dirty: true,
+      content: "hello",
+      document_version: 1,
+      plaintext_bytes: 5,
+      plaintext_sha256: "abc",
+      modified_at: "2026-12-13T12:00:00Z",
+    };
+    let renderCalls = 0;
+    const baseCallbacks = {
+      onRender: () => {
+        renderCalls += 1;
+      },
+      canRefreshWorkspaceKeys: () => true,
+      onRefreshWorkspaceKeys: () => {},
+      ipc: {
+        editorIoSaveDocument: async () => {
+          throw { code: "WKEK_EPOCH_STALE", message: "stale", status: 409 };
+        },
+        editorIoCloseDocument: async () => {
+          throw new Error("unused");
+        },
+      },
+    };
+    await saveCtrl.executeSave("doc_m7", undefined, false, baseCallbacks);
+    let bar = saveCtrl.renderBar(buffer, false, baseCallbacks);
+    assert.equal(
+      findAll(bar, (n) => n.getAttribute("data-editor-action") === "refresh-workspace-keys").length,
+      1,
+    );
+    const beforeClear = renderCalls;
+    saveCtrl.clearStaleKeyError(() => {
+      renderCalls += 1;
+    });
+    assert.equal(renderCalls, beforeClear + 1);
+    bar = saveCtrl.renderBar(buffer, false, baseCallbacks);
+    assert.equal(
+      findAll(bar, (n) => n.getAttribute("data-editor-save-error") === "true").length,
+      0,
+      "clearStaleKeyError must clear stale-key error banner",
+    );
+
+    // Non-stale error must NOT be cleared by clearStaleKeyError()
+    const netCallbacks = {
+      ...baseCallbacks,
+      ipc: {
+        ...baseCallbacks.ipc,
+        editorIoSaveDocument: async () => {
+          throw { code: "transport_error", message: "offline" };
+        },
+      },
+    };
+    await saveCtrl.executeSave("doc_m7", undefined, false, netCallbacks);
+    saveCtrl.clearStaleKeyError();
+    bar = saveCtrl.renderBar(buffer, false, netCallbacks);
+    assert.equal(
+      findAll(bar, (n) => n.getAttribute("data-editor-save-error") === "true").length,
+      1,
+      "clearStaleKeyError must leave non-stale save errors untouched",
+    );
+
+    // 2. LokEditorController inline stale-key banner (H-5) + clearStaleKeyError (M-7)
+    for (const canRotate of [true, false]) {
+      const staleCallbacks = [];
+      const refreshClicks = [];
+      const lok = new LokEditorController({
+        canRefreshWorkspaceKeys: () => canRotate,
+        onRefreshWorkspaceKeys: (wsId) => refreshClicks.push(wsId),
+        onWorkspaceKeysStaleError: (wsId) => staleCallbacks.push(wsId),
+        ipc: {
+          lokSaveDocument: async () => {
+            throw { code: "WKEK_EPOCH_STALE", message: "stale", status: 409 };
+          },
+          lokCloseDocument: async () => ({
+            document_session_id: "doc_lok",
+            editor_session_closed: true,
+            io_channel_closed: true,
+            document_session_closed: true,
+            purged_targets: 1,
+            remaining_io_channels: 0,
+          }),
+          lokRenderTile: async () => ({ width: 1, height: 1, rgba: new Uint8ClampedArray(4) }),
+          lokRenderPartPreview: async () => ({ width: 1, height: 1, rgba: new Uint8ClampedArray(4) }),
+          listenInvalidateTiles: async () => () => {},
+          listenCursor: async () => () => {},
+          listenSelection: async () => () => {},
+          listenStateChanged: async () => () => {},
+          listenCellFormula: async () => () => {},
+          listenCellAddress: async () => () => {},
+          listenDocumentSizeChanged: async () => () => {},
+          listenPartsChanged: async () => () => {},
+        },
+      });
+      // Mount active document state directly through openOpenedDocument with verified watermark
+      const opened = await lok.openOpenedDocument(
+        {
+          document: {
+            document_session_id: "doc_lok",
+            workspace_id: "ws_lok",
+            resource_id: "res_lok",
+            opaque_blob_id: "blob_lok",
+            key_version: 1,
+            cipher_suite: "aes256gcm",
+            claim_id: "claim_1",
+            server_key_id: "kid_1",
+            access_mode: "editable",
+            watermark_required: false,
+            original_filename: "Budget.docx",
+            virtual_path: "/Budget.docx",
+            mime_hint: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            document_version: 1,
+            plaintext_bytes: 100,
+            plaintext_sha256: "abc",
+            created_at: "2026-12-13T12:00:00Z",
+            modified_at: "2026-12-13T12:00:00Z",
+            opened_at: "2026-12-13T12:00:00Z",
+            claim_expires_at: "2026-12-13T13:00:00Z",
+          },
+          format: "docx",
+          metadata: {
+            doc_type: "text",
+            width_twips: 12000,
+            height_twips: 15000,
+            parts: [{ index: 0, name: "Page 1" }],
+            active_part: 0,
+          },
+          watermark_spec: {
+            document_session_id: "doc_lok",
+            watermark_required: false,
+            server_verified: true,
+            server_time_utc_ms: Date.parse("2026-12-13T12:05:00Z"),
+            claim_expires_at: "2026-12-13T13:00:00Z",
+            lines: ["alice"],
+          },
+          initial_events: [],
+        },
+        "sess_lok",
+      );
+      assert.equal(opened, true);
+      const saved = await lok.saveDocumentAsync(false);
+      assert.equal(saved, false);
+      assert.deepEqual(staleCallbacks, ["ws_lok"]);
+
+      const card = lok.getElement();
+      const banner = findAll(card, (n) => n.getAttribute("data-lok-stale-key-banner") === "true")[0];
+      assert.ok(banner);
+      assert.equal(banner.classList.contains("lok-hidden"), false, "inline LOK stale banner must be visible");
+      assert.ok(collectText(banner).includes(WORKSPACE_KEYS_STALE_ERROR_MESSAGE));
+
+      const ctaBtns = findAll(banner, (n) => n.getAttribute("data-lok-action") === "refresh-workspace-keys");
+      if (canRotate) {
+        assert.equal(ctaBtns.length, 1, "Owner/Admin must see inline LOK Refresh Workspace Keys button");
+        ctaBtns[0].dispatch("click");
+        assert.deepEqual(refreshClicks, ["ws_lok"]);
+      } else {
+        assert.equal(ctaBtns.length, 0, "Non-admin must not see inline LOK Refresh Workspace Keys button");
+      }
+
+      lok.clearStaleKeyError();
+      assert.equal(banner.classList.contains("lok-hidden"), true, "clearStaleKeyError must hide LOK stale banner");
+      lok.purgeLocalOnly("test_cleanup");
+    }
+  } finally {
+    restoreDoc();
+  }
+});
+
+test("[#183 Round-1 B-1 & H-4 & M-6 & M-7 & M-9] Static wiring verification across editorViewport.ts, markdownWiki.ts, and main.ts", () => {
+  const mainSrc = stripComments(fs.readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8"));
+  const editorViewportSrc = stripComments(
+    fs.readFileSync(path.join(UI_SRC_DIR, "editorViewport.ts"), "utf8"),
+  );
+  const wikiSrc = stripComments(
+    fs.readFileSync(path.join(UI_SRC_DIR, "markdownWiki.ts"), "utf8"),
+  );
+
+  // B-1 semantic trap 1: editorViewport.renderSaveControlsIntoHost forwards canRefreshWorkspaceKeys & onRefreshWorkspaceKeys
+  const renderHostIdx = editorViewportSrc.indexOf("private renderSaveControlsIntoHost(): void");
+  assert.notEqual(renderHostIdx, -1);
+  const renderHostBody = editorViewportSrc.slice(renderHostIdx, renderHostIdx + 2400);
+  assert.ok(renderHostBody.includes("canRefreshWorkspaceKeys: saveOptions?.canRefreshWorkspaceKeys"));
+  assert.ok(renderHostBody.includes("onRefreshWorkspaceKeys: saveOptions?.onRefreshWorkspaceKeys"));
+
+  // B-1 semantic trap 2: modal mutual exclusion with draftConflictModal + openContextualModal closing Settings
+  assert.ok(mainSrc.includes("draftConflictModal.close("));
+  assert.ok(mainSrc.includes("keyRefreshModal.close("));
+  const ctxModalIdx = mainSrc.indexOf("openContextualModal: (cfg) =>");
+  assert.notEqual(ctxModalIdx, -1);
+  const ctxModalBody = mainSrc.slice(ctxModalIdx, ctxModalIdx + 900);
+  assert.ok(ctxModalBody.includes("devicesSettingsPanel.teardown("));
+  assert.ok(ctxModalBody.includes("state.settingsModalOpen = false"));
+
+  // H-4: main.ts handleRefreshSession & runAction trigger refreshSnapshot() on isDpopDeviceRevokedError
+  assert.ok(mainSrc.includes("isDpopDeviceRevokedError(err)"));
+  assert.ok(mainSrc.includes("DPOP_DEVICE_REVOKED_ERROR_MESSAGE"));
+
+  // M-6: main.ts must NOT use devicesSettingsPanel.isBusy() anywhere (must use isRevoking())
+  assert.equal(
+    mainSrc.includes("devicesSettingsPanel.isBusy()"),
+    false,
+    "main.ts must gate Settings close/tab/Sign Out/Escape on devicesSettingsPanel.isRevoking(), not isBusy()",
+  );
+  assert.ok(mainSrc.includes("devicesSettingsPanel.isRevoking()"));
+
+  // M-7: main.ts onRefreshCompleted clears stale-key banners on open tabs
+  assert.ok(mainSrc.includes("entry.controller.clearStaleKeyError()"));
+
+  // M-9: markdownWiki.ts handles WKEK_EPOCH_STALE on page creation with inline banner + clearStaleKeyError
+  assert.ok(wikiSrc.includes("isWorkspaceKeysStaleError(err)"));
+  assert.ok(wikiSrc.includes("showInlineStaleKeyBanner()"));
+  assert.ok(wikiSrc.includes("public clearStaleKeyError(): void"));
+});
+
 

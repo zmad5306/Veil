@@ -8867,9 +8867,20 @@ async fn t3_pg_concurrent_global_lock_hierarchy_all_transactions_zero_40p01_dead
         .await
         .unwrap();
 
-        let barrier = Arc::new(Barrier::new(12));
+        let ws_c = unique_id("ws_pg_c");
+        for (uid, role) in [
+            (&owner, WorkspaceRole::Owner),
+            (&bob, WorkspaceRole::Editor),
+        ] {
+            policy
+                .upsert_role_assignment(make_store_role(&ws_c, uid, role, &owner, now))
+                .await
+                .unwrap();
+        }
+
+        let barrier = Arc::new(Barrier::new(15));
         let wkek_v2 = random_key_32();
-        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(12);
+        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(15);
 
         // 1. revoke_device_key(bob) across ws_a + ws_b
         {
@@ -9172,6 +9183,76 @@ async fn t3_pg_concurrent_global_lock_hierarchy_all_transactions_zero_40p01_dead
                     .bind_session_device(bob_unbound_id, &bob_uid, &dev_id)
                     .await;
                 assert_no_pg_deadlock(&res, "bind_session_device");
+            }));
+        }
+        // 13. set_account_status(bob, Suspended) (Level 3b accounts FOR UPDATE)
+        {
+            let b = Arc::clone(&barrier);
+            let id = Arc::clone(&identity);
+            let bob_uid = UserId::new(&bob).unwrap();
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                let res = id
+                    .set_account_status(
+                        &bob_uid,
+                        AccountStatus::Suspended,
+                        now + TimeDelta::seconds(9),
+                    )
+                    .await;
+                assert_no_pg_deadlock(&res, "set_account_status");
+            }));
+        }
+        // 14. create_resource_with_envelopes(ws_c, manifest, owner+bob) (H-2 L1 -> L2 -> L3b -> L4 -> L5)
+        {
+            let b = Arc::clone(&barrier);
+            let kv = Arc::clone(&kv);
+            let rec = make_store_resource(
+                &ws_c,
+                WORKSPACE_MANIFEST_RESOURCE_ID,
+                &unique_id("blob_mc1"),
+                &owner,
+                now,
+            );
+            let wkek_c = random_key_32();
+            let envs = vec![
+                make_store_pq_envelope(
+                    &ws_c,
+                    WORKSPACE_MANIFEST_RESOURCE_ID,
+                    &owner,
+                    dev_own_rec.device_id.as_str(),
+                    dev_own_kp.public_key(),
+                    &wkek_c,
+                    1,
+                    now,
+                ),
+                make_store_pq_envelope(
+                    &ws_c,
+                    WORKSPACE_MANIFEST_RESOURCE_ID,
+                    &bob,
+                    dev_bob_rec.device_id.as_str(),
+                    dev_bob_kp.public_key(),
+                    &wkek_c,
+                    1,
+                    now,
+                ),
+            ];
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                let res = kv.create_resource_with_envelopes(rec, envs).await;
+                assert_no_pg_deadlock(&res, "manifest create_resource_with_envelopes");
+            }));
+        }
+        // 15. revoke_account_and_all_keys(carol) (M-2 single-tx atomic L2 -> L3b -> L4 -> L5)
+        {
+            let b = Arc::clone(&barrier);
+            let kv = Arc::clone(&kv);
+            let carol_uid = UserId::new(&carol).unwrap();
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                let res = kv
+                    .revoke_account_and_all_keys(&carol_uid, now + TimeDelta::seconds(10))
+                    .await;
+                assert_no_pg_deadlock(&res, "revoke_account_and_all_keys");
             }));
         }
 
@@ -11535,6 +11616,834 @@ async fn t5_stale_manifest_share_under_server_require_pq_returns_400_before_409_
         extract_error_code(&share_pq.json::<Value>().await.unwrap()),
         "WKEK_EPOCH_STALE"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL via VEIL_TEST_DATABASE_URL"]
+async fn t5_pg_h1_manifest_rotate_strict_pq_races_register_device_and_suspend_account() {
+    let pool = connect_live_pg_pool(16).await;
+    let identity = Arc::new(PostgresIdentityStore::new(pool.clone()));
+    let policy = Arc::new(PostgresPolicyStore::new(pool.clone()));
+    let kv = Arc::new(PostgresKeyVaultStore::new(pool.clone()));
+    let now = Utc::now();
+
+    for round in 0..8usize {
+        let ws = unique_id(&format!("ws_h1_r{round}"));
+        let owner = unique_id(&format!("usr_h1_own_r{round}"));
+        let bob = unique_id(&format!("usr_h1_bob_r{round}"));
+        for u in [&owner, &bob] {
+            identity
+                .create_account(make_store_account(u, now))
+                .await
+                .unwrap();
+        }
+        policy
+            .upsert_role_assignment(make_store_role(
+                &ws,
+                &owner,
+                WorkspaceRole::Owner,
+                &owner,
+                now,
+            ))
+            .await
+            .unwrap();
+        policy
+            .upsert_role_assignment(make_store_role(
+                &ws,
+                &bob,
+                WorkspaceRole::Editor,
+                &owner,
+                now,
+            ))
+            .await
+            .unwrap();
+
+        let (dev_own_rec, dev_own_kp) = make_store_pq_device(&owner, &unique_id("dev_h1_own"), now);
+        let (dev_bob_rec, dev_bob_kp) = make_store_pq_device(&bob, &unique_id("dev_h1_bob"), now);
+        kv.register_device_key(dev_own_rec.clone()).await.unwrap();
+        kv.register_device_key(dev_bob_rec.clone()).await.unwrap();
+
+        let wkek_v1 = random_key_32();
+        kv.create_resource_with_envelopes(
+            make_store_resource(
+                &ws,
+                WORKSPACE_MANIFEST_RESOURCE_ID,
+                &unique_id("blob_h1_m1"),
+                &owner,
+                now,
+            ),
+            vec![
+                make_store_pq_envelope(
+                    &ws,
+                    WORKSPACE_MANIFEST_RESOURCE_ID,
+                    &owner,
+                    dev_own_rec.device_id.as_str(),
+                    dev_own_kp.public_key(),
+                    &wkek_v1,
+                    1,
+                    now,
+                ),
+                make_store_pq_envelope(
+                    &ws,
+                    WORKSPACE_MANIFEST_RESOURCE_ID,
+                    &bob,
+                    dev_bob_rec.device_id.as_str(),
+                    dev_bob_kp.public_key(),
+                    &wkek_v1,
+                    1,
+                    now,
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+
+        // Prepare a classical x25519 device AND a second PQ device for Bob to race against strict-PQ rotate.
+        let bob_classic_sk = x25519_dalek::StaticSecret::from([0x5Au8; 32]);
+        let bob_classic_pk = x25519_dalek::PublicKey::from(&bob_classic_sk);
+        let bob_classic_rec = DevicePublicKeyRecord {
+            device_id: DeviceId::new(unique_id("dev_h1_cls")).unwrap(),
+            user_id: UserId::new(&bob).unwrap(),
+            public_key_x25519: bob_classic_pk.to_bytes(),
+            public_key_mlkem768: None,
+            public_key_ed25519: None,
+            algorithm: DevicePublicKeyAlgorithm::X25519,
+            trust_posture: DeviceTrustPosture::Trusted,
+            hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+            label: Some("h1-classic".to_owned()),
+            status: DeviceKeyStatus::Active,
+            enrolled_at: now,
+            revoked_at: None,
+        };
+        let (bob_pq2_rec, _bob_pq2_kp) = make_store_pq_device(&bob, &unique_id("dev_h1_pq2"), now);
+
+        let barrier = Arc::new(Barrier::new(4));
+        let wkek_v2 = random_key_32();
+        let ws_id = WorkspaceId::new(&ws).unwrap();
+        let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap();
+
+        let h_rot = {
+            let b = Arc::clone(&barrier);
+            let kv = Arc::clone(&kv);
+            let ws_id = ws_id.clone();
+            let manifest_res_id = manifest_res_id.clone();
+            let envs = vec![
+                make_store_pq_envelope(
+                    &ws,
+                    WORKSPACE_MANIFEST_RESOURCE_ID,
+                    &owner,
+                    dev_own_rec.device_id.as_str(),
+                    dev_own_kp.public_key(),
+                    &wkek_v2,
+                    2,
+                    now,
+                ),
+                make_store_pq_envelope(
+                    &ws,
+                    WORKSPACE_MANIFEST_RESOURCE_ID,
+                    &bob,
+                    dev_bob_rec.device_id.as_str(),
+                    dev_bob_kp.public_key(),
+                    &wkek_v2,
+                    2,
+                    now,
+                ),
+            ];
+            tokio::spawn(async move {
+                b.wait().await;
+                let res = kv
+                    .rotate_resource_keys(
+                        &ws_id,
+                        &manifest_res_id,
+                        BlobId::new(unique_id("blob_h1_m2")).unwrap(),
+                        2,
+                        Some(1),
+                        envs,
+                        true, // strict_pq = true
+                        now + TimeDelta::seconds(1),
+                    )
+                    .await;
+                assert_no_pg_deadlock(&res, "h1 manifest rotate strict_pq");
+                res
+            })
+        };
+        let h_cls = {
+            let b = Arc::clone(&barrier);
+            let kv = Arc::clone(&kv);
+            tokio::spawn(async move {
+                b.wait().await;
+                let res = kv.register_device_key(bob_classic_rec).await;
+                assert_no_pg_deadlock(&res, "h1 register classical device");
+            })
+        };
+        let h_pq2 = {
+            let b = Arc::clone(&barrier);
+            let kv = Arc::clone(&kv);
+            tokio::spawn(async move {
+                b.wait().await;
+                let res = kv.register_device_key(bob_pq2_rec).await;
+                assert_no_pg_deadlock(&res, "h1 register pq2 device");
+            })
+        };
+        let h_susp = {
+            let b = Arc::clone(&barrier);
+            let id = Arc::clone(&identity);
+            let bob_uid = UserId::new(&bob).unwrap();
+            tokio::spawn(async move {
+                b.wait().await;
+                let res = id
+                    .set_account_status(
+                        &bob_uid,
+                        AccountStatus::Suspended,
+                        now + TimeDelta::seconds(2),
+                    )
+                    .await;
+                assert_no_pg_deadlock(&res, "h1 suspend bob");
+            })
+        };
+
+        let rot_res = h_rot.await.unwrap();
+        h_cls.await.unwrap();
+        h_pq2.await.unwrap();
+        h_susp.await.unwrap();
+
+        match rot_res {
+            Ok(rotated) => {
+                assert_eq!(rotated.resource.current_key_version, 2);
+                assert_eq!(rotated.resource.wkek_epoch_status, WkekEpochStatus::Active);
+            }
+            Err(ServerError::Conflict { code, .. }) => {
+                assert!(
+                    matches!(
+                        code,
+                        "RECIPIENT_NOT_IN_WORKSPACE"
+                            | "CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION"
+                            | "ROTATION_ROSTER_INCOMPLETE"
+                    ),
+                    "unexpected conflict code during H-1 race: {code}"
+                );
+            }
+            Err(other) => panic!("unexpected error during H-1 race: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn t5_h2_manifest_create_and_share_atomic_membership_and_active_account_parity() {
+    let (identity, policy, vault) = InMemoryIdentityStore::new_linked_triple(64);
+    let now = Utc::now();
+    let ws = unique_id("ws_h2_mem");
+    let ws_id = WorkspaceId::new(&ws).unwrap();
+    let manifest_res = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap();
+    let owner = unique_id("usr_h2_own");
+    let member = unique_id("usr_h2_mem");
+    let outsider = unique_id("usr_h2_out");
+
+    for u in [&owner, &member, &outsider] {
+        identity
+            .create_account(make_store_account(u, now))
+            .await
+            .unwrap();
+    }
+    policy
+        .upsert_role_assignment(make_store_role(
+            &ws,
+            &owner,
+            WorkspaceRole::Owner,
+            &owner,
+            now,
+        ))
+        .await
+        .unwrap();
+
+    let (dev_own, kp_own) = make_store_pq_device(&owner, &unique_id("dev_h2_own"), now);
+    let (dev_mem, kp_mem) = make_store_pq_device(&member, &unique_id("dev_h2_mem"), now);
+    let (dev_out, kp_out) = make_store_pq_device(&outsider, &unique_id("dev_h2_out"), now);
+    for d in [&dev_own, &dev_mem, &dev_out] {
+        vault.register_device_key(d.clone()).await.unwrap();
+    }
+
+    let wkek = random_key_32();
+    let err_non_member = vault
+        .create_resource_with_envelopes(
+            make_store_resource(
+                &ws,
+                WORKSPACE_MANIFEST_RESOURCE_ID,
+                &unique_id("b1"),
+                &owner,
+                now,
+            ),
+            vec![
+                make_store_pq_envelope(
+                    &ws,
+                    WORKSPACE_MANIFEST_RESOURCE_ID,
+                    &owner,
+                    dev_own.device_id.as_str(),
+                    kp_own.public_key(),
+                    &wkek,
+                    1,
+                    now,
+                ),
+                make_store_pq_envelope(
+                    &ws,
+                    WORKSPACE_MANIFEST_RESOURCE_ID,
+                    &outsider,
+                    dev_out.device_id.as_str(),
+                    kp_out.public_key(),
+                    &wkek,
+                    1,
+                    now,
+                ),
+            ],
+        )
+        .await;
+    assert!(matches!(
+        err_non_member,
+        Err(ServerError::Conflict {
+            code: "RECIPIENT_NOT_IN_WORKSPACE",
+            ..
+        })
+    ));
+
+    policy
+        .upsert_role_assignment(make_store_role(
+            &ws,
+            &member,
+            WorkspaceRole::Editor,
+            &owner,
+            now,
+        ))
+        .await
+        .unwrap();
+    identity
+        .set_account_status(
+            &UserId::new(&member).unwrap(),
+            AccountStatus::Suspended,
+            now,
+        )
+        .await
+        .unwrap();
+    let err_suspended_create = vault
+        .create_resource_with_envelopes(
+            make_store_resource(
+                &ws,
+                WORKSPACE_MANIFEST_RESOURCE_ID,
+                &unique_id("b2"),
+                &owner,
+                now,
+            ),
+            vec![
+                make_store_pq_envelope(
+                    &ws,
+                    WORKSPACE_MANIFEST_RESOURCE_ID,
+                    &owner,
+                    dev_own.device_id.as_str(),
+                    kp_own.public_key(),
+                    &wkek,
+                    1,
+                    now,
+                ),
+                make_store_pq_envelope(
+                    &ws,
+                    WORKSPACE_MANIFEST_RESOURCE_ID,
+                    &member,
+                    dev_mem.device_id.as_str(),
+                    kp_mem.public_key(),
+                    &wkek,
+                    1,
+                    now,
+                ),
+            ],
+        )
+        .await;
+    assert!(matches!(
+        err_suspended_create,
+        Err(ServerError::Conflict {
+            code: "RECIPIENT_ACCOUNT_INACTIVE",
+            ..
+        })
+    ));
+
+    vault
+        .create_resource_with_envelopes(
+            make_store_resource(
+                &ws,
+                WORKSPACE_MANIFEST_RESOURCE_ID,
+                &unique_id("b3"),
+                &owner,
+                now,
+            ),
+            vec![make_store_pq_envelope(
+                &ws,
+                WORKSPACE_MANIFEST_RESOURCE_ID,
+                &owner,
+                dev_own.device_id.as_str(),
+                kp_own.public_key(),
+                &wkek,
+                1,
+                now,
+            )],
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        vault
+            .store_wrapped_envelopes_batch(
+                &ws_id,
+                &manifest_res,
+                vec![make_store_pq_envelope(
+                    &ws,
+                    WORKSPACE_MANIFEST_RESOURCE_ID,
+                    &member,
+                    dev_mem.device_id.as_str(),
+                    kp_mem.public_key(),
+                    &wkek,
+                    1,
+                    now,
+                )],
+                true,
+            )
+            .await,
+        Err(ServerError::Conflict {
+            code: "RECIPIENT_ACCOUNT_INACTIVE",
+            ..
+        })
+    ));
+    assert!(matches!(
+        vault
+            .store_wrapped_envelopes_batch(
+                &ws_id,
+                &manifest_res,
+                vec![make_store_pq_envelope(
+                    &ws,
+                    WORKSPACE_MANIFEST_RESOURCE_ID,
+                    &outsider,
+                    dev_out.device_id.as_str(),
+                    kp_out.public_key(),
+                    &wkek,
+                    1,
+                    now,
+                )],
+                true,
+            )
+            .await,
+        Err(ServerError::Conflict {
+            code: "RECIPIENT_NOT_IN_WORKSPACE",
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL via VEIL_TEST_DATABASE_URL"]
+async fn t5_pg_h2_manifest_create_and_share_races_role_revoke_and_suspend() {
+    let pool = connect_live_pg_pool(16).await;
+    let identity = Arc::new(PostgresIdentityStore::new(pool.clone()));
+    let policy = Arc::new(PostgresPolicyStore::new(pool.clone()));
+    let kv = Arc::new(PostgresKeyVaultStore::new(pool.clone()));
+    let now = Utc::now();
+
+    for round in 0..6usize {
+        let ws_create = unique_id(&format!("ws_h2c_r{round}"));
+        let ws_share = unique_id(&format!("ws_h2s_r{round}"));
+        let owner = unique_id(&format!("usr_h2_own_r{round}"));
+        let bob = unique_id(&format!("usr_h2_bob_r{round}"));
+        for u in [&owner, &bob] {
+            identity
+                .create_account(make_store_account(u, now))
+                .await
+                .unwrap();
+        }
+        for ws in [&ws_create, &ws_share] {
+            policy
+                .upsert_role_assignment(make_store_role(
+                    ws,
+                    &owner,
+                    WorkspaceRole::Owner,
+                    &owner,
+                    now,
+                ))
+                .await
+                .unwrap();
+            policy
+                .upsert_role_assignment(make_store_role(
+                    ws,
+                    &bob,
+                    WorkspaceRole::Editor,
+                    &owner,
+                    now,
+                ))
+                .await
+                .unwrap();
+        }
+        let (dev_own, kp_own) = make_store_pq_device(&owner, &unique_id("dev_h2p_own"), now);
+        let (dev_bob, kp_bob) = make_store_pq_device(&bob, &unique_id("dev_h2p_bob"), now);
+        kv.register_device_key(dev_own.clone()).await.unwrap();
+        kv.register_device_key(dev_bob.clone()).await.unwrap();
+
+        let wkek = random_key_32();
+        kv.create_resource_with_envelopes(
+            make_store_resource(
+                &ws_share,
+                WORKSPACE_MANIFEST_RESOURCE_ID,
+                &unique_id("blob_h2s"),
+                &owner,
+                now,
+            ),
+            vec![make_store_pq_envelope(
+                &ws_share,
+                WORKSPACE_MANIFEST_RESOURCE_ID,
+                &owner,
+                dev_own.device_id.as_str(),
+                kp_own.public_key(),
+                &wkek,
+                1,
+                now,
+            )],
+        )
+        .await
+        .unwrap();
+
+        let barrier = Arc::new(Barrier::new(4));
+        let h_create = {
+            let b = Arc::clone(&barrier);
+            let kv = Arc::clone(&kv);
+            let rec = make_store_resource(
+                &ws_create,
+                WORKSPACE_MANIFEST_RESOURCE_ID,
+                &unique_id("blob_h2c"),
+                &owner,
+                now,
+            );
+            let envs = vec![
+                make_store_pq_envelope(
+                    &ws_create,
+                    WORKSPACE_MANIFEST_RESOURCE_ID,
+                    &owner,
+                    dev_own.device_id.as_str(),
+                    kp_own.public_key(),
+                    &wkek,
+                    1,
+                    now,
+                ),
+                make_store_pq_envelope(
+                    &ws_create,
+                    WORKSPACE_MANIFEST_RESOURCE_ID,
+                    &bob,
+                    dev_bob.device_id.as_str(),
+                    kp_bob.public_key(),
+                    &wkek,
+                    1,
+                    now,
+                ),
+            ];
+            tokio::spawn(async move {
+                b.wait().await;
+                let res = kv.create_resource_with_envelopes(rec, envs).await;
+                assert_no_pg_deadlock(&res, "h2 manifest create");
+                res
+            })
+        };
+        let h_revoke_create = {
+            let b = Arc::clone(&barrier);
+            let pol = Arc::clone(&policy);
+            let ws_id = WorkspaceId::new(&ws_create).unwrap();
+            let own_uid = UserId::new(&owner).unwrap();
+            let bob_uid = UserId::new(&bob).unwrap();
+            tokio::spawn(async move {
+                b.wait().await;
+                let res = pol
+                    .revoke_role_assignment_atomic(AtomicRoleRevocationRequest {
+                        actor_user_id: own_uid,
+                        actor_is_global_admin: true,
+                        workspace_id: ws_id,
+                        resource_id: None,
+                        target_user_id: bob_uid,
+                        workspace_only: true,
+                        now: now + TimeDelta::seconds(1),
+                    })
+                    .await;
+                assert_no_pg_deadlock(&res, "h2 revoke role on ws_create");
+            })
+        };
+        let h_share = {
+            let b = Arc::clone(&barrier);
+            let kv = Arc::clone(&kv);
+            let ws_id = WorkspaceId::new(&ws_share).unwrap();
+            let res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap();
+            let env = make_store_pq_envelope(
+                &ws_share,
+                WORKSPACE_MANIFEST_RESOURCE_ID,
+                &bob,
+                dev_bob.device_id.as_str(),
+                kp_bob.public_key(),
+                &wkek,
+                1,
+                now,
+            );
+            tokio::spawn(async move {
+                b.wait().await;
+                let res = kv
+                    .store_wrapped_envelopes_batch(&ws_id, &res_id, vec![env], true)
+                    .await;
+                assert_no_pg_deadlock(&res, "h2 manifest share");
+                res
+            })
+        };
+        let h_suspend = {
+            let b = Arc::clone(&barrier);
+            let id = Arc::clone(&identity);
+            let bob_uid = UserId::new(&bob).unwrap();
+            tokio::spawn(async move {
+                b.wait().await;
+                let res = id
+                    .set_account_status(
+                        &bob_uid,
+                        AccountStatus::Suspended,
+                        now + TimeDelta::seconds(1),
+                    )
+                    .await;
+                assert_no_pg_deadlock(&res, "h2 suspend bob");
+            })
+        };
+
+        let _ = h_create.await.unwrap();
+        h_revoke_create.await.unwrap();
+        let _ = h_share.await.unwrap();
+        h_suspend.await.unwrap();
+
+        let leaked_create: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM wrapped_key_envelopes
+             WHERE workspace_id = $1 AND resource_id = $2
+               AND recipient_user_id = $3 AND status = 'active'",
+        )
+        .bind(&ws_create)
+        .bind(WORKSPACE_MANIFEST_RESOURCE_ID)
+        .bind(&bob)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            leaked_create, 0,
+            "H-2 violation: active manifest envelope persisted for revoked member on ws_create"
+        );
+    }
+}
+
+#[tokio::test]
+async fn t5_m1_rotate_workspace_wrapped_dek_enforces_request_require_pq_true() {
+    let srv = StaleWkekTestServer::spawn(ServerOpts {
+        require_device_pop: false,
+        require_pq_hybrid_kem: false,
+        enforce_stale_wkek_on_revocation: Some(true),
+    })
+    .await;
+    let admin = srv
+        .provision_actor("admin_m1@veil.test", "AdminM1Pass!26", true)
+        .await;
+    let alice = srv
+        .provision_actor("alice_m1@veil.test", "AliceM1Pass!26", false)
+        .await;
+    let dev_cls = srv.enroll_classical_device(&alice, "dev_m1_cls").await;
+    let dev_pq = srv.enroll_pq_device(&alice, "dev_m1_pq").await;
+
+    let ws = "ws_t5_m1_wwd_pq";
+    srv.assign_role(&admin, ws, &alice.user_id, "owner").await;
+    let wkek_v1 = random_key_32();
+    let create_manifest = srv
+        .create_manifest(
+            &alice,
+            ws,
+            WORKSPACE_MANIFEST_RESOURCE_ID,
+            &dev_cls.device_id,
+            "blob_m1_v1",
+            vec![
+                build_classical_envelope_json(
+                    &alice.user_id,
+                    &dev_cls.device_id,
+                    dev_cls.kp.public_key(),
+                    &wkek_v1,
+                    EnvelopeScope::Workspace,
+                    1,
+                    b"m1:cls:1",
+                ),
+                build_pq_envelope_json(
+                    &alice.user_id,
+                    &dev_pq.device_id,
+                    dev_pq.kp.public_key(),
+                    &wkek_v1,
+                    EnvelopeScope::Workspace,
+                    1,
+                    b"m1:pq:1",
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(create_manifest.status(), StatusCode::CREATED);
+
+    let dek_v1 = random_key_32();
+    let doc_res = "res_t5_m1_doc";
+    let create_doc = srv
+        .create_team_pool_doc(
+            &alice,
+            ws,
+            doc_res,
+            &dev_pq.device_id,
+            "blob_doc_v1",
+            build_team_pool_dek_json(ws, doc_res, &dek_v1, &wkek_v1, 1, 1),
+        )
+        .await;
+    assert_eq!(create_doc.status(), StatusCode::CREATED);
+
+    // M-1: Calling POST /v1/keys/rotate with workspace_wrapped_dek AND require_pq: true MUST
+    // reject a classical-tainted WKEK epoch with 400 PQ_HYBRID_KEM_REQUIRED even when server
+    // VEIL_REQUIRE_PQ_HYBRID_KEM=false!
+    let dek_v2 = random_key_32();
+    let wwd_v2 = build_team_pool_dek_json(ws, doc_res, &dek_v2, &wkek_v1, 1, 2);
+    let rot_strict = srv
+        .client
+        .post(format!("{}/v1/keys/rotate", srv.base_url))
+        .header("authorization", format!("Bearer {}", alice.access_token))
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "workspace_id": ws,
+            "resource_id": doc_res,
+            "new_blob_id": "blob_doc_v2_blocked",
+            "new_key_version": 2,
+            "expected_current_key_version": 1,
+            "device_id": dev_pq.device_id,
+            "workspace_wrapped_dek": wwd_v2,
+            "require_pq": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rot_strict.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        extract_error_code(&rot_strict.json::<Value>().await.unwrap()),
+        "PQ_HYBRID_KEM_REQUIRED"
+    );
+
+    // Revoke classical device and rotate manifest to pure PQ-hybrid v2 -> team-pool rotate with require_pq: true succeeds!
+    assert_eq!(
+        srv.revoke_device(&alice, &dev_cls.device_id).await.status(),
+        StatusCode::OK
+    );
+    let wkek_v2 = random_key_32();
+    let rot_manifest = srv
+        .rotate_manifest(
+            &alice,
+            ws,
+            WORKSPACE_MANIFEST_RESOURCE_ID,
+            &dev_pq.device_id,
+            "blob_m1_v2",
+            2,
+            1,
+            Some(true),
+            vec![build_pq_envelope_json(
+                &alice.user_id,
+                &dev_pq.device_id,
+                dev_pq.kp.public_key(),
+                &wkek_v2,
+                EnvelopeScope::Workspace,
+                2,
+                b"m1:pq:2",
+            )],
+        )
+        .await;
+    assert_eq!(rot_manifest.status(), StatusCode::OK);
+
+    let wwd_v2_pq = build_team_pool_dek_json(ws, doc_res, &dek_v2, &wkek_v2, 2, 2);
+    let rot_strict_ok = srv
+        .client
+        .post(format!("{}/v1/keys/rotate", srv.base_url))
+        .header("authorization", format!("Bearer {}", alice.access_token))
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "workspace_id": ws,
+            "resource_id": doc_res,
+            "new_blob_id": "blob_doc_v2_ok",
+            "new_key_version": 2,
+            "expected_current_key_version": 1,
+            "device_id": dev_pq.device_id,
+            "workspace_wrapped_dek": wwd_v2_pq,
+            "require_pq": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rot_strict_ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn t5_m2_atomic_account_revoke_and_low_polish_wkek_state_validation() {
+    let now = Utc::now();
+    let ws = WorkspaceId::new("ws_low_polish").unwrap();
+    let uid = UserId::new("usr_low_polish").unwrap();
+    let non_manifest_stale = OpaqueResourceRecord {
+        workspace_id: ws.clone(),
+        resource_id: ResourceId::new("res_not_a_manifest").unwrap(),
+        current_blob_id: BlobId::new("blob_1").unwrap(),
+        current_key_version: 1,
+        classification_tags: Vec::new(),
+        created_by: uid.clone(),
+        created_at: now,
+        updated_at: now,
+        wkek_epoch_status: WkekEpochStatus::Stale,
+        wkek_stale_reason: Some(WKEK_STALE_REASON_DEVICE_REVOKED.to_owned()),
+        wkek_stale_since: Some(now),
+    };
+    assert!(matches!(
+        veil_server::validate_opaque_resource_wkek_state(&non_manifest_stale),
+        Err(ServerError::BadRequest {
+            code: "INVALID_WKEK_EPOCH_STATE",
+            ..
+        })
+    ));
+
+    let bad_reason_manifest = OpaqueResourceRecord {
+        workspace_id: ws.clone(),
+        resource_id: ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap(),
+        current_blob_id: BlobId::new("blob_2").unwrap(),
+        current_key_version: 1,
+        classification_tags: Vec::new(),
+        created_by: uid,
+        created_at: now,
+        updated_at: now,
+        wkek_epoch_status: WkekEpochStatus::Stale,
+        wkek_stale_reason: Some("ARBITRARY_CUSTOM_REASON".to_owned()),
+        wkek_stale_since: Some(now),
+    };
+    assert!(matches!(
+        veil_server::validate_opaque_resource_wkek_state(&bad_reason_manifest),
+        Err(ServerError::BadRequest {
+            code: "INVALID_WKEK_EPOCH_STATE",
+            ..
+        })
+    ));
+
+    let srv = StaleWkekTestServer::spawn(ServerOpts {
+        require_device_pop: false,
+        require_pq_hybrid_kem: false,
+        enforce_stale_wkek_on_revocation: Some(true),
+    })
+    .await;
+    let admin = srv
+        .provision_actor("admin_m2@veil.test", "AdminM2Pass!26", true)
+        .await;
+    let missing_resp = srv
+        .client
+        .post(format!(
+            "{}/v1/admin/accounts/usr_does_not_exist/revoke",
+            srv.base_url
+        ))
+        .header("authorization", format!("Bearer {}", admin.access_token))
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
 }
 
 fn verify_openapi_local_refs(node: &Value, schemas: &serde_json::Map<String, Value>) {

@@ -24,6 +24,7 @@ import {
   isFolderNotEmptyError,
   isRecipientNotInWorkspaceError,
   isRotationRosterBlockedError,
+  isDpopDeviceRevokedError,
   isSessionEndedError,
   isWorkspaceKeysStaleError,
   listRecoverableDrafts,
@@ -3809,7 +3810,7 @@ export class WorkspaceBrowserController {
       if (gen !== this.draftRefreshGeneration) {
         return;
       }
-      if (isSessionEndedError(err)) {
+      if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
         this.recoverableDrafts = [];
         this.updateDraftRecoveryBannerDom();
         void this.host.refreshSnapshot().catch(() => undefined);
@@ -3881,7 +3882,7 @@ export class WorkspaceBrowserController {
       if (isJitAuthCancelledError(err)) {
         return;
       }
-      if (isSessionEndedError(err)) {
+      if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
         this.purgeUiState(true);
         void this.host.refreshSnapshot().catch(() => undefined);
         return;
@@ -3990,7 +3991,7 @@ export class WorkspaceBrowserController {
             expected_session_id: expectedSessionId,
           });
         } catch (err) {
-          if (isSessionEndedError(err)) {
+          if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
             this.purgeUiState(true);
             await this.host.refreshSnapshot().catch(() => undefined);
             return;

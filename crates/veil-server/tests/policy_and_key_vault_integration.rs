@@ -1674,6 +1674,20 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
         .await
         .unwrap();
 
+    let policy_pg = veil_server::store::PostgresPolicyStore::new(pool.clone());
+    policy_pg
+        .upsert_role_assignment(veil_server::WorkspaceRoleAssignment {
+            workspace_id: ws_id.clone(),
+            resource_id: None,
+            user_id: user_id.clone(),
+            role: WorkspaceRole::Owner,
+            granted_by: user_id.clone(),
+            granted_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
     let sk = StaticSecret::from([0x23; 32]);
     let pk = *DalekPublicKey::from(&sk).as_bytes();
     vault
@@ -2094,6 +2108,17 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
     // Strictly 1 succeeds, 1 receives `409 WORKSPACE_MANIFEST_ALREADY_EXISTS`, and COUNT(*) == 1!
     for round in 0..10u32 {
         let race_ws = WorkspaceId::new(format!("ws_pg_manifest_race_{suffix}_{round}")).unwrap();
+        sqlx::query(
+            "INSERT INTO workspace_roles (workspace_id, resource_id, user_id, role, granted_by, granted_at, revoked_at) \
+             VALUES ($1, '', $2, 'owner', $2, $3, NULL) \
+             ON CONFLICT (workspace_id, resource_id, user_id) DO UPDATE SET role = 'owner', revoked_at = NULL",
+        )
+        .bind(race_ws.as_str())
+        .bind(user_id.as_str())
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
 
         let spawn_manifest = |res_id: ResourceId, blob_suffix: &'static str| {
@@ -4793,9 +4818,12 @@ async fn atomic_role_mutations_enforce_grantor_authority_last_owner_and_manifest
 
 #[tokio::test]
 async fn key_rotation_enforces_exact_checked_successor_and_exhaustion_with_zero_side_effects() {
-    use veil_server::{DevicePublicKeyAlgorithm, DevicePublicKeyRecord, WorkspaceWrappedDekRecord};
+    use veil_server::{
+        DevicePublicKeyAlgorithm, DevicePublicKeyRecord, IdentityStore as _,
+        WorkspaceRoleAssignment, WorkspaceWrappedDekRecord,
+    };
 
-    let vault = InMemoryKeyVaultStore::new();
+    let (identity, policy, vault) = InMemoryIdentityStore::new_linked_triple(64);
     let now = Utc::now();
     let ws = WorkspaceId::new("ws_step_unit_160_6").unwrap();
     let uid = UserId::new("usr_step_unit_160_6").unwrap();
@@ -4804,6 +4832,33 @@ async fn key_rotation_enforces_exact_checked_successor_and_exhaustion_with_zero_
     let doc_res = ResourceId::new("res_doc_step_unit").unwrap();
     let team_res = ResourceId::new("res_team_step_unit").unwrap();
     let max_res = ResourceId::new("res_max_step_unit").unwrap();
+
+    identity
+        .create_account(veil_server::store::AccountRecord {
+            user_id: uid.clone(),
+            username: "step_unit_user".to_owned(),
+            password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHlzYWx0$aGFzaA".to_owned(),
+            role: AccountRole::User,
+            status: AccountStatus::Active,
+            status_changed_at: None,
+            credentials_version: 1,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    policy
+        .upsert_role_assignment(WorkspaceRoleAssignment {
+            workspace_id: ws.clone(),
+            resource_id: None,
+            user_id: uid.clone(),
+            role: WorkspaceRole::Owner,
+            granted_by: uid.clone(),
+            granted_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
 
     vault
         .register_device_key(DevicePublicKeyRecord {
@@ -5130,6 +5185,18 @@ async fn active_epoch_projection_excludes_historical_epochs_and_detects_current_
         })
         .await
         .unwrap();
+    policy
+        .upsert_role_assignment(WorkspaceRoleAssignment {
+            workspace_id: ws.clone(),
+            resource_id: None,
+            user_id: bob.clone(),
+            role: WorkspaceRole::Editor,
+            granted_by: alice.clone(),
+            granted_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
 
     vault
         .register_device_key(DevicePublicKeyRecord {
@@ -5216,6 +5283,12 @@ async fn active_epoch_projection_excludes_historical_epochs_and_detects_current_
             .unwrap()
             .all_active_envelopes_pq_hybrid()
     );
+
+    // Revoke Bob's workspace membership before rotating to v2 for Alice only.
+    policy
+        .revoke_role_assignment(&ws, None, &bob, now)
+        .await
+        .unwrap();
 
     // Rotate to v2: pure PQ-hybrid for Alice only (Alice is sole active workspace member).
     // Historical v1 classical MUST be ignored!
@@ -6026,7 +6099,7 @@ async fn in_memory_stale_wkek_and_atomic_manifest_rotation_parity() {
         "InMemory rotate_resource_keys must match PostgreSQL precedence: ROTATION_ROSTER_INCOMPLETE before ENVELOPE_ALREADY_EXISTS"
     );
 
-    // 5. Unlinked InMemoryKeyVaultStore fails closed on manifest rotate_resource_keys.
+    // 5. Unlinked InMemoryKeyVaultStore fails closed on manifest create, share, and rotate.
     let unlinked = InMemoryKeyVaultStore::new();
     unlinked
         .register_device_key(DevicePublicKeyRecord {
@@ -6045,25 +6118,35 @@ async fn in_memory_stale_wkek_and_atomic_manifest_rotation_parity() {
         })
         .await
         .unwrap();
+    let unlinked_manifest_rec = OpaqueResourceRecord {
+        workspace_id: ws.clone(),
+        resource_id: manifest_res.clone(),
+        current_blob_id: BlobId::new("blob_unlinked_v1").unwrap(),
+        current_key_version: 1,
+        classification_tags: vec![],
+        created_by: alice.clone(),
+        created_at: now,
+        updated_at: now,
+        wkek_epoch_status: WkekEpochStatus::Active,
+        wkek_stale_reason: None,
+        wkek_stale_since: None,
+    };
+    assert!(matches!(
+        unlinked
+            .create_resource_with_envelopes(unlinked_manifest_rec.clone(), vec![make_pq_env(1)])
+            .await,
+        Err(ServerError::Internal(_))
+    ));
     unlinked
-        .create_resource_with_envelopes(
-            OpaqueResourceRecord {
-                workspace_id: ws.clone(),
-                resource_id: manifest_res.clone(),
-                current_blob_id: BlobId::new("blob_unlinked_v1").unwrap(),
-                current_key_version: 1,
-                classification_tags: vec![],
-                created_by: alice.clone(),
-                created_at: now,
-                updated_at: now,
-                wkek_epoch_status: WkekEpochStatus::Active,
-                wkek_stale_reason: None,
-                wkek_stale_since: None,
-            },
-            vec![make_pq_env(1)],
-        )
+        .create_opaque_resource(unlinked_manifest_rec)
         .await
         .unwrap();
+    assert!(matches!(
+        unlinked
+            .store_wrapped_envelopes_batch(&ws, &manifest_res, vec![make_pq_env(1)], true)
+            .await,
+        Err(ServerError::Internal(_))
+    ));
     assert!(matches!(
         unlinked
             .rotate_resource_keys(
@@ -7322,6 +7405,20 @@ async fn postgres_migration_0011_stale_wkek_lock_hierarchy_and_concurrency_stres
             })
             .await
             .unwrap();
+        for (uid, role) in [(&owner, WorkspaceRole::Owner), (&ru, WorkspaceRole::Viewer)] {
+            policy
+                .upsert_role_assignment(WorkspaceRoleAssignment {
+                    workspace_id: rws.clone(),
+                    resource_id: None,
+                    user_id: uid.clone(),
+                    role,
+                    granted_by: owner.clone(),
+                    granted_at: now,
+                    revoked_at: None,
+                })
+                .await
+                .unwrap();
+        }
         vault
             .create_resource_with_envelopes(
                 OpaqueResourceRecord {

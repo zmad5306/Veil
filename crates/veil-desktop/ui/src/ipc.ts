@@ -422,6 +422,7 @@ export interface RotateWorkspaceWkekResponseDto {
   recipient_user_count: number;
   all_pq_hybrid: boolean;
   wkek_stale: boolean;
+  superseded_manifest_conflict?: boolean;
 }
 
 export interface ListAccountDevicesRequest {
@@ -1075,6 +1076,11 @@ const DPOP_ERROR_CODES = new Set([
   "DPOP_NONCE_STORE_SATURATED",
 ]);
 
+const DPOP_DEVICE_REVOKED_ERROR_CODES = new Set([
+  "DPOP_DEVICE_REVOKED",
+  "DPOP_SESSION_DEVICE_MISMATCH",
+]);
+
 export function isDpopError(err: unknown): boolean {
   const parsed = parseIpcError(err);
   if (!parsed) {
@@ -1085,9 +1091,21 @@ export function isDpopError(err: unknown): boolean {
   );
 }
 
-export function formatDpopError(err: unknown): string {
+/**
+ * Returns `true` strictly for terminal device-revocation / device-binding errors
+ * (`DPOP_DEVICE_REVOKED` or `DPOP_SESSION_DEVICE_MISMATCH`) that require immediate
+ * WebView session teardown — distinct from transient clock/replay/proof DPoP errors (H-4).
+ */
+export function isDpopDeviceRevokedError(err: unknown): boolean {
   const parsed = parseIpcError(err);
-  if (parsed?.code === "DPOP_DEVICE_REVOKED") {
+  if (!parsed) {
+    return false;
+  }
+  return DPOP_DEVICE_REVOKED_ERROR_CODES.has(parsed.code);
+}
+
+export function formatDpopError(err: unknown): string {
+  if (isDpopDeviceRevokedError(err)) {
     return DPOP_DEVICE_REVOKED_ERROR_MESSAGE;
   }
   return DPOP_VERIFICATION_ERROR_MESSAGE;

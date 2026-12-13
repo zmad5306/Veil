@@ -3,10 +3,12 @@ import {
   appStatus,
   closeDocumentSession,
   discardDocumentDraft,
+  DPOP_DEVICE_REVOKED_ERROR_MESSAGE,
   formatFriendlyAuthError,
   formatIpcError,
   getDisplayProtectionStatus,
   getSecurityPosture,
+  isDpopDeviceRevokedError,
   isDraftAccessRevokedError,
   isSessionEndedError,
   isSessionRefreshAuthError,
@@ -393,6 +395,21 @@ const keyRefreshModal = new WorkspaceKeyRefreshModalController({
     ) {
       setBanner(state.notice, null);
     }
+    for (const entry of openTabEntries.values()) {
+      if (entry.kind === "viewer") {
+        continue;
+      }
+      const entryWsId = resolveWorkspaceIdForDocumentSession(entry.docId);
+      if (entryWsId === result.workspace_id || entryWsId === undefined) {
+        entry.controller.clearStaleKeyError();
+      }
+    }
+    if (result.superseded_manifest_conflict) {
+      showToast(
+        "Workspace keys were refreshed, but a concurrent workspace update was detected. Review recent file changes.",
+        "warning",
+      );
+    }
     await workspaceBrowser.refreshWorkspaceTreeAfterKeyRefresh(
       result.workspace_id,
     );
@@ -697,7 +714,7 @@ async function probeRecoverableDraftForTab(
     if (expectedTeardownGen !== globalTeardownGeneration) {
       return;
     }
-    if (isSessionEndedError(err)) {
+    if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
       void refreshSnapshot();
     }
   }
@@ -1110,7 +1127,7 @@ async function executeRestoreTabDraft(docId: string): Promise<void> {
       }
       return;
     }
-    if (isSessionEndedError(err)) {
+    if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
       clearTabRecoveryState(activeDocId);
       draftAutosave.cancelAll("session_ended");
       void refreshSnapshot();
@@ -1193,7 +1210,7 @@ async function handleDiscardTabDraft(docId: string): Promise<void> {
     if (discardTeardownGen !== globalTeardownGeneration) {
       return;
     }
-    if (isSessionEndedError(err)) {
+    if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
       clearTabRecoveryState(docId);
       draftAutosave.cancelAll("session_ended");
       void refreshSnapshot();
@@ -1517,7 +1534,7 @@ async function handleRecoverDraftFromHub(
         if (isJitAuthCancelledError(err)) {
           return;
         }
-        if (isSessionEndedError(err)) {
+        if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
           draftAutosave.cancelAll("session_ended");
           void refreshSnapshot();
           return;
@@ -2072,6 +2089,14 @@ function createPerTabWikiController(docId: string): MarkdownWikiController {
         openWorkspaceKeyRefreshModalById(wsId);
       }
     },
+    onWorkspaceKeysStaleError: (workspaceId) => {
+      setWorkspaceKeysStaleBanner(
+        workspaceId,
+        canRotateWorkspaceKeysById(workspaceId),
+      );
+      showToast(WORKSPACE_KEYS_STALE_ERROR_MESSAGE, "warning");
+      render();
+    },
   });
   ctrl.setWorkspaceTree(workspaceBrowser.getActiveTree());
   return ctrl;
@@ -2099,6 +2124,11 @@ function createPerTabLokController(docId: string): LokEditorController {
       );
       showToast(WORKSPACE_KEYS_STALE_ERROR_MESSAGE, "warning");
       render();
+    },
+    canRefreshWorkspaceKeys: () =>
+      canRotateWorkspaceKeysById(resolveWorkspaceIdForDocumentSession(docId)),
+    onRefreshWorkspaceKeys: (workspaceId) => {
+      openWorkspaceKeyRefreshModalById(workspaceId);
     },
     onDocumentClosed: (closedDocId) => {
       cleanupClosedTabLocally(closedDocId);
@@ -3532,7 +3562,7 @@ function closeSettingsModal(): void {
   if (!state.settingsModalOpen) {
     return;
   }
-  if (devicesSettingsPanel.isBusy()) {
+  if (devicesSettingsPanel.isRevoking()) {
     return;
   }
   devicesSettingsPanel.teardown("settings_closed", {
@@ -3612,6 +3642,13 @@ async function handleRefreshSession(
       const stillSameSession =
         state.session?.status === "authenticated" &&
         (!expectedSessionId || state.session.session_id === expectedSessionId);
+      if (stillSameSession && isDpopDeviceRevokedError(err)) {
+        state.sessionRefreshFailed = true;
+        setBanner(null, DPOP_DEVICE_REVOKED_ERROR_MESSAGE);
+        showToast(DPOP_DEVICE_REVOKED_ERROR_MESSAGE, "error");
+        void refreshSnapshot();
+        return false;
+      }
       if (stillSameSession && isSessionRefreshAuthError(err)) {
         state.sessionRefreshFailed = true;
       }
@@ -4032,7 +4069,7 @@ function renderSettingsModal(): HTMLElement {
 
   const closeBtn = el("button", "hub-icon-btn");
   closeBtn.type = "button";
-  closeBtn.disabled = devicesSettingsPanel.isBusy();
+  closeBtn.disabled = devicesSettingsPanel.isRevoking();
   closeBtn.setAttribute("aria-label", "Close Security & Settings");
   closeBtn.appendChild(createNavIcon("close", "hub-btn-icon"));
   closeBtn.addEventListener("click", () => {
@@ -4061,7 +4098,7 @@ function renderSettingsModal(): HTMLElement {
     tabBtn.disabled =
       !active &&
       state.activeSettingsTab === "devices" &&
-      devicesSettingsPanel.isBusy();
+      devicesSettingsPanel.isRevoking();
     tabBtn.setAttribute("role", "tab");
     tabBtn.setAttribute("aria-selected", String(active));
     tabBtn.setAttribute("data-settings-tab", tab.id);
@@ -4069,7 +4106,7 @@ function renderSettingsModal(): HTMLElement {
       if (
         state.activeSettingsTab === "devices" &&
         tab.id !== "devices" &&
-        devicesSettingsPanel.isBusy()
+        devicesSettingsPanel.isRevoking()
       ) {
         return;
       }
@@ -4295,7 +4332,7 @@ function renderSettingsModal(): HTMLElement {
       const signOutRow = el("div", "hub-modal-actions-row");
       const logoutBtn = el("button", "btn btn-danger", "Sign Out");
       logoutBtn.type = "button";
-      logoutBtn.disabled = state.busy || devicesSettingsPanel.isBusy();
+      logoutBtn.disabled = state.busy || devicesSettingsPanel.isRevoking();
       logoutBtn.addEventListener("click", () => {
         state.settingsModalOpen = false;
         void handleLogout();
@@ -4789,7 +4826,10 @@ async function runAction(fn: () => Promise<void>): Promise<void> {
       } else {
         setBanner(null, formatIpcError(err));
       }
-      if (isSessionEndedError(err)) {
+      if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
+        if (isDpopDeviceRevokedError(err)) {
+          setBanner(null, DPOP_DEVICE_REVOKED_ERROR_MESSAGE);
+        }
         shouldRefreshSession = true;
       }
     }
@@ -6329,7 +6369,7 @@ function handleGlobalEscapeKey(): boolean {
   if (state.settingsModalOpen) {
     if (
       state.activeSettingsTab === "devices" &&
-      devicesSettingsPanel.isBusy()
+      devicesSettingsPanel.isRevoking()
     ) {
       return true;
     }

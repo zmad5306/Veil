@@ -1,6 +1,7 @@
 import { createNavIcon } from "./icons.ts";
 import {
   formatDpopError,
+  isDpopDeviceRevokedError,
   isDpopError,
   isForbiddenError,
   isRecipientNotInWorkspaceError,
@@ -480,8 +481,8 @@ export class ShareModalController {
         this.deps.onStateChanged();
         return;
       }
-      if (isSessionEndedError(err)) {
-        this.close("session_ended");
+      if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
+        this.close(isDpopDeviceRevokedError(err) ? "dpop_device_revoked" : "session_ended");
         this.deps.onSessionEnded?.();
         return;
       }
@@ -585,8 +586,8 @@ export class ShareModalController {
         this.deps.onStateChanged();
         return;
       }
-      if (isSessionEndedError(err)) {
-        this.close("session_ended");
+      if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
+        this.close(isDpopDeviceRevokedError(err) ? "dpop_device_revoked" : "session_ended");
         this.deps.onSessionEnded?.();
         return;
       }
@@ -663,8 +664,8 @@ export class ShareModalController {
         this.deps.onStateChanged();
         return;
       }
-      if (isSessionEndedError(err)) {
-        this.close("session_ended");
+      if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
+        this.close(isDpopDeviceRevokedError(err) ? "dpop_device_revoked" : "session_ended");
         this.deps.onSessionEnded?.();
         return;
       }
