@@ -28,6 +28,7 @@ export interface IpcErrorDto {
   child_file_count?: number;
   child_folder_count?: number;
   child_count?: number;
+  restricted_file_count?: number;
 }
 
 export interface AppStatusDto {
@@ -662,6 +663,9 @@ export function parseIpcError(err: unknown): IpcErrorDto | null {
   const childFileCount = parseNonNegativeCount(candidate.child_file_count);
   const childFolderCount = parseNonNegativeCount(candidate.child_folder_count);
   const childCount = parseNonNegativeCount(candidate.child_count);
+  const restrictedFileCount = parseNonNegativeCount(
+    candidate.restricted_file_count,
+  );
   return {
     code: typeof candidate.code === "string" ? candidate.code : "unknown_error",
     message:
@@ -676,6 +680,7 @@ export function parseIpcError(err: unknown): IpcErrorDto | null {
     child_file_count: childFileCount,
     child_folder_count: childFolderCount,
     child_count: childCount,
+    restricted_file_count: restrictedFileCount,
   };
 }
 
@@ -861,15 +866,30 @@ export function formatIpcError(err: unknown): string {
     const rawCode =
       typeof (err as Partial<IpcErrorDto>).code === "string"
         ? ((err as Partial<IpcErrorDto>).code as string)
-        : "";
+        : parsed.code;
     if (rawCode === "config_error") {
       return "Cloud storage settings need attention. Check your storage connection details and try again.";
     }
-    if (rawCode === "storage_error") {
+    if (rawCode === "storage_error" || rawCode === "transport_error") {
       return "Unable to reach your cloud storage right now. Check your connection and try again.";
+    }
+    if (rawCode === "storage_conflict") {
+      return "This item already exists or was changed elsewhere. Refresh the workspace and try again.";
+    }
+    if (isForbiddenError(err)) {
+      return "You don't have permission to perform this action in this workspace.";
+    }
+    if (rawCode === "not_found" || parsed.status === 404) {
+      return "The requested item could no longer be found. Refresh the workspace and try again.";
+    }
+    if (rawCode === "security_policy_violation") {
+      return "This action was blocked by your workspace security policy.";
     }
     if (rawCode === "vault_locked") {
       return "Your vault is locked. Unlock Veil to continue.";
+    }
+    if (rawCode === "session_locked" || rawCode === "not_authenticated") {
+      return "Your session has ended. Please sign in again to continue.";
     }
     if (rawCode === "memory_lock_failed") {
       return "Strict OS memory pinning was denied while unlocking your device key. Increase RLIMIT_MEMLOCK / working-set quota or enable best-effort mode.";
@@ -884,13 +904,34 @@ export function formatIpcError(err: unknown): string {
       const sumCounts =
         (parsed.child_file_count ?? 0) + (parsed.child_folder_count ?? 0);
       const total = Math.max(parsed.child_count ?? 0, sumCounts);
+      const restricted = parsed.restricted_file_count ?? 0;
+      const restrictedSuffix =
+        restricted > 0
+          ? ` Includes ${restricted} shared ${restricted === 1 ? "file" : "files"} with individual access permissions.`
+          : "";
       if (total > 0) {
-        return `This folder contains ${total} ${total === 1 ? "item" : "items"}. Confirm deletion to remove everything inside.`;
+        return `This folder contains ${total} ${total === 1 ? "item" : "items"}. Confirm deletion to remove everything inside.${restrictedSuffix}`;
       }
-      return "This folder is not empty. Confirm deletion to remove all items inside.";
+      return `This folder is not empty. Confirm deletion to remove all items inside.${restrictedSuffix}`;
     }
+    if (rawCode === "invalid_input" || rawCode === "validation_error") {
+      if (/depth/i.test(parsed.message)) {
+        return "That folder structure exceeds the maximum nested folder depth.";
+      }
+      if (/descendant|itself|destination/i.test(parsed.message)) {
+        return "Choose a different destination folder.";
+      }
+      if (/not found/i.test(parsed.message)) {
+        return "The requested item could no longer be found. Refresh the workspace and try again.";
+      }
+      if (/reserved|naming|segment|whitespace|traversal|character|dot|colon|slash|empty|name/i.test(parsed.message)) {
+        return "That name isn't valid. Avoid leading or trailing dots, slashes, colons, or reserved system names.";
+      }
+      return "The requested name or action isn't valid. Check the details and try again.";
+    }
+    const sanitized = parsed.message.replace(/\bmanifest\b/gi, "workspace");
     const code = rawCode ? `[${rawCode}] ` : "";
-    return `${code}${parsed.message}`;
+    return `${code}${sanitized}`;
   }
   return err instanceof Error ? err.message : String(err);
 }

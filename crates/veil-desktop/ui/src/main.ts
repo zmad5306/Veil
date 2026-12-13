@@ -6,6 +6,7 @@ import {
   formatIpcError,
   getDisplayProtectionStatus,
   getSecurityPosture,
+  isSessionEndedError,
   isSessionRefreshAuthError,
   listDocumentAccess,
   lockSession,
@@ -3196,15 +3197,22 @@ function render(): void {
 async function runAction(fn: () => Promise<void>): Promise<void> {
   state.busy = true;
   render();
+  let shouldRefreshSession = false;
   try {
     await fn();
   } catch (err) {
     if (!isJitAuthCancelledError(err)) {
       setBanner(null, formatIpcError(err));
+      if (isSessionEndedError(err)) {
+        shouldRefreshSession = true;
+      }
     }
   } finally {
     state.busy = false;
     render();
+  }
+  if (shouldRefreshSession) {
+    await refreshSnapshot();
   }
 }
 
@@ -4550,7 +4558,29 @@ async function syncOpenTabsAfterRenameOrMove(
   newPath: string,
 ): Promise<void> {
   let anyUpdated = false;
-  const syncedWikiControllers = new Set<MarkdownWikiController>();
+  const syncedDocIds = new Set<string>();
+  const syncControllerPath = (
+    docId: string,
+    virtualPath: string,
+    filename: string,
+  ): void => {
+    if (syncedDocIds.has(docId)) {
+      return;
+    }
+    const entry = openTabEntries.get(docId);
+    if (!entry) {
+      return;
+    }
+    if (
+      entry.kind === "wiki" ||
+      entry.kind === "viewer" ||
+      entry.kind === "editor"
+    ) {
+      entry.controller.syncActiveVirtualPath(virtualPath, filename);
+      syncedDocIds.add(docId);
+    }
+  };
+
   for (const tab of tabWorkspace.getTabs()) {
     if (tab.workspaceId !== workspaceId) {
       continue;
@@ -4575,11 +4605,7 @@ async function syncOpenTabsAfterRenameOrMove(
       iconKind,
       mimeHint: effectiveMimeHint,
     });
-    const entry = openTabEntries.get(tab.documentSessionId);
-    if (entry?.kind === "wiki") {
-      entry.controller.syncActiveVirtualPath(rewritten, filename);
-      syncedWikiControllers.add(entry.controller);
-    }
+    syncControllerPath(tab.documentSessionId, rewritten, filename);
     anyUpdated = true;
   }
 
@@ -4601,11 +4627,7 @@ async function syncOpenTabsAfterRenameOrMove(
       sessionDocsChanged = true;
       const filename =
         rewritten.split("/").filter(Boolean).pop() ?? doc.original_filename;
-      const entry = openTabEntries.get(doc.document_session_id);
-      if (entry?.kind === "wiki" && !syncedWikiControllers.has(entry.controller)) {
-        entry.controller.syncActiveVirtualPath(rewritten, filename);
-        syncedWikiControllers.add(entry.controller);
-      }
+      syncControllerPath(doc.document_session_id, rewritten, filename);
       return {
         ...doc,
         virtual_path: rewritten,

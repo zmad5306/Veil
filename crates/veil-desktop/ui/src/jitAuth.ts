@@ -942,6 +942,7 @@ export type ContextualModalConfig =
       itemKind?: "folder" | "file";
       childFileCount?: number;
       childFolderCount?: number;
+      restrictedFileCount?: number;
       warningText?: string;
       confirmLabel?: string;
       onConfirm: () => void | Promise<void>;
@@ -955,22 +956,28 @@ export type ContextualModalConfig =
 function formatDeleteFolderCountWarning(
   childFileCount: number,
   childFolderCount: number,
+  restrictedFileCount = 0,
 ): string | null {
   const files = Math.max(0, Math.trunc(childFileCount));
   const folders = Math.max(0, Math.trunc(childFolderCount));
+  const restricted = Math.max(0, Math.trunc(restrictedFileCount));
   const total = files + folders;
   if (total <= 0) {
     return null;
   }
   const filePart = `${files} ${files === 1 ? "file" : "files"}`;
   const folderPart = `${folders} ${folders === 1 ? "subfolder" : "subfolders"}`;
+  const restrictedSuffix =
+    restricted > 0
+      ? ` Includes ${restricted} shared ${restricted === 1 ? "file" : "files"} with individual access permissions that will also be permanently deleted.`
+      : "";
   if (files > 0 && folders > 0) {
-    return `This folder contains ${filePart} and ${folderPart} (${total} items total). Deleting it will permanently remove the folder and everything inside.`;
+    return `This folder contains ${filePart} and ${folderPart} (${total} items total). Deleting it will permanently remove the folder and everything inside.${restrictedSuffix}`;
   }
   if (files > 0) {
-    return `This folder contains ${filePart}. Deleting it will permanently remove the folder and all files inside.`;
+    return `This folder contains ${filePart}. Deleting it will permanently remove the folder and all files inside.${restrictedSuffix}`;
   }
-  return `This folder contains ${folderPart}. Deleting it will permanently remove the folder and all subfolders inside.`;
+  return `This folder contains ${folderPart}. Deleting it will permanently remove the folder and all subfolders inside.${restrictedSuffix}`;
 }
 
 function isContextualFocusableElement(node: HTMLElement): boolean {
@@ -1223,6 +1230,7 @@ export class ContextualModalController {
           ? formatDeleteFolderCountWarning(
               cfg.childFileCount ?? 0,
               cfg.childFolderCount ?? 0,
+              cfg.restrictedFileCount ?? 0,
             )
           : null);
       if (countWarning) {

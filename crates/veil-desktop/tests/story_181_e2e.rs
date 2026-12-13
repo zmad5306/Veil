@@ -2757,6 +2757,7 @@ async fn t2_nonempty_folder_delete_structured_counts_and_shared_blob_and_delete_
         DesktopError::FolderNotEmpty {
             child_file_count: 3,
             child_folder_count: 2,
+            restricted_file_count: 0,
         }
     ));
     let dto = err.to_ipc_dto();
@@ -2764,6 +2765,7 @@ async fn t2_nonempty_folder_delete_structured_counts_and_shared_blob_and_delete_
     assert_eq!(dto.child_file_count, Some(3));
     assert_eq!(dto.child_folder_count, Some(2));
     assert_eq!(dto.child_count, Some(5));
+    assert_eq!(dto.restricted_file_count, Some(0));
     assert!(!dto.message.contains("VaultDir"));
 
     // (b) Shared blob preservation: create `/SharedA.md` and point `/SharedB.md` at the SAME
@@ -4188,6 +4190,7 @@ async fn t3_optimistic_concurrency_ifmatch_conflict_retry_under_crud() {
         DesktopError::FolderNotEmpty {
             child_file_count: 0,
             child_folder_count: 1,
+            restricted_file_count: 0,
         }
     ));
 
@@ -4446,6 +4449,7 @@ async fn t4_q4_finance_board_package_reorganization() {
         DesktopError::FolderNotEmpty {
             child_file_count: 0,
             child_folder_count: 1,
+            restricted_file_count: 0,
         }
     ));
 
@@ -4895,6 +4899,7 @@ async fn t4_engineering_multi_client_concurrent_edit_move_and_teardown() {
         ManifestMutationError::FolderNotEmpty {
             child_file_count: 0,
             child_folder_count: 1,
+            restricted_file_count: 0,
         }
     );
 }

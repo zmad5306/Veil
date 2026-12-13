@@ -39,12 +39,12 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
 use veil_cli::CapabilityAccessMode;
-use veil_cli::envelope_codec::{WORKSPACE_MANIFEST_AAD_CONTEXT, manifest_resource_attr_key};
+use veil_cli::envelope_codec::WORKSPACE_MANIFEST_AAD_CONTEXT;
 use veil_core::WorkspaceId;
 use veil_crypto::{
     EncryptedWorkspaceManifest, MAX_FOLDER_PATH_SEGMENTS, MAX_VIRTUAL_PATH_BYTES,
-    MAX_VIRTUAL_PATH_SEGMENTS, ManifestItemKind, ManifestMutationError, OpaqueBlobName,
-    PurgeRegistry, WorkspaceManifest, validate_folder_path, validate_folder_segment,
+    MAX_VIRTUAL_PATH_SEGMENTS, ManifestItemKind, ManifestMutationError, PurgeRegistry,
+    WorkspaceManifest, validate_folder_path, validate_folder_segment,
 };
 use veil_storage::{BlobAddress, BlobId, BlobStream, StorageBackend, StorageError, WriteCondition};
 
@@ -59,9 +59,6 @@ use crate::state::{DesktopAppState, MAX_MANIFEST_BLOB_BYTES};
 
 /// Maximum optimistic-concurrency CAS retries when committing `EncryptedWorkspaceManifest`.
 const MAX_MANIFEST_UPDATE_RETRIES: usize = 4;
-
-const MANIFEST_RESOURCE_ATTR_PREFIX: &str = "res:";
-const MANIFEST_SHARES_ATTR_PREFIX: &str = "shares:";
 
 fn default_root_folder_path() -> String {
     "/".to_owned()
@@ -529,69 +526,14 @@ fn map_manifest_mutation_error(err: &ManifestMutationError) -> DesktopError {
         ManifestMutationError::FolderNotEmpty {
             child_file_count,
             child_folder_count,
+            restricted_file_count,
         } => DesktopError::FolderNotEmpty {
             child_file_count: *child_file_count,
             child_folder_count: *child_folder_count,
+            restricted_file_count: *restricted_file_count,
         },
         ManifestMutationError::ValidationFailed => {
             DesktopError::InvalidInput("workspace manifest validation failed".to_owned())
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Manifest Custom-Attribute Migration & Cleanup Helpers
-// ---------------------------------------------------------------------------
-
-/// Atomically migrates `res:<old_path>` -> `res:<new_path>` attributes in
-/// `manifest.custom_attributes` using a 2-phase remove-all-then-insert-all strategy so
-/// case-only renames or overlapping path rewrites never clobber each other.
-fn migrate_resource_custom_attributes(
-    manifest: &mut WorkspaceManifest,
-    file_rewrites: &[(String, String)],
-) {
-    let mut staged_attrs: Vec<(String, String)> = Vec::new();
-    for (old_path, new_path) in file_rewrites {
-        let old_key = manifest_resource_attr_key(old_path);
-        if let Some(resource_id) = manifest.custom_attributes.remove(&old_key) {
-            staged_attrs.push((manifest_resource_attr_key(new_path), resource_id));
-        }
-    }
-    for (new_key, resource_id) in staged_attrs {
-        manifest.custom_attributes.insert(new_key, resource_id);
-    }
-}
-
-/// Removes `res:<deleted_path>` entries from `manifest.custom_attributes` for every
-/// deleted file, and removes `shares:<resource_id>` ONLY when no remaining `res:*` entry
-/// still references that `resource_id`.
-fn cleanup_deleted_custom_attributes(
-    manifest: &mut WorkspaceManifest,
-    deleted_files: &[(String, OpaqueBlobName)],
-) {
-    let mut removed_resource_ids: BTreeSet<String> = BTreeSet::new();
-    for (deleted_path, _) in deleted_files {
-        let key = manifest_resource_attr_key(deleted_path);
-        if let Some(resource_id) = manifest.custom_attributes.remove(&key) {
-            removed_resource_ids.insert(resource_id);
-        }
-    }
-    if removed_resource_ids.is_empty() {
-        return;
-    }
-
-    let still_referenced_resource_ids: BTreeSet<String> = manifest
-        .custom_attributes
-        .iter()
-        .filter(|(k, _)| k.starts_with(MANIFEST_RESOURCE_ATTR_PREFIX))
-        .map(|(_, v)| v.clone())
-        .collect();
-
-    for resource_id in removed_resource_ids {
-        if !still_referenced_resource_ids.contains(&resource_id) {
-            manifest
-                .custom_attributes
-                .remove(&format!("{MANIFEST_SHARES_ATTR_PREFIX}{resource_id}"));
         }
     }
 }
@@ -611,13 +553,20 @@ struct ContinuityGuard {
 }
 
 impl ContinuityGuard {
-    fn verify(&self, state: &DesktopAppState) -> Result<(), DesktopError> {
+    /// Verifies session continuity, workspace-switch epoch, and display-protection posture
+    /// without re-checking TOTP step-up TTL (used during post-commit cleanup after the
+    /// manifest mutation has already been durably committed).
+    fn verify_session_and_display(&self, state: &DesktopAppState) -> Result<(), DesktopError> {
         state.verify_workspace_mutation_continuity(
             self.active_session_id,
             self.initial_switch_epoch,
             self.initial_display_purge_epoch,
             self.initial_display_guard.as_ref(),
-        )?;
+        )
+    }
+
+    fn verify(&self, state: &DesktopAppState) -> Result<(), DesktopError> {
+        self.verify_session_and_display(state)?;
         state.ensure_fresh_step_up(self.active_session_id)
     }
 }
@@ -881,8 +830,8 @@ pub async fn create_workspace_folder_inner(
 
     Ok(CreatedWorkspaceFolderDto {
         workspace_id,
-        folder_path: add_result.folder_path,
-        created_folders: add_result.created_folders,
+        folder_path: add_result.folder_path.clone(),
+        created_folders: add_result.created_folders.clone(),
         manifest_revision,
     })
 }
@@ -917,11 +866,9 @@ pub async fn rename_workspace_item_inner(
 
     let (manifest_revision, rename_result) = prepared
         .update_manifest_with_retry_guarded(state, |manifest| {
-            let res = manifest
+            manifest
                 .rename_item(manifest_kind, &canonical_current, &validated_new_name)
-                .map_err(|err| map_manifest_mutation_error(&err))?;
-            migrate_resource_custom_attributes(manifest, &res.renamed_files);
-            Ok(res)
+                .map_err(|err| map_manifest_mutation_error(&err))
         })
         .await?;
 
@@ -949,8 +896,8 @@ pub async fn rename_workspace_item_inner(
     Ok(RenamedWorkspaceItemDto {
         workspace_id,
         item_kind: request.item_kind,
-        old_path: rename_result.old_path,
-        new_path: rename_result.new_path,
+        old_path: rename_result.old_path.clone(),
+        new_path: rename_result.new_path.clone(),
         updated_file_count,
         updated_folder_count,
         manifest_revision,
@@ -987,11 +934,9 @@ pub async fn move_workspace_item_inner(
 
     let (manifest_revision, move_result) = prepared
         .update_manifest_with_retry_guarded(state, |manifest| {
-            let res = manifest
+            manifest
                 .move_item(manifest_kind, &canonical_source, &canonical_destination)
-                .map_err(|err| map_manifest_mutation_error(&err))?;
-            migrate_resource_custom_attributes(manifest, &res.moved_files);
-            Ok(res)
+                .map_err(|err| map_manifest_mutation_error(&err))
         })
         .await?;
 
@@ -1019,8 +964,8 @@ pub async fn move_workspace_item_inner(
     Ok(MovedWorkspaceItemDto {
         workspace_id,
         item_kind: request.item_kind,
-        source_path: move_result.source_path,
-        destination_path: move_result.destination_path,
+        source_path: move_result.source_path.clone(),
+        destination_path: move_result.destination_path.clone(),
         moved_file_count,
         moved_folder_count,
         manifest_revision,
@@ -1029,8 +974,9 @@ pub async fn move_workspace_item_inner(
 
 /// Tauri v2 IPC command: atomically deletes a file or folder (failing closed with
 /// structured `folder_not_empty` + child counts unless `recursive: true`) from the
-/// encrypted `WorkspaceManifest`, scrubs all secrets from RAM, and then performs
-/// best-effort post-commit cleanup of unreferenced blobs on blind storage.
+/// encrypted `WorkspaceManifest`, purges any affected open Rust document sessions,
+/// scrubs all secrets from RAM, and then performs best-effort post-commit cleanup
+/// of unreferenced blobs on blind storage.
 #[tauri::command]
 pub async fn delete_workspace_item(
     state: State<'_, Arc<DesktopAppState>>,
@@ -1057,18 +1003,28 @@ pub async fn delete_workspace_item_inner(
 
     let (manifest_revision, delete_result) = prepared
         .update_manifest_with_retry_guarded(state, |manifest| {
-            let res = manifest
+            manifest
                 .delete_item(manifest_kind, &canonical_target, request.recursive)
-                .map_err(|err| map_manifest_mutation_error(&err))?;
-            cleanup_deleted_custom_attributes(manifest, &res.deleted_files);
-            Ok(res)
+                .map_err(|err| map_manifest_mutation_error(&err))
         })
         .await?;
 
-    // Immediately scrub ALL cryptographic & session secrets from RAM BEFORE performing
-    // best-effort blind-storage blob cleanup.
+    // Immediately scrub ALL cryptographic & session secrets from RAM BEFORE closing open
+    // document sessions and performing best-effort blind-storage blob cleanup.
     let (workspace_id, storage_ws_id, manifest_blob_id, backend, continuity) =
         prepared.scrub_and_release_for_post_commit();
+
+    // [H-1] Immediately close and purge all open Rust document sessions (plus EditorRuntime,
+    // EditorIo, LokBridge, Viewer, and Watermark hooks) matching deleted virtual paths OR
+    // deleted opaque blob IDs before post-commit storage cleanup so no plaintext remains in
+    // RAM and no stale tab save can resurrect the deleted file.
+    let deleted_file_pairs: Vec<(String, String)> = delete_result
+        .deleted_files
+        .iter()
+        .map(|(path, blob)| (path.clone(), blob.as_str().to_owned()))
+        .collect();
+    let closed_open_docs =
+        state.close_document_sessions_for_paths(&workspace_id, &deleted_file_pairs);
 
     let mut deleted_paths_set = BTreeSet::new();
     for (file_path, _) in &delete_result.deleted_files {
@@ -1094,9 +1050,11 @@ pub async fn delete_workspace_item_inner(
             continue;
         };
         let blob_addr = BlobAddress::new(storage_ws_id.clone(), blob_id);
-        continuity.verify(state)?;
+        // [M-1] Verify session & display-protection continuity WITHOUT re-requiring fresh
+        // TOTP step-up after the manifest commit has already succeeded.
+        continuity.verify_session_and_display(state)?;
         let del_res = backend.delete_blob(&blob_addr, None).await;
-        continuity.verify(state)?;
+        continuity.verify_session_and_display(state)?;
         match del_res {
             Ok(()) => {
                 deleted_blob_count += 1;
@@ -1117,6 +1075,9 @@ pub async fn delete_workspace_item_inner(
         }
     }
 
+    // Final session/display-protection continuity check before returning decrypted `deleted_paths`.
+    continuity.verify_session_and_display(state)?;
+
     let deleted_file_count = delete_result.deleted_files.len();
     let deleted_folder_count = delete_result.deleted_folders.len();
 
@@ -1126,6 +1087,7 @@ pub async fn delete_workspace_item_inner(
         deleted_file_count,
         deleted_folder_count,
         deleted_blob_count,
+        closed_open_docs,
         manifest_revision,
         "deleted workspace item from encrypted manifest"
     );
@@ -1133,7 +1095,7 @@ pub async fn delete_workspace_item_inner(
     Ok(DeletedWorkspaceItemDto {
         workspace_id,
         item_kind: request.item_kind,
-        deleted_path: delete_result.deleted_path,
+        deleted_path: delete_result.deleted_path.clone(),
         deleted_file_count,
         deleted_folder_count,
         deleted_blob_count,
@@ -1145,9 +1107,6 @@ pub async fn delete_workspace_item_inner(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use chrono::Utc;
-    use veil_crypto::{OpaqueBlobName, WorkspaceId as CryptoWorkspaceId};
-
     use super::*;
 
     #[test]
@@ -1297,73 +1256,11 @@ mod tests {
     }
 
     #[test]
-    fn custom_attributes_migration_and_cleanup_handle_case_only_and_shared_resources() {
-        let ws_id = CryptoWorkspaceId::random();
-        let now = Utc::now();
-        let mut manifest = WorkspaceManifest::new(ws_id, "Vault", 1, now, now).unwrap();
-        manifest.custom_attributes.insert(
-            manifest_resource_attr_key("/reports/a.md"),
-            "res_a".to_owned(),
-        );
-        manifest.custom_attributes.insert(
-            manifest_resource_attr_key("/reports/b.md"),
-            "res_shared".to_owned(),
-        );
-        manifest.custom_attributes.insert(
-            manifest_resource_attr_key("/keep/c.md"),
-            "res_shared".to_owned(),
-        );
-        manifest
-            .custom_attributes
-            .insert("shares:res_a".to_owned(), "usr_1".to_owned());
-        manifest
-            .custom_attributes
-            .insert("shares:res_shared".to_owned(), "usr_2".to_owned());
-
-        // Case-only subtree rename must not clobber attributes.
-        migrate_resource_custom_attributes(
-            &mut manifest,
-            &[
-                ("/reports/a.md".to_owned(), "/Reports/a.md".to_owned()),
-                ("/reports/b.md".to_owned(), "/Reports/b.md".to_owned()),
-            ],
-        );
-        assert_eq!(
-            manifest
-                .custom_attributes
-                .get(&manifest_resource_attr_key("/Reports/a.md"))
-                .map(String::as_str),
-            Some("res_a")
-        );
-        assert!(
-            !manifest
-                .custom_attributes
-                .contains_key(&manifest_resource_attr_key("/reports/a.md"))
-        );
-
-        // Deleting `/Reports/a.md` removes `shares:res_a`; deleting `/Reports/b.md` keeps
-        // `shares:res_shared` because `/keep/c.md` still references `res_shared`.
-        let dummy_blob = OpaqueBlobName::random();
-        cleanup_deleted_custom_attributes(
-            &mut manifest,
-            &[
-                ("/Reports/a.md".to_owned(), dummy_blob.clone()),
-                ("/Reports/b.md".to_owned(), dummy_blob.clone()),
-            ],
-        );
-        assert!(!manifest.custom_attributes.contains_key("shares:res_a"));
-        assert!(manifest.custom_attributes.contains_key("shares:res_shared"));
-
-        // Deleting `/keep/c.md` now removes `shares:res_shared`.
-        cleanup_deleted_custom_attributes(&mut manifest, &[("/keep/c.md".to_owned(), dummy_blob)]);
-        assert!(!manifest.custom_attributes.contains_key("shares:res_shared"));
-    }
-
-    #[test]
     fn folder_not_empty_error_serializes_structured_counts_without_path_leakage() {
         let err = DesktopError::FolderNotEmpty {
             child_file_count: 3,
             child_folder_count: 2,
+            restricted_file_count: 1,
         };
         let json = serde_json::to_value(&err).unwrap();
         assert_eq!(json["code"], "folder_not_empty");
@@ -1374,6 +1271,7 @@ mod tests {
         assert_eq!(json["child_file_count"], 3);
         assert_eq!(json["child_folder_count"], 2);
         assert_eq!(json["child_count"], 5);
+        assert_eq!(json["restricted_file_count"], 1);
 
         let other = DesktopError::Conflict("collision".to_owned());
         let other_json = serde_json::to_value(&other).unwrap();
@@ -1381,5 +1279,6 @@ mod tests {
         assert!(other_json.get("child_file_count").is_none());
         assert!(other_json.get("child_folder_count").is_none());
         assert!(other_json.get("child_count").is_none());
+        assert!(other_json.get("restricted_file_count").is_none());
     }
 }

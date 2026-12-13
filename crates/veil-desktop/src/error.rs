@@ -97,6 +97,8 @@ pub enum DesktopError {
         child_file_count: usize,
         /// Number of descendant folders inside the folder subtree.
         child_folder_count: usize,
+        /// Number of descendant files with explicit per-document sharing restrictions.
+        restricted_file_count: usize,
     },
 
     /// Core domain identifier or configuration validation failure.
@@ -199,6 +201,9 @@ pub struct IpcErrorDto {
     /// Optional total descendant item count when `code == "folder_not_empty"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_count: Option<usize>,
+    /// Optional descendant restricted/shared file count when `code == "folder_not_empty"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restricted_file_count: Option<usize>,
 }
 
 impl DesktopError {
@@ -257,10 +262,12 @@ impl DesktopError {
                 child_file_count: None,
                 child_folder_count: None,
                 child_count: None,
+                restricted_file_count: None,
             },
             Self::FolderNotEmpty {
                 child_file_count,
                 child_folder_count,
+                restricted_file_count,
             } => IpcErrorDto {
                 code: "folder_not_empty".to_owned(),
                 message: "Folder is not empty; confirm deletion to remove all items inside."
@@ -270,6 +277,7 @@ impl DesktopError {
                 child_file_count: Some(*child_file_count),
                 child_folder_count: Some(*child_folder_count),
                 child_count: Some(child_file_count.saturating_add(*child_folder_count)),
+                restricted_file_count: Some(*restricted_file_count),
             },
             other => IpcErrorDto {
                 code: other.ipc_code().to_owned(),
@@ -279,6 +287,7 @@ impl DesktopError {
                 child_file_count: None,
                 child_folder_count: None,
                 child_count: None,
+                restricted_file_count: None,
             },
         }
     }

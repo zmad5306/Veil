@@ -284,73 +284,8 @@ pub struct CreatedDocumentDto {
 // Path, Folder, Filename & Reserved Manifest Validation
 // ---------------------------------------------------------------------------
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn contains_encoded_traversal_or_separator(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00")
-}
-
-fn percent_decode_once(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).ok()
-}
-
 pub(crate) fn decode_percent_strict_bounded(raw: &str) -> Result<String, String> {
-    if raw.contains('\\') || raw.chars().any(char::is_control) {
-        return Err("path contains forbidden backslash or control characters".to_owned());
-    }
-    if contains_encoded_traversal_or_separator(raw) {
-        return Err("path contains forbidden percent-encoded traversal or separator".to_owned());
-    }
-    let mut cur = raw.to_owned();
-    let mut converged = false;
-    for _ in 0..4 {
-        let decoded = percent_decode_once(&cur)
-            .ok_or_else(|| "path contains invalid UTF-8 percent-encoding".to_owned())?;
-        if decoded.contains('\\')
-            || decoded.chars().any(char::is_control)
-            || contains_encoded_traversal_or_separator(&decoded)
-        {
-            return Err(
-                "decoded path contains forbidden characters or encoded traversal".to_owned(),
-            );
-        }
-        if decoded == cur {
-            converged = true;
-            break;
-        }
-        cur = decoded;
-    }
-    if !converged {
-        let next = percent_decode_once(&cur)
-            .ok_or_else(|| "path contains invalid UTF-8 percent-encoding".to_owned())?;
-        if next != cur || contains_encoded_traversal_or_separator(&next) {
-            return Err("path contains excessive nested percent-encoding".to_owned());
-        }
-    }
-    Ok(cur)
+    veil_crypto::decode_percent_strict_bounded(raw).map_err(|err| err.to_string())
 }
 
 /// Returns `true` if `name` collides with a reserved Veil workspace manifest identifier
@@ -358,125 +293,27 @@ pub(crate) fn decode_percent_strict_bounded(raw: &str) -> Result<String, String>
 #[must_use]
 pub fn is_reserved_manifest_name(name: &str) -> bool {
     let trimmed = name.trim();
-    if is_workspace_manifest_resource_id(trimmed) {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "res_workspace_manifest"
-            | "__workspace_manifest__"
-            | "res_workspace_manifest.vblob"
-            | "__workspace_manifest__.vblob"
-            | "manifest.vblob"
-            | ".veil-manifest"
-            | "__veil_manifest__"
-    )
-}
-
-const fn is_forbidden_bidi_or_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
+    is_workspace_manifest_resource_id(trimmed) || veil_crypto::is_reserved_manifest_name(trimmed)
 }
 
 pub(crate) fn contains_forbidden_control_or_bidi(value: &str) -> bool {
-    value
-        .chars()
-        .any(|ch| ch.is_control() || is_forbidden_bidi_or_format_char(ch))
+    veil_crypto::contains_forbidden_control_or_bidi(value)
 }
 
 pub(crate) fn is_windows_reserved_device_name(segment: &str) -> bool {
-    let trimmed = segment.trim();
-    // On Windows, device names are reserved whether bare (`CON`), with any extension
-    // (`CON.docx`, `NUL.tar.gz`), or with trailing whitespace before the first dot (`CON .txt`).
-    let base = trimmed.split('.').next().unwrap_or(trimmed).trim_end();
-    let upper = base.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    veil_crypto::is_windows_reserved_device_name(segment)
 }
 
 pub(crate) fn validate_single_segment(
     raw_segment: &str,
-    decoded_segment: &str,
+    _decoded_segment: &str,
 ) -> Result<(), DesktopError> {
-    if raw_segment.is_empty()
-        || raw_segment.trim().is_empty()
-        || raw_segment != raw_segment.trim()
-        || raw_segment.len() > MAX_DOCUMENT_SEGMENT_BYTES
-    {
+    veil_crypto::validate_folder_segment(raw_segment)
+        .map_err(|err| DesktopError::InvalidInput(err.to_string()))?;
+    if raw_segment.len() > MAX_DOCUMENT_SEGMENT_BYTES {
         return Err(DesktopError::InvalidInput(format!(
             "path segment must be non-empty, trimmed, and <= {MAX_DOCUMENT_SEGMENT_BYTES} bytes"
         )));
-    }
-    let decoded_trimmed = decoded_segment.trim();
-    if decoded_trimmed.is_empty()
-        || decoded_trimmed == "."
-        || decoded_trimmed == ".."
-        || decoded_trimmed.starts_with('.')
-        || decoded_segment != decoded_trimmed
-    {
-        return Err(DesktopError::InvalidInput(
-            "path segment contains forbidden decoded whitespace, traversal, or leading-dot characters"
-                .to_owned(),
-        ));
-    }
-    for candidate in [raw_segment, decoded_segment] {
-        if candidate.is_empty()
-            || candidate == "."
-            || candidate == ".."
-            || candidate.starts_with('.')
-            || candidate.ends_with('.')
-            || candidate.trim_end_matches('.').trim_end() != candidate
-            || candidate.contains('/')
-            || candidate.contains('\\')
-            || candidate.contains(':')
-            || contains_forbidden_control_or_bidi(candidate)
-        {
-            return Err(DesktopError::InvalidInput(
-                "path segment contains forbidden traversal, separator, leading-dot, trailing-dot, colon, bidi, or control characters"
-                    .to_owned(),
-            ));
-        }
-        if is_reserved_manifest_name(candidate) {
-            return Err(DesktopError::InvalidInput(
-                "path segment uses a reserved workspace manifest name".to_owned(),
-            ));
-        }
-        if is_windows_reserved_device_name(candidate) {
-            return Err(DesktopError::InvalidInput(
-                "path segment uses a reserved device name".to_owned(),
-            ));
-        }
     }
     Ok(())
 }
@@ -684,7 +521,10 @@ fn sanitize_basename_for_ipc(path: &Path) -> String {
     };
     let mut cleaned = String::new();
     for ch in raw.trim().chars() {
-        if ch.is_control() || is_forbidden_bidi_or_format_char(ch) || ch == '/' || ch == '\\' {
+        if contains_forbidden_control_or_bidi(ch.encode_utf8(&mut [0u8; 4]))
+            || ch == '/'
+            || ch == '\\'
+        {
             continue;
         }
         if cleaned.len() + ch.len_utf8() > MAX_DOCUMENT_SEGMENT_BYTES {

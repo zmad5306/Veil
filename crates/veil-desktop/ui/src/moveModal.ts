@@ -219,6 +219,7 @@ export class MoveModalController {
   private hierarchy: FolderHierarchyNode | null = null;
   private selectedDestinationPath: string | null = null;
   private submitting = false;
+  private permissionDenied = false;
   private actionError: string | null = null;
   private pendingInitialFocus = false;
   private pendingFocusDestinationPath: string | null = null;
@@ -280,6 +281,7 @@ export class MoveModalController {
     this.hierarchy = collectFolderHierarchy(target.tree);
     this.selectedDestinationPath = null;
     this.submitting = false;
+    this.permissionDenied = false;
     this.actionError = null;
     this.pendingInitialFocus = true;
     this.pendingFocusDestinationPath = null;
@@ -301,6 +303,7 @@ export class MoveModalController {
     this.hierarchy = null;
     this.selectedDestinationPath = null;
     this.submitting = false;
+    this.permissionDenied = false;
     this.actionError = null;
     this.pendingInitialFocus = false;
     this.pendingFocusDestinationPath = null;
@@ -317,7 +320,7 @@ export class MoveModalController {
 
   selectDestination(destinationPath: string): boolean {
     const activeTarget = this.target;
-    if (!activeTarget || this.submitting) {
+    if (!activeTarget || this.submitting || this.permissionDenied) {
       return false;
     }
     const normalized = normalizeFolderPath(destinationPath);
@@ -340,7 +343,7 @@ export class MoveModalController {
 
   async submitMove(): Promise<boolean> {
     const activeTarget = this.target;
-    if (!activeTarget || this.submitting) {
+    if (!activeTarget || this.submitting || this.permissionDenied) {
       return false;
     }
     if (activeTarget.tree.access_mode !== "editable") {
@@ -451,6 +454,9 @@ export class MoveModalController {
         this.deps.onSessionEnded?.();
         return false;
       }
+      if (isForbiddenError(err)) {
+        this.permissionDenied = true;
+      }
       this.actionError = formatFriendlyMoveError(err, activeTarget.itemKind);
       this.pendingFocusDestinationPath = this.selectedDestinationPath;
       this.pendingInitialFocus = true;
@@ -482,14 +488,15 @@ export class MoveModalController {
     if (isSelected) {
       rowClasses.push("is-selected");
     }
-    if (!classification.allowed) {
+    if (!classification.allowed || this.permissionDenied) {
       rowClasses.push("is-disabled");
     }
 
     const btn = el("button", rowClasses.join(" "));
     btn.type = "button";
     btn.setAttribute("data-move-destination", node.path);
-    btn.disabled = !classification.allowed || this.submitting;
+    btn.disabled =
+      !classification.allowed || this.submitting || this.permissionDenied;
     if (!classification.allowed) {
       btn.setAttribute("aria-disabled", "true");
       if (classification.reason) {
@@ -729,7 +736,9 @@ export class MoveModalController {
     confirmBtn.type = "submit";
     confirmBtn.setAttribute("data-move-action", "confirm");
     confirmBtn.disabled =
-      this.isBusy() || this.selectedDestinationPath === null;
+      this.isBusy() ||
+      this.permissionDenied ||
+      this.selectedDestinationPath === null;
 
     footer.appendChild(cancelBtn);
     footer.appendChild(confirmBtn);

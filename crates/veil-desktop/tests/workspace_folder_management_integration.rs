@@ -95,6 +95,7 @@ struct SpyStorageBackend<B: StorageBackend> {
     fail_next_if_match_conflicts: AtomicUsize,
     fail_delete_blob: AtomicBool,
     on_get_blob_hook: Mutex<Option<StorageHook>>,
+    on_delete_blob_hook: Mutex<Option<StorageHook>>,
     on_conflict_hook: Mutex<Option<AsyncStorageHook>>,
 }
 
@@ -108,6 +109,7 @@ impl<B: StorageBackend> SpyStorageBackend<B> {
             fail_next_if_match_conflicts: AtomicUsize::new(0),
             fail_delete_blob: AtomicBool::new(false),
             on_get_blob_hook: Mutex::new(None),
+            on_delete_blob_hook: Mutex::new(None),
             on_conflict_hook: Mutex::new(None),
         }
     }
@@ -123,6 +125,10 @@ impl<B: StorageBackend> SpyStorageBackend<B> {
 
     fn set_on_get_blob_hook(&self, hook: impl FnOnce() + Send + 'static) {
         *self.on_get_blob_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn set_on_delete_blob_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_delete_blob_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
     fn set_on_conflict_hook<Fut>(&self, fut: Fut)
@@ -235,6 +241,9 @@ impl<B: StorageBackend + Send + Sync> StorageBackend for SpyStorageBackend<B> {
             .lock()
             .unwrap()
             .push(address.blob_id.as_str().to_owned());
+        if let Some(cb) = self.on_delete_blob_hook.lock().unwrap().take() {
+            cb();
+        }
         if self.fail_delete_blob.load(Ordering::SeqCst) {
             return Box::pin(async move {
                 Err(StorageError::BackendUnavailable(
@@ -1641,6 +1650,7 @@ async fn delete_workspace_item_handles_non_empty_recursive_shared_blobs_and_clea
         DesktopError::FolderNotEmpty {
             child_file_count: 2,
             child_folder_count: 2,
+            restricted_file_count: 0,
         }
     ));
     let dto = non_empty_err.to_ipc_dto();
@@ -1652,6 +1662,7 @@ async fn delete_workspace_item_handles_non_empty_recursive_shared_blobs_and_clea
     assert_eq!(dto.child_file_count, Some(2));
     assert_eq!(dto.child_folder_count, Some(2));
     assert_eq!(dto.child_count, Some(4));
+    assert_eq!(dto.restricted_file_count, Some(0));
     assert!(!dto.message.contains("Project"));
 
     // 4. Delete `/Project` with `recursive: true` atomically removes subtree and cleans up
@@ -2563,4 +2574,557 @@ async fn iter2_regressions_trailing_dots_implicit_collisions_and_preflight_limit
             .count(),
         64
     );
+}
+
+#[tokio::test]
+async fn pr186_b1_zero_copy_rename_move_reopen_heals_metadata_syncs_editor_and_rotates_live_path() {
+    let (harness, _cfg, _spy, state, ws_id, totp, device_id, pass, sid) =
+        setup_single_editor_workspace().await;
+
+    for folder in ["Old", "Archive"] {
+        create_workspace_folder_inner(
+            &state,
+            CreateWorkspaceFolderRequest {
+                workspace_id: ws_id.clone(),
+                parent_folder_path: "/".to_owned(),
+                folder_name: folder.to_owned(),
+                device_id: Some(device_id.clone()),
+                expected_session_id: Some(sid),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    // 1. Create `/Old/Doc.md` (blob_1) while closed.
+    let doc1 = wiki_create_page_inner(
+        &state,
+        CreateWikiPageRequest {
+            workspace_id: ws_id.clone(),
+            virtual_path: "/Old/Doc.md".to_owned(),
+            initial_content: SecretText::new("# Original Draft\n".to_owned()),
+            passphrase: None,
+            device_id: Some(device_id.clone()),
+            expected_session_id: Some(sid),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // 2. Zero-copy rename & move while CLOSED: `/Old/Doc.md` -> `/Old/Renamed.md` -> `/Archive/Renamed.md`.
+    rename_workspace_item_inner(
+        &state,
+        RenameWorkspaceItemRequest {
+            workspace_id: ws_id.clone(),
+            item_kind: WorkspaceItemKind::File,
+            current_path: "/Old/Doc.md".to_owned(),
+            new_name: "Renamed.md".to_owned(),
+            device_id: Some(device_id.clone()),
+            expected_session_id: Some(sid),
+        },
+    )
+    .await
+    .unwrap();
+    move_workspace_item_inner(
+        &state,
+        MoveWorkspaceItemRequest {
+            workspace_id: ws_id.clone(),
+            item_kind: WorkspaceItemKind::File,
+            source_path: "/Old/Renamed.md".to_owned(),
+            destination_folder_path: "/Archive".to_owned(),
+            device_id: Some(device_id.clone()),
+            expected_session_id: Some(sid),
+        },
+    )
+    .await
+    .unwrap();
+
+    // 3. Create a BRAND-NEW unrelated file at the stale path `/Old/Doc.md` (blob_other)
+    //    so any stale-path bug would clobber it!
+    let replacement = wiki_create_page_inner(
+        &state,
+        CreateWikiPageRequest {
+            workspace_id: ws_id.clone(),
+            virtual_path: "/Old/Doc.md".to_owned(),
+            initial_content: SecretText::new("# Replacement File\n".to_owned()),
+            passphrase: None,
+            device_id: Some(device_id.clone()),
+            expected_session_id: Some(sid),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // 4. Reopen `doc1.resource_id`: MUST reconcile authoritative `(virtual_path, original_filename)`
+    //    from `WorkspaceManifest` (`/Archive/Renamed.md`, `Renamed.md`), NOT stale `/Old/Doc.md`!
+    let editor = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _ed_hook = editor.attach_to_desktop_state(&state);
+    let editor_io = Arc::new(EditorIoService::new());
+    let _io_hook = editor_io.attach_to_desktop_state(&state);
+
+    let opened = editor_io
+        .open_editable_document(
+            &state,
+            &editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: doc1.resource_id.clone(),
+                device_id: Some(device_id.clone()),
+                passphrase: None,
+                expected_session_id: Some(sid),
+                close_previous_editor_sessions: false,
+            },
+        )
+        .await
+        .unwrap();
+    let doc_id = opened.document.document_session_id;
+    assert_eq!(opened.document.virtual_path, "/Archive/Renamed.md");
+    assert_eq!(opened.document.original_filename, "Renamed.md");
+    assert_eq!(opened.buffer.virtual_path, "/Archive/Renamed.md");
+    assert_eq!(opened.buffer.original_filename, "Renamed.md");
+
+    // 5. Rename STILL-OPEN `/Archive/Renamed.md` -> `/Archive/Final.md`:
+    //    MUST also synchronize `EditorRuntimeManager`'s `ActiveEditorSession` via path-sync hook!
+    rename_workspace_item_inner(
+        &state,
+        RenameWorkspaceItemRequest {
+            workspace_id: ws_id.clone(),
+            item_kind: WorkspaceItemKind::File,
+            current_path: "/Archive/Renamed.md".to_owned(),
+            new_name: "Final.md".to_owned(),
+            device_id: Some(device_id.clone()),
+            expected_session_id: Some(sid),
+        },
+    )
+    .await
+    .unwrap();
+
+    let synced_buf = editor.get_buffer(&state, doc_id).unwrap();
+    assert_eq!(synced_buf.virtual_path, "/Archive/Final.md");
+    assert_eq!(synced_buf.original_filename, "Final.md");
+
+    // 6. Edit & save WITH key rotation (Branch A): MUST update `/Archive/Final.md` in place,
+    //    leave `/Old/Doc.md` untouched at `replacement.opaque_blob_id`, produce ZERO ghost paths,
+    //    and heal inner `DocumentMetadata` inside the newly rotated blob!
+    editor
+        .apply_edit(
+            &state,
+            EditorApplyEditRequest {
+                document_session_id: doc_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "# Healed & Rotated Final\n".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+    harness.refresh_step_up(&state, &totp).await;
+    let saved = editor_io
+        .save_document(
+            &state,
+            &editor,
+            EditorSaveDocumentRequest {
+                document_session_id: doc_id,
+                passphrase: Some(SecretText::new(pass)),
+                device_id: Some(device_id.clone()),
+                expected_session_id: Some(sid),
+                rotate_key: true,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(saved.rotated);
+
+    let listing = state
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: ws_id.clone(),
+            passphrase: None,
+            device_id: Some(device_id.clone()),
+        })
+        .await
+        .unwrap();
+    let final_entry = listing
+        .entries
+        .iter()
+        .find(|e| e.virtual_path == "/Archive/Final.md")
+        .expect("rotated doc must live at /Archive/Final.md");
+    assert_eq!(final_entry.opaque_blob_id, saved.opaque_blob_id);
+    assert_ne!(
+        final_entry.hydration, "missing_on_storage",
+        "rotated doc must NOT be missing_on_storage"
+    );
+
+    let old_path_entry = listing
+        .entries
+        .iter()
+        .find(|e| e.virtual_path == "/Old/Doc.md")
+        .expect("replacement doc at /Old/Doc.md must remain intact");
+    assert_eq!(old_path_entry.opaque_blob_id, replacement.opaque_blob_id);
+    assert!(
+        !listing
+            .entries
+            .iter()
+            .any(|e| e.virtual_path == "/Archive/Renamed.md" || e.virtual_path == "/Old/Renamed.md")
+    );
+
+    // 7. Reopen `/Archive/Final.md` once more to verify zero `missing_on_storage` & healed metadata.
+    let reopened = editor_io
+        .open_editable_document(
+            &state,
+            &editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id,
+                resource_id: doc1.resource_id,
+                device_id: Some(device_id),
+                passphrase: None,
+                expected_session_id: Some(sid),
+                close_previous_editor_sessions: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reopened.document.virtual_path, "/Archive/Final.md");
+    assert_eq!(reopened.document.original_filename, "Final.md");
+}
+
+#[tokio::test]
+async fn pr186_h1_delete_open_file_and_folder_purges_rust_sessions_and_blocks_stale_save() {
+    let (_harness, _cfg, _spy, state, ws_id, _totp, device_id, pass, sid) =
+        setup_single_editor_workspace().await;
+
+    for folder in ["Live", "LiveDir/Sub"] {
+        create_workspace_folder_inner(
+            &state,
+            CreateWorkspaceFolderRequest {
+                workspace_id: ws_id.clone(),
+                parent_folder_path: "/".to_owned(),
+                folder_name: folder.to_owned(),
+                device_id: Some(device_id.clone()),
+                expected_session_id: Some(sid),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let note = wiki_create_page_inner(
+        &state,
+        CreateWikiPageRequest {
+            workspace_id: ws_id.clone(),
+            virtual_path: "/Live/Note.md".to_owned(),
+            initial_content: SecretText::new("# Live Note\n".to_owned()),
+            passphrase: None,
+            device_id: Some(device_id.clone()),
+            expected_session_id: Some(sid),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let plan = wiki_create_page_inner(
+        &state,
+        CreateWikiPageRequest {
+            workspace_id: ws_id.clone(),
+            virtual_path: "/LiveDir/Sub/Plan.md".to_owned(),
+            initial_content: SecretText::new("# Folder Plan\n".to_owned()),
+            passphrase: None,
+            device_id: Some(device_id.clone()),
+            expected_session_id: Some(sid),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let editor = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _ed_hook = editor.attach_to_desktop_state(&state);
+    let editor_io = Arc::new(EditorIoService::new());
+    let _io_hook = editor_io.attach_to_desktop_state(&state);
+
+    // 1. Open `/Live/Note.md`, then delete it -> Rust MUST immediately purge session & editor buffer.
+    let opened_note = editor_io
+        .open_editable_document(
+            &state,
+            &editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: note.resource_id.clone(),
+                device_id: Some(device_id.clone()),
+                passphrase: None,
+                expected_session_id: Some(sid),
+                close_previous_editor_sessions: false,
+            },
+        )
+        .await
+        .unwrap();
+    let note_doc_id = opened_note.document.document_session_id;
+    assert_eq!(state.open_document_session_count(), 1);
+    assert_eq!(editor.active_session_count(), 1);
+
+    delete_workspace_item_inner(
+        &state,
+        DeleteWorkspaceItemRequest {
+            workspace_id: ws_id.clone(),
+            item_kind: WorkspaceItemKind::File,
+            target_path: "/Live/Note.md".to_owned(),
+            recursive: false,
+            device_id: Some(device_id.clone()),
+            expected_session_id: Some(sid),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        state.open_document_session_count(),
+        0,
+        "deleted open file session MUST be purged immediately from DesktopAppState"
+    );
+    assert_eq!(
+        editor.active_session_count(),
+        0,
+        "deleted open file session MUST be purged immediately from EditorRuntimeManager"
+    );
+
+    // Stale save attempt MUST fail closed and NEVER resurrect `/Live/Note.md`!
+    let stale_save_err = editor_io
+        .save_document(
+            &state,
+            &editor,
+            EditorSaveDocumentRequest {
+                document_session_id: note_doc_id,
+                passphrase: Some(SecretText::new(pass)),
+                device_id: Some(device_id.clone()),
+                expected_session_id: Some(sid),
+                rotate_key: true,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        stale_save_err,
+        DesktopError::DocumentSessionNotFound(_)
+    ));
+
+    // 2. Open `/LiveDir/Sub/Plan.md`, then recursively delete `/LiveDir` -> MUST purge open session.
+    let _opened_plan = editor_io
+        .open_editable_document(
+            &state,
+            &editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: plan.resource_id.clone(),
+                device_id: Some(device_id.clone()),
+                passphrase: None,
+                expected_session_id: Some(sid),
+                close_previous_editor_sessions: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.open_document_session_count(), 1);
+    assert_eq!(editor.active_session_count(), 1);
+
+    delete_workspace_item_inner(
+        &state,
+        DeleteWorkspaceItemRequest {
+            workspace_id: ws_id.clone(),
+            item_kind: WorkspaceItemKind::Folder,
+            target_path: "/LiveDir".to_owned(),
+            recursive: true,
+            device_id: Some(device_id.clone()),
+            expected_session_id: Some(sid),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(state.open_document_session_count(), 0);
+    assert_eq!(editor.active_session_count(), 0);
+
+    let listing = state
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: ws_id,
+            passphrase: None,
+            device_id: Some(device_id),
+        })
+        .await
+        .unwrap();
+    assert!(
+        !listing
+            .entries
+            .iter()
+            .any(|e| e.virtual_path == "/Live/Note.md")
+    );
+    assert!(
+        !listing
+            .entries
+            .iter()
+            .any(|e| e.virtual_path == "/LiveDir/Sub/Plan.md")
+    );
+}
+
+#[tokio::test]
+async fn pr186_m1_post_commit_step_up_expiry_during_recursive_delete_completes_cleanup() {
+    let (harness, _cfg, spy, state, ws_id, _totp, device_id, _pass, sid) =
+        setup_single_editor_workspace().await;
+
+    create_workspace_folder_inner(
+        &state,
+        CreateWorkspaceFolderRequest {
+            workspace_id: ws_id.clone(),
+            parent_folder_path: "/".to_owned(),
+            folder_name: "CleanupDir".to_owned(),
+            device_id: Some(device_id.clone()),
+            expected_session_id: Some(sid),
+        },
+    )
+    .await
+    .unwrap();
+
+    for name in ["A.md", "B.md"] {
+        wiki_create_page_inner(
+            &state,
+            CreateWikiPageRequest {
+                workspace_id: ws_id.clone(),
+                virtual_path: format!("/CleanupDir/{name}"),
+                initial_content: SecretText::new(format!("# {name}\n")),
+                passphrase: None,
+                device_id: Some(device_id.clone()),
+                expected_session_id: Some(sid),
+                cipher_suite: None,
+                restricted: false,
+                additional_recipient_users: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    // Advance the clock past TOTP step-up TTL (301s > 300s) right when the FIRST post-commit
+    // `delete_blob` executes — after manifest commit has ALREADY succeeded.
+    let clock = Arc::clone(&harness.clock);
+    spy.reset_counts();
+    spy.set_on_delete_blob_hook(move || {
+        clock.advance_secs(301);
+    });
+
+    let del = delete_workspace_item_inner(
+        &state,
+        DeleteWorkspaceItemRequest {
+            workspace_id: ws_id,
+            item_kind: WorkspaceItemKind::Folder,
+            target_path: "/CleanupDir".to_owned(),
+            recursive: true,
+            device_id: Some(device_id),
+            expected_session_id: Some(sid),
+        },
+    )
+    .await
+    .expect("post-commit step-up TTL expiry MUST NOT fail already-committed recursive delete");
+
+    assert_eq!(del.deleted_file_count, 2);
+    assert_eq!(del.deleted_blob_count, 2);
+    assert_eq!(spy.delete_count(), 2);
+}
+
+#[tokio::test]
+async fn pr186_m2_nonempty_folder_delete_reports_restricted_file_count() {
+    let (_harness, _cfg, _spy, state, ws_id, _totp, device_id, _pass, sid) =
+        setup_single_editor_workspace().await;
+
+    create_workspace_folder_inner(
+        &state,
+        CreateWorkspaceFolderRequest {
+            workspace_id: ws_id.clone(),
+            parent_folder_path: "/".to_owned(),
+            folder_name: "TeamDir".to_owned(),
+            device_id: Some(device_id.clone()),
+            expected_session_id: Some(sid),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Normal team-pool file (no `shares:<res_id>`).
+    wiki_create_page_inner(
+        &state,
+        CreateWikiPageRequest {
+            workspace_id: ws_id.clone(),
+            virtual_path: "/TeamDir/Normal.md".to_owned(),
+            initial_content: SecretText::new("# Team Doc\n".to_owned()),
+            passphrase: None,
+            device_id: Some(device_id.clone()),
+            expected_session_id: Some(sid),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Restricted file (`restricted: true` records `shares:<res_id>` in WorkspaceManifest).
+    wiki_create_page_inner(
+        &state,
+        CreateWikiPageRequest {
+            workspace_id: ws_id.clone(),
+            virtual_path: "/TeamDir/Secret.md".to_owned(),
+            initial_content: SecretText::new("# Restricted Doc\n".to_owned()),
+            passphrase: None,
+            device_id: Some(device_id.clone()),
+            expected_session_id: Some(sid),
+            cipher_suite: None,
+            restricted: true,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let err = delete_workspace_item_inner(
+        &state,
+        DeleteWorkspaceItemRequest {
+            workspace_id: ws_id,
+            item_kind: WorkspaceItemKind::Folder,
+            target_path: "/TeamDir".to_owned(),
+            recursive: false,
+            device_id: Some(device_id),
+            expected_session_id: Some(sid),
+        },
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            DesktopError::FolderNotEmpty {
+                child_file_count: 2,
+                child_folder_count: 0,
+                restricted_file_count: 1,
+            }
+        ),
+        "expected FolderNotEmpty with restricted_file_count=1, got: {err:?}"
+    );
+    let dto = err.to_ipc_dto();
+    assert_eq!(dto.code, "folder_not_empty");
+    assert_eq!(dto.child_file_count, Some(2));
+    assert_eq!(dto.child_folder_count, Some(0));
+    assert_eq!(dto.restricted_file_count, Some(1));
 }

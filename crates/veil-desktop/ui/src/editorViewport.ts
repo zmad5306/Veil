@@ -257,6 +257,30 @@ export class EditorViewportController {
     }
   }
 
+  /**
+   * Synchronizes `virtual_path` and `original_filename` on the active editor buffer
+   * after the document (or an ancestor folder) is renamed or moved so inner headers
+   * and save controls never display stale paths.
+   */
+  public syncActiveVirtualPath(
+    virtualPath: string,
+    originalFilename?: string,
+  ): boolean {
+    if (!this.state.activeBuffer) {
+      return false;
+    }
+    const nextFilename =
+      originalFilename ??
+      virtualPath.split("/").filter(Boolean).pop() ??
+      this.state.activeBuffer.original_filename;
+    this.state.activeBuffer = {
+      ...this.state.activeBuffer,
+      virtual_path: virtualPath,
+      original_filename: nextFilename,
+    };
+    return true;
+  }
+
   private acquirePrintGuardLease(onRender?: () => void): void {
     this.releasePrintGuardLease();
     if (!this.printDlpCoordinator) {

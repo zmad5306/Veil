@@ -2643,3 +2643,276 @@ test("Regression: TabWorkspaceManager.updateTabMeta persists cleared mimeHint ac
     restoreDoc();
   }
 });
+
+test("[PR #186 Review] M-2 restricted_file_count warning, M-6 friendly formatIpcError, M-7 pre-JIT validation, M-5 post-await continuity, and MoveModal permissionDenied", async () => {
+  const restoreDoc = installMockDocument();
+  try {
+    // 1. [M-6] Plain-English formatIpcError mappings (zero raw [storage_conflict] or "manifest" jargon)
+    const conflictMsg = formatIpcError({
+      code: "storage_conflict",
+      message: "workspace manifest etag conflict",
+    });
+    assert.ok(!conflictMsg.includes("[storage_conflict]"));
+    assert.doesNotMatch(conflictMsg, /\bmanifest\b/i);
+    assert.match(conflictMsg, /already exists|changed elsewhere/i);
+
+    const forbiddenMsg = formatIpcError({
+      code: "capability_denied",
+      status: 403,
+      message: "editable workspace capability denied by server",
+    });
+    assert.ok(!forbiddenMsg.includes("[capability_denied]"));
+    assert.match(forbiddenMsg, /permission/i);
+
+    const notFoundMsg = formatIpcError({
+      code: "not_found",
+      status: 404,
+      message: "manifest entry not found",
+    });
+    assert.ok(!notFoundMsg.includes("[not_found]"));
+    assert.doesNotMatch(notFoundMsg, /\bmanifest\b/i);
+
+    const policyMsg = formatIpcError({
+      code: "security_policy_violation",
+      message: "policy check failed",
+    });
+    assert.ok(!policyMsg.includes("[security_policy_violation]"));
+    assert.match(policyMsg, /security policy/i);
+
+    const invalidMsg = formatIpcError({
+      code: "invalid_input",
+      message: "workspace manifest validation failed",
+    });
+    assert.ok(!invalidMsg.includes("[invalid_input]"));
+    assert.doesNotMatch(invalidMsg, /\bmanifest\b/i);
+
+    // 2. [M-2] restricted_file_count parsed & surfaced in jargon-free confirmation + formatIpcError
+    const parsedNotEmpty = parseIpcError({
+      code: "folder_not_empty",
+      message: "Folder is not empty",
+      child_file_count: 3,
+      child_folder_count: 1,
+      child_count: 4,
+      restricted_file_count: 2,
+    });
+    assert.equal(parsedNotEmpty.restricted_file_count, 2);
+    const notEmptyMsg = formatIpcError(parsedNotEmpty);
+    assert.match(notEmptyMsg, /2 shared files/i);
+    assert.doesNotMatch(notEmptyMsg, /shares:|manifest|WKEK|DEK/i);
+
+    const modalCtrl = new ContextualModalController(() => {});
+    modalCtrl.open({
+      kind: "delete_confirm",
+      itemName: "Finance",
+      itemKind: "folder",
+      childFileCount: 3,
+      childFolderCount: 1,
+      restrictedFileCount: 2,
+      confirmLabel: "Delete Folder & Contents",
+      onConfirm: () => {},
+    });
+    const delText = collectText(modalCtrl.renderModal());
+    assert.match(delText, /3 files and 1 subfolder/i);
+    assert.match(delText, /2 shared files with individual access permissions/i);
+    assert.doesNotMatch(delText, /shares:|manifest|WKEK|DEK/i);
+
+    // 3. [M-7] Pre-JIT validation rejects invalid names & move targets WITHOUT calling runWithJitAuth
+    const tree = createNestedTree();
+    let jitCalls = 0;
+    let currentSession = { ...createSampleSession(), session_id: "sess_pr186_1" };
+    let displayBlocked = false;
+    const toasts = [];
+    let browseCalls = 0;
+
+    const makeBrowser = (overrides = {}) => {
+      const browser = new WorkspaceBrowserController({
+        getSession: () => currentSession,
+        isBusy: () => false,
+        isDisplayProtectionBlocked: () => displayBlocked,
+        requestRender: () => {},
+        runAction: async (fn) => {
+          await fn();
+        },
+        runWithJitAuth: async (_opts, fn) => {
+          jitCalls += 1;
+          return await fn();
+        },
+        onOpenDocument: async () => true,
+        setBanner: () => {},
+        showToast: (msg, tone) => toasts.push({ msg, tone }),
+        ...overrides,
+      });
+      browser.tree = tree;
+      browser.handleBrowseWorkspace = async () => {
+        browseCalls += 1;
+      };
+      return browser;
+    };
+
+    const browserPreJit = makeBrowser();
+    for (const badFolder of [
+      "..",
+      ".",
+      "Safe/../Evil",
+      "Bad\\Slash",
+      "Bad:Colon",
+      "CON:ads",
+      "Report.",
+      ".hidden",
+      "Bad\u202Ebidi",
+    ]) {
+      await browserPreJit.createFolderInCurrentFolder(badFolder);
+    }
+    const alphaItem = {
+      kind: "folder",
+      name: "Alpha",
+      virtualPath: "/Alpha",
+      permissionReason: "capability_editable",
+    };
+    for (const badRename of [
+      "..",
+      ".",
+      "A/B",
+      "A\\B",
+      "A:B",
+      "CON",
+      "Report.",
+      ".hidden",
+      "Name\u200E",
+    ]) {
+      assert.equal(await browserPreJit.handleRenameItem(alphaItem, badRename), false);
+    }
+    // Invalid move targets: nonexistent destination, current parent "/", self "/Alpha", descendant "/Alpha/Sub"
+    assert.equal(await browserPreJit.handleMoveItem(alphaItem, "/DoesNotExist"), false);
+    assert.equal(await browserPreJit.handleMoveItem(alphaItem, "/"), false);
+    assert.equal(await browserPreJit.handleMoveItem(alphaItem, "/Alpha"), false);
+    assert.equal(await browserPreJit.handleMoveItem(alphaItem, "/Alpha/Sub"), false);
+    assert.equal(jitCalls, 0, "pre-JIT validation must reject all invalid inputs before runWithJitAuth");
+
+    // 4. [M-5] Post-await continuity checks after onItemsRenamedOrMoved / onItemsDeleted
+    const prevTauri = globalThis.__TAURI_INTERNALS__;
+    const prevWindow = globalThis.window;
+    const mockInternals = {
+      invoke: async (cmd) => {
+        if (cmd === "rename_workspace_item") {
+          return {
+            workspace_id: tree.workspace_id,
+            item_kind: "folder",
+            old_path: "/Alpha",
+            new_path: "/AlphaRenamed",
+            updated_file_count: 1,
+            updated_folder_count: 1,
+            manifest_revision: 5,
+          };
+        }
+        if (cmd === "delete_workspace_item") {
+          return {
+            workspace_id: tree.workspace_id,
+            item_kind: "folder",
+            deleted_path: "/Alpha",
+            deleted_file_count: 0,
+            deleted_folder_count: 1,
+            deleted_blob_count: 0,
+            deleted_paths: ["/Alpha"],
+            manifest_revision: 6,
+          };
+        }
+        throw new Error(`unexpected cmd: ${cmd}`);
+      },
+    };
+    globalThis.__TAURI_INTERNALS__ = mockInternals;
+    globalThis.window = { ...(prevWindow ?? {}), __TAURI_INTERNALS__: mockInternals };
+    try {
+      // Session changes mid-hook on handleRenameItem -> zero toast, zero handleBrowseWorkspace
+      toasts.length = 0;
+      browseCalls = 0;
+      currentSession = { ...createSampleSession(), session_id: "sess_rename_A" };
+      const browserRenameRace = makeBrowser({
+        onItemsRenamedOrMoved: async () => {
+          currentSession = { ...createSampleSession(), session_id: "sess_rename_B" };
+        },
+      });
+      assert.equal(
+        await browserRenameRace.handleRenameItem(alphaItem, "AlphaRenamed"),
+        false,
+      );
+      assert.equal(toasts.length, 0);
+      assert.equal(browseCalls, 0);
+
+      // Session changes mid-hook on handleMoveCompleted -> zero handleBrowseWorkspace
+      browseCalls = 0;
+      currentSession = { ...createSampleSession(), session_id: "sess_move_A" };
+      const browserMoveRace = makeBrowser({
+        onItemsRenamedOrMoved: async () => {
+          currentSession = { ...createSampleSession(), session_id: "sess_move_B" };
+        },
+      });
+      await browserMoveRace.handleMoveCompleted({
+        workspace_id: tree.workspace_id,
+        item_kind: "folder",
+        source_path: "/Alpha",
+        destination_path: "/Alpha2/Alpha",
+        moved_file_count: 1,
+        moved_folder_count: 1,
+        manifest_revision: 7,
+      });
+      assert.equal(browseCalls, 0);
+
+      // Display protection trips mid-hook on handleDeleteItem -> zero toast, zero handleBrowseWorkspace
+      toasts.length = 0;
+      browseCalls = 0;
+      displayBlocked = false;
+      currentSession = { ...createSampleSession(), session_id: "sess_del_A" };
+      const browserDeleteRace = makeBrowser({
+        onItemsDeleted: async () => {
+          displayBlocked = true;
+        },
+      });
+      assert.equal(await browserDeleteRace.handleDeleteItem(alphaItem), false);
+      assert.equal(toasts.length, 0);
+      assert.equal(browseCalls, 0);
+      displayBlocked = false;
+    } finally {
+      globalThis.__TAURI_INTERNALS__ = prevTauri;
+      globalThis.window = prevWindow;
+    }
+
+    // 5. Low: MoveModalController disables folder selection & submit on isForbiddenError
+    const forbiddenModal = new MoveModalController({
+      moveWorkspaceItem: async () => {
+        throw { code: "capability_denied", status: 403, message: "view only" };
+      },
+      runWithJitAuth: async (_opts, fn) => await fn(),
+      getDeviceId: () => "dev_181",
+      onStateChanged: () => {},
+      onToast: () => {},
+    });
+    forbiddenModal.open({
+      workspaceId: tree.workspace_id,
+      itemKind: "folder",
+      itemName: "Alpha",
+      sourcePath: "/Alpha",
+      tree,
+    });
+    assert.equal(forbiddenModal.selectDestination("/Alpha2"), true);
+    assert.equal(await forbiddenModal.submitMove(), false);
+    assert.equal(
+      forbiddenModal.selectDestination("/Alpha2/NestedEmpty"),
+      false,
+      "permissionDenied must block further folder selection",
+    );
+    const forbiddenDom = forbiddenModal.renderModal();
+    const confirmAfterForbidden = findAll(
+      forbiddenDom,
+      (n) => n.getAttribute("data-move-action") === "confirm",
+    )[0];
+    assert.equal(confirmAfterForbidden.disabled, true);
+    const allDestBtns = findAll(
+      forbiddenDom,
+      (n) => n.getAttribute("data-move-destination") !== null,
+    );
+    assert.ok(allDestBtns.every((b) => b.disabled === true));
+  } finally {
+    restoreDoc();
+  }
+});
