@@ -456,7 +456,7 @@ fn sign_dpop_header(
 async fn send_raw_http1(addr: SocketAddr, raw_request: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream.write_all(raw_request.as_bytes()).await.unwrap();
-    stream.shutdown().await.unwrap();
+    stream.flush().await.unwrap();
     let mut response = Vec::new();
     stream.read_to_end(&mut response).await.unwrap();
     let text = String::from_utf8_lossy(&response).into_owned();
@@ -465,7 +465,7 @@ async fn send_raw_http1(addr: SocketAddr, raw_request: &str) -> (u16, String) {
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
-        .unwrap();
+        .unwrap_or_else(|| panic!("invalid raw HTTP/1.1 response: {text:?}"));
     (status, text)
 }
 
