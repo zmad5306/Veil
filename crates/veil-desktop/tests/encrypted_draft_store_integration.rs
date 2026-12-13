@@ -1655,6 +1655,7 @@ fn partial_error_logout_wipe_and_cross_user_prune_isolation() {
     #[cfg(unix)]
     fs::remove_file(&alias_a1).unwrap();
     #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
     {
         let mut perms = fs::metadata(&path_a1).unwrap().permissions();
         perms.set_readonly(false);
@@ -1767,6 +1768,7 @@ fn partial_error_logout_wipe_and_cross_user_prune_isolation() {
     #[cfg(unix)]
     fs::remove_file(&alias_bob).unwrap();
     #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
     {
         let mut perms = fs::metadata(&path_bob).unwrap().permissions();
         perms.set_readonly(false);
