@@ -2509,7 +2509,15 @@ impl EditorIoService {
             )
         };
 
-        // Step 5: Synchronize Rust-side DesktopAppState & EditorRuntimeManager or close & zeroize.
+        // Step 5: Blind-storage save is already committed; immediately delete any matching
+        // local `.vdraft` (best-effort) BEFORE local state sync so a local sync/continuity
+        // error can never leave a stale `.vdraft` behind (`M-3`).
+        if let Some(ref uid) = owner_user_id {
+            let _ =
+                state.delete_local_draft_best_effort(uid, &device_id, &core_ws_id, &resource_id);
+        }
+
+        // Synchronize Rust-side DesktopAppState & EditorRuntimeManager or close & zeroize.
         let mut purged_targets = 0usize;
         if request.close_after_save {
             let continuity_res = state.verify_save_session_continuity(
@@ -2526,14 +2534,6 @@ impl EditorIoService {
             purged_targets = purged_targets.saturating_add(ch_purged);
             if let Ok(doc_close) = state.close_document_session(doc_id) {
                 purged_targets = purged_targets.saturating_add(doc_close.purged_targets);
-            }
-            if let Some(ref uid) = owner_user_id {
-                let _ = state.delete_local_draft_best_effort(
-                    uid,
-                    &device_id,
-                    &core_ws_id,
-                    &resource_id,
-                );
             }
             continuity_res?;
         } else {
@@ -2565,14 +2565,6 @@ impl EditorIoService {
                     saved_editor_revision,
                     updated_modified_at,
                 )?;
-            }
-            if let Some(ref uid) = owner_user_id {
-                let _ = state.delete_local_draft_best_effort(
-                    uid,
-                    &device_id,
-                    &core_ws_id,
-                    &resource_id,
-                );
             }
         }
 

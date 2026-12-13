@@ -1347,6 +1347,9 @@ struct ActiveDocumentSession {
     is_workspace_wrapped: bool,
     wrapped_wk_version: Option<u32>,
     last_persisted_draft_sha256: Option<[u8; 32]>,
+    last_persisted_editor_revision: Option<u64>,
+    draft_save_lock: Arc<tokio::sync::Mutex<()>>,
+    save_commit_epoch: Arc<std::sync::atomic::AtomicU64>,
     doc_registry: PurgeRegistry,
     _metadata_handle: SharedSecretHandle<DocumentMetadata>,
     _plaintext_handle: SharedSecretHandle<ZeroizingPlaintext>,
@@ -1371,6 +1374,9 @@ pub(crate) struct EditableDraftSessionContext {
     pub(crate) vault_handle: SharedSecretHandle<UnlockedDeviceKeypair>,
     pub(crate) summary: OpenDocumentSessionDto,
     pub(crate) last_persisted_draft_sha256: Option<[u8; 32]>,
+    pub(crate) last_persisted_editor_revision: Option<u64>,
+    pub(crate) save_commit_epoch: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) initial_save_commit_epoch: u64,
     pub(crate) initial_switch_epoch: u64,
     pub(crate) initial_display_purge_epoch: u64,
 }
@@ -1631,6 +1637,10 @@ pub struct DesktopAppState {
     document_loss_hooks: Mutex<Vec<DocumentLossHook>>,
     window_close_approved: std::sync::atomic::AtomicBool,
     login_generation: std::sync::atomic::AtomicU64,
+    /// Monotonic counter incremented inside [`Self::logout`] strictly BEFORE
+    /// `draft_store.delete_all_for_user` so in-flight background draft saves inside
+    /// `spawn_blocking` detect mid-write logout under `draft_store.io_lock` (`H-1`).
+    logout_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Serializes synchronous Phase-1 prior-session teardown + Phase-2 commit across
     /// concurrent `commit_login_session_slot` calls so a stale login's Phase-1
     /// `session_registry.on_file_close()` can never race with or wipe a newer login's
@@ -1713,6 +1723,7 @@ impl DesktopAppState {
             document_loss_hooks: Mutex::new(Vec::new()),
             window_close_approved: std::sync::atomic::AtomicBool::new(false),
             login_generation: std::sync::atomic::AtomicU64::new(0),
+            logout_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             login_commit_lock: Mutex::new(()),
         })
     }
@@ -3230,6 +3241,8 @@ impl DesktopAppState {
         let (token_for_revoke, had_local_session, logout_user_id, drained_docs) = {
             let mut slot = lock_unpoisoned(&self.session);
             let _ = self.bump_login_generation_locked(&slot);
+            self.logout_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let (extracted, had_session, extracted_user_id) = match &*slot {
                 SessionSlot::PendingTotp {
                     handle, user_id, ..
@@ -3676,6 +3689,20 @@ impl DesktopAppState {
         request: OpenDocumentSessionRequest,
         requested_mode: Option<CapabilityAccessMode>,
     ) -> Result<OpenDocumentSessionDto, DesktopError> {
+        self.open_document_session_with_mode_and_expected_session(request, requested_mode, None)
+            .await
+    }
+
+    /// Variant of [`Self::open_document_session_with_mode`] pinned to an optional
+    /// `required_session_id`, failing closed with [`DesktopError::SessionLocked`] if the active
+    /// desktop session changed before or during the live server capability check (`M-2`).
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn open_document_session_with_mode_and_expected_session(
+        &self,
+        request: OpenDocumentSessionRequest,
+        requested_mode: Option<CapabilityAccessMode>,
+        required_session_id: Option<Uuid>,
+    ) -> Result<OpenDocumentSessionDto, DesktopError> {
         self.ensure_display_capture_protection_for_document_access()?;
         self.ensure_sandbox_allowed()?;
         let initial_display_guard = self.current_display_protection_manager_and_epoch()?;
@@ -3700,6 +3727,13 @@ impl DesktopAppState {
             initial_switch_epoch,
             initial_display_purge_epoch,
         ) = self.clone_authenticated_session_with_epochs(&op_registry)?;
+        if let Some(req_sid) = required_session_id
+            && expected_session_id != req_sid
+        {
+            return Err(DesktopError::SessionLocked(
+                "active desktop session changed before opening document".to_owned(),
+            ));
+        }
         let (device_id, resolved_keypair) = self.resolve_and_unlock_device_keypair(
             &session_handle,
             expected_session_id,
@@ -3744,6 +3778,15 @@ impl DesktopAppState {
                 }
             };
             drop(session_snapshot);
+            if !self.is_authenticated_session(expected_session_id)
+                || resolved_keypair.handle().is_purged()
+            {
+                resolved_keypair.release_if_ephemeral();
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked, logged out, or switched during document open"
+                        .to_owned(),
+                ));
+            }
             res?
         };
 
@@ -3909,6 +3952,9 @@ impl DesktopAppState {
             is_workspace_wrapped,
             wrapped_wk_version,
             last_persisted_draft_sha256: None,
+            last_persisted_editor_revision: None,
+            draft_save_lock: Arc::new(tokio::sync::Mutex::new(())),
+            save_commit_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             doc_registry,
             _metadata_handle: metadata_handle,
             _plaintext_handle: plaintext_handle,
@@ -3951,6 +3997,53 @@ impl DesktopAppState {
             "opened verified Rust-side in-memory document session"
         );
         Ok(summary)
+    }
+
+    /// Lightweight live `veil-server` `DPoP` capability probe (NO blind-storage blob fetch)
+    /// used when `open_document_session_with_mode` encounters `StorageError::NotFound` during
+    /// draft restore to distinguish concurrent collaborator blob rotation from authoritative
+    /// server revocation/deletion (`H-3`).
+    pub(crate) async fn probe_editable_document_blob_id(
+        &self,
+        expected_session_id: Uuid,
+        core_ws_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        device_id: &DeviceId,
+        vault_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
+        op_registry: &PurgeRegistry,
+    ) -> Result<String, DesktopError> {
+        let (session_handle, _, _, _) =
+            self.clone_non_expired_authenticated_session(Some(expected_session_id), op_registry)?;
+        if vault_handle.is_purged() {
+            session_handle.purge_now();
+            return Err(DesktopError::VaultLocked(
+                "local vault locked before probing live document status".to_owned(),
+            ));
+        }
+        let dpop_api = self.api_client_for_keypair(device_id, vault_handle);
+        let session_snapshot = session_handle.with_lock(|v| v.clone());
+        let res = ephemeral_retrieve_verified(
+            &dpop_api,
+            &self.store,
+            &session_snapshot,
+            self.config.pinned_capability_key_fingerprint.as_deref(),
+            core_ws_id,
+            resource_id,
+            device_id,
+            Some(CapabilityAccessMode::Editable),
+            self.now(),
+        )
+        .await;
+        drop(session_snapshot);
+        session_handle.purge_now();
+        let retrieved = res?;
+        if retrieved.capability_claim.claims.access_mode != CapabilityAccessMode::Editable {
+            return Err(DesktopError::CapabilityDenied(format!(
+                "verified capability access_mode `{}` does not satisfy required `editable` mode",
+                retrieved.capability_claim.claims.access_mode
+            )));
+        }
+        Ok(retrieved.current_blob_id)
     }
 
     /// Atomically verifies exact session continuity (`session_id == expected_session_id`),
@@ -7087,6 +7180,9 @@ impl DesktopAppState {
             digest.zeroize();
         }
         doc.last_persisted_draft_sha256 = None;
+        doc.last_persisted_editor_revision = None;
+        doc.save_commit_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         doc.summary.opaque_blob_id = commit.opaque_blob_id;
         doc.summary.key_version = commit.key_version;
         doc.summary.cipher_suite = commit.cipher_suite;
@@ -7121,14 +7217,70 @@ impl DesktopAppState {
     // Encrypted Draft Autosave & Recovery State Helpers (#189)
     // -----------------------------------------------------------------------
 
-    /// Updates (or zeroizes and clears) the cached `plaintext_sha256` of the last persisted
-    /// local encrypted draft for `document_session_id`, and clears any cached digest on all
-    /// sibling open sessions sharing the same `(workspace_id, resource_id)` so multi-session
-    /// autosave never falsely skips persistence when another session overwrote `.vdraft` on disk.
-    pub(crate) fn set_last_persisted_draft_sha256(
+    /// Returns the shared monotonic `logout_epoch` counter incremented inside [`Self::logout`]
+    /// strictly before user drafts are wiped (`H-1`).
+    #[must_use]
+    pub(crate) fn logout_epoch_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.logout_epoch)
+    }
+
+    /// Returns `true` iff the desktop session is currently in `SessionSlot::Locked` for `user_id`
+    /// (used to distinguish idle-lock, which preserves `.vdraft`, from logout/user-switch, which
+    /// must delete any zombie `.vdraft` written mid-logout).
+    #[must_use]
+    pub(crate) fn is_session_locked_for_user(&self, user_id: &UserId) -> bool {
+        matches!(
+            &*lock_unpoisoned(&self.session),
+            SessionSlot::Locked { user_id: locked_uid, .. } if locked_uid == user_id.as_str()
+        )
+    }
+
+    /// Returns the per-document async mutex serializing concurrent draft saves for
+    /// `document_session_id` (`M-1`).
+    pub(crate) fn draft_save_lock_for_document(
+        &self,
+        document_session_id: Uuid,
+    ) -> Result<Arc<tokio::sync::Mutex<()>>, DesktopError> {
+        lock_unpoisoned(&self.active_documents)
+            .docs
+            .get(&document_session_id)
+            .map(|doc| Arc::clone(&doc.draft_save_lock))
+            .ok_or(DesktopError::DocumentSessionNotFound(document_session_id))
+    }
+
+    /// Snapshots `(opaque_blob_id, document_version, key_version, last_persisted_editor_revision,
+    /// save_commit_epoch)` for `document_session_id` so `save_document_draft_inner` can detect a
+    /// concurrent Full Save or newer draft revision strictly before writing `.vdraft` (`M-1`).
+    pub(crate) fn document_draft_state_snapshot(
+        &self,
+        document_session_id: Uuid,
+    ) -> Result<(String, u64, u32, Option<u64>, u64), DesktopError> {
+        lock_unpoisoned(&self.active_documents)
+            .docs
+            .get(&document_session_id)
+            .map(|doc| {
+                (
+                    doc.summary.opaque_blob_id.clone(),
+                    doc.summary.document_version,
+                    doc.summary.key_version,
+                    doc.last_persisted_editor_revision,
+                    doc.save_commit_epoch
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                )
+            })
+            .ok_or(DesktopError::DocumentSessionNotFound(document_session_id))
+    }
+
+    /// Updates (or zeroizes and clears) the cached `plaintext_sha256` and
+    /// `last_persisted_editor_revision` of the last persisted local encrypted draft for
+    /// `document_session_id`, and clears any cached state on all sibling open sessions sharing
+    /// the same `(workspace_id, resource_id)` so multi-session autosave never falsely skips
+    /// persistence when another session overwrote `.vdraft` on disk.
+    pub(crate) fn set_last_persisted_draft_state(
         &self,
         document_session_id: Uuid,
         sha256: Option<[u8; 32]>,
+        editor_revision: Option<u64>,
     ) {
         let mut docs_state = lock_unpoisoned(&self.active_documents);
         let target_key = docs_state.docs.get(&document_session_id).map(|doc| {
@@ -7147,6 +7299,7 @@ impl DesktopAppState {
                         prev.zeroize();
                     }
                     other_doc.last_persisted_draft_sha256 = None;
+                    other_doc.last_persisted_editor_revision = None;
                 }
             }
         }
@@ -7155,11 +7308,13 @@ impl DesktopAppState {
                 prev.zeroize();
             }
             doc.last_persisted_draft_sha256 = sha256;
+            doc.last_persisted_editor_revision = editor_revision;
         }
     }
 
-    /// Zeroizes and clears `last_persisted_draft_sha256` on every open document session
-    /// matching `(workspace_id, resource_id)` (called after discard, save, or delete).
+    /// Zeroizes and clears `last_persisted_draft_sha256` and `last_persisted_editor_revision`
+    /// and advances `save_commit_epoch` on every open document session matching
+    /// `(workspace_id, resource_id)` (called after discard, save, or delete).
     pub(crate) fn clear_last_persisted_draft_sha256_for_resource(
         &self,
         workspace_id: &str,
@@ -7172,6 +7327,9 @@ impl DesktopAppState {
                     prev.zeroize();
                 }
                 doc.last_persisted_draft_sha256 = None;
+                doc.last_persisted_editor_revision = None;
+                doc.save_commit_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         }
     }
@@ -7207,6 +7365,36 @@ impl DesktopAppState {
                     "best-effort local encrypted draft cleanup failed"
                 );
                 false
+            }
+        }
+    }
+
+    /// Best-effort deletes ALL local `.vdraft` files matching `(user_id, workspace_id,
+    /// resource_id)` across all enrolled devices on this host and clears cached draft state.
+    pub(crate) fn delete_local_drafts_for_resource_all_devices_best_effort(
+        &self,
+        user_id: &UserId,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+    ) -> usize {
+        self.clear_last_persisted_draft_sha256_for_resource(
+            workspace_id.as_str(),
+            resource_id.as_str(),
+        );
+        match self
+            .draft_store
+            .delete_drafts_for_user_resource_all_devices(user_id, workspace_id, resource_id)
+        {
+            Ok(removed) => removed,
+            Err(err) => {
+                tracing::warn!(
+                    user_id = %user_id,
+                    workspace_id = %workspace_id,
+                    resource_id = %resource_id,
+                    error_code = err.ipc_code(),
+                    "best-effort multi-device local encrypted draft cleanup failed"
+                );
+                0
             }
         }
     }
@@ -7365,6 +7553,7 @@ impl DesktopAppState {
     /// expiry, capability-claim expiry, `CapabilityAccessMode::Editable`, and RAM-unlocked vault,
     /// while intentionally NOT requiring fresh TOTP step-up so quiet autosaves never interrupt
     /// typing.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn prepare_editable_document_for_draft(
         &self,
         document_session_id: Uuid,
@@ -7467,6 +7656,11 @@ impl DesktopAppState {
             vault_handle,
             summary: doc.summary.clone(),
             last_persisted_draft_sha256: doc.last_persisted_draft_sha256,
+            last_persisted_editor_revision: doc.last_persisted_editor_revision,
+            save_commit_epoch: Arc::clone(&doc.save_commit_epoch),
+            initial_save_commit_epoch: doc
+                .save_commit_epoch
+                .load(std::sync::atomic::Ordering::SeqCst),
             initial_switch_epoch: docs_state.workspace_switch_epoch,
             initial_display_purge_epoch: docs_state.display_protection_purge_epoch,
         })
@@ -7650,6 +7844,9 @@ impl DesktopAppState {
             is_workspace_wrapped: false,
             wrapped_wk_version: None,
             last_persisted_draft_sha256: None,
+            last_persisted_editor_revision: None,
+            draft_save_lock: Arc::new(tokio::sync::Mutex::new(())),
+            save_commit_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             doc_registry,
             _metadata_handle: meta_handle.clone(),
             _plaintext_handle: pt_handle.clone(),
@@ -9485,6 +9682,9 @@ mod tests {
             is_workspace_wrapped: false,
             wrapped_wk_version: None,
             last_persisted_draft_sha256: None,
+            last_persisted_editor_revision: None,
+            draft_save_lock: Arc::new(tokio::sync::Mutex::new(())),
+            save_commit_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             doc_registry,
             _metadata_handle: meta_handle,
             _plaintext_handle: pt_handle,
@@ -9931,6 +10131,9 @@ mod tests {
                 is_workspace_wrapped: false,
                 wrapped_wk_version: None,
                 last_persisted_draft_sha256: None,
+                last_persisted_editor_revision: None,
+                draft_save_lock: Arc::new(tokio::sync::Mutex::new(())),
+                save_commit_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 doc_registry,
                 _metadata_handle: meta_handle,
                 _plaintext_handle: pt_handle,

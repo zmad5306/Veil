@@ -28,6 +28,7 @@
 
 use core::fmt;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -44,7 +45,9 @@ use veil_crypto::{
 use veil_storage::StorageError;
 use zeroize::Zeroizing;
 
-use crate::draft_store::{DraftEditorKind, DraftMetadata, derive_opaque_draft_id};
+use crate::draft_store::{
+    DraftEditorKind, DraftMetadata, derive_opaque_draft_id, extract_owned_recipient_public_key,
+};
 use crate::editor_io::{
     EditorIoService, ScopedPurgeGuard, parse_optional_cipher_suite, unlock_manifest_with_mode,
 };
@@ -452,8 +455,11 @@ pub(crate) fn classify_restore_revocation_error(err: &DesktopError) -> Option<&'
                 None
             }
         }
-        DesktopError::Server { status: 404, .. }
-        | DesktopError::Storage(StorageError::NotFound { .. }) => Some("deleted"),
+        // NOTE (H-3): `StorageError::NotFound` is intentionally NOT blindly classified as
+        // `"deleted"` here because a collaborator may have concurrently rotated/replaced the
+        // blob. `restore_document_draft_inner` re-probes `veil-server` and the workspace manifest
+        // to distinguish concurrent rotation (preserve `.vdraft`) from authoritative deletion.
+        DesktopError::Server { status: 404, .. } => Some("deleted"),
         DesktopError::Server {
             status: 403, code, ..
         } => {
@@ -723,6 +729,35 @@ pub async fn save_document_draft(
     save_document_draft_inner(state.inner(), editor.inner(), lok_bridge.inner(), request).await
 }
 
+/// Helper outcome returned from the `spawn_blocking` draft persistence task (`H-2`).
+enum DraftPersistOutcome {
+    SkippedNoop,
+    SkippedDuplicate(crate::draft_store::DraftHeader),
+    SkippedSuperseded,
+    Written {
+        header: crate::draft_store::DraftHeader,
+        plaintext_sha256: Zeroizing<[u8; 32]>,
+    },
+}
+
+/// Sentinel error message used strictly inside `put_draft_guarded`'s `pre_commit_check`
+/// to signal that a concurrent Full Save or draft clear superseded this snapshot (`M-1`).
+const CONCURRENT_SAVE_SUPERSEDED_SENTINEL: &str = "__draft_superseded_by_concurrent_save__";
+
+async fn read_draft_header_blocking(
+    draft_store: Arc<crate::draft_store::EncryptedDraftStore>,
+    user_id: veil_core::UserId,
+    device_id: DeviceId,
+    workspace_id: WorkspaceId,
+    resource_id: ResourceId,
+) -> Result<Option<crate::draft_store::DraftHeader>, DesktopError> {
+    tokio::task::spawn_blocking(move || {
+        draft_store.read_draft_header(&user_id, &device_id, &workspace_id, &resource_id)
+    })
+    .await
+    .map_err(|err| DesktopError::Runtime(format!("draft header read task failed: {err}")))?
+}
+
 /// Deterministic Rust-only entrypoint for `save_document_draft`.
 #[allow(clippy::too_many_lines)]
 pub async fn save_document_draft_inner(
@@ -749,6 +784,22 @@ pub async fn save_document_draft_inner(
         )));
     }
 
+    // Validate auth/session/vault/editable invariants before acquiring per-document draft lock
+    // so unauthorized or locked callers preserve exact error codes.
+    let _precheck_ctx =
+        state.prepare_editable_document_for_draft(doc_id, request.expected_session_id)?;
+    let doc_draft_lock = state.draft_save_lock_for_document(doc_id)?;
+    let _doc_draft_guard = doc_draft_lock.lock().await;
+
+    // Re-check display protection, watermark fail-closed, and fresh session context under
+    // the serialized per-document draft lock (`M-1`).
+    verify_display_guard(state, initial_display_guard.as_ref())?;
+    if let Some(reason) = state.watermark_state().fail_closed_reason(doc_id) {
+        return Err(DesktopError::SecurityPolicyViolation(format!(
+            "watermark fail-closed tripped for document: {reason}"
+        )));
+    }
+
     let ctx = state.prepare_editable_document_for_draft(doc_id, request.expected_session_id)?;
     let core_ws_id = WorkspaceId::new(&ctx.summary.workspace_id)?;
     let resource_id = ResourceId::new(&ctx.summary.resource_id)?;
@@ -764,107 +815,234 @@ pub async fn save_document_draft_inner(
         .ok()
         .flatten()
         .unwrap_or(CipherSuite::Aes256Gcm);
-    let expected_kem = ctx
-        .vault_handle
-        .with_lock(|kp| kem_algorithm_for_keypair(kp, cipher_suite));
 
-    // Host-side capture across all 3 editors (zero plaintext over IPC for Basic & LOK).
-    let (plaintext_handle, editor_kind, is_dirty, lok_base_sha256) = if lok_bridge
-        .is_document_active(doc_id)
-    {
-        if let Some(md_handle) = markdown_guard_handle {
-            md_handle.purge_now();
-            return Err(DesktopError::InvalidInput(
+    // Clone ONLY the non-secret recipient public key inside a microsecond `vault_handle` lock
+    // while strictly rejecting purged keypairs (`H-1`, `H-2`). Never hold `vault_handle` across
+    // editor export, SHA-256 hashing, bulk AEAD encryption, or disk I/O!
+    let (owned_recipient, expected_kem) = ctx.vault_handle.with_lock(|kp| {
+        let recipient = extract_owned_recipient_public_key(kp)?;
+        let kem = kem_algorithm_for_keypair(kp, cipher_suite);
+        Ok::<_, DesktopError>((recipient, kem))
+    })?;
+
+    let logout_epoch_handle = state.logout_epoch_handle();
+    let initial_logout_epoch = logout_epoch_handle.load(Ordering::SeqCst);
+
+    // Host-side capture across all 3 editors (zero plaintext over IPC for Basic & LOK),
+    // short-circuiting clean sessions BEFORE LOK export or Basic buffer copy (`M-4`).
+    let (plaintext_handle, editor_kind, is_dirty, captured_revision, lok_base_sha256) =
+        if lok_bridge.is_document_active(doc_id) {
+            if let Some(md_handle) = markdown_guard_handle {
+                md_handle.purge_now();
+                return Err(DesktopError::InvalidInput(
                     "markdown_content is forbidden for Rich Office (LOK) sessions; LOK drafts are captured strictly host-side"
                         .to_owned(),
                 ));
-        }
-        if let Some(hint) = request.editor_kind
-            && hint != DraftEditorKind::RichOffice
-        {
-            return Err(DesktopError::InvalidInput(
-                "editor_kind does not match active Rich Office (LOK) session".to_owned(),
-            ));
-        }
-        let lok_snap = lok_bridge
-            .export_draft_secret_buffer(state, doc_id, Some(ctx.active_session_id), &op_registry)
-            .await?;
-        (
-            lok_snap.plaintext_handle,
-            DraftEditorKind::RichOffice,
-            lok_snap.dirty,
-            Some(lok_snap.base_plaintext_sha256),
-        )
-    } else {
-        // Validate `request.editor_kind` and `markdown_content` eligibility STRICTLY BEFORE
-        // invoking `sync_and_capture_wiki_draft` so a rejected call NEVER mutates the live buffer.
-        if let Some(hint) = request.editor_kind {
-            if markdown_guard_handle.is_some() && hint != DraftEditorKind::MarkdownWiki {
+            }
+            if let Some(hint) = request.editor_kind
+                && hint != DraftEditorKind::RichOffice
+            {
+                return Err(DesktopError::InvalidInput(
+                    "editor_kind does not match active Rich Office (LOK) session".to_owned(),
+                ));
+            }
+
+            // [M-4] Short-circuit clean LOK sessions strictly BEFORE triggering `SaveDocument`
+            // (`saveAs` + up to 24 MiB pipe transfer) when `!request.force`.
+            if !request.force
+                && matches!(
+                    lok_bridge.session_dirty_and_revision(doc_id),
+                    Some((false, _))
+                )
+            {
+                lok_bridge.verify_session_for_clean_draft_skip(
+                    state,
+                    doc_id,
+                    Some(ctx.active_session_id),
+                )?;
+                let existing = read_draft_header_blocking(
+                    Arc::clone(&draft_store),
+                    ctx.user_id.clone(),
+                    ctx.device_id.clone(),
+                    core_ws_id.clone(),
+                    resource_id.clone(),
+                )
+                .await?;
+                let (updated_at, ciphertext_bytes, kem_algorithm) = existing.map_or_else(
+                    || (state.now(), 0u64, expected_kem),
+                    |hdr| (hdr.updated_at, hdr.ciphertext_bytes, hdr.kem_algorithm),
+                );
+                return Ok(SaveDocumentDraftResponseDto {
+                    draft_id,
+                    workspace_id: core_ws_id.as_str().to_owned(),
+                    resource_id: resource_id.as_str().to_owned(),
+                    editor_kind: DraftEditorKind::RichOffice,
+                    updated_at,
+                    ciphertext_bytes,
+                    kem_algorithm,
+                    saved: false,
+                    skipped_unchanged: true,
+                });
+            }
+
+            let lok_snap = lok_bridge
+                .export_draft_secret_buffer(
+                    state,
+                    doc_id,
+                    Some(ctx.active_session_id),
+                    &op_registry,
+                )
+                .await?;
+            (
+                lok_snap.plaintext_handle,
+                DraftEditorKind::RichOffice,
+                lok_snap.dirty,
+                lok_snap.edit_revision,
+                Some(lok_snap.base_plaintext_sha256),
+            )
+        } else {
+            // Validate `request.editor_kind` and `markdown_content` eligibility STRICTLY BEFORE
+            // invoking `sync_and_capture_wiki_draft` so a rejected call NEVER mutates the live buffer.
+            if let Some(hint) = request.editor_kind {
+                if markdown_guard_handle.is_some() && hint != DraftEditorKind::MarkdownWiki {
+                    if let Some(md_handle) = markdown_guard_handle {
+                        md_handle.purge_now();
+                    }
+                    return Err(DesktopError::InvalidInput(
+                        "markdown_content is only permitted when editor_kind is markdown_wiki"
+                            .to_owned(),
+                    ));
+                }
+                if let Some(active_format) = editor.session_format(doc_id) {
+                    let expected_kind = match active_format {
+                        EditableDocumentFormat::Markdown => DraftEditorKind::MarkdownWiki,
+                        EditableDocumentFormat::Txt
+                        | EditableDocumentFormat::Docx
+                        | EditableDocumentFormat::Xlsx
+                        | EditableDocumentFormat::Pptx => DraftEditorKind::Basic,
+                    };
+                    if hint != expected_kind {
+                        if let Some(md_handle) = markdown_guard_handle {
+                            md_handle.purge_now();
+                        }
+                        return Err(DesktopError::InvalidInput(
+                            "editor_kind does not match active editor session format".to_owned(),
+                        ));
+                    }
+                }
+            }
+            if markdown_guard_handle.is_some()
+                && editor.session_format(doc_id) != Some(EditableDocumentFormat::Markdown)
+            {
                 if let Some(md_handle) = markdown_guard_handle {
                     md_handle.purge_now();
                 }
                 return Err(DesktopError::InvalidInput(
-                    "markdown_content is only permitted when editor_kind is markdown_wiki"
+                    "markdown_content is only permitted for active editable Markdown Wiki sessions"
                         .to_owned(),
                 ));
             }
-            if let Some(active_format) = editor.session_format(doc_id) {
-                let expected_kind = match active_format {
+
+            // [M-4] Short-circuit clean Basic / Markdown Wiki sessions strictly BEFORE cloning
+            // up to 32 MiB into a `SecretBuffer` when `markdown_content` is `None` and `!force`.
+            if markdown_guard_handle.is_none()
+                && !request.force
+                && let Some((false, _rev, active_format)) =
+                    editor.session_dirty_and_revision(doc_id)
+            {
+                editor.config().validate()?;
+                editor.verify_session_owner(doc_id, ctx.active_session_id)?;
+                state
+                    .verify_authenticated_session_continuity(ctx.active_session_id, Some(doc_id))?;
+                state.watermark_state().ensure_document_watermark_verified(
+                    state,
+                    doc_id,
+                    Some(ctx.active_session_id),
+                    false,
+                )?;
+                let clean_kind = match active_format {
                     EditableDocumentFormat::Markdown => DraftEditorKind::MarkdownWiki,
                     EditableDocumentFormat::Txt
                     | EditableDocumentFormat::Docx
                     | EditableDocumentFormat::Xlsx
                     | EditableDocumentFormat::Pptx => DraftEditorKind::Basic,
                 };
-                if hint != expected_kind {
-                    if let Some(md_handle) = markdown_guard_handle {
-                        md_handle.purge_now();
-                    }
+                let existing = read_draft_header_blocking(
+                    Arc::clone(&draft_store),
+                    ctx.user_id.clone(),
+                    ctx.device_id.clone(),
+                    core_ws_id.clone(),
+                    resource_id.clone(),
+                )
+                .await?;
+                let (updated_at, ciphertext_bytes, kem_algorithm) = existing.map_or_else(
+                    || (state.now(), 0u64, expected_kem),
+                    |hdr| (hdr.updated_at, hdr.ciphertext_bytes, hdr.kem_algorithm),
+                );
+                return Ok(SaveDocumentDraftResponseDto {
+                    draft_id,
+                    workspace_id: core_ws_id.as_str().to_owned(),
+                    resource_id: resource_id.as_str().to_owned(),
+                    editor_kind: clean_kind,
+                    updated_at,
+                    ciphertext_bytes,
+                    kem_algorithm,
+                    saved: false,
+                    skipped_unchanged: true,
+                });
+            }
+
+            // [Low] Validate `markdown_content` size, NUL absence, and `%PDF-` magic STRICTLY
+            // BEFORE cloning out of `markdown_guard_handle` so oversized or spoofed inputs fail fast.
+            let max_md_bytes = editor.config().max_document_bytes;
+            let md_for_wiki = if let Some(h) = markdown_guard_handle {
+                let validated = h.with_lock(|st| {
+                let raw = st.expose_secret();
+                if raw.len() > max_md_bytes {
+                    return Err(DesktopError::InvalidInput(format!(
+                        "markdown draft content exceeds maximum editable size of {max_md_bytes} bytes"
+                    )));
+                }
+                if raw.as_bytes().contains(&0) {
                     return Err(DesktopError::InvalidInput(
-                        "editor_kind does not match active editor session format".to_owned(),
+                        "markdown draft content must not contain NUL bytes".to_owned(),
                     ));
                 }
+                if raw.as_bytes().starts_with(b"%PDF-") {
+                    return Err(DesktopError::InvalidInput(
+                        "markdown draft content must not contain disguised PDF bytes".to_owned(),
+                    ));
+                }
+                Ok::<SecretText, DesktopError>(SecretText::new(raw.to_owned()))
+            });
+                h.purge_now();
+                Some(validated?)
+            } else {
+                None
+            };
+            let ed_snap = sync_and_capture_wiki_draft(
+                state,
+                editor,
+                doc_id,
+                Some(ctx.active_session_id),
+                md_for_wiki,
+                &op_registry,
+            )?;
+            if let Some(hint) = request.editor_kind
+                && hint != ed_snap.editor_kind
+            {
+                return Err(DesktopError::InvalidInput(
+                    "editor_kind does not match active editor session format".to_owned(),
+                ));
             }
-        }
-        if markdown_guard_handle.is_some()
-            && editor.session_format(doc_id) != Some(EditableDocumentFormat::Markdown)
-        {
-            if let Some(md_handle) = markdown_guard_handle {
-                md_handle.purge_now();
-            }
-            return Err(DesktopError::InvalidInput(
-                "markdown_content is only permitted for active editable Markdown Wiki sessions"
-                    .to_owned(),
-            ));
-        }
-
-        let md_for_wiki = markdown_guard_handle.map(|h| {
-            let cloned = h.with_lock(|st| SecretText::new(st.expose_secret().to_owned()));
-            h.purge_now();
-            cloned
-        });
-        let ed_snap = sync_and_capture_wiki_draft(
-            state,
-            editor,
-            doc_id,
-            Some(ctx.active_session_id),
-            md_for_wiki,
-            &op_registry,
-        )?;
-        if let Some(hint) = request.editor_kind
-            && hint != ed_snap.editor_kind
-        {
-            return Err(DesktopError::InvalidInput(
-                "editor_kind does not match active editor session format".to_owned(),
-            ));
-        }
-        (
-            ed_snap.plaintext_handle,
-            ed_snap.editor_kind,
-            ed_snap.dirty,
-            None,
-        )
-    };
+            (
+                ed_snap.plaintext_handle,
+                ed_snap.editor_kind,
+                ed_snap.dirty,
+                ed_snap.revision,
+                None,
+            )
+        };
 
     // Re-verify display protection & continuity immediately after capture.
     state.verify_workspace_mutation_continuity(
@@ -880,13 +1058,39 @@ pub async fn save_document_draft_inner(
         )));
     }
 
-    if !is_dirty && !request.force {
-        let existing = draft_store.read_draft_header(
-            &ctx.user_id,
-            &ctx.device_id,
-            &core_ws_id,
-            &resource_id,
-        )?;
+    // [M-1] Re-verify live document version, live `is_dirty`, `save_commit_epoch`, and captured
+    // `revision`/`edit_revision` strictly BEFORE persisting `.vdraft` so an in-flight autosave
+    // can never resurrect a stale draft after Full Save or overwrite a newer revision.
+    let (live_blob_id, live_doc_ver, live_key_ver, live_last_rev, live_save_epoch) =
+        state.document_draft_state_snapshot(doc_id)?;
+    let (live_dirty, live_editor_rev) = match editor_kind {
+        DraftEditorKind::RichOffice => lok_bridge
+            .session_dirty_and_revision(doc_id)
+            .ok_or(DesktopError::DocumentSessionNotFound(doc_id))?,
+        DraftEditorKind::Basic | DraftEditorKind::MarkdownWiki => editor
+            .session_dirty_and_revision(doc_id)
+            .map(|(d, r, _)| (d, r))
+            .ok_or(DesktopError::DocumentSessionNotFound(doc_id))?,
+    };
+    let superseded_by_save_or_newer_edit = live_blob_id != ctx.summary.opaque_blob_id
+        || live_doc_ver != ctx.summary.document_version
+        || live_key_ver != ctx.summary.key_version
+        || live_save_epoch != ctx.initial_save_commit_epoch
+        || live_editor_rev > captured_revision
+        || live_last_rev.is_some_and(|prev| prev > captured_revision)
+        || ctx
+            .last_persisted_editor_revision
+            .is_some_and(|prev| prev > captured_revision);
+
+    if ((!is_dirty || !live_dirty) && !request.force) || superseded_by_save_or_newer_edit {
+        let existing = read_draft_header_blocking(
+            Arc::clone(&draft_store),
+            ctx.user_id.clone(),
+            ctx.device_id.clone(),
+            core_ws_id.clone(),
+            resource_id.clone(),
+        )
+        .await?;
         let (updated_at, ciphertext_bytes, kem_algorithm) = existing.map_or_else(
             || (state.now(), 0u64, expected_kem),
             |hdr| (hdr.updated_at, hdr.ciphertext_bytes, hdr.kem_algorithm),
@@ -904,36 +1108,236 @@ pub async fn save_document_draft_inner(
         });
     }
 
-    let now = state.now();
-    let metadata = plaintext_handle.with_lock(|pt_buf| {
-        DraftMetadata::for_plaintext(
-            ctx.summary.virtual_path.clone(),
-            ctx.summary.original_filename.clone(),
-            editor_kind,
-            Some(ctx.summary.opaque_blob_id.clone()),
-            ctx.summary.document_version,
-            ctx.summary.key_version,
-            now,
-            pt_buf,
-        )
-        .map_err(DesktopError::from)
-    })?;
-    let current_sha256 = Zeroizing::new(metadata.plaintext_sha256);
-    let metadata_handle = op_registry.register_secret(metadata);
+    if ctx.vault_handle.is_purged() {
+        return Err(DesktopError::VaultLocked(
+            "local vault locked before encrypted draft could be persisted".to_owned(),
+        ));
+    }
 
-    // If LOK bytes are byte-for-byte identical to the live opened document and no draft exists
-    // yet (and `force == false`), skip creating a redundant no-op `.vdraft`.
-    if !request.force
-        && ctx.last_persisted_draft_sha256.is_none()
-        && lok_base_sha256 == Some(*current_sha256)
-    {
+    // [H-2] Execute SHA-256 hashing (`DraftMetadata::for_plaintext`), dedup `read_draft_header`,
+    // PQ/AEAD encryption, and atomic `.vdraft` persistence (`sync_all` + `rename`) strictly inside
+    // `tokio::task::spawn_blocking` WITHOUT holding `vault_handle`, so `IDLE_LOCK_DRAFT_FLUSH_TIMEOUT`
+    // preempts cleanly and emergency `lock_session`/`logout`/`purge_now()` never block on disk I/O.
+    let now = state.now();
+    let virtual_path_for_task = Zeroizing::new(ctx.summary.virtual_path.clone());
+    let filename_for_task = Zeroizing::new(ctx.summary.original_filename.clone());
+    let base_blob_id_for_task = ctx.summary.opaque_blob_id.clone();
+    let base_doc_ver_for_task = ctx.summary.document_version;
+    let base_key_ver_for_task = ctx.summary.key_version;
+    let last_sha_for_task = ctx.last_persisted_draft_sha256;
+    let force_for_task = request.force;
+    let draft_store_for_task = Arc::clone(&draft_store);
+    let user_id_for_task = ctx.user_id.clone();
+    let device_id_for_task = ctx.device_id.clone();
+    let ws_id_for_task = core_ws_id.clone();
+    let res_id_for_task = resource_id.clone();
+    let op_registry_for_task = op_registry.clone();
+    let vault_handle_for_task = ctx.vault_handle.clone();
+    let logout_epoch_for_task = Arc::clone(&logout_epoch_handle);
+    let save_commit_epoch_for_task = Arc::clone(&ctx.save_commit_epoch);
+    let initial_save_commit_epoch = ctx.initial_save_commit_epoch;
+    let display_guard_for_task = initial_display_guard.clone();
+
+    let persist_outcome = tokio::task::spawn_blocking(move || {
+        let metadata = plaintext_handle.with_lock(|pt_buf| {
+            DraftMetadata::for_plaintext(
+                virtual_path_for_task.as_str(),
+                filename_for_task.as_str(),
+                editor_kind,
+                Some(base_blob_id_for_task),
+                base_doc_ver_for_task,
+                base_key_ver_for_task,
+                now,
+                pt_buf,
+            )
+            .map_err(DesktopError::from)
+        })?;
+        drop(virtual_path_for_task);
+        drop(filename_for_task);
+
+        let current_sha256 = Zeroizing::new(metadata.plaintext_sha256);
+        let metadata_handle = op_registry_for_task.register_secret(metadata);
+
+        // If LOK bytes are byte-for-byte identical to the live opened document and no draft exists
+        // yet (and `force == false`), skip creating a redundant no-op `.vdraft`.
+        if !force_for_task
+            && last_sha_for_task.is_none()
+            && lok_base_sha256 == Some(*current_sha256)
+        {
+            metadata_handle.purge_now();
+            return Ok(DraftPersistOutcome::SkippedNoop);
+        }
+
+        // Duplicate-content write deduplication: skip disk I/O if digest matches the last
+        // persisted draft AND the `.vdraft` file is still present & non-expired on disk.
+        if last_sha_for_task == Some(*current_sha256)
+            && let Some(existing) = draft_store_for_task.read_draft_header(
+                &user_id_for_task,
+                &device_id_for_task,
+                &ws_id_for_task,
+                &res_id_for_task,
+            )?
+        {
+            metadata_handle.purge_now();
+            return Ok(DraftPersistOutcome::SkippedDuplicate(existing));
+        }
+
+        let put_res = plaintext_handle.with_lock(|pt_buf| {
+            metadata_handle.with_lock(|meta| {
+                draft_store_for_task.put_draft_guarded(
+                    &user_id_for_task,
+                    &device_id_for_task,
+                    &ws_id_for_task,
+                    &res_id_for_task,
+                    owned_recipient.as_recipient(),
+                    meta,
+                    pt_buf,
+                    cipher_suite,
+                    &op_registry_for_task,
+                    || {
+                        // Executed strictly WHILE HOLDING `draft_store.io_lock` right before
+                        // `write_draft_file_atomic`, closing logout / display-loss / Full-Save
+                        // zombie `.vdraft` races (`H-1`, `M-1`).
+                        if logout_epoch_for_task.load(Ordering::SeqCst) != initial_logout_epoch {
+                            return Err(DesktopError::SessionLocked(
+                                "desktop session logged out before encrypted draft commit"
+                                    .to_owned(),
+                            ));
+                        }
+                        if vault_handle_for_task.is_purged() {
+                            return Err(DesktopError::VaultLocked(
+                                "local vault locked before encrypted draft commit".to_owned(),
+                            ));
+                        }
+                        if let Some((ref mgr, initial_epoch)) = display_guard_for_task {
+                            mgr.ensure_sensitive_document_access_allowed()?;
+                            if mgr.failure_epoch() != initial_epoch {
+                                return Err(DesktopError::SecurityPolicyViolation(
+                                    "display capture protection tripped before encrypted draft commit"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                        if save_commit_epoch_for_task.load(Ordering::SeqCst)
+                            != initial_save_commit_epoch
+                        {
+                            return Err(DesktopError::Conflict(
+                                CONCURRENT_SAVE_SUPERSEDED_SENTINEL.to_owned(),
+                            ));
+                        }
+                        Ok(())
+                    },
+                )
+            })
+        });
         metadata_handle.purge_now();
+
+        match put_res {
+            Ok(header) => Ok(DraftPersistOutcome::Written {
+                header,
+                plaintext_sha256: current_sha256,
+            }),
+            Err(DesktopError::Conflict(ref msg)) if msg == CONCURRENT_SAVE_SUPERSEDED_SENTINEL => {
+                Ok(DraftPersistOutcome::SkippedSuperseded)
+            }
+            Err(err) => Err(err),
+        }
+    })
+    .await
+    .map_err(|err| DesktopError::Runtime(format!("draft persistence task failed: {err}")))??;
+
+    let (header, current_sha256) = match persist_outcome {
+        DraftPersistOutcome::SkippedNoop => {
+            return Ok(SaveDocumentDraftResponseDto {
+                draft_id,
+                workspace_id: core_ws_id.as_str().to_owned(),
+                resource_id: resource_id.as_str().to_owned(),
+                editor_kind,
+                updated_at: now,
+                ciphertext_bytes: 0,
+                kem_algorithm: expected_kem,
+                saved: false,
+                skipped_unchanged: true,
+            });
+        }
+        DraftPersistOutcome::SkippedDuplicate(existing) => {
+            return Ok(SaveDocumentDraftResponseDto {
+                draft_id: existing.draft_id,
+                workspace_id: existing.workspace_id,
+                resource_id: existing.resource_id,
+                editor_kind,
+                updated_at: existing.updated_at,
+                ciphertext_bytes: existing.ciphertext_bytes,
+                kem_algorithm: existing.kem_algorithm,
+                saved: false,
+                skipped_unchanged: true,
+            });
+        }
+        DraftPersistOutcome::SkippedSuperseded => {
+            return Ok(SaveDocumentDraftResponseDto {
+                draft_id,
+                workspace_id: core_ws_id.as_str().to_owned(),
+                resource_id: resource_id.as_str().to_owned(),
+                editor_kind,
+                updated_at: state.now(),
+                ciphertext_bytes: 0,
+                kem_algorithm: expected_kem,
+                saved: false,
+                skipped_unchanged: true,
+            });
+        }
+        DraftPersistOutcome::Written {
+            header,
+            plaintext_sha256,
+        } => (header, plaintext_sha256),
+    };
+
+    // [H-1] Post-write TOCTOU cleanup: re-verify authenticated session, logout_epoch, and
+    // display-protection compliance immediately AFTER `put_draft` completes. If logged out
+    // (or user switched) mid-write, immediately delete the newly written `.vdraft` so no
+    // zombie draft can ever outlive `logout()`.
+    let logout_occurred = logout_epoch_handle.load(Ordering::SeqCst) != initial_logout_epoch;
+    if logout_occurred || !state.is_authenticated_session(ctx.active_session_id) {
+        if logout_occurred || !state.is_session_locked_for_user(&ctx.user_id) {
+            let _ = state.delete_local_draft_best_effort(
+                &ctx.user_id,
+                &ctx.device_id,
+                &core_ws_id,
+                &resource_id,
+            );
+        }
+        return Err(DesktopError::SessionLocked(
+            "desktop session changed, locked, or logged out while persisting draft".to_owned(),
+        ));
+    }
+    verify_display_guard(state, initial_display_guard.as_ref())?;
+
+    // [M-1] Post-write Full-Save race cleanup: if a Full Save committed in the window right
+    // after `put_draft_guarded` released `io_lock`, immediately delete the stale `.vdraft` so
+    // it cannot resurrect after Full Save.
+    let post_save_superseded = ctx.save_commit_epoch.load(Ordering::SeqCst)
+        != initial_save_commit_epoch
+        || state
+            .document_draft_state_snapshot(doc_id)
+            .map_or(true, |(b, v, kv, _, ep)| {
+                b != ctx.summary.opaque_blob_id
+                    || v != ctx.summary.document_version
+                    || kv != ctx.summary.key_version
+                    || ep != initial_save_commit_epoch
+            });
+    if post_save_superseded {
+        let _ = state.delete_local_draft_best_effort(
+            &ctx.user_id,
+            &ctx.device_id,
+            &core_ws_id,
+            &resource_id,
+        );
         return Ok(SaveDocumentDraftResponseDto {
             draft_id,
             workspace_id: core_ws_id.as_str().to_owned(),
             resource_id: resource_id.as_str().to_owned(),
             editor_kind,
-            updated_at: now,
+            updated_at: state.now(),
             ciphertext_bytes: 0,
             kem_algorithm: expected_kem,
             saved: false,
@@ -941,72 +1345,7 @@ pub async fn save_document_draft_inner(
         });
     }
 
-    // Duplicate-content write deduplication: skip disk I/O if digest matches the last
-    // persisted draft AND the `.vdraft` file is still present & non-expired on disk.
-    if ctx.last_persisted_draft_sha256 == Some(*current_sha256)
-        && let Some(existing) = draft_store.read_draft_header(
-            &ctx.user_id,
-            &ctx.device_id,
-            &core_ws_id,
-            &resource_id,
-        )?
-    {
-        metadata_handle.purge_now();
-        return Ok(SaveDocumentDraftResponseDto {
-            draft_id: existing.draft_id,
-            workspace_id: existing.workspace_id,
-            resource_id: existing.resource_id,
-            editor_kind,
-            updated_at: existing.updated_at,
-            ciphertext_bytes: existing.ciphertext_bytes,
-            kem_algorithm: existing.kem_algorithm,
-            saved: false,
-            skipped_unchanged: true,
-        });
-    }
-
-    // Final pre-write security gate: display protection, failure_epoch, watermark, session, vault.
-    state.verify_workspace_mutation_continuity(
-        ctx.active_session_id,
-        ctx.initial_switch_epoch,
-        ctx.initial_display_purge_epoch,
-        initial_display_guard.as_ref(),
-    )?;
-    state.verify_authenticated_session_continuity(ctx.active_session_id, Some(doc_id))?;
-    if let Some(reason) = state.watermark_state().fail_closed_reason(doc_id) {
-        metadata_handle.purge_now();
-        return Err(DesktopError::SecurityPolicyViolation(format!(
-            "watermark fail-closed tripped for document: {reason}"
-        )));
-    }
-    if ctx.vault_handle.is_purged() {
-        metadata_handle.purge_now();
-        return Err(DesktopError::VaultLocked(
-            "local vault locked before encrypted draft could be persisted".to_owned(),
-        ));
-    }
-
-    let header_res = plaintext_handle.with_lock(|pt_buf| {
-        metadata_handle.with_lock(|meta| {
-            ctx.vault_handle.with_lock(|kp| {
-                draft_store.put_draft_with_keypair(
-                    &ctx.user_id,
-                    &ctx.device_id,
-                    &core_ws_id,
-                    &resource_id,
-                    kp,
-                    meta,
-                    pt_buf,
-                    cipher_suite,
-                    &op_registry,
-                )
-            })
-        })
-    });
-    metadata_handle.purge_now();
-    let header = header_res?;
-
-    state.set_last_persisted_draft_sha256(doc_id, Some(*current_sha256));
+    state.set_last_persisted_draft_state(doc_id, Some(*current_sha256), Some(captured_revision));
 
     tracing::info!(
         draft_id = %header.draft_id,
@@ -1106,16 +1445,16 @@ pub fn list_recoverable_drafts_inner(
             };
             let iter_registry = PurgeRegistry::new();
             let _iter_guard = ScopedPurgeGuard::new(iter_registry.clone());
-            let open_res = vault_handle.with_lock(|kp| {
-                draft_store.load_and_open_draft(
-                    &identity.user_id,
-                    &identity.device_id,
-                    &h_ws,
-                    &h_res,
-                    kp,
-                    &iter_registry,
-                )
-            });
+            // [H-2] Read & parse `.vdraft` BEFORE touching `vault_handle`, holding `vault_handle`
+            // ONLY for fast KEM decapsulation and releasing it before bulk AEAD decryption.
+            let open_res = draft_store.load_and_open_draft_with_vault_handle(
+                &identity.user_id,
+                &identity.device_id,
+                &h_ws,
+                &h_res,
+                vault_handle,
+                &iter_registry,
+            );
             match open_res {
                 Ok(Some(mut opened)) => {
                     let summary = RecoverableDraftSummaryDto {
@@ -1238,6 +1577,48 @@ pub async fn restore_document_draft(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
+fn wipe_revoked_draft_if_same_session(
+    state: &DesktopAppState,
+    editor: &EditorRuntimeManager,
+    editor_io: &EditorIoService,
+    lok_bridge: &LokBridgeManager,
+    active_session_id: Uuid,
+    user_id: &veil_core::UserId,
+    device_id: &DeviceId,
+    core_ws_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    existing_doc_id: Option<Uuid>,
+    reason: &'static str,
+) -> DesktopError {
+    // [M-2] Only execute the irreversible `.vdraft` revocation wipe when the original
+    // authenticated desktop session still owns this restore request.
+    if !state.is_authenticated_session(active_session_id) {
+        return DesktopError::SessionLocked(
+            "desktop session changed, locked, or logged out during draft restore authorization"
+                .to_owned(),
+        );
+    }
+    let _ = state.delete_local_draft_best_effort(user_id, device_id, core_ws_id, resource_id);
+    if let Some(doc_id) = existing_doc_id {
+        let _ = editor.close_session(doc_id);
+        let _ = lok_bridge.force_kill_document(doc_id, "draft_access_revoked");
+        let _ = editor_io.close_channel(doc_id);
+        let _ = state.close_document_session(doc_id);
+    }
+    tracing::warn!(
+        user_id = %user_id,
+        device_id = %device_id,
+        workspace_id = %core_ws_id,
+        resource_id = %resource_id,
+        reason,
+        "live server/manifest check rejected draft restore; permanently wiped local .vdraft without decrypting"
+    );
+    DesktopError::DraftAccessRevoked {
+        reason: reason.to_owned(),
+    }
+}
+
 /// Deterministic Rust-only entrypoint for `restore_document_draft`.
 ///
 /// Enforces the **fail-closed revocation & deletion gate** strictly BEFORE decrypting the
@@ -1246,13 +1627,16 @@ pub async fn restore_document_draft(
 ///    and RAM-unlocked local device vault (`VaultLocked` preserves `.vdraft`).
 /// 2. Confirms a non-expired `.vdraft` exists on disk.
 /// 3. Verifies live server `CapabilityAccessMode::Editable` + document/manifest existence via
-///    `DPoP` BEFORE decrypting `.vdraft`. Confirmed revocation / `ViewOnly` downgrade / deletion
-///    immediately wipes `.vdraft` without decrypting and returns
-///    [`DesktopError::DraftAccessRevoked`]. Transient / TOTP-step-up / auth / display errors
-///    fail closed while preserving `.vdraft`.
-/// 4. Decrypts `.vdraft` into a `SecretBuffer` registered in `PurgeRegistry`, computes
+///    `DPoP` (pinned to `identity.active_session_id`) BEFORE decrypting `.vdraft`. Confirmed
+///    revocation / `ViewOnly` downgrade / deletion immediately wipes `.vdraft` without decrypting
+///    and returns [`DesktopError::DraftAccessRevoked`]. Transient / TOTP-step-up / auth /
+///    concurrent blob-rotation (`StorageError::NotFound`) / display errors fail closed while
+///    preserving `.vdraft`.
+/// 4. Decrypts `.vdraft` into a `SecretBuffer` registered in `PurgeRegistry` (reading & parsing
+///    outside `vault_handle`, holding `vault_handle` only for fast KEM decapsulation), computes
 ///    `live_version_changed` across `(base_blob_id, base_blob_version, base_key_version)`,
-///    loads into the target editor marked `dirty = true`, and scrubs all transient secrets.
+///    pre-validates OOXML bytes before LOK teardown/spawn, loads into the target editor marked
+///    `dirty = true`, and scrubs all transient secrets.
 #[allow(clippy::too_many_lines)]
 pub async fn restore_document_draft_inner(
     state: &DesktopAppState,
@@ -1326,12 +1710,16 @@ pub async fn restore_document_draft_inner(
 
     // Confirm a non-expired `.vdraft` exists on disk before performing live network checks.
     let draft_store = state.draft_store();
-    if !draft_store.has_draft(
-        &identity.user_id,
-        &identity.device_id,
-        &core_ws_id,
-        &resource_id,
-    )? {
+    let has_draft = read_draft_header_blocking(
+        Arc::clone(&draft_store),
+        identity.user_id.clone(),
+        identity.device_id.clone(),
+        core_ws_id.clone(),
+        resource_id.clone(),
+    )
+    .await?
+    .is_some();
+    if !has_draft {
         return Err(DesktopError::InvalidInput(
             "no recoverable local draft found for document".to_owned(),
         ));
@@ -1340,8 +1728,11 @@ pub async fn restore_document_draft_inner(
     // -----------------------------------------------------------------------
     // FAIL-CLOSED LIVE SERVER REVOCATION & EXISTENCE GATE (BEFORE DECRYPTION!)
     // -----------------------------------------------------------------------
+    // [M-2] Pin `open_document_session_with_mode_and_expected_session` to
+    // `Some(identity.active_session_id)` so a concurrent session swap fails closed with
+    // `SessionLocked` without wiping `.vdraft`.
     let live_open_res = state
-        .open_document_session_with_mode(
+        .open_document_session_with_mode_and_expected_session(
             OpenDocumentSessionRequest {
                 workspace_id: core_ws_id.as_str().to_owned(),
                 resource_id: resource_id.as_str().to_owned(),
@@ -1349,36 +1740,124 @@ pub async fn restore_document_draft_inner(
                 passphrase: None,
             },
             Some(CapabilityAccessMode::Editable),
+            Some(identity.active_session_id),
         )
         .await;
 
     let live_doc = match live_open_res {
         Ok(doc) => doc,
+        Err(DesktopError::Storage(StorageError::NotFound {
+            workspace_id: missing_ws,
+            blob_id: missing_blob_id,
+        })) => {
+            // [H-3] Do NOT blindly wipe `.vdraft` on `StorageError::NotFound` (which can occur
+            // during concurrent collaborator blob/key rotation). Re-probe `veil-server` and the
+            // workspace manifest to distinguish concurrent rotation (preserve `.vdraft`) from
+            // authoritative server revocation/404 or confirmed manifest deletion.
+            verify_display_guard(state, initial_display_guard.as_ref())?;
+            if !state.is_authenticated_session(identity.active_session_id) {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session changed, locked, or logged out during draft restore"
+                        .to_owned(),
+                ));
+            }
+            let probe_res = state
+                .probe_editable_document_blob_id(
+                    identity.active_session_id,
+                    &core_ws_id,
+                    &resource_id,
+                    &identity.device_id,
+                    &vault_handle,
+                    &op_registry,
+                )
+                .await;
+            match probe_res {
+                Err(probe_err) => {
+                    if !state.is_authenticated_session(identity.active_session_id) {
+                        return Err(DesktopError::SessionLocked(
+                            "desktop session changed, locked, or logged out during draft restore"
+                                .to_owned(),
+                        ));
+                    }
+                    if let Some(reason) = classify_restore_revocation_error(&probe_err) {
+                        return Err(wipe_revoked_draft_if_same_session(
+                            state,
+                            editor,
+                            editor_io,
+                            lok_bridge,
+                            identity.active_session_id,
+                            &identity.user_id,
+                            &identity.device_id,
+                            &core_ws_id,
+                            &resource_id,
+                            request.document_session_id,
+                            reason,
+                        ));
+                    }
+                    return Err(probe_err);
+                }
+                Ok(reprobed_blob_id) => {
+                    if reprobed_blob_id != missing_blob_id {
+                        return Err(DesktopError::Conflict(
+                            "document blob was concurrently rotated during draft restore; retry restore"
+                                .to_owned(),
+                        ));
+                    }
+                    let manifest_presence = verify_document_present_in_manifest_if_accessible(
+                        state,
+                        &op_registry,
+                        identity.active_session_id,
+                        &core_ws_id,
+                        &crypto_ws_id,
+                        &identity.device_id,
+                        &vault_handle,
+                        &missing_blob_id,
+                        resource_id.as_str(),
+                    )
+                    .await?;
+                    if manifest_presence == ManifestDocumentPresence::ConfirmedDeleted {
+                        return Err(wipe_revoked_draft_if_same_session(
+                            state,
+                            editor,
+                            editor_io,
+                            lok_bridge,
+                            identity.active_session_id,
+                            &identity.user_id,
+                            &identity.device_id,
+                            &core_ws_id,
+                            &resource_id,
+                            request.document_session_id,
+                            "deleted",
+                        ));
+                    }
+                    return Err(DesktopError::Storage(StorageError::NotFound {
+                        workspace_id: missing_ws,
+                        blob_id: missing_blob_id,
+                    }));
+                }
+            }
+        }
         Err(err) => {
+            if !state.is_authenticated_session(identity.active_session_id) {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session changed, locked, or logged out during draft restore authorization"
+                        .to_owned(),
+                ));
+            }
             if let Some(reason) = classify_restore_revocation_error(&err) {
-                let _ = state.delete_local_draft_best_effort(
+                return Err(wipe_revoked_draft_if_same_session(
+                    state,
+                    editor,
+                    editor_io,
+                    lok_bridge,
+                    identity.active_session_id,
                     &identity.user_id,
                     &identity.device_id,
                     &core_ws_id,
                     &resource_id,
-                );
-                if let Some(existing_doc_id) = request.document_session_id {
-                    let _ = editor.close_session(existing_doc_id);
-                    let _ = lok_bridge.force_kill_document(existing_doc_id, "draft_access_revoked");
-                    let _ = editor_io.close_channel(existing_doc_id);
-                    let _ = state.close_document_session(existing_doc_id);
-                }
-                tracing::warn!(
-                    user_id = %identity.user_id,
-                    device_id = %identity.device_id,
-                    workspace_id = %core_ws_id,
-                    resource_id = %resource_id,
+                    request.document_session_id,
                     reason,
-                    "live server check rejected draft restore; permanently wiped local .vdraft without decrypting"
-                );
-                return Err(DesktopError::DraftAccessRevoked {
-                    reason: reason.to_owned(),
-                });
+                ));
             }
             return Err(err);
         }
@@ -1388,21 +1867,19 @@ pub async fn restore_document_draft_inner(
     let mut fresh_doc_guard = FreshDocSessionGuard::new(state, live_doc_id, true);
 
     if live_doc.access_mode != CapabilityAccessMode::Editable {
-        let _ = state.delete_local_draft_best_effort(
+        return Err(wipe_revoked_draft_if_same_session(
+            state,
+            editor,
+            editor_io,
+            lok_bridge,
+            identity.active_session_id,
             &identity.user_id,
             &identity.device_id,
             &core_ws_id,
             &resource_id,
-        );
-        if let Some(existing_doc_id) = request.document_session_id {
-            let _ = editor.close_session(existing_doc_id);
-            let _ = lok_bridge.force_kill_document(existing_doc_id, "draft_access_revoked");
-            let _ = editor_io.close_channel(existing_doc_id);
-            let _ = state.close_document_session(existing_doc_id);
-        }
-        return Err(DesktopError::DraftAccessRevoked {
-            reason: "downgraded_view_only".to_owned(),
-        });
+            request.document_session_id,
+            "downgraded_view_only",
+        ));
     }
 
     // Re-check display protection & session continuity after live server open.
@@ -1428,29 +1905,19 @@ pub async fn restore_document_draft_inner(
     )
     .await?;
     if manifest_presence == ManifestDocumentPresence::ConfirmedDeleted {
-        let _ = state.delete_local_draft_best_effort(
+        return Err(wipe_revoked_draft_if_same_session(
+            state,
+            editor,
+            editor_io,
+            lok_bridge,
+            identity.active_session_id,
             &identity.user_id,
             &identity.device_id,
             &core_ws_id,
             &resource_id,
-        );
-        if let Some(existing_doc_id) = request.document_session_id {
-            let _ = editor.close_session(existing_doc_id);
-            let _ = lok_bridge.force_kill_document(existing_doc_id, "draft_access_revoked");
-            let _ = editor_io.close_channel(existing_doc_id);
-            let _ = state.close_document_session(existing_doc_id);
-        }
-        tracing::warn!(
-            user_id = %identity.user_id,
-            device_id = %identity.device_id,
-            workspace_id = %core_ws_id,
-            resource_id = %resource_id,
-            reason = "deleted",
-            "document absent from workspace manifest during draft restore; permanently wiped local .vdraft without decrypting"
-        );
-        return Err(DesktopError::DraftAccessRevoked {
-            reason: "deleted".to_owned(),
-        });
+            request.document_session_id,
+            "deleted",
+        ));
     }
 
     // Validate document format & explicit `target_editor` compatibility BEFORE decrypting.
@@ -1472,16 +1939,28 @@ pub async fn restore_document_draft_inner(
     // -----------------------------------------------------------------------
     // AUTHORIZED: Decrypt `.vdraft` strictly into swap-pinned `SecretBuffer`
     // -----------------------------------------------------------------------
-    let Some(opened) = vault_handle.with_lock(|kp| {
-        draft_store.load_and_open_draft(
-            &identity.user_id,
-            &identity.device_id,
-            &core_ws_id,
-            &resource_id,
-            kp,
-            &op_registry,
+    // [H-2] Execute disk read, wire parsing, microsecond KEM decapsulation, and bulk AEAD
+    // decryption inside `spawn_blocking` using `load_and_open_draft_with_vault_handle` so
+    // `vault_handle` is NEVER held across disk I/O or bulk AEAD decryption.
+    let open_store = Arc::clone(&draft_store);
+    let open_user_id = identity.user_id.clone();
+    let open_device_id = identity.device_id.clone();
+    let open_ws = core_ws_id.clone();
+    let open_res = resource_id.clone();
+    let open_vault = vault_handle.clone();
+    let open_registry = op_registry.clone();
+    let Some(opened) = tokio::task::spawn_blocking(move || {
+        open_store.load_and_open_draft_with_vault_handle(
+            &open_user_id,
+            &open_device_id,
+            &open_ws,
+            &open_res,
+            &open_vault,
+            &open_registry,
         )
-    })?
+    })
+    .await
+    .map_err(|err| DesktopError::Runtime(format!("draft decryption task failed: {err}")))??
     else {
         return Err(DesktopError::InvalidInput(
             "recoverable local draft expired or was removed".to_owned(),
@@ -1586,6 +2065,14 @@ pub async fn restore_document_draft_inner(
             (Some(buffer), None)
         }
         DraftEditorKind::RichOffice => {
+            // [H-4] Host-side LOK OOXML pre-validation (`1..=MAX_DOCUMENT_BYTES` + strict OOXML
+            // archive validation under `RealSandboxedBinary`) strictly BEFORE tearing down any
+            // existing LOK worker or spawning a new one so corrupted/empty/oversized drafts fail
+            // closed while preserving the user's open session.
+            let _validated_lok_format = recovered_buf_handle.with_lock(|buf| {
+                lok_bridge.validate_recovered_draft_bytes_for_format(live_format, buf)
+            })?;
+
             if reuse_existing_session && lok_bridge.is_document_active(target_doc_id) {
                 // Refresh `#44` mandatory watermark STRICTLY BEFORE `reload_recovered_draft_bytes`
                 // so a stale 30s watermark cache TTL refreshes cleanly instead of killing the worker.
@@ -1756,7 +2243,16 @@ pub async fn restore_document_draft_inner(
         live_doc.clone()
     };
 
-    state.set_last_persisted_draft_sha256(target_doc_id, Some(*draft_plaintext_sha256));
+    let restored_revision = editor_buffer.as_ref().map(|buf| buf.revision).or_else(|| {
+        lok_bridge
+            .session_dirty_and_revision(target_doc_id)
+            .map(|(_, rev)| rev)
+    });
+    state.set_last_persisted_draft_state(
+        target_doc_id,
+        Some(*draft_plaintext_sha256),
+        restored_revision,
+    );
 
     tracing::info!(
         draft_id = %draft_id,
@@ -1857,53 +2353,97 @@ async fn flush_dirty_sessions_best_effort(
     state: &DesktopAppState,
     editor: &EditorRuntimeManager,
     lok_bridge: &LokBridgeManager,
+    deadline: tokio::time::Instant,
 ) {
     let Ok(active_session_id) = state.active_authenticated_session_id() else {
         return;
     };
     let doc_ids = state.open_editable_document_session_ids();
+
+    // [M-5] Flush fast in-RAM Basic / Markdown Wiki dirty sessions STRICTLY BEFORE slower
+    // LibreOfficeKit worker sessions so a slow/wedged LOK worker can never starve fast drafts.
+    let mut fast_dirty_docs = Vec::new();
+    let mut lok_dirty_docs = Vec::new();
     for doc_id in doc_ids {
+        if let Some(lok_dirty) = lok_bridge.is_document_dirty(doc_id) {
+            if lok_dirty {
+                lok_dirty_docs.push(doc_id);
+            }
+        } else if editor.is_session_dirty(doc_id) {
+            fast_dirty_docs.push(doc_id);
+        }
+    }
+
+    let ordered_docs: Vec<Uuid> = fast_dirty_docs.into_iter().chain(lok_dirty_docs).collect();
+    let total_docs = ordered_docs.len();
+
+    for (idx, doc_id) in ordered_docs.into_iter().enumerate() {
+        // [H-2] Check remaining global deadline strictly before each document.
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
         // Immediately abort pre-lock flush if display protection or sandbox posture degrades.
         if state
             .ensure_display_capture_protection_for_document_access()
             .is_err()
             || state.ensure_sandbox_allowed().is_err()
+            || !state.is_authenticated_session(active_session_id)
         {
             break;
         }
-        let is_dirty = lok_bridge
-            .is_document_dirty(doc_id)
-            .unwrap_or_else(|| editor.is_session_dirty(doc_id));
-        if !is_dirty {
-            continue;
-        }
-        let flush_res = save_document_draft_inner(
-            state,
-            editor,
-            lok_bridge,
-            SaveDocumentDraftRequest {
-                document_session_id: doc_id,
-                expected_session_id: Some(active_session_id),
-                editor_kind: None,
-                markdown_content: None,
-                force: false,
-            },
+
+        // [M-5] Fair per-session sub-timeout so a single slow session cannot consume the entire
+        // remaining budget and starve subsequent dirty sessions.
+        let remaining_docs = u32::try_from(total_docs.saturating_sub(idx))
+            .unwrap_or(1)
+            .max(1);
+        let fair_share = remaining / remaining_docs;
+        let sub_timeout = fair_share.max(Duration::from_millis(200)).min(remaining);
+
+        let timed_res = tokio::time::timeout(
+            sub_timeout,
+            save_document_draft_inner(
+                state,
+                editor,
+                lok_bridge,
+                SaveDocumentDraftRequest {
+                    document_session_id: doc_id,
+                    expected_session_id: Some(active_session_id),
+                    editor_kind: None,
+                    markdown_content: None,
+                    force: false,
+                },
+            ),
         )
         .await;
-        if let Err(err) = flush_res {
-            tracing::debug!(
-                document_session_id = %doc_id,
-                error_code = err.ipc_code(),
-                "best-effort pre-lock draft flush skipped or failed; proceeding with RAM scrub"
-            );
-            if matches!(
-                err,
-                DesktopError::VaultLocked(_)
-                    | DesktopError::SessionLocked(_)
-                    | DesktopError::NotAuthenticated(_)
-                    | DesktopError::SecurityPolicyViolation(_)
-            ) {
-                break;
+
+        match timed_res {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    document_session_id = %doc_id,
+                    error_code = err.ipc_code(),
+                    "best-effort pre-lock draft flush skipped or failed; proceeding with RAM scrub"
+                );
+                if matches!(
+                    err,
+                    DesktopError::VaultLocked(_)
+                        | DesktopError::SessionLocked(_)
+                        | DesktopError::NotAuthenticated(_)
+                        | DesktopError::SecurityPolicyViolation(_)
+                ) {
+                    break;
+                }
+            }
+            Err(_) => {
+                tracing::debug!(
+                    document_session_id = %doc_id,
+                    sub_timeout_ms = sub_timeout.as_millis(),
+                    "best-effort pre-lock draft flush hit per-session sub-timeout; continuing"
+                );
             }
         }
     }
@@ -1924,9 +2464,10 @@ pub async fn lock_session_with_bounded_draft_flush(
         .is_ok()
         && state.ensure_sandbox_allowed().is_ok()
     {
+        let deadline = tokio::time::Instant::now() + IDLE_LOCK_DRAFT_FLUSH_TIMEOUT;
         let _ = tokio::time::timeout(
             IDLE_LOCK_DRAFT_FLUSH_TIMEOUT,
-            flush_dirty_sessions_best_effort(state, editor, lok_bridge),
+            flush_dirty_sessions_best_effort(state, editor, lok_bridge, deadline),
         )
         .await;
     }
@@ -2078,12 +2619,14 @@ mod tests {
             }),
             Some("deleted")
         );
+        // [H-3] Blanket `StorageError::NotFound` MUST NOT blindly trigger `.vdraft` wipe
+        // (disambiguated via live server + manifest re-probe in `restore_document_draft_inner`).
         assert_eq!(
             classify_restore_revocation_error(&DesktopError::Storage(StorageError::NotFound {
                 workspace_id: "ws_1".to_owned(),
                 blob_id: "blob_1".to_owned(),
             })),
-            Some("deleted")
+            None
         );
     }
 

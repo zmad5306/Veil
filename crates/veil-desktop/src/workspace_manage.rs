@@ -31,7 +31,7 @@
 //! 7. ZERO decrypted paths, folder names, filenames, or secrets in `tracing::*` logs,
 //!    request `fmt::Debug` outputs, or `DesktopError` / `IpcErrorDto` messages.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -40,7 +40,7 @@ use tauri::State;
 use uuid::Uuid;
 use veil_cli::CapabilityAccessMode;
 use veil_cli::envelope_codec::{WORKSPACE_MANIFEST_AAD_CONTEXT, manifest_resource_attr_key};
-use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
+use veil_core::{ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
     EncryptedWorkspaceManifest, MAX_FOLDER_PATH_SEGMENTS, MAX_VIRTUAL_PATH_BYTES,
     MAX_VIRTUAL_PATH_SEGMENTS, ManifestItemKind, ManifestMutationError, PurgeRegistry,
@@ -575,7 +575,6 @@ impl ContinuityGuard {
 /// used for post-commit blind-storage and local `.vdraft` cleanup.
 struct PostCommitWorkspaceContext {
     user_id: UserId,
-    device_id: DeviceId,
     core_ws_id: WorkspaceId,
     workspace_id: String,
     storage_ws_id: veil_storage::WorkspaceId,
@@ -589,7 +588,6 @@ struct PreparedWorkspaceMutationSession {
     op_registry: PurgeRegistry,
     purge_guard: ScopedPurgeGuard,
     user_id: UserId,
-    device_id: DeviceId,
     core_ws_id: WorkspaceId,
     storage_ws_id: veil_storage::WorkspaceId,
     crypto_ws_id: veil_crypto::WorkspaceId,
@@ -675,7 +673,6 @@ impl PreparedWorkspaceMutationSession {
             op_registry,
             purge_guard,
             user_id,
-            device_id: resolved_device_id,
             core_ws_id,
             storage_ws_id,
             crypto_ws_id,
@@ -770,7 +767,6 @@ impl PreparedWorkspaceMutationSession {
     /// and local encrypted draft cleanup.
     fn scrub_and_release_for_post_commit(self) -> PostCommitWorkspaceContext {
         let user_id = self.user_id;
-        let device_id = self.device_id;
         let core_ws_id = self.core_ws_id;
         let workspace_id = core_ws_id.as_str().to_owned();
         let storage_ws_id = self.storage_ws_id.clone();
@@ -786,7 +782,6 @@ impl PreparedWorkspaceMutationSession {
 
         PostCommitWorkspaceContext {
             user_id,
-            device_id,
             core_ws_id,
             workspace_id,
             storage_ws_id,
@@ -1004,16 +999,17 @@ pub async fn delete_workspace_item(
 fn cleanup_deleted_local_drafts_best_effort(
     state: &DesktopAppState,
     user_id: &UserId,
-    device_id: &DeviceId,
     core_ws_id: &WorkspaceId,
     deleted_resource_ids: &BTreeSet<String>,
 ) -> usize {
     let mut deleted_draft_count = 0usize;
     for raw_res_id in deleted_resource_ids {
-        if let Ok(res_id) = ResourceId::new(raw_res_id)
-            && state.delete_local_draft_best_effort(user_id, device_id, core_ws_id, &res_id)
-        {
-            deleted_draft_count = deleted_draft_count.saturating_add(1);
+        if let Ok(res_id) = ResourceId::new(raw_res_id) {
+            deleted_draft_count = deleted_draft_count.saturating_add(
+                state.delete_local_drafts_for_resource_all_devices_best_effort(
+                    user_id, core_ws_id, &res_id,
+                ),
+            );
         }
     }
     deleted_draft_count
@@ -1036,16 +1032,24 @@ pub async fn delete_workspace_item_inner(
     )
     .await?;
 
+    let target_attr_key = zeroize::Zeroizing::new(manifest_resource_attr_key(&canonical_target));
+    let target_descendant_prefix =
+        zeroize::Zeroizing::new(format!("{}/", target_attr_key.as_str()));
+
     let (manifest_revision, (delete_result, mut deleted_resource_ids)) = prepared
         .update_manifest_with_retry_guarded(state, |manifest| {
-            // Snapshot `res:<path>` custom attributes BEFORE `delete_item` strips them so
-            // every deleted file (including all recursive folder descendants) can have its
-            // matching local `.vdraft` cleaned up post-commit, retry-safely across CAS retries.
-            let pre_delete_res_attrs: BTreeMap<String, String> = manifest
+            // Snapshot ONLY target / descendant `res:<path>` custom attributes in Zeroizing
+            // containers BEFORE `delete_item` strips them so unrelated secret paths are never
+            // cloned and temporary keys are deterministically scrubbed on drop.
+            let pre_delete_res_attrs: Vec<(zeroize::Zeroizing<String>, String)> = manifest
                 .custom_attributes
                 .iter()
-                .filter(|(k, _)| k.starts_with("res:"))
-                .map(|(k, v)| (k.clone(), v.clone()))
+                .filter(|(k, _)| {
+                    k.as_str() == target_attr_key.as_str()
+                        || (request.recursive
+                            && k.as_str().starts_with(target_descendant_prefix.as_str()))
+                })
+                .map(|(k, v)| (zeroize::Zeroizing::new(k.clone()), v.clone()))
                 .collect();
 
             let result = manifest
@@ -1054,11 +1058,15 @@ pub async fn delete_workspace_item_inner(
 
             let mut res_ids = BTreeSet::new();
             for (deleted_path, _) in &result.deleted_files {
-                let attr_key = manifest_resource_attr_key(deleted_path);
-                if let Some(res_id) = pre_delete_res_attrs.get(&attr_key) {
+                let attr_key = zeroize::Zeroizing::new(manifest_resource_attr_key(deleted_path));
+                if let Some((_, res_id)) = pre_delete_res_attrs
+                    .iter()
+                    .find(|(k, _)| k.as_str() == attr_key.as_str())
+                {
                     res_ids.insert(res_id.clone());
                 }
             }
+            drop(pre_delete_res_attrs);
             Ok((result, res_ids))
         })
         .await?;
@@ -1084,12 +1092,11 @@ pub async fn delete_workspace_item_inner(
     deleted_resource_ids.extend(closed_doc_resources);
 
     // Best-effort post-commit cleanup of local encrypted `.vdraft` files for every deleted
-    // file (single file or all descendants of a recursively deleted folder). Never fails
-    // an already-committed workspace deletion.
+    // file (single file or all descendants of a recursively deleted folder) across enrolled
+    // devices for the user. Never fails an already-committed workspace deletion.
     let deleted_draft_count = cleanup_deleted_local_drafts_best_effort(
         state,
         &post.user_id,
-        &post.device_id,
         &post.core_ws_id,
         &deleted_resource_ids,
     );

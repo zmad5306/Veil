@@ -83,6 +83,36 @@ pub const VEIL_LOK_WORKER_BIN_ENV: &str = "VEIL_LOK_WORKER_BIN";
 /// Default IPC I/O timeout for real `LibreOfficeKit` cold-start, rendering, and save operations.
 pub const DEFAULT_LOK_IPC_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Dedicated upper bound on waiting for a LOK worker draft export response so a wedged
+/// worker cannot hang background autosave for the full 60-second LOK I/O timeout (`M-5`).
+pub const LOK_DRAFT_EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Validates recovered OOXML draft bytes strictly host-side (`1..=MAX_DOCUMENT_BYTES` and,
+/// when running `RealSandboxedBinary`, full OOXML archive validation via
+/// [`veil_lok_worker::validate_ooxml_archive`]) BEFORE killing/reloading/spawning any worker
+/// (`H-4`, `H-5`).
+fn validate_recovered_lok_bytes(
+    launch_mode: LokWorkerLaunchMode,
+    format: LokDocumentFormat,
+    bytes: &[u8],
+) -> Result<(), DesktopError> {
+    if bytes.is_empty() {
+        return Err(DesktopError::InvalidInput(
+            "recovered LibreOfficeKit draft must not be empty".to_owned(),
+        ));
+    }
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(DesktopError::InvalidInput(format!(
+            "recovered document size ({} bytes) exceeds LibreOfficeKit maximum ({MAX_DOCUMENT_BYTES} bytes)",
+            bytes.len()
+        )));
+    }
+    if launch_mode == LokWorkerLaunchMode::RealSandboxedBinary {
+        veil_lok_worker::validate_ooxml_archive(format, bytes).map_err(DesktopError::from)?;
+    }
+    Ok(())
+}
+
 /// Maximum number of concurrent sandboxed `veil-lok-worker` Office sessions permitted
 /// simultaneously inside a single Veil desktop process to bound host RAM consumption.
 pub const MAX_CONCURRENT_LOK_SESSIONS: usize = 6;
@@ -2735,14 +2765,19 @@ fn spawn_supervisor_thread(plan: SupervisorSpawnPlan) -> Result<SpawnedSuperviso
                     }
                     SupervisorCmd::ReloadDocument {
                         format,
-                        bytes,
+                        mut bytes,
                         reply,
                     } => {
-                        let res = transport
-                            .open_document(format, bytes.to_vec())
-                            .map_err(DesktopError::from);
+                        let payload = std::mem::take(&mut *bytes);
                         drop(bytes);
+                        let res = transport
+                            .open_document(format, payload)
+                            .map_err(DesktopError::from);
+                        let failed = res.is_err();
                         let _ = reply.send(res);
+                        if failed {
+                            break;
+                        }
                     }
                 }
             }
@@ -3814,12 +3849,7 @@ impl LokBridgeManager {
         // byte budgets fail closed BEFORE cloning plaintext or spawning a worker.
         let bytes_len = if let Some(recovered) = override_plaintext {
             let slice = recovered.try_as_slice()?;
-            if slice.len() > MAX_DOCUMENT_BYTES {
-                return Err(DesktopError::InvalidInput(format!(
-                    "recovered document size ({} bytes) exceeds LibreOfficeKit maximum ({MAX_DOCUMENT_BYTES} bytes)",
-                    slice.len()
-                )));
-            }
+            validate_recovered_lok_bytes(cfg.launch_mode, lok_format, slice)?;
             // Still enforce Editable capability on `doc_id` before reserving startup capacity.
             let _ = state.with_editable_document_plaintext(
                 doc_id,
@@ -3909,12 +3939,7 @@ impl LokBridgeManager {
                 let live_sha: [u8; 32] = Sha256::digest(bytes).into();
                 if let Some(recovered) = override_plaintext {
                     let slice = recovered.try_as_slice()?;
-                    if slice.len() > MAX_DOCUMENT_BYTES {
-                        return Err(DesktopError::InvalidInput(format!(
-                            "recovered document size ({} bytes) exceeds LibreOfficeKit maximum ({MAX_DOCUMENT_BYTES} bytes)",
-                            slice.len()
-                        )));
-                    }
+                    validate_recovered_lok_bytes(cfg.launch_mode, lok_format, slice)?;
                     Ok((Zeroizing::new(slice.to_vec()), live_sha))
                 } else {
                     if bytes.len() > MAX_DOCUMENT_BYTES {
@@ -4658,9 +4683,60 @@ impl LokBridgeManager {
             .map(|s| s.dirty)
     }
 
+    /// Returns `(dirty, edit_revision)` for an active `LibreOfficeKit` session without
+    /// touching the worker pipe (`M-1`, `M-4`).
+    #[must_use]
+    pub(crate) fn session_dirty_and_revision(
+        &self,
+        document_session_id: Uuid,
+    ) -> Option<(bool, u64)> {
+        let guard = lock_unpoisoned(&self.inner);
+        guard
+            .sessions
+            .get(&document_session_id)
+            .filter(|s| s.active.load(Ordering::SeqCst))
+            .map(|s| (s.dirty, s.edit_revision))
+    }
+
+    /// Verifies that `document_session_id` is an active LOK session matching
+    /// `expected_session_id`, display protection, sandbox posture, and watermark policy
+    /// WITHOUT sending `SaveDocument` over the worker pipe (`M-4`).
+    pub(crate) fn verify_session_for_clean_draft_skip(
+        &self,
+        state: &DesktopAppState,
+        document_session_id: Uuid,
+        expected_session_id: Option<Uuid>,
+    ) -> Result<(), DesktopError> {
+        let _checked = self.verify_and_checkout_session(
+            state,
+            document_session_id,
+            expected_session_id,
+            false,
+        )?;
+        Ok(())
+    }
+
+    /// Validates recovered OOXML draft bytes host-side (`1..=MAX_DOCUMENT_BYTES` and, under
+    /// [`LokWorkerLaunchMode::RealSandboxedBinary`], strict OOXML archive validation via
+    /// [`veil_lok_worker::validate_ooxml_archive`]) strictly BEFORE killing any live worker
+    /// or spawning a new one (`H-4`).
+    pub(crate) fn validate_recovered_draft_bytes_for_format(
+        &self,
+        editable_format: EditableDocumentFormat,
+        recovered_plaintext: &SecretBuffer,
+    ) -> Result<LokDocumentFormat, DesktopError> {
+        let lok_format = editable_to_lok_format(editable_format)?;
+        let slice = recovered_plaintext.try_as_slice()?;
+        validate_recovered_lok_bytes(self.config().launch_mode, lok_format, slice)?;
+        Ok(lok_format)
+    }
+
     /// Exports the current in-RAM `LibreOfficeKit` document bytes strictly over
     /// `MemoryPipeChannel` into a swap-pinned [`SecretBuffer`] registered in `registry`
     /// (zero plaintext over IPC; `LibreOffice` built-in autosave/recovery stay 100% disabled).
+    ///
+    /// Enforces a dedicated bounded timeout (`LOK_DRAFT_EXPORT_TIMEOUT` clamped to `io_timeout`)
+    /// so a wedged worker cannot hang background autosave for 60s (`M-5`).
     pub(crate) async fn export_draft_secret_buffer(
         &self,
         state: &DesktopAppState,
@@ -4696,9 +4772,22 @@ impl LokBridgeManager {
             reply: reply_tx,
         })?;
 
-        let saved_bytes = reply_rx.await.map_err(|_| {
-            DesktopError::Runtime("LOK worker terminated during draft export".to_owned())
-        })??;
+        let export_timeout = self.config().io_timeout.min(LOK_DRAFT_EXPORT_TIMEOUT);
+        let saved_bytes = match tokio::time::timeout(export_timeout, reply_rx).await {
+            Ok(Ok(Ok(bytes))) => bytes,
+            Ok(Ok(Err(err))) => return Err(err),
+            Ok(Err(_)) => {
+                return Err(DesktopError::Runtime(
+                    "LOK worker terminated during draft export".to_owned(),
+                ));
+            }
+            Err(_) => {
+                return Err(DesktopError::Runtime(format!(
+                    "LOK worker timed out during draft export after {}ms",
+                    export_timeout.as_millis()
+                )));
+            }
+        };
 
         let _ = self.verify_post_op_and_emit_events(
             state,
@@ -4729,6 +4818,11 @@ impl LokBridgeManager {
 
     /// Reloads decrypted draft recovery bytes in-place into an already-open sandboxed
     /// `veil-lok-worker` via `SupervisorCmd::ReloadDocument`, marking the session `dirty = true`.
+    ///
+    /// Pre-validates recovered OOXML bytes strictly BEFORE enqueuing `ReloadDocument` (`H-5`),
+    /// and deterministically reaps the worker via [`Self::force_kill_document`] if the worker
+    /// fails to load or terminates after closing the prior document so no zombie
+    /// `ActiveLokSession` (`NoDocumentOpen`) can remain.
     pub(crate) async fn reload_recovered_draft_bytes(
         &self,
         state: &DesktopAppState,
@@ -4762,12 +4856,7 @@ impl LokBridgeManager {
         };
 
         let slice = recovered_plaintext.try_as_slice()?;
-        if slice.len() > MAX_DOCUMENT_BYTES {
-            return Err(DesktopError::InvalidInput(format!(
-                "recovered document size ({} bytes) exceeds LibreOfficeKit maximum ({MAX_DOCUMENT_BYTES} bytes)",
-                slice.len()
-            )));
-        }
+        validate_recovered_lok_bytes(self.config().launch_mode, checked.format, slice)?;
         let bytes = Zeroizing::new(slice.to_vec());
 
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -4779,9 +4868,9 @@ impl LokBridgeManager {
                 reply: reply_tx,
             })?;
 
-        let (metadata, initial_events) = reply_rx.await.map_err(|_| {
-            DesktopError::Runtime("LOK worker terminated during draft reload".to_owned())
-        })??;
+        let (metadata, initial_events) = self
+            .await_reload_reply(document_session_id, reply_rx)
+            .await?;
 
         let initial_event_dtos: Vec<LokInitialEventDto> = initial_events
             .iter()
@@ -4804,6 +4893,28 @@ impl LokBridgeManager {
         self.mark_document_dirty(checked.token);
 
         Ok((metadata, checked.format, sandbox_tier, initial_event_dtos))
+    }
+
+    async fn await_reload_reply(
+        &self,
+        document_session_id: Uuid,
+        reply_rx: oneshot::Receiver<
+            Result<(DocumentMetadata, Vec<LokCallbackEvent>), DesktopError>,
+        >,
+    ) -> Result<(DocumentMetadata, Vec<LokCallbackEvent>), DesktopError> {
+        match reply_rx.await {
+            Ok(Ok(ok)) => Ok(ok),
+            Ok(Err(err)) => {
+                let _ = self.force_kill_document(document_session_id, "draft_reload_failed");
+                Err(err)
+            }
+            Err(_) => {
+                let _ = self.force_kill_document(document_session_id, "draft_reload_failed");
+                Err(DesktopError::Runtime(
+                    "LOK worker terminated during draft reload".to_owned(),
+                ))
+            }
+        }
     }
 
     /// Deterministically terminates and reaps the sandboxed `veil-lok-worker`, closes its
@@ -6326,5 +6437,144 @@ mod tests {
             r"C:\Users\RUNNER~1\AppData\Local",
             r"\\?\UNC\server\share\Local",
         ));
+    }
+
+    #[test]
+    fn validate_recovered_lok_bytes_enforces_bounds_and_ooxml_archive_under_real_mode() {
+        // Empty drafts MUST fail closed in EVERY mode (preventing empty worker spawn/reload).
+        for mode in [
+            LokWorkerLaunchMode::RealSandboxedBinary,
+            LokWorkerLaunchMode::MockSandboxedBinary,
+            LokWorkerLaunchMode::InProcessMockPipe,
+        ] {
+            assert!(
+                validate_recovered_lok_bytes(mode, LokDocumentFormat::Docx, b"").is_err(),
+                "empty recovered LOK draft must fail closed in {mode:?}"
+            );
+        }
+
+        // Oversized drafts (> MAX_DOCUMENT_BYTES) MUST fail closed before worker spawn/reload.
+        let oversized = vec![b'A'; MAX_DOCUMENT_BYTES + 1];
+        assert!(matches!(
+            validate_recovered_lok_bytes(
+                LokWorkerLaunchMode::RealSandboxedBinary,
+                LokDocumentFormat::Docx,
+                &oversized,
+            ),
+            Err(DesktopError::InvalidInput(_))
+        ));
+        drop(oversized);
+
+        // Under RealSandboxedBinary, corrupted / non-ZIP bytes MUST fail closed BEFORE killing
+        // any live worker or spawning a new worker (`H-4`, `H-5`).
+        assert!(
+            validate_recovered_lok_bytes(
+                LokWorkerLaunchMode::RealSandboxedBinary,
+                LokDocumentFormat::Docx,
+                b"NOT_A_VALID_OOXML_ZIP_ARCHIVE",
+            )
+            .is_err()
+        );
+
+        // Valid minimal `.docx` OOXML archive MUST pass RealSandboxedBinary pre-validation,
+        // while presenting that `.docx` archive as `.xlsx` MUST fail closed!
+        let valid_docx = crate::document_create::generate_blank_office_bytes(
+            crate::document_create::OfficeDocumentFormat::Docx,
+        )
+        .unwrap();
+        assert!(
+            validate_recovered_lok_bytes(
+                LokWorkerLaunchMode::RealSandboxedBinary,
+                LokDocumentFormat::Docx,
+                valid_docx.as_slice(),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_recovered_lok_bytes(
+                LokWorkerLaunchMode::RealSandboxedBinary,
+                LokDocumentFormat::Xlsx,
+                valid_docx.as_slice(),
+            )
+            .is_err(),
+            "wrong OOXML format (.docx presented as .xlsx) must fail closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_recovered_draft_failure_deterministically_reaps_active_lok_session() {
+        let posture = Arc::new(SandboxPostureManager::new(
+            crate::sandbox_posture::SandboxSecurityConfig::default(),
+        ));
+        let mgr = LokBridgeManager::new_with_sandbox_posture(posture);
+
+        for simulate_termination in [false, true] {
+            let doc_id = Uuid::new_v4();
+            let owner_sid = Uuid::new_v4();
+            let worker_purge_registry = PurgeRegistry::new();
+            let secret_handle = worker_purge_registry.register_secret(
+                SecretBuffer::with_policy(b"worker-secret", MemoryLockPolicy::NoLock).unwrap(),
+            );
+            let supervisor_exited = Arc::new((Mutex::new(false), Condvar::new()));
+            let supervisor_exited_bg = Arc::clone(&supervisor_exited);
+            let cmd_queue = SupervisorCommandQueue::new(16, 1024 * 1024);
+            let cmd_queue_bg = cmd_queue.clone();
+            let join_handle = std::thread::spawn(move || {
+                // Exit cleanly as soon as `force_kill_document` closes the queue.
+                while cmd_queue_bg.recv_next().is_some() {}
+                let (lock, cvar) = &*supervisor_exited_bg;
+                *lock_unpoisoned(lock) = true;
+                cvar.notify_all();
+            });
+            let active = Arc::new(AtomicBool::new(true));
+            lock_unpoisoned(&mgr.inner).sessions.insert(
+                doc_id,
+                ActiveLokSession {
+                    document_session_id: doc_id,
+                    owner_session_id: owner_sid,
+                    format: LokDocumentFormat::Docx,
+                    session_epoch: 1,
+                    sandbox_tier: SandboxConfinementTier::OsPipeOnly,
+                    worker_pid: None,
+                    worker_purge_registry,
+                    host_scratch_lease: None,
+                    supervisor_exited,
+                    cmd_queue,
+                    join_handle: Some(join_handle),
+                    active: Arc::clone(&active),
+                    terminated: false,
+                    dirty: false,
+                    edit_revision: 0,
+                    base_plaintext_sha256: [0u8; 32],
+                },
+            );
+            assert!(mgr.is_document_active(doc_id));
+            assert_eq!(mgr.session_count(), 1);
+
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if simulate_termination {
+                drop(reply_tx);
+            } else {
+                let _ = reply_tx.send(Err(DesktopError::Runtime(
+                    "simulated worker load error after close".to_owned(),
+                )));
+            }
+
+            let err = mgr.await_reload_reply(doc_id, reply_rx).await.unwrap_err();
+            assert!(
+                matches!(err, DesktopError::Runtime(_)),
+                "expected Runtime error on reload failure, got: {err:?}"
+            );
+            assert!(
+                !mgr.is_document_active(doc_id),
+                "H-5: failed draft reload MUST reap ActiveLokSession (zero zombie session)"
+            );
+            assert_eq!(mgr.session_count(), 0);
+            assert!(!active.load(Ordering::SeqCst));
+            assert!(
+                secret_handle.is_purged(),
+                "H-5: failed draft reload MUST purge worker_purge_registry"
+            );
+        }
     }
 }

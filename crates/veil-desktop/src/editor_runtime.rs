@@ -2763,6 +2763,7 @@ struct EditorManagerState {
     teardown_epoch: u64,
     active_owner_session_id: Option<Uuid>,
     sessions: BTreeMap<Uuid, ActiveEditorSession>,
+    registered_doc_hooks: BTreeMap<Uuid, Arc<AtomicBool>>,
 }
 
 /// Supervised Rust-core embedded document editor runtime manager.
@@ -2817,6 +2818,7 @@ impl EditorRuntimeManager {
                 teardown_epoch: 0,
                 active_owner_session_id: None,
                 sessions: BTreeMap::new(),
+                registered_doc_hooks: BTreeMap::new(),
             }),
         })
     }
@@ -3339,16 +3341,8 @@ impl EditorRuntimeManager {
             content,
         };
 
-        let doc_hook_fired = Arc::new(AtomicBool::new(false));
-        let hook_fired_flag = Arc::clone(&doc_hook_fired);
-        let weak_mgr = Arc::downgrade(self);
         let doc_id = summary.document_session_id;
-        doc_registry.register_hook(move |_reason| {
-            hook_fired_flag.store(true, Ordering::SeqCst);
-            if let Some(mgr) = weak_mgr.upgrade() {
-                let _ = mgr.close_session(doc_id);
-            }
-        });
+        let doc_hook_fired = self.ensure_doc_close_hook_registered(doc_id, &doc_registry);
 
         // Re-verify `DesktopAppState` authenticated session, Editable document continuity,
         // and mandatory `#44` watermark state AFTER `ensure_healthy()` and hook registration
@@ -3702,16 +3696,8 @@ impl EditorRuntimeManager {
             content,
         };
 
-        let doc_hook_fired = Arc::new(AtomicBool::new(false));
-        let hook_fired_flag = Arc::clone(&doc_hook_fired);
-        let weak_mgr = Arc::downgrade(self);
         let doc_id = summary.document_session_id;
-        doc_registry.register_hook(move |_reason| {
-            hook_fired_flag.store(true, Ordering::SeqCst);
-            if let Some(mgr) = weak_mgr.upgrade() {
-                let _ = mgr.close_session(doc_id);
-            }
-        });
+        let doc_hook_fired = self.ensure_doc_close_hook_registered(doc_id, &doc_registry);
 
         if let Err(err) =
             state.verify_authenticated_session_continuity(owner_session_id, Some(doc_id))
@@ -3885,6 +3871,71 @@ impl EditorRuntimeManager {
             .sessions
             .get(&document_session_id)
             .map(|session| session.format)
+    }
+
+    /// Returns `(dirty, revision, format)` for an open editor session without cloning its
+    /// plaintext buffer (`M-1`, `M-4`).
+    #[must_use]
+    pub(crate) fn session_dirty_and_revision(
+        &self,
+        document_session_id: Uuid,
+    ) -> Option<(bool, u64, EditableDocumentFormat)> {
+        lock_unpoisoned(&self.inner)
+            .sessions
+            .get(&document_session_id)
+            .map(|session| (session.dirty, session.revision, session.format))
+    }
+
+    /// Verifies that `document_session_id` is open in this editor runtime and owned by
+    /// `expected_owner_session_id` (`M-4`).
+    pub(crate) fn verify_session_owner(
+        &self,
+        document_session_id: Uuid,
+        expected_owner_session_id: Uuid,
+    ) -> Result<(), DesktopError> {
+        let guard = lock_unpoisoned(&self.inner);
+        let Some(session) = guard.sessions.get(&document_session_id) else {
+            return Err(DesktopError::DocumentSessionNotFound(document_session_id));
+        };
+        if session.owner_session_id != expected_owner_session_id {
+            return Err(DesktopError::SessionLocked(
+                "editor session ownership does not match expected_session_id".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Registers at most ONE close hook on `doc_registry` for `doc_id` so repeated in-place
+    /// Basic/Markdown draft restores never accumulate duplicate hooks (`Low`).
+    fn ensure_doc_close_hook_registered(
+        self: &Arc<Self>,
+        doc_id: Uuid,
+        doc_registry: &PurgeRegistry,
+    ) -> Arc<AtomicBool> {
+        let (flag, needs_register) = {
+            let mut guard = lock_unpoisoned(&self.inner);
+            if let Some(existing) = guard.registered_doc_hooks.get(&doc_id) {
+                (Arc::clone(existing), false)
+            } else {
+                let flag = Arc::new(AtomicBool::new(false));
+                guard.registered_doc_hooks.insert(doc_id, Arc::clone(&flag));
+                (flag, true)
+            }
+        };
+        if needs_register {
+            let hook_fired_flag = Arc::clone(&flag);
+            let weak_mgr = Arc::downgrade(self);
+            doc_registry.register_hook(move |_reason| {
+                hook_fired_flag.store(true, Ordering::SeqCst);
+                if let Some(mgr) = weak_mgr.upgrade() {
+                    lock_unpoisoned(&mgr.inner)
+                        .registered_doc_hooks
+                        .remove(&doc_id);
+                    let _ = mgr.close_session(doc_id);
+                }
+            });
+        }
+        flag
     }
 
     /// Exports the current in-RAM Basic / Markdown Wiki editor buffer strictly inside Rust
@@ -4080,16 +4131,8 @@ impl EditorRuntimeManager {
             content,
         };
 
-        let doc_hook_fired = Arc::new(AtomicBool::new(false));
-        let hook_fired_flag = Arc::clone(&doc_hook_fired);
-        let weak_mgr = Arc::downgrade(self);
         let doc_id = summary.document_session_id;
-        doc_registry.register_hook(move |_reason| {
-            hook_fired_flag.store(true, Ordering::SeqCst);
-            if let Some(mgr) = weak_mgr.upgrade() {
-                let _ = mgr.close_session(doc_id);
-            }
-        });
+        let doc_hook_fired = self.ensure_doc_close_hook_registered(doc_id, &doc_registry);
 
         if let Err(err) = state
             .ensure_display_capture_protection_for_document_access()
@@ -4201,6 +4244,7 @@ impl EditorRuntimeManager {
                     removed.push(session);
                 }
             }
+            guard.registered_doc_hooks.clear();
             guard.teardown_epoch = guard.teardown_epoch.wrapping_add(1);
             guard.active_owner_session_id = None;
             guard.health = EditorRuntimeHealth::Stopped;
@@ -5866,5 +5910,43 @@ mod tests {
         assert_eq!(status.health, EditorRuntimeHealth::Healthy);
         assert!(status.pid.is_some());
         mock_backend.stop("mock_done").unwrap();
+    }
+
+    #[test]
+    fn ensure_doc_close_hook_registered_is_idempotent_and_clears_on_purge() {
+        let mgr = Arc::new(
+            EditorRuntimeManager::new(
+                EditorRuntimeConfig::default(),
+                Arc::new(SimulatedEditorBackend::new()),
+            )
+            .unwrap(),
+        );
+        let doc_registry = PurgeRegistry::new();
+        let doc_id = Uuid::new_v4();
+
+        let first = mgr.ensure_doc_close_hook_registered(doc_id, &doc_registry);
+        for _ in 0..5 {
+            let next = mgr.ensure_doc_close_hook_registered(doc_id, &doc_registry);
+            assert!(
+                Arc::ptr_eq(&first, &next),
+                "repeated in-place restores must reuse the single registered close hook"
+            );
+        }
+        assert_eq!(
+            lock_unpoisoned(&mgr.inner).registered_doc_hooks.len(),
+            1,
+            "doc_registry must never accumulate duplicate close hooks"
+        );
+        assert!(!first.load(Ordering::SeqCst));
+
+        let _ = doc_registry.on_file_close();
+        assert!(
+            first.load(Ordering::SeqCst),
+            "registered close hook must fire on document purge"
+        );
+        assert!(
+            lock_unpoisoned(&mgr.inner).registered_doc_hooks.is_empty(),
+            "hook tracking entry must be cleaned up when document purges"
+        );
     }
 }
