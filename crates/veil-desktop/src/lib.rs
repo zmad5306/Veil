@@ -34,6 +34,7 @@ pub mod state;
 pub mod viewer;
 pub mod watermark;
 pub mod workspace_browser;
+pub mod workspace_manage;
 
 use std::sync::Arc;
 
@@ -142,6 +143,13 @@ pub use crate::workspace_browser::{
     WorkspaceBrowserEntryDto, WorkspaceSwitchPurgeDto, WorkspaceSyncEventDto,
     WorkspaceSyncEventSink, WorkspaceSyncManager, WorkspaceSyncSnapshotDto, WorkspaceTreeDto,
     WorkspaceTreeNodeDto, build_workspace_tree, classify_virtual_file,
+};
+pub use crate::workspace_manage::{
+    CreateWorkspaceFolderRequest, CreatedWorkspaceFolderDto, DeleteWorkspaceItemRequest,
+    DeletedWorkspaceItemDto, MoveWorkspaceItemRequest, MovedWorkspaceItemDto,
+    RenameWorkspaceItemRequest, RenamedWorkspaceItemDto, WorkspaceItemKind,
+    create_workspace_folder_inner, delete_workspace_item_inner, move_workspace_item_inner,
+    rename_workspace_item_inner,
 };
 
 /// Builds the hardened Tauri v2 [`tauri::App`] wired to `state`, OS display-capture
@@ -306,6 +314,11 @@ pub fn build_app_with_display_protection(
             // Native file upload & blank Office document creation (#176)
             document_create::upload_workspace_files,
             document_create::create_office_document,
+            // First-class nested folders & folder/file CRUD (#181)
+            workspace_manage::create_workspace_folder,
+            workspace_manage::rename_workspace_item,
+            workspace_manage::move_workspace_item,
+            workspace_manage::delete_workspace_item,
             // Sandboxed LibreOfficeKit WYSIWYG Office bridge (#97)
             lok_bridge::lok_runtime_status,
             lok_bridge::lok_open_document,

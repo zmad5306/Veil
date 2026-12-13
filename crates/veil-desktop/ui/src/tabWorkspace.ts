@@ -93,6 +93,7 @@ export type TabShortcutAction =
 export interface DocTabPaneRefs {
   paneEl: HTMLElement;
   headerEl: HTMLElement;
+  iconWrapEl?: HTMLElement;
   titleEl: HTMLElement;
   dirtyBadgeEl: HTMLElement;
   searchInputEl: HTMLInputElement;
@@ -470,7 +471,10 @@ export class TabWorkspaceManager {
     headerEl.setAttribute("data-doc-tab-header", desc.tabId);
 
     const leftGroup = el("div", "doc-tab-header-left");
-    leftGroup.appendChild(createFileTypeIcon(desc.iconKind, "veil-file-icon-sm"));
+    const iconWrapEl = el("span", "doc-tab-icon-wrap");
+    iconWrapEl.setAttribute("data-icon-kind", desc.iconKind);
+    iconWrapEl.appendChild(createFileTypeIcon(desc.iconKind, "veil-file-icon-sm"));
+    leftGroup.appendChild(iconWrapEl);
 
     const titleEl = el("span", "doc-tab-title", desc.filename);
     titleEl.title = desc.virtualPath || desc.filename;
@@ -614,6 +618,7 @@ export class TabWorkspaceManager {
     const refs: DocTabPaneRefs = {
       paneEl,
       headerEl,
+      iconWrapEl,
       titleEl,
       dirtyBadgeEl,
       searchInputEl,
@@ -640,6 +645,17 @@ export class TabWorkspaceManager {
   ): void {
     refs.titleEl.textContent = tab.filename;
     refs.titleEl.title = tab.virtualPath || tab.filename;
+    refs.searchInputEl.setAttribute("aria-label", `Find in ${tab.filename}`);
+    refs.shareBtn.title = `Share ${tab.filename}`;
+    if (
+      refs.iconWrapEl &&
+      refs.iconWrapEl.getAttribute("data-icon-kind") !== tab.iconKind
+    ) {
+      refs.iconWrapEl.setAttribute("data-icon-kind", tab.iconKind);
+      refs.iconWrapEl.replaceChildren(
+        createFileTypeIcon(tab.iconKind, "veil-file-icon-sm"),
+      );
+    }
 
     if (tab.accessMode === "view_only") {
       refs.dirtyBadgeEl.textContent = "View only";
@@ -775,6 +791,9 @@ export class TabWorkspaceManager {
         | "watermarkVerified"
         | "tamperLocked"
         | "filename"
+        | "virtualPath"
+        | "iconKind"
+        | "mimeHint"
       >
     >,
   ): boolean {
@@ -818,6 +837,23 @@ export class TabWorkspaceManager {
       tab.filename = patch.filename;
       changed = true;
       tabBarChanged = true;
+    }
+    if (
+      patch.virtualPath !== undefined &&
+      tab.virtualPath !== patch.virtualPath
+    ) {
+      tab.virtualPath = patch.virtualPath;
+      changed = true;
+      tabBarChanged = true;
+    }
+    if (patch.iconKind !== undefined && tab.iconKind !== patch.iconKind) {
+      tab.iconKind = patch.iconKind;
+      changed = true;
+      tabBarChanged = true;
+    }
+    if (patch.mimeHint !== undefined && tab.mimeHint !== patch.mimeHint) {
+      tab.mimeHint = patch.mimeHint;
+      changed = true;
     }
 
     if (!changed) {

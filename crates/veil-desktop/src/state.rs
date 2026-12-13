@@ -3444,6 +3444,7 @@ impl DesktopAppState {
                 manifest_blob_id: retrieved.current_blob_id.clone(),
                 access_mode,
                 entries,
+                folders: m.folders.iter().cloned().collect(),
                 unindexed_blobs,
             }
         });
@@ -6554,6 +6555,96 @@ impl DesktopAppState {
             let _ = self.notify_document_closed(doc_id);
         }
         closed_count
+    }
+
+    /// Synchronizes `virtual_path` and `original_filename` on any open
+    /// [`ActiveDocumentSession`] matching `workspace_id` and a source path in `renames`
+    /// while strictly enforcing canonical lock order (`session` -> `active_documents`).
+    ///
+    /// Updates both `summary` and the inner [`DocumentMetadata`] inside `_metadata_handle`
+    /// so subsequent saves or key rotations always write to the renamed/moved virtual path
+    /// and never resurrect stale paths.
+    #[allow(clippy::used_underscore_binding)]
+    pub(crate) fn sync_open_document_paths_for_session(
+        &self,
+        expected_session_id: Uuid,
+        workspace_id: &str,
+        renames: &[(String, String)],
+    ) -> Result<usize, DesktopError> {
+        let now = self.now();
+        let mut slot = lock_unpoisoned(&self.session);
+        match &*slot {
+            SessionSlot::Authenticated {
+                session_id,
+                access_expires_at,
+                ..
+            } if *session_id == expected_session_id => {
+                if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session expired while syncing open document paths".to_owned(),
+                    ));
+                }
+            }
+            SessionSlot::Unauthenticated => {
+                return Err(DesktopError::NotAuthenticated(
+                    "desktop session ended while syncing open document paths".to_owned(),
+                ));
+            }
+            SessionSlot::PendingTotp { .. } => {
+                return Err(DesktopError::TotpRequired(
+                    "TOTP verification required while syncing open document paths".to_owned(),
+                ));
+            }
+            _ => {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session changed or locked while syncing open document paths"
+                        .to_owned(),
+                ));
+            }
+        }
+
+        if renames.is_empty() {
+            return Ok(0);
+        }
+
+        let rename_map: BTreeMap<&str, &str> = renames
+            .iter()
+            .map(|(old_path, new_path)| (old_path.as_str(), new_path.as_str()))
+            .collect();
+
+        let mut docs_state = lock_unpoisoned(&self.active_documents);
+        let mut updated_count = 0usize;
+        for doc in docs_state.docs.values_mut() {
+            if doc.summary.workspace_id != workspace_id {
+                continue;
+            }
+            let matched_new_path = rename_map
+                .get(doc.summary.virtual_path.as_str())
+                .copied()
+                .or_else(|| {
+                    doc._metadata_handle
+                        .with_lock(|meta| rename_map.get(meta.virtual_path.as_str()).copied())
+                });
+            let Some(new_path) = matched_new_path else {
+                continue;
+            };
+            let new_leaf = new_path
+                .rsplit('/')
+                .next()
+                .filter(|seg| !seg.is_empty())
+                .unwrap_or(new_path);
+            new_path.clone_into(&mut doc.summary.virtual_path);
+            new_leaf.clone_into(&mut doc.summary.original_filename);
+            doc._metadata_handle.with_lock(|meta| {
+                new_path.clone_into(&mut meta.virtual_path);
+                new_leaf.clone_into(&mut meta.original_filename);
+            });
+            updated_count += 1;
+        }
+        Ok(updated_count)
     }
 
     /// Atomically installs updated metadata, swap-pinned plaintext, `opaque_blob_id`,

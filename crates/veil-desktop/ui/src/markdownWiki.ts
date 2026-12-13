@@ -497,8 +497,74 @@ export class MarkdownWikiController {
     }
     this.rebuildWikiTreeIndex();
     if (this.activeDocSessionId) {
+      this.headerTitleEl.textContent = this.resolveCurrentPageTitle();
       this.renderSidebar();
       this.renderBreadcrumbs();
+      this.renderSubpages();
+    }
+  }
+
+  public syncActiveVirtualPath(
+    newVirtualPath: string,
+    newFilename?: string,
+  ): void {
+    if (!this.activeVirtualPath) {
+      return;
+    }
+    const resolvedFilename =
+      newFilename ??
+      newVirtualPath.split("/").filter(Boolean).pop() ??
+      this.activeBuffer?.original_filename ??
+      this.activeViewOnlyDescriptor?.display_name ??
+      "Untitled";
+    const currentFilename =
+      this.activeBuffer?.original_filename ??
+      this.activeViewOnlyDescriptor?.display_name;
+    if (
+      this.activeVirtualPath === newVirtualPath &&
+      (!newFilename || currentFilename === resolvedFilename)
+    ) {
+      return;
+    }
+
+    const prevPath = this.activeVirtualPath;
+    if (prevPath !== newVirtualPath) {
+      const cachedMeta = this.pageMetadataCache.get(prevPath);
+      if (cachedMeta) {
+        this.pageMetadataCache.delete(prevPath);
+        this.pageMetadataCache.set(newVirtualPath, cachedMeta);
+      }
+      if (this.pendingPrompt) {
+        this.pendingPrompt = null;
+        this.renderPromptBar();
+      }
+    }
+
+    this.activeVirtualPath = newVirtualPath;
+    if (this.activeBuffer) {
+      this.activeBuffer = {
+        ...this.activeBuffer,
+        virtual_path: newVirtualPath,
+        original_filename: resolvedFilename,
+      };
+    }
+    if (this.activeViewOnlyDescriptor) {
+      this.activeViewOnlyDescriptor = {
+        ...this.activeViewOnlyDescriptor,
+        virtual_path: newVirtualPath,
+        display_name: resolvedFilename,
+      };
+    }
+
+    this.expandAncestorsForPath(newVirtualPath);
+    if (this.rawWorkspaceTree) {
+      this.rebuildWikiTreeIndex();
+    }
+    if (this.activeDocSessionId) {
+      this.headerTitleEl.textContent = this.resolveCurrentPageTitle();
+      this.renderSaveControls();
+      this.renderBreadcrumbs();
+      this.renderSidebar();
       this.renderSubpages();
     }
   }

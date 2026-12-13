@@ -939,7 +939,11 @@ export type ContextualModalConfig =
   | {
       kind: "delete_confirm";
       itemName: string;
-      itemKind: "folder" | "file";
+      itemKind?: "folder" | "file";
+      childFileCount?: number;
+      childFolderCount?: number;
+      warningText?: string;
+      confirmLabel?: string;
       onConfirm: () => void | Promise<void>;
     }
   | {
@@ -947,6 +951,68 @@ export type ContextualModalConfig =
       filenames: string[];
       onConfirm: () => void | Promise<void>;
     };
+
+function formatDeleteFolderCountWarning(
+  childFileCount: number,
+  childFolderCount: number,
+): string | null {
+  const files = Math.max(0, Math.trunc(childFileCount));
+  const folders = Math.max(0, Math.trunc(childFolderCount));
+  const total = files + folders;
+  if (total <= 0) {
+    return null;
+  }
+  const filePart = `${files} ${files === 1 ? "file" : "files"}`;
+  const folderPart = `${folders} ${folders === 1 ? "subfolder" : "subfolders"}`;
+  if (files > 0 && folders > 0) {
+    return `This folder contains ${filePart} and ${folderPart} (${total} items total). Deleting it will permanently remove the folder and everything inside.`;
+  }
+  if (files > 0) {
+    return `This folder contains ${filePart}. Deleting it will permanently remove the folder and all files inside.`;
+  }
+  return `This folder contains ${folderPart}. Deleting it will permanently remove the folder and all subfolders inside.`;
+}
+
+function isContextualFocusableElement(node: HTMLElement): boolean {
+  const tag = (node.tagName ?? "").toUpperCase();
+  const disabled = (node as HTMLButtonElement).disabled === true;
+  if (disabled) {
+    return false;
+  }
+  if (
+    tag === "BUTTON" ||
+    tag === "INPUT" ||
+    tag === "SELECT" ||
+    tag === "TEXTAREA" ||
+    tag === "SUMMARY"
+  ) {
+    return true;
+  }
+  if (tag === "A" && node.getAttribute("href") !== null) {
+    return true;
+  }
+  const tabIndexAttr = node.getAttribute("tabindex");
+  if (tabIndexAttr !== null) {
+    const parsed = Number.parseInt(tabIndexAttr, 10);
+    return !Number.isNaN(parsed) && parsed >= 0;
+  }
+  return false;
+}
+
+function collectContextualFocusableElements(root: HTMLElement): HTMLElement[] {
+  const results: HTMLElement[] = [];
+  const walk = (parent: HTMLElement): void => {
+    const children = Array.from(parent.children ?? []) as HTMLElement[];
+    for (const child of children) {
+      if (isContextualFocusableElement(child)) {
+        results.push(child);
+      }
+      walk(child);
+    }
+  };
+  walk(root);
+  return results;
+}
 
 function officeDocumentModalCopy(
   format: OfficeDocumentFormat,
@@ -994,6 +1060,8 @@ export class ContextualModalController {
   private active: ContextualModalConfig | null = null;
   private busy = false;
   private error: string | null = null;
+  private modalGeneration = 0;
+  private previouslyFocusedElement: HTMLElement | null = null;
   private readonly onStateChanged: () => void;
 
   constructor(onStateChanged: () => void) {
@@ -1009,6 +1077,13 @@ export class ContextualModalController {
   }
 
   public open(config: ContextualModalConfig): void {
+    if (!this.active && typeof document !== "undefined") {
+      const current = document.activeElement as HTMLElement | null;
+      if (current && typeof current.focus === "function") {
+        this.previouslyFocusedElement = current;
+      }
+    }
+    this.modalGeneration += 1;
     this.active = config;
     this.busy = false;
     this.error = null;
@@ -1019,10 +1094,20 @@ export class ContextualModalController {
     if (!this.active) {
       return false;
     }
+    const restoreTarget = this.previouslyFocusedElement;
+    this.previouslyFocusedElement = null;
+    this.modalGeneration += 1;
     this.active = null;
     this.busy = false;
     this.error = null;
     this.onStateChanged();
+    if (
+      restoreTarget &&
+      typeof restoreTarget.focus === "function" &&
+      restoreTarget.isConnected !== false
+    ) {
+      restoreTarget.focus();
+    }
     return true;
   }
 
@@ -1031,6 +1116,7 @@ export class ContextualModalController {
     if (!cfg) {
       return null;
     }
+    const generation = this.modalGeneration;
 
     const backdrop = el("div", "hub-modal-backdrop jit-modal-backdrop");
     backdrop.addEventListener("click", (event) => {
@@ -1043,10 +1129,52 @@ export class ContextualModalController {
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true");
     dialog.setAttribute("data-contextual-modal", cfg.kind);
+    dialog.tabIndex = -1;
     if (cfg.kind === "new_office_document") {
       dialog.setAttribute("data-office-format", cfg.format);
     }
+    dialog.addEventListener("keydown", (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        if (!this.busy) {
+          this.close();
+        }
+        return;
+      }
+      if (event.key !== "Tab") {
+        return;
+      }
+      const focusable = collectContextualFocusableElements(dialog);
+      if (focusable.length === 0) {
+        event.preventDefault();
+        if (typeof dialog.focus === "function") {
+          dialog.focus();
+        }
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!first || !last) {
+        return;
+      }
+      const activeEl =
+        typeof document !== "undefined"
+          ? (document.activeElement as HTMLElement | null)
+          : null;
+      const activeIdx = activeEl ? focusable.indexOf(activeEl) : -1;
+      if (event.shiftKey) {
+        if (activeIdx <= 0) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (activeIdx === -1 || activeIdx >= focusable.length - 1) {
+        event.preventDefault();
+        first.focus();
+      }
+    });
 
+    const itemKind =
+      cfg.kind === "delete_confirm" ? (cfg.itemKind ?? "file") : "file";
     const titleText =
       cfg.kind === "new_wiki_page"
         ? "New Wiki Page"
@@ -1058,7 +1186,7 @@ export class ContextualModalController {
               ? "Rename"
               : cfg.kind === "reauthenticate_confirm"
                 ? "Unsaved changes"
-                : `Delete ${cfg.itemKind === "folder" ? "Folder" : "File"}`;
+                : `Delete ${itemKind === "folder" ? "Folder" : "File"}`;
 
     const header = el("div", "hub-modal-header");
     const titleEl = el("h2", "hub-modal-title", titleText);
@@ -1089,6 +1217,20 @@ export class ContextualModalController {
           `Are you sure you want to delete ‘${cfg.itemName}’?`,
         ),
       );
+      const countWarning =
+        cfg.warningText ??
+        (itemKind === "folder"
+          ? formatDeleteFolderCountWarning(
+              cfg.childFileCount ?? 0,
+              cfg.childFolderCount ?? 0,
+            )
+          : null);
+      if (countWarning) {
+        const warningEl = el("div", "jit-inline-error", countWarning);
+        warningEl.setAttribute("role", "alert");
+        warningEl.setAttribute("data-delete-warning", "true");
+        body.appendChild(warningEl);
+      }
     } else if (cfg.kind === "reauthenticate_confirm") {
       const count = cfg.filenames.length;
       const singleName = cfg.filenames[0] ?? "this document";
@@ -1111,7 +1253,7 @@ export class ContextualModalController {
           : cfg.kind === "new_office_document"
             ? officeDocumentModalCopy(cfg.format, cfg.folderLabel).subtitle
             : cfg.kind === "new_folder"
-              ? `Create a new folder in ${cfg.folderLabel}.`
+              ? `Create a new folder in ${cfg.folderLabel}. Use "/" to create nested folders (for example, Finance/2026/Q4).`
               : `Enter a new name for ‘${cfg.itemName}’.`;
       body.appendChild(el("p", "jit-modal-subtitle", subtitle));
 
@@ -1122,7 +1264,7 @@ export class ContextualModalController {
           : cfg.kind === "new_office_document"
             ? officeDocumentModalCopy(cfg.format, cfg.folderLabel).fieldLabel
             : cfg.kind === "new_folder"
-              ? "Folder name"
+              ? "Folder name or path"
               : "New name";
       field.appendChild(el("span", "field-label", fieldLabel));
 
@@ -1142,7 +1284,7 @@ export class ContextualModalController {
           : cfg.kind === "new_office_document"
             ? officeDocumentModalCopy(cfg.format, cfg.folderLabel).placeholder
             : cfg.kind === "new_folder"
-              ? "e.g. Board Materials"
+              ? "e.g. Finance/2026/Q4"
               : cfg.itemName;
       input.autocomplete = "off";
       input.disabled = this.busy;
@@ -1183,7 +1325,7 @@ export class ContextualModalController {
               ? "Rename"
               : cfg.kind === "reauthenticate_confirm"
                 ? "Discard & Sign In Again"
-                : "Delete";
+                : (cfg.confirmLabel ?? "Delete");
     const isDestructive =
       cfg.kind === "delete_confirm" || cfg.kind === "reauthenticate_confirm";
     const confirmBtn = el(
@@ -1232,14 +1374,16 @@ export class ContextualModalController {
     dialog.appendChild(body);
     backdrop.appendChild(dialog);
 
-    if (textInput) {
-      const focusTarget = textInput;
-      queueMicrotask(() => {
-        if (this.active === cfg && typeof focusTarget.focus === "function") {
-          focusTarget.focus();
-        }
-      });
-    }
+    const focusTarget: HTMLElement = textInput ?? cancelBtn;
+    queueMicrotask(() => {
+      if (
+        this.active === cfg &&
+        this.modalGeneration === generation &&
+        typeof focusTarget.focus === "function"
+      ) {
+        focusTarget.focus();
+      }
+    });
 
     return backdrop;
   }

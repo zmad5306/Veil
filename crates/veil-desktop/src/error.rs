@@ -90,6 +90,15 @@ pub enum DesktopError {
     #[error("storage conflict: {0}")]
     Conflict(String),
 
+    /// Target folder is not empty and caller did not confirm recursive deletion.
+    #[error("Folder is not empty; confirm deletion to remove all items inside.")]
+    FolderNotEmpty {
+        /// Number of descendant files inside the folder subtree.
+        child_file_count: usize,
+        /// Number of descendant folders inside the folder subtree.
+        child_folder_count: usize,
+    },
+
     /// Core domain identifier or configuration validation failure.
     #[error("validation error: {0}")]
     Core(#[from] CoreError),
@@ -181,6 +190,15 @@ pub struct IpcErrorDto {
     /// Optional retry delay in seconds for rate-limited server responses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_seconds: Option<u64>,
+    /// Optional descendant file count when `code == "folder_not_empty"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_file_count: Option<usize>,
+    /// Optional descendant folder count when `code == "folder_not_empty"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_folder_count: Option<usize>,
+    /// Optional total descendant item count when `code == "folder_not_empty"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_count: Option<usize>,
 }
 
 impl DesktopError {
@@ -213,6 +231,7 @@ impl DesktopError {
             Self::Crypto(CryptoError::MemoryLockFailed(_)) => "memory_lock_failed",
             Self::Crypto(_) => "crypto_error",
             Self::Conflict(_) | Self::Storage(StorageError::Conflict { .. }) => "storage_conflict",
+            Self::FolderNotEmpty { .. } => "folder_not_empty",
             Self::Storage(_) => "storage_error",
             Self::Core(_) => "validation_error",
             Self::Sandbox(_) => "sandbox_error",
@@ -235,12 +254,31 @@ impl DesktopError {
                 message: message.clone(),
                 status: Some(*status),
                 retry_after_seconds: *retry_after_seconds,
+                child_file_count: None,
+                child_folder_count: None,
+                child_count: None,
+            },
+            Self::FolderNotEmpty {
+                child_file_count,
+                child_folder_count,
+            } => IpcErrorDto {
+                code: "folder_not_empty".to_owned(),
+                message: "Folder is not empty; confirm deletion to remove all items inside."
+                    .to_owned(),
+                status: None,
+                retry_after_seconds: None,
+                child_file_count: Some(*child_file_count),
+                child_folder_count: Some(*child_folder_count),
+                child_count: Some(child_file_count.saturating_add(*child_folder_count)),
             },
             other => IpcErrorDto {
                 code: other.ipc_code().to_owned(),
                 message: other.to_string(),
                 status: None,
                 retry_after_seconds: None,
+                child_file_count: None,
+                child_folder_count: None,
+                child_count: None,
             },
         }
     }

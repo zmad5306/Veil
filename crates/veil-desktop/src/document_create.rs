@@ -317,7 +317,7 @@ fn percent_decode_once(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn decode_percent_strict_bounded(raw: &str) -> Result<String, String> {
+pub(crate) fn decode_percent_strict_bounded(raw: &str) -> Result<String, String> {
     if raw.contains('\\') || raw.chars().any(char::is_control) {
         return Err("path contains forbidden backslash or control characters".to_owned());
     }
@@ -386,13 +386,13 @@ const fn is_forbidden_bidi_or_format_char(ch: char) -> bool {
     )
 }
 
-fn contains_forbidden_control_or_bidi(value: &str) -> bool {
+pub(crate) fn contains_forbidden_control_or_bidi(value: &str) -> bool {
     value
         .chars()
         .any(|ch| ch.is_control() || is_forbidden_bidi_or_format_char(ch))
 }
 
-fn is_windows_reserved_device_name(segment: &str) -> bool {
+pub(crate) fn is_windows_reserved_device_name(segment: &str) -> bool {
     let trimmed = segment.trim();
     // On Windows, device names are reserved whether bare (`CON`), with any extension
     // (`CON.docx`, `NUL.tar.gz`), or with trailing whitespace before the first dot (`CON .txt`).
@@ -425,7 +425,10 @@ fn is_windows_reserved_device_name(segment: &str) -> bool {
     )
 }
 
-fn validate_single_segment(raw_segment: &str, decoded_segment: &str) -> Result<(), DesktopError> {
+pub(crate) fn validate_single_segment(
+    raw_segment: &str,
+    decoded_segment: &str,
+) -> Result<(), DesktopError> {
     if raw_segment.is_empty()
         || raw_segment.trim().is_empty()
         || raw_segment != raw_segment.trim()
@@ -452,13 +455,15 @@ fn validate_single_segment(raw_segment: &str, decoded_segment: &str) -> Result<(
             || candidate == "."
             || candidate == ".."
             || candidate.starts_with('.')
+            || candidate.ends_with('.')
+            || candidate.trim_end_matches('.').trim_end() != candidate
             || candidate.contains('/')
             || candidate.contains('\\')
             || candidate.contains(':')
             || contains_forbidden_control_or_bidi(candidate)
         {
             return Err(DesktopError::InvalidInput(
-                "path segment contains forbidden traversal, separator, leading-dot, colon, bidi, or control characters"
+                "path segment contains forbidden traversal, separator, leading-dot, trailing-dot, colon, bidi, or control characters"
                     .to_owned(),
             ));
         }
@@ -581,10 +586,9 @@ pub fn join_folder_and_filename(
         format!("{normalized_folder}/{validated_filename}")
     };
     let segment_count = virtual_path.trim_start_matches('/').split('/').count();
-    if segment_count > MAX_TREE_DEPTH + 1 {
+    if segment_count > MAX_TREE_DEPTH {
         return Err(DesktopError::InvalidInput(format!(
-            "document virtual path depth must be <= {}",
-            MAX_TREE_DEPTH + 1
+            "document virtual path depth must be <= {MAX_TREE_DEPTH}"
         )));
     }
     Ok((normalized_folder, validated_filename, virtual_path))
@@ -708,6 +712,10 @@ pub(crate) fn manifest_has_case_insensitive_path(
         .entries
         .keys()
         .any(|existing| existing.eq_ignore_ascii_case(target))
+        || manifest
+            .folders
+            .iter()
+            .any(|folder| folder.eq_ignore_ascii_case(target))
 }
 
 pub(crate) fn manifest_has_file_prefix_collision(
@@ -724,6 +732,43 @@ pub(crate) fn manifest_has_file_prefix_collision(
         let ex_prefix = format!("{ex_lower}/");
         if target_lower.starts_with(&ex_prefix) {
             return true;
+        }
+        // Reject creating a file under a case-mismatched implicit ancestor folder
+        // (e.g. `/implicitonly/NewDoc.docx` when legacy `/ImplicitOnly/seed.md` exists).
+        let mut cursor = existing.as_str();
+        while let Some(idx) = cursor.rfind('/') {
+            if idx == 0 {
+                break;
+            }
+            cursor = &cursor[..idx];
+            let cur_prefix = format!("{}/", cursor.to_ascii_lowercase());
+            if target_lower.starts_with(&cur_prefix)
+                && !target_path.starts_with(&format!("{cursor}/"))
+            {
+                return true;
+            }
+        }
+    }
+    for folder in &manifest.folders {
+        let folder_lower = folder.to_ascii_lowercase();
+        if folder_lower == target_lower || folder_lower.starts_with(&target_prefix) {
+            return true;
+        }
+        // Reject creating a file under a case-mismatched explicit folder (or any of its
+        // implicit ancestor folders), e.g. `/reports/doc.docx` when `/Reports/2026` exists.
+        let mut cursor = folder.as_str();
+        while !cursor.is_empty() {
+            let cur_lower = cursor.to_ascii_lowercase();
+            let cur_prefix = format!("{cur_lower}/");
+            if target_lower.starts_with(&cur_prefix)
+                && !target_path.starts_with(&format!("{cursor}/"))
+            {
+                return true;
+            }
+            match cursor.rfind('/') {
+                Some(idx) if idx > 0 => cursor = &cursor[..idx],
+                _ => break,
+            }
         }
     }
     false
@@ -2132,12 +2177,41 @@ mod tests {
             "/res_workspace_manifest",
             "/__workspace_manifest__",
             "/manifest.vblob",
+            "/Reports.",
+            "/SpaceDot .",
+            "/Finance/Reports.",
+            "/Reports%2e",
+            "/Reports%20.",
         ] {
+            let err = normalize_target_folder_path(bad).unwrap_err();
             assert!(
-                normalize_target_folder_path(bad).is_err(),
-                "expected folder path `{bad}` to be rejected"
+                matches!(err, DesktopError::InvalidInput(_)),
+                "expected folder path `{bad}` to be rejected with InvalidInput, got: {err:?}"
+            );
+            assert!(
+                !err.to_string().contains("Reports") && !err.to_string().contains("SpaceDot"),
+                "error message must never echo decrypted paths: {err}"
             );
         }
+
+        // `join_folder_and_filename` enforces `MAX_TREE_DEPTH` (64 total segments matching
+        // `veil_crypto::MAX_VIRTUAL_PATH_SEGMENTS`), rejecting 64-segment folder + filename (65).
+        let depth_63_folder = format!(
+            "/{}",
+            (1..=63)
+                .map(|i| format!("z{i}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let (_, _, joined_64) = join_folder_and_filename(&depth_63_folder, "Fits.docx").unwrap();
+        assert_eq!(joined_64.trim_start_matches('/').split('/').count(), 64);
+
+        let depth_64_folder = format!("{depth_63_folder}/z64");
+        let err_65 = join_folder_and_filename(&depth_64_folder, "TooDeep.docx").unwrap_err();
+        assert!(
+            matches!(err_65, DesktopError::InvalidInput(_)),
+            "expected 65-segment virtual path to fail pre-flight with InvalidInput, got: {err_65:?}"
+        );
     }
 
     #[test]
