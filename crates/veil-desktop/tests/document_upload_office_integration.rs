@@ -245,6 +245,7 @@ struct Story176Harness {
     http: Client,
     sync_root: TempDir,
     work_dir: TempDir,
+    passphrases: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>,
     _server_handle: tokio::task::JoinHandle<()>,
 }
 
@@ -296,6 +297,7 @@ impl Story176Harness {
             http: Client::new(),
             sync_root: tempfile::tempdir().unwrap(),
             work_dir: tempfile::tempdir().unwrap(),
+            passphrases: std::sync::Mutex::new(std::collections::HashMap::new()),
             _server_handle: server_handle,
         }
     }
@@ -470,6 +472,10 @@ impl Story176Harness {
         passphrase: &str,
     ) -> (String, String) {
         let mut reg_in = ScriptedSecretInput::from_stdin_lines([password]);
+        self.passphrases
+            .lock()
+            .unwrap()
+            .insert(config_dir.to_path_buf(), passphrase.to_owned());
         let reg = self
             .run_cli(
                 config_dir,
@@ -536,13 +542,27 @@ impl Story176Harness {
     }
 
     async fn create_workspace(&self, cli_cfg: &Path, totp_secret: &str, name: &str) -> String {
+        let passphrase = self
+            .passphrases
+            .lock()
+            .unwrap()
+            .get(cli_cfg)
+            .cloned()
+            .expect("provisioned passphrase for cli_cfg");
         self.advance_totp_window();
         let code = self.generate_totp_code(totp_secret);
-        let mut input = ScriptedSecretInput::from_stdin_lines([code]);
+        let mut input = ScriptedSecretInput::from_stdin_lines([code, passphrase]);
         let out = self
             .run_cli(
                 cli_cfg,
-                &["workspace", "create", "--name", name, "--totp-stdin"],
+                &[
+                    "workspace",
+                    "create",
+                    "--name",
+                    name,
+                    "--totp-stdin",
+                    "--passphrase-stdin",
+                ],
                 &mut input,
             )
             .await;

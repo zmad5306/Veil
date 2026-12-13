@@ -937,3 +937,358 @@ fn linux_proc_mem_scan_proves_zero_residual_hybrid_pq_kem_sentinels_after_close_
         assert_eq!(count_sentinel_in_process_memory(s), 0);
     }
 }
+
+#[test]
+fn scenario_8_ed25519_signing_and_packed_v3_page_budget_and_purge() {
+    use veil_crypto::{
+        Ed25519Signature, Ed25519SigningKey, Ed25519VerifyingKey, PACKED_V3_KEYSTORE_PLAINTEXT_LEN,
+        derive_hybrid_public_key_from_packed_v3, ed25519_sign_with_packed_v3,
+        ed25519_verifying_key_from_packed_v3,
+    };
+
+    let policy = MemoryLockPolicy::BestEffort;
+    let single_page = SecretBuffer::zeroed(1, MemoryLockPolicy::NoLock)
+        .unwrap()
+        .allocated_bytes();
+
+    // Standalone Ed25519SigningKey strict verification & purge.
+    let sk = Ed25519SigningKey::generate(policy).unwrap();
+    let vk = sk.verifying_key().unwrap();
+    let msg = b"veil-v1-http-dpop\nPOST\n/v1/policies/ws_1/roles/revoke";
+    let sig = sk.sign(msg).unwrap();
+    assert!(vk.verify_strict(msg, &sig).is_ok());
+
+    let mut tampered_msg = msg.to_vec();
+    tampered_msg[0] ^= 0x01;
+    assert!(matches!(
+        vk.verify_strict(&tampered_msg, &sig),
+        Err(CryptoError::InvalidSignature(_))
+    ));
+
+    // Reject weak small-order public key and malleable S >= L signature.
+    assert!(matches!(
+        Ed25519VerifyingKey::try_from_bytes([0u8; 32]),
+        Err(CryptoError::InvalidPublicKey(_))
+    ));
+    let l_le: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde,
+        0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x10,
+    ];
+    let mut malleable = *sig.as_bytes();
+    let mut carry = 0u16;
+    for i in 0..32 {
+        let sum = u16::from(malleable[32 + i]) + u16::from(l_le[i]) + carry;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            malleable[32 + i] = (sum & 0xff) as u8;
+        }
+        carry = sum >> 8;
+    }
+    assert!(matches!(
+        vk.verify_strict(msg, &Ed25519Signature::from_bytes(malleable)),
+        Err(CryptoError::InvalidSignature(_))
+    ));
+
+    let registry = PurgeRegistry::new();
+    let h_sk = registry.register_secret(sk);
+    let report = registry.on_file_close();
+    assert_eq!(report.purged_targets, 1);
+    assert!(h_sk.is_purged());
+    assert_eq!(
+        h_sk.with_lock(|k| k.sign(msg)),
+        Err(CryptoError::SecretPurged)
+    );
+
+    // Packed 128-byte Keystore v3 buffer occupies 1 OS page steady-state and <= 3 pages active.
+    let mut packed = SecretBuffer::zeroed(PACKED_V3_KEYSTORE_PLAINTEXT_LEN, policy).unwrap();
+    for (idx, b) in packed.as_mut_slice().iter_mut().enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *b = ((idx * 37) ^ 0x5A) as u8;
+        }
+    }
+    assert_eq!(packed.allocated_bytes() / single_page, 1);
+
+    let hybrid_pk = derive_hybrid_public_key_from_packed_v3(&packed).unwrap();
+    let v3_vk = ed25519_verifying_key_from_packed_v3(&packed).unwrap();
+    let wkek = veil_crypto::generate_symmetric_key(policy).unwrap();
+    let ws_env = WorkspaceKeyEnvelope::wrap_hybrid(
+        &wkek,
+        "ws_s8_integ",
+        "dev_s8_integ",
+        1,
+        KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+        &hybrid_pk,
+    )
+    .unwrap();
+    drop(wkek);
+
+    let unwrapped = ws_env
+        .unwrap_hybrid_expected_from_packed_v3(&packed, "ws_s8_integ", "dev_s8_integ", 1, policy)
+        .unwrap();
+    assert!((packed.allocated_bytes() + unwrapped.allocated_bytes()) / single_page <= 3);
+
+    let v3_sig = ed25519_sign_with_packed_v3(&packed, msg).unwrap();
+    assert!(v3_vk.verify_strict(msg, &v3_sig).is_ok());
+
+    let registry_v3 = PurgeRegistry::new();
+    let h_packed = registry_v3.register_secret(packed);
+    let h_unwrapped = registry_v3.register_secret(unwrapped);
+    let report2 = registry_v3.on_app_termination();
+    assert_eq!(report2.purged_targets, 2);
+    assert!(h_packed.is_purged());
+    assert!(h_unwrapped.is_purged());
+    assert_eq!(
+        h_packed.with_lock(|buf| ed25519_sign_with_packed_v3(buf, msg)),
+        Err(CryptoError::SecretPurged)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn linux_proc_mem_verifies_scenario_8_ed25519_signing_and_packed_v3_scrubbing() {
+    use std::fs::{self, File};
+    use std::io::{Read, Seek, SeekFrom};
+
+    use sha2::{Digest, Sha256, Sha512};
+    use veil_crypto::{
+        Ed25519SigningKey, PACKED_V3_KEYSTORE_PLAINTEXT_LEN,
+        derive_hybrid_public_key_from_packed_v3, ed25519_sign_with_packed_v3,
+        ed25519_verifying_key_from_packed_v3,
+    };
+    use zeroize::{Zeroize as _, Zeroizing};
+
+    struct Masked32 {
+        mask: u8,
+        bytes: [u8; 32],
+    }
+
+    impl Masked32 {
+        fn from_domain(domain: &[u8], mask: u8) -> Self {
+            let digest: [u8; 32] = Sha256::digest(domain).into();
+            Self::from_raw(&digest, mask)
+        }
+
+        fn from_raw(raw: &[u8], mask: u8) -> Self {
+            let mut bytes = [0u8; 32];
+            for (dst, &src) in bytes.iter_mut().zip(raw.iter()) {
+                *dst = src ^ mask;
+            }
+            Self { mask, bytes }
+        }
+
+        fn to_secret(&self, policy: MemoryLockPolicy) -> SecretBuffer {
+            let mut buf = SecretBuffer::zeroed(32, policy).unwrap();
+            for (dst, &m) in buf.as_mut_slice().iter_mut().zip(self.bytes.iter()) {
+                *dst = m ^ self.mask;
+            }
+            buf
+        }
+    }
+
+    #[inline(never)]
+    fn scrub_test_stack() {
+        let mut scratch = [0u8; 4096];
+        scratch.zeroize();
+        std::hint::black_box(&scratch);
+    }
+
+    #[inline(never)]
+    fn derive_expanded_sentinels(seed_s: &Masked32) -> (Masked32, Masked32) {
+        let res = {
+            let mut seed = Zeroizing::new([0u8; 32]);
+            for (dst, &m) in seed.iter_mut().zip(seed_s.bytes.iter()) {
+                *dst = m ^ seed_s.mask;
+            }
+            let mut az: Zeroizing<[u8; 64]> = Zeroizing::new(Sha512::digest(*seed).into());
+            az[0] &= 0xf8;
+            az[31] &= 0x7f;
+            az[31] |= 0x40;
+            (
+                Masked32::from_raw(&az[..32], 0xB4),
+                Masked32::from_raw(&az[32..], 0xC5),
+            )
+        };
+        scrub_test_stack();
+        res
+    }
+
+    fn count_sentinel_in_process_memory(needle: &Masked32) -> usize {
+        let stack_anchor: u8 = 0;
+        let current_stack_addr = core::ptr::from_ref(&stack_anchor) as usize;
+        let mut read_buf = SecretBuffer::zeroed(64 * 1024 + 32, MemoryLockPolicy::NoLock).unwrap();
+        let self_start = read_buf.as_slice().as_ptr() as usize;
+        let self_end = self_start + read_buf.allocated_bytes();
+
+        let maps = fs::read_to_string("/proc/self/maps").unwrap();
+        let mut mem = File::open("/proc/self/mem").unwrap();
+        let mut total_hits = 0usize;
+
+        let first = needle.bytes[0] ^ needle.mask;
+        let last = needle.bytes[31] ^ needle.mask;
+
+        let mut scan_range = |start: usize, end: usize| {
+            let mut pos = start;
+            let mut carry = 0usize;
+            while pos < end {
+                let cap = read_buf.len() - carry;
+                let to_read = (end - pos).min(cap);
+                if mem.seek(SeekFrom::Start(pos as u64)).is_err() {
+                    break;
+                }
+                let Ok(n) = mem.read(&mut read_buf.as_mut_slice()[carry..carry + to_read]) else {
+                    carry = 0;
+                    pos = pos.saturating_add(4096);
+                    continue;
+                };
+                if n == 0 {
+                    break;
+                }
+                let valid = carry + n;
+                if valid >= 32 {
+                    {
+                        let slice = &read_buf.as_slice()[..valid];
+                        let mut i = 0usize;
+                        while i <= valid - 32 {
+                            if slice[i] == first && slice[i + 31] == last {
+                                let matched = (1..31)
+                                    .all(|j| (slice[i + j] ^ needle.mask) == needle.bytes[j]);
+                                if matched {
+                                    total_hits += 1;
+                                    i += 32;
+                                    continue;
+                                }
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                if valid > 31 {
+                    read_buf.as_mut_slice().copy_within(valid - 31..valid, 0);
+                    carry = 31;
+                } else {
+                    carry = valid;
+                }
+                read_buf.as_mut_slice()[carry..].zeroize();
+                pos = pos.saturating_add(n);
+            }
+            read_buf.as_mut_slice().zeroize();
+        };
+
+        for line in maps.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(range), Some(perms)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let _ = (parts.next(), parts.next(), parts.next());
+            let path = parts.next().unwrap_or("");
+            if !perms.starts_with("rw") || !perms.ends_with('p') {
+                continue;
+            }
+            if matches!(path, "[stack]" | "[vvar]" | "[vdso]" | "[vsyscall]") {
+                continue;
+            }
+            let Some((s, e)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(start), Ok(end)) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
+            else {
+                continue;
+            };
+            if end <= start || (start <= current_stack_addr && current_stack_addr < end) {
+                continue;
+            }
+            if end <= self_start || start >= self_end {
+                scan_range(start, end);
+            } else {
+                if start < self_start {
+                    scan_range(start, self_start);
+                }
+                if self_end < end {
+                    scan_range(self_end, end);
+                }
+            }
+        }
+
+        read_buf.purge();
+        total_hits
+    }
+
+    let _proc_mem_guard = PROC_MEM_SCAN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let policy = MemoryLockPolicy::BestEffort;
+
+    let seed_sentinel = Masked32::from_domain(b"veil-integ-s8-ed25519-seed-v1", 0x41);
+    let (scalar_sentinel, prefix_sentinel) = derive_expanded_sentinels(&seed_sentinel);
+    let x25519_sentinel = Masked32::from_domain(b"veil-integ-s8-v3-x25519-v1", 0x42);
+    let mlkem_d_sentinel = Masked32::from_domain(b"veil-integ-s8-v3-mlkem-d-v1", 0x43);
+    let mlkem_reject_z_sentinel = Masked32::from_domain(b"veil-integ-s8-v3-mlkem-z-v1", 0x44);
+    let v3_ed_sentinel = Masked32::from_domain(b"veil-integ-s8-v3-ed25519-v1", 0x45);
+    let (v3_scalar_sentinel, v3_prefix_sentinel) = derive_expanded_sentinels(&v3_ed_sentinel);
+
+    let msg = b"veil-v1-http-dpop\nPOST\n/v1/keys/rotate";
+    let registry = PurgeRegistry::new();
+    {
+        let sk = Ed25519SigningKey::from_secret_buffer(seed_sentinel.to_secret(policy)).unwrap();
+        let vk = sk.verifying_key().unwrap();
+        let sig = sk.sign(msg).unwrap();
+        assert!(vk.verify_strict(msg, &sig).is_ok());
+
+        let mut packed = SecretBuffer::zeroed(PACKED_V3_KEYSTORE_PLAINTEXT_LEN, policy).unwrap();
+        {
+            let slice = packed.as_mut_slice();
+            for (dst, &m) in slice[0..32].iter_mut().zip(x25519_sentinel.bytes.iter()) {
+                *dst = m ^ x25519_sentinel.mask;
+            }
+            for (dst, &m) in slice[32..64].iter_mut().zip(mlkem_d_sentinel.bytes.iter()) {
+                *dst = m ^ mlkem_d_sentinel.mask;
+            }
+            for (dst, &m) in slice[64..96]
+                .iter_mut()
+                .zip(mlkem_reject_z_sentinel.bytes.iter())
+            {
+                *dst = m ^ mlkem_reject_z_sentinel.mask;
+            }
+            for (dst, &m) in slice[96..128].iter_mut().zip(v3_ed_sentinel.bytes.iter()) {
+                *dst = m ^ v3_ed_sentinel.mask;
+            }
+        }
+        let _hpk = derive_hybrid_public_key_from_packed_v3(&packed).unwrap();
+        let v3_vk = ed25519_verifying_key_from_packed_v3(&packed).unwrap();
+        let v3_sig = ed25519_sign_with_packed_v3(&packed, msg).unwrap();
+        assert!(v3_vk.verify_strict(msg, &v3_sig).is_ok());
+
+        // Positive control for live pinned seeds; expanded SHA-512 scalars must already be scrubbed.
+        assert!(count_sentinel_in_process_memory(&seed_sentinel) >= 1);
+        assert!(count_sentinel_in_process_memory(&x25519_sentinel) >= 1);
+        assert!(count_sentinel_in_process_memory(&mlkem_d_sentinel) >= 1);
+        assert!(count_sentinel_in_process_memory(&mlkem_reject_z_sentinel) >= 1);
+        assert!(count_sentinel_in_process_memory(&v3_ed_sentinel) >= 1);
+        assert_eq!(count_sentinel_in_process_memory(&scalar_sentinel), 0);
+        assert_eq!(count_sentinel_in_process_memory(&prefix_sentinel), 0);
+        assert_eq!(count_sentinel_in_process_memory(&v3_scalar_sentinel), 0);
+        assert_eq!(count_sentinel_in_process_memory(&v3_prefix_sentinel), 0);
+
+        let _h_sk = registry.register_secret(sk);
+        let _h_packed = registry.register_secret(packed);
+        let report = registry.on_file_close();
+        assert_eq!(report.purged_targets, 2);
+    }
+
+    for s in [
+        &seed_sentinel,
+        &scalar_sentinel,
+        &prefix_sentinel,
+        &x25519_sentinel,
+        &mlkem_d_sentinel,
+        &mlkem_reject_z_sentinel,
+        &v3_ed_sentinel,
+        &v3_scalar_sentinel,
+        &v3_prefix_sentinel,
+    ] {
+        assert_eq!(count_sentinel_in_process_memory(s), 0);
+    }
+}

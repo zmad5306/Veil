@@ -462,8 +462,10 @@ async fn team_workspace_o1_onboarding_access_restricted_isolation_and_add_device
 
     // User B creates opaque workspace (deferred sync until owner role assigned, then mount syncs).
     h.advance_totp_window();
-    let mut ws_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user_b.totp_secret)]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&user_b.totp_secret),
+        user_b.passphrase.clone(),
+    ]);
     let ws_out = h
         .run_cli(
             &user_b.config_dir,
@@ -474,6 +476,7 @@ async fn team_workspace_o1_onboarding_access_restricted_isolation_and_add_device
                 "--name",
                 "Engineering Team Pool",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -486,8 +489,10 @@ async fn team_workspace_o1_onboarding_access_restricted_isolation_and_add_device
     h.assign_role(&mut admin, &workspace_id, &user_b.user_id, "owner")
         .await;
     h.advance_totp_window();
-    let mut mount_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user_b.totp_secret)]);
+    let mut mount_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&user_b.totp_secret),
+        user_b.passphrase.clone(),
+    ]);
     let mount_out = h
         .run_cli(
             &user_b.config_dir,
@@ -498,6 +503,7 @@ async fn team_workspace_o1_onboarding_access_restricted_isolation_and_add_device
                 "--workspace-id",
                 &workspace_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut mount_in,
         )
@@ -825,7 +831,31 @@ async fn team_workspace_o1_onboarding_access_restricted_isolation_and_add_device
     assert_eq!(upd_json["new_key_version"], 2);
     assert_eq!(upd_json["stored_new_envelopes"], 0);
 
-    // User B enrolls a second device (`dev_b_laptop2`) and runs `veil workspace add-device` (O(1), idempotent)!
+    // User B enrolls a second device (`dev_b_laptop2`) in its own config_dir (independent
+    // device-bound session) and runs `veil workspace add-device` (O(1), idempotent)!
+    let dev2_config_dir = h.work_dir.path().join("cfg_owner_b_laptop2");
+    fs::create_dir_all(&dev2_config_dir).unwrap();
+    h.advance_totp_window();
+    let mut dev2_login_in = ScriptedSecretInput::from_stdin_lines([
+        "OwnerBPass!2026".to_owned(),
+        h.generate_totp_code(&user_b.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &dev2_config_dir,
+            &[
+                "--json",
+                "login",
+                "--email",
+                "owner_b@veil.test",
+                "--password-stdin",
+                "--totp-stdin",
+            ],
+            &mut dev2_login_in,
+        )
+        .await
+        .unwrap();
+
     h.advance_totp_window();
     let dev2_pass = "OwnerBDevice2Pass!2026";
     let mut dev2_in = ScriptedSecretInput::from_stdin_lines([
@@ -834,7 +864,7 @@ async fn team_workspace_o1_onboarding_access_restricted_isolation_and_add_device
     ]);
     let _ = h
         .run_cli(
-            &user_b.config_dir,
+            &dev2_config_dir,
             &[
                 "--json",
                 "device",
@@ -888,7 +918,7 @@ async fn team_workspace_o1_onboarding_access_restricted_isolation_and_add_device
     ]);
     let dev2_open = h
         .run_cli(
-            &user_b.config_dir,
+            &dev2_config_dir,
             &[
                 "--json",
                 "open",
@@ -959,8 +989,10 @@ async fn wkek_rotation_revocation_historical_continuity_and_eager_rotate_all() {
 
     // Owner B creates workspace & mounts.
     h.advance_totp_window();
-    let mut ws_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user_b.totp_secret)]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&user_b.totp_secret),
+        user_b.passphrase.clone(),
+    ]);
     let workspace_id = h
         .run_cli(
             &user_b.config_dir,
@@ -971,6 +1003,7 @@ async fn wkek_rotation_revocation_historical_continuity_and_eager_rotate_all() {
                 "--name",
                 "Rotation Continuity WS",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -983,8 +1016,10 @@ async fn wkek_rotation_revocation_historical_continuity_and_eager_rotate_all() {
     h.assign_role(&mut admin, &workspace_id, &user_b.user_id, "owner")
         .await;
     h.advance_totp_window();
-    let mut m_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user_b.totp_secret)]);
+    let mut m_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&user_b.totp_secret),
+        user_b.passphrase.clone(),
+    ]);
     let _ = h
         .run_cli(
             &user_b.config_dir,
@@ -995,6 +1030,7 @@ async fn wkek_rotation_revocation_historical_continuity_and_eager_rotate_all() {
                 "--workspace-id",
                 &workspace_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut m_in,
         )
@@ -1591,8 +1627,10 @@ async fn m5_followup_cli_403_fail_closed_409_codes_rotate_all_403_and_lost_updat
 
     // Owner creates and mounts workspace.
     h.advance_totp_window();
-    let mut create_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&owner.totp_secret)]);
+    let mut create_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&owner.totp_secret),
+        owner.passphrase.clone(),
+    ]);
     let ws_json = h
         .run_cli(
             &owner.config_dir,
@@ -1603,6 +1641,7 @@ async fn m5_followup_cli_403_fail_closed_409_codes_rotate_all_403_and_lost_updat
                 "--name",
                 "M5 Followup Security WS",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_in,
         )
@@ -1616,8 +1655,10 @@ async fn m5_followup_cli_403_fail_closed_409_codes_rotate_all_403_and_lost_updat
         .await;
 
     h.advance_totp_window();
-    let mut mount_in =
-        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&owner.totp_secret)]);
+    let mut mount_in = ScriptedSecretInput::from_stdin_lines([
+        h.generate_totp_code(&owner.totp_secret),
+        owner.passphrase.clone(),
+    ]);
     let _ = h
         .run_cli(
             &owner.config_dir,
@@ -1628,6 +1669,7 @@ async fn m5_followup_cli_403_fail_closed_409_codes_rotate_all_403_and_lost_updat
                 "--workspace-id",
                 &workspace_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut mount_in,
         )

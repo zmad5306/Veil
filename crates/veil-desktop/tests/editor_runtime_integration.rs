@@ -648,7 +648,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
     // Create workspace via CLI and grant Alice `editor` and Bob `viewer` (`ViewOnly`).
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let ws = harness
         .run_cli(
             &alice_cfg,
@@ -658,6 +658,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
                 "--name",
                 "Board Docs",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -1430,7 +1431,7 @@ async fn open_session_toctou_lock_and_close_races_fail_closed_with_zero_stranded
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let ws = harness
         .run_cli(
             &alice_cfg,
@@ -1440,6 +1441,7 @@ async fn open_session_toctou_lock_and_close_races_fail_closed_with_zero_stranded
                 "--name",
                 "TOCTOU Workspace",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -1841,7 +1843,7 @@ async fn direct_login_account_switch_purges_and_stops_prior_user_editor_backend(
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let ws = harness
         .run_cli(
             &alice_cfg,
@@ -1851,6 +1853,7 @@ async fn direct_login_account_switch_purges_and_stops_prior_user_editor_backend(
                 "--name",
                 "Switch Workspace",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -2280,7 +2283,7 @@ async fn editor_runtime_enforces_mandatory_watermark_and_fail_closed_across_open
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut create_stdin = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut create_stdin = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -2292,6 +2295,7 @@ async fn editor_runtime_enforces_mandatory_watermark_and_fail_closed_across_open
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_stdin,
         )
@@ -2485,7 +2489,7 @@ async fn expired_access_token_and_capability_claim_purge_and_fail_closed_in_edit
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut create_stdin = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut create_stdin = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -2497,6 +2501,7 @@ async fn expired_access_token_and_capability_claim_purge_and_fail_closed_in_edit
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_stdin,
         )
@@ -2766,7 +2771,7 @@ async fn strict_sandbox_posture_fails_closed_and_deflate_docx_preserves_formatti
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut create_stdin = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut create_stdin = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -2778,6 +2783,7 @@ async fn strict_sandbox_posture_fails_closed_and_deflate_docx_preserves_formatti
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_stdin,
         )
@@ -3055,7 +3061,7 @@ async fn editor_runtime_attach_hooks_teardown_fail_closed_on_display_loss_and_wa
         .await;
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut create_stdin = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut create_stdin = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -3067,6 +3073,7 @@ async fn editor_runtime_attach_hooks_teardown_fail_closed_on_display_loss_and_wa
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut create_stdin,
         )

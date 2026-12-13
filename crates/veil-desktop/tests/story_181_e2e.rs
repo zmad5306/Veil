@@ -602,14 +602,27 @@ impl E2eServerEnv {
         (user_id, totp_secret)
     }
 
-    async fn create_workspace(&self, cli_cfg: &Path, totp_secret: &str, name: &str) -> String {
+    async fn create_workspace(
+        &self,
+        cli_cfg: &Path,
+        totp_secret: &str,
+        passphrase: &str,
+        name: &str,
+    ) -> String {
         self.advance_totp_window();
         let code = self.totp_code(totp_secret);
-        let mut input = ScriptedSecretInput::from_stdin_lines([code]);
+        let mut input = ScriptedSecretInput::from_stdin_lines([code, passphrase.to_owned()]);
         let out = self
             .run_cli(
                 cli_cfg,
-                &["workspace", "create", "--name", name, "--totp-stdin"],
+                &[
+                    "workspace",
+                    "create",
+                    "--name",
+                    name,
+                    "--totp-stdin",
+                    "--passphrase-stdin",
+                ],
                 &mut input,
             )
             .await;
@@ -812,7 +825,7 @@ async fn setup_editor_fixture(seed_path: &str, seed_body: &[u8]) -> EditorFixtur
         .await;
 
     let ws_id = env
-        .create_workspace(cfg.path(), &totp, "Story 181 E2E Workspace")
+        .create_workspace(cfg.path(), &totp, passphrase, "Story 181 E2E Workspace")
         .await;
     env.assign_role(&mut admin, &ws_id, &uid, "owner").await;
 
@@ -921,7 +934,11 @@ where
             MemoryLockPolicy::BestEffort,
         )
         .unwrap();
-    let api_client = VeilApiClient::new(&fixture.env.server_url).unwrap();
+    let kp_handle = op_registry.register_secret(keypair);
+    let api_client = VeilApiClient::new(&fixture.env.server_url)
+        .unwrap()
+        .with_clock(fixture.env.cli_clock())
+        .with_dpop_signer(dev_id.clone(), kp_handle.clone());
     let resp = ephemeral_retrieve_verified(
         &api_client,
         &store,
@@ -941,15 +958,18 @@ where
         resp.current_key_version,
     )
     .unwrap();
-    let (wkek_buf, cipher) = veil_cli::envelope_codec::unwrap_workspace_key_from_server(
-        env_wrap,
-        &keypair,
-        &fixture.ws_id,
-        &fixture.device_id,
-        resp.current_key_version,
-        MemoryLockPolicy::BestEffort,
-    )
-    .unwrap();
+    let (wkek_buf, cipher) = kp_handle
+        .with_lock(|kp| {
+            veil_cli::envelope_codec::unwrap_workspace_key_from_server(
+                env_wrap,
+                kp,
+                &fixture.ws_id,
+                &fixture.device_id,
+                resp.current_key_version,
+                MemoryLockPolicy::BestEffort,
+            )
+        })
+        .unwrap();
     let wkek = PayloadKey::from_secret_buffer(wkek_buf).unwrap();
     let crypto_ws_id = CryptoWsId::parse(&fixture.ws_id).unwrap();
     let enc = EncryptedWorkspaceManifest::from_bytes(&raw_manifest).unwrap();
@@ -1019,7 +1039,11 @@ async fn read_raw_manifest(fixture: &EditorFixture) -> WorkspaceManifest {
             MemoryLockPolicy::BestEffort,
         )
         .unwrap();
-    let api_client = VeilApiClient::new(&fixture.env.server_url).unwrap();
+    let kp_handle = op_registry.register_secret(keypair);
+    let api_client = VeilApiClient::new(&fixture.env.server_url)
+        .unwrap()
+        .with_clock(fixture.env.cli_clock())
+        .with_dpop_signer(dev_id.clone(), kp_handle.clone());
     let resp = ephemeral_retrieve_verified(
         &api_client,
         &store,
@@ -1039,15 +1063,18 @@ async fn read_raw_manifest(fixture: &EditorFixture) -> WorkspaceManifest {
         resp.current_key_version,
     )
     .unwrap();
-    let (wkek_buf, _cipher) = veil_cli::envelope_codec::unwrap_workspace_key_from_server(
-        env_wrap,
-        &keypair,
-        &fixture.ws_id,
-        &fixture.device_id,
-        resp.current_key_version,
-        MemoryLockPolicy::BestEffort,
-    )
-    .unwrap();
+    let (wkek_buf, _cipher) = kp_handle
+        .with_lock(|kp| {
+            veil_cli::envelope_codec::unwrap_workspace_key_from_server(
+                env_wrap,
+                kp,
+                &fixture.ws_id,
+                &fixture.device_id,
+                resp.current_key_version,
+                MemoryLockPolicy::BestEffort,
+            )
+        })
+        .unwrap();
     let wkek = PayloadKey::from_secret_buffer(wkek_buf).unwrap();
     let crypto_ws_id = CryptoWsId::parse(&fixture.ws_id).unwrap();
     let enc = EncryptedWorkspaceManifest::from_bytes(&raw_manifest).unwrap();
@@ -2981,7 +3008,12 @@ async fn t2_security_gates_viewonly_locked_inline_passphrase_totp_continuity_and
         .await;
 
     let ws_id = env
-        .create_workspace(owner_cfg.path(), &owner_totp, "Security Gate Vault")
+        .create_workspace(
+            owner_cfg.path(),
+            &owner_totp,
+            "OwnerSecVault!2026",
+            "Security Gate Vault",
+        )
         .await;
     env.assign_role(&mut admin, &ws_id, &owner_uid, "owner")
         .await;
@@ -4529,7 +4561,12 @@ async fn t4_legal_discovery_nested_archive_and_readonly_auditor() {
         .await;
 
     let ws_id = env
-        .create_workspace(counsel_cfg.path(), &counsel_totp, "Matter 2026-042")
+        .create_workspace(
+            counsel_cfg.path(),
+            &counsel_totp,
+            "CounselVault!2026",
+            "Matter 2026-042",
+        )
         .await;
     env.assign_role(&mut admin, &ws_id, &counsel_uid, "owner")
         .await;

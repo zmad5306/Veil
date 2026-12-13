@@ -13,23 +13,40 @@
 
 use core::fmt;
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use rand::RngCore as _;
+use rand::rngs::OsRng;
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy as RedirectPolicy;
-use reqwest::{Client, Method, Response, Url};
+use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use veil_core::dpop::{
+    DPOP_NONCE_LEN, build_http_dpop_transcript, canonicalize_dpop_path_and_query,
+    canonicalize_dpop_query_pairs, encode_b64url_nopad, format_dpop_proof_header,
+};
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
+use veil_crypto::{CryptoError, SharedSecretHandle};
 use zeroize::Zeroizing;
 
 use crate::capability::{CapabilityAccessMode, CapabilityPublicKeyDto, SignedCapabilityClaimDto};
+use crate::commands::CliClock;
 use crate::error::CliError;
+use crate::keystore::UnlockedDeviceKeypair;
 use crate::secret::SecretText;
 
 /// HTTP header name carrying the fresh TOTP step-up assertion token.
 pub const STEP_UP_HEADER: &str = "x-veil-step-up";
+
+/// HTTP header name carrying the opaque caller device identifier for `DPoP`.
+pub const DEVICE_ID_HEADER: &str = veil_core::dpop::DEVICE_ID_HEADER;
+
+/// HTTP header name carrying the per-request Ed25519 `DPoP` proof (`v1.<ts>.<nonce>.<sig>`).
+pub const DPOP_HEADER: &str = veil_core::dpop::DPOP_HEADER;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
@@ -209,6 +226,9 @@ pub struct DeviceKeyDto {
     /// (present iff `algorithm == "x25519-mlkem768"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key_mlkem768_b64: Option<String>,
+    /// Standard Base64-encoded 32-byte Ed25519 `DPoP` verifying key (`DPK_d`, present for v3 devices).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_ed25519_b64: Option<String>,
     /// Device trust posture (`untrusted`, `trusted`, `managed`).
     pub trust_posture: String,
     /// Server-controlled hardware isolation posture (`software_only` by default).
@@ -683,6 +703,9 @@ pub struct UserDevicePublicKeyDto {
     /// (present iff `algorithm == "x25519-mlkem768"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key_mlkem768_b64: Option<String>,
+    /// Standard Base64-encoded 32-byte Ed25519 `DPoP` verifying key (`DPK_d`, present for v3 devices).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_ed25519_b64: Option<String>,
     /// Device trust posture.
     pub trust_posture: String,
     /// Server-controlled hardware isolation posture (`software_only` by default).
@@ -707,6 +730,20 @@ pub struct UserDevicePublicKeysResponseDto {
     /// Indicates whether the server truncated this page and more devices remain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
+}
+
+/// Inline Ed25519 self-proof-of-possession material sent on `POST /v1/devices/enroll`
+/// for Keystore v3 devices (ADR-005 §3.3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceSelfPopProof<'a> {
+    /// Standard Base64-encoded 32-byte Ed25519 `DPoP` verifying key (`DPK_d`).
+    pub public_key_ed25519_b64: &'a str,
+    /// UTC Unix timestamp (seconds) bound into the binary self-PoP transcript.
+    pub ts_unix_secs: i64,
+    /// Standard Base64-encoded 16-byte random nonce bound into the binary self-PoP transcript.
+    pub nonce_b64: &'a str,
+    /// Standard Base64-encoded 64-byte Ed25519 signature over the canonical self-PoP transcript.
+    pub sig_b64: &'a str,
 }
 
 // ---------------------------------------------------------------------------
@@ -742,6 +779,14 @@ struct DeviceEnrollPayload<'a> {
     algorithm: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     public_key_mlkem768_b64: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_key_ed25519_b64: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_self_pop_ts_unix_secs: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_self_pop_nonce_b64: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_self_pop_sig_b64: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<&'a str>,
 }
@@ -825,6 +870,23 @@ struct ServerErrorBody {
     message: String,
     #[serde(default)]
     retry_after_seconds: Option<u64>,
+    #[serde(default)]
+    server_time_utc: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone)]
+struct DpopAuthContext {
+    device_id: DeviceId,
+    keypair: SharedSecretHandle<UnlockedDeviceKeypair>,
+}
+
+impl fmt::Debug for DpopAuthContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DpopAuthContext")
+            .field("device_id", &self.device_id)
+            .field("keypair", &"[REDACTED]")
+            .finish()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -832,10 +894,29 @@ struct ServerErrorBody {
 // ---------------------------------------------------------------------------
 
 /// Async HTTP client for the Veil Orchestration Server.
-#[derive(Debug, Clone)]
+///
+/// Shallow-cloning via [`Self::with_dpop_signer`] or [`Self::with_clock`] reuses the underlying
+/// connection pool and shared `clock_offset_secs` skew calibration.
+#[derive(Clone)]
 pub struct VeilApiClient {
     base_url: String,
     http: Client,
+    dpop: Option<DpopAuthContext>,
+    clock: CliClock,
+    clock_offset_secs: Arc<AtomicI64>,
+}
+
+impl fmt::Debug for VeilApiClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VeilApiClient")
+            .field("base_url", &self.base_url)
+            .field("dpop", &self.dpop)
+            .field(
+                "clock_offset_secs",
+                &self.clock_offset_secs.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl VeilApiClient {
@@ -843,7 +924,7 @@ impl VeilApiClient {
     ///
     /// # Transport Security
     /// - Automatic HTTP redirects are disabled (`Policy::none()`) so custom headers
-    ///   (`X-Veil-Step-Up`) and credential JSON bodies are never forwarded across redirects.
+    ///   (`X-Veil-Step-Up`, `X-Veil-DPoP`) and credential JSON bodies are never forwarded across redirects.
     /// - Plaintext `http://` is permitted strictly for loopback addresses (`localhost`,
     ///   `127.0.0.0/8`, `[::1]`); all remote endpoints must use `https://`.
     pub fn new(server_url: &str) -> Result<Self, CliError> {
@@ -860,7 +941,77 @@ impl VeilApiClient {
         Ok(Self {
             base_url: normalized,
             http,
+            dpop: None,
+            clock: Arc::new(Utc::now),
+            clock_offset_secs: Arc::new(AtomicI64::new(0)),
         })
+    }
+
+    /// Returns a shallow clone configured to sign per-request `X-Veil-Device-Id` + `X-Veil-DPoP`
+    /// proofs using `keypair` (when unlocked from a v3 keystore). Shares the connection pool
+    /// and clock-skew offset calibration with `self`.
+    #[must_use]
+    pub fn with_dpop_signer(
+        &self,
+        device_id: DeviceId,
+        keypair: SharedSecretHandle<UnlockedDeviceKeypair>,
+    ) -> Self {
+        let mut cloned = self.clone();
+        cloned.dpop = Some(DpopAuthContext { device_id, keypair });
+        cloned
+    }
+
+    /// Returns a shallow clone with any attached `DPoP` signer cleared.
+    #[must_use]
+    pub fn without_dpop_signer(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.dpop = None;
+        cloned
+    }
+
+    /// Attaches a `DPoP` signer in place on this client handle.
+    pub fn set_dpop_signer(
+        &mut self,
+        device_id: DeviceId,
+        keypair: SharedSecretHandle<UnlockedDeviceKeypair>,
+    ) {
+        self.dpop = Some(DpopAuthContext { device_id, keypair });
+    }
+
+    /// Clears any attached `DPoP` signer in place on this client handle.
+    pub fn clear_dpop_signer(&mut self) {
+        self.dpop = None;
+    }
+
+    /// Returns a shallow clone using `clock` for `DPoP` proof timestamps and skew calibration.
+    #[must_use]
+    pub fn with_clock(&self, clock: CliClock) -> Self {
+        let mut cloned = self.clone();
+        cloned.clock = clock;
+        cloned
+    }
+
+    /// Calibrates the shared client-to-server clock offset (`server_now - local_now` in seconds)
+    /// from an authoritative `server_time_utc` timestamp (e.g., from `GET /v1/auth/me` or
+    /// `401 DPOP_CLOCK_SKEW_EXCEEDED`).
+    pub fn record_server_time_utc(&self, server_time: DateTime<Utc>) {
+        let local_now = (self.clock)().timestamp();
+        let offset = server_time.timestamp().saturating_sub(local_now);
+        self.clock_offset_secs.store(offset, Ordering::Relaxed);
+    }
+
+    /// Returns the currently calibrated clock offset in seconds (`server_now - local_now`).
+    #[must_use]
+    pub fn clock_offset_secs(&self) -> i64 {
+        self.clock_offset_secs.load(Ordering::Relaxed)
+    }
+
+    /// Returns the skew-adjusted UTC Unix timestamp in seconds (`local_now + clock_offset_secs`).
+    #[must_use]
+    pub fn now_adjusted_unix_secs(&self) -> i64 {
+        (self.clock)()
+            .timestamp()
+            .saturating_add(self.clock_offset_secs.load(Ordering::Relaxed))
     }
 
     /// Returns the normalized Orchestration Server base URL.
@@ -902,12 +1053,23 @@ impl VeilApiClient {
     }
 
     /// Rotates a session token pair via `POST /v1/auth/refresh`.
+    ///
+    /// When a v3 `DPoP` signer is attached, signs `X-Veil-Device-Id` + `X-Veil-DPoP` with
+    /// empty access-token hash (`SHA-256(b"")`) and raw JSON body hash per ADR-005 §3.3.1.
     pub async fn refresh(&self, refresh_token: &SecretText) -> Result<IssuedSessionDto, CliError> {
         let payload = RefreshTokenPayload {
             refresh_token: refresh_token.expose_secret(),
         };
         let resp = self
-            .send_json(Method::POST, "/v1/auth/refresh", None, None, &payload)
+            .send_json_with_options(
+                Method::POST,
+                "/v1/auth/refresh",
+                &[],
+                None,
+                None,
+                true,
+                &payload,
+            )
             .await?;
         parse_json_response(resp).await
     }
@@ -934,12 +1096,17 @@ impl VeilApiClient {
         Ok(())
     }
 
-    /// Retrieves active session profile metadata via `GET /v1/auth/me`.
+    /// Retrieves active session profile metadata via `GET /v1/auth/me` and calibrates
+    /// `clock_offset_secs` whenever `server_time_utc` is present.
     pub async fn me(&self, access_token: &SecretText) -> Result<SessionProfileDto, CliError> {
         let resp = self
             .send_empty(Method::GET, "/v1/auth/me", Some(access_token), None)
             .await?;
-        parse_json_response(resp).await
+        let profile: SessionProfileDto = parse_json_response(resp).await?;
+        if let Some(server_time) = profile.server_time_utc {
+            self.record_server_time_utc(server_time);
+        }
+        Ok(profile)
     }
 
     /// Initiates RFC 6238 TOTP MFA enrollment via `POST /v1/auth/totp/enroll`
@@ -1036,7 +1203,8 @@ impl VeilApiClient {
     /// both Post-Quantum Hybrid (`"x25519-mlkem768"` + 1,184B `public_key_mlkem768_b64`)
     /// and legacy classical (`"x25519"`) devices.
     ///
-    /// Strictly transmits ONLY public keys, `device_id`, `algorithm`, and optional `label`.
+    /// For Keystore v3 devices with Ed25519 `DPoP` self-PoP, use
+    /// [`Self::enroll_device_with_self_pop`].
     #[allow(clippy::too_many_arguments)]
     pub async fn enroll_device_with_algorithm(
         &self,
@@ -1048,19 +1216,56 @@ impl VeilApiClient {
         public_key_mlkem768_b64: Option<&str>,
         label: Option<&str>,
     ) -> Result<DeviceKeyDto, CliError> {
+        self.enroll_device_with_self_pop(
+            access_token,
+            step_up_token,
+            device_id,
+            public_key_b64,
+            algorithm,
+            public_key_mlkem768_b64,
+            None,
+            label,
+        )
+        .await
+    }
+
+    /// Enrolls a client's device public key(s) and optional Keystore v3 Ed25519 `DPoP` inline
+    /// self-proof-of-possession via `POST /v1/devices/enroll`.
+    ///
+    /// Strictly transmits ONLY public keys, `device_id`, `algorithm`, inline self-PoP fields,
+    /// and optional `label`, and intentionally omits `X-Veil-DPoP` because enrollment proves
+    /// possession inline via `device_self_pop_sig_b64` (ADR-005 §3.3.3).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enroll_device_with_self_pop(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        device_id: &DeviceId,
+        public_key_b64: &str,
+        algorithm: Option<&str>,
+        public_key_mlkem768_b64: Option<&str>,
+        self_pop: Option<DeviceSelfPopProof<'_>>,
+        label: Option<&str>,
+    ) -> Result<DeviceKeyDto, CliError> {
         let payload = DeviceEnrollPayload {
             device_id: device_id.as_str(),
             public_key_b64,
             algorithm,
             public_key_mlkem768_b64,
+            public_key_ed25519_b64: self_pop.map(|p| p.public_key_ed25519_b64),
+            device_self_pop_ts_unix_secs: self_pop.map(|p| p.ts_unix_secs),
+            device_self_pop_nonce_b64: self_pop.map(|p| p.nonce_b64),
+            device_self_pop_sig_b64: self_pop.map(|p| p.sig_b64),
             label,
         };
         let resp = self
-            .send_json(
+            .send_json_with_options(
                 Method::POST,
                 "/v1/devices/enroll",
+                &[],
                 Some(access_token),
                 step_up_token,
+                false,
                 &payload,
             )
             .await?;
@@ -1180,28 +1385,21 @@ impl VeilApiClient {
         include_revoked: bool,
     ) -> Result<WorkspaceRolesListDto, CliError> {
         let path = format!("/v1/policies/{}/roles", workspace_id.as_str());
-        let headers = build_auth_headers(Some(access_token), step_up_token)?;
-        let url = format!("{}{path}", self.base_url);
         let query_pairs = [(
             "include_revoked",
-            if include_revoked { "true" } else { "false" },
+            if include_revoked { "true" } else { "false" }.to_owned(),
         )];
-
         let resp = self
-            .http
-            .request(Method::GET, &url)
-            .headers(headers)
-            .query(&query_pairs)
-            .send()
-            .await
-            .map_err(|err| sanitize_reqwest_error(&path, &err))?;
-
-        tracing::debug!(
-            method = "GET",
-            path = path.as_str(),
-            status = resp.status().as_u16(),
-            "received server response"
-        );
+            .send_request(
+                Method::GET,
+                &path,
+                &query_pairs,
+                Some(access_token),
+                step_up_token,
+                true,
+                None,
+            )
+            .await?;
         parse_json_response(resp).await
     }
 
@@ -1547,8 +1745,6 @@ impl VeilApiClient {
         offset: Option<u64>,
     ) -> Result<UserDevicePublicKeysResponseDto, CliError> {
         let path = format!("/v1/users/{}/devices/public-keys", target_user_id.as_str());
-        let headers = build_auth_headers(Some(access_token), step_up_token)?;
-        let url = format!("{}{path}", self.base_url);
         let mut query_pairs: Vec<(&str, String)> = vec![
             ("workspace_id", workspace_id.as_str().to_owned()),
             ("device_id", caller_device_id.as_str().to_owned()),
@@ -1564,20 +1760,16 @@ impl VeilApiClient {
         }
 
         let resp = self
-            .http
-            .request(Method::GET, &url)
-            .headers(headers)
-            .query(&query_pairs)
-            .send()
-            .await
-            .map_err(|err| sanitize_reqwest_error(&path, &err))?;
-
-        tracing::debug!(
-            method = "GET",
-            path = path.as_str(),
-            status = resp.status().as_u16(),
-            "received server response"
-        );
+            .send_request(
+                Method::GET,
+                &path,
+                &query_pairs,
+                Some(access_token),
+                step_up_token,
+                true,
+                None,
+            )
+            .await?;
         parse_json_response(resp).await
     }
 
@@ -1620,23 +1812,17 @@ impl VeilApiClient {
         access_token: Option<&SecretText>,
         step_up_token: Option<&SecretText>,
     ) -> Result<Response, CliError> {
-        let headers = build_auth_headers(access_token, step_up_token)?;
-        let url = format!("{}{path}", self.base_url);
-        let resp = self
-            .http
-            .request(method.clone(), &url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|err| sanitize_reqwest_error(path, &err))?;
-
-        tracing::debug!(
-            method = %method,
-            path = path,
-            status = resp.status().as_u16(),
-            "received server response"
-        );
-        Ok(resp)
+        let attach_dpop = access_token.is_some();
+        self.send_request(
+            method,
+            path,
+            &[],
+            access_token,
+            step_up_token,
+            attach_dpop,
+            None,
+        )
+        .await
     }
 
     async fn send_json<T: Serialize>(
@@ -1647,32 +1833,246 @@ impl VeilApiClient {
         step_up_token: Option<&SecretText>,
         payload: &T,
     ) -> Result<Response, CliError> {
-        let mut headers = build_auth_headers(access_token, step_up_token)?;
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
+        let attach_dpop = access_token.is_some();
+        self.send_json_with_options(
+            method,
+            path,
+            &[],
+            access_token,
+            step_up_token,
+            attach_dpop,
+            payload,
+        )
+        .await
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn send_json_with_options<T: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        query_pairs: &[(&str, String)],
+        access_token: Option<&SecretText>,
+        step_up_token: Option<&SecretText>,
+        attach_dpop: bool,
+        payload: &T,
+    ) -> Result<Response, CliError> {
         let body_bytes = Zeroizing::new(serde_json::to_vec(payload).map_err(|_| {
             CliError::Serialization(format!("failed to encode request body for {path}"))
         })?);
-        let url = format!("{}{path}", self.base_url);
-        let resp = self
-            .http
-            .request(method.clone(), &url)
-            .headers(headers)
-            .body(body_bytes.as_slice().to_vec())
-            .send()
-            .await
-            .map_err(|err| sanitize_reqwest_error(path, &err))?;
+        self.send_request(
+            method,
+            path,
+            query_pairs,
+            access_token,
+            step_up_token,
+            attach_dpop,
+            Some(body_bytes),
+        )
+        .await
+    }
 
-        tracing::debug!(
-            method = %method,
-            path = path,
-            status = resp.status().as_u16(),
-            "received server response"
-        );
-        Ok(resp)
+    /// Unified HTTP transport pipeline used by EVERY endpoint on [`VeilApiClient`].
+    ///
+    /// Guarantees:
+    /// - Exact RFC 3986 path+query canonicalization via [`canonicalize_dpop_query_pairs`] and
+    ///   [`canonicalize_dpop_path_and_query`] so the transmitted URL and signed `DPoP` transcript
+    ///   match `veil-server` byte-for-byte.
+    /// - Uniform `X-Veil-Device-Id` + `X-Veil-DPoP` signing whenever `attach_dpop` is `true`
+    ///   and a v3 signing keypair is attached (marking `Authorization`, `X-Veil-Step-Up`, and
+    ///   `X-Veil-DPoP` as sensitive headers).
+    /// - Automatic single-retry clock-skew calibration on `401 DPOP_CLOCK_SKEW_EXCEEDED` using
+    ///   `ServerErrorBody.server_time_utc` (or HTTP `Date` fallback).
+    #[allow(clippy::too_many_arguments)]
+    async fn send_request(
+        &self,
+        method: Method,
+        path: &str,
+        query_pairs: &[(&str, String)],
+        access_token: Option<&SecretText>,
+        step_up_token: Option<&SecretText>,
+        attach_dpop: bool,
+        json_body: Option<Zeroizing<Vec<u8>>>,
+    ) -> Result<Response, CliError> {
+        let canonical_query = if query_pairs.is_empty() {
+            String::new()
+        } else {
+            let borrowed: Vec<(&str, &str)> =
+                query_pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            canonicalize_dpop_query_pairs(&borrowed)
+        };
+        let raw_query_opt = (!canonical_query.is_empty()).then_some(canonical_query.as_str());
+        let canonical_target = canonicalize_dpop_path_and_query(path, raw_query_opt)?;
+        let url = format!("{}{canonical_target}", self.base_url);
+
+        let body_slice: &[u8] = json_body.as_deref().map_or(b"", Vec::as_slice);
+
+        for attempt in 0..2u8 {
+            let mut headers = build_auth_headers(access_token, step_up_token)?;
+            if json_body.is_some() {
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+            }
+
+            let dpop_attached = if attach_dpop {
+                self.maybe_attach_dpop_headers(
+                    &mut headers,
+                    method.as_str(),
+                    &canonical_target,
+                    access_token,
+                    step_up_token,
+                    body_slice,
+                )?
+            } else {
+                false
+            };
+
+            let mut req = self.http.request(method.clone(), &url).headers(headers);
+            if let Some(ref body) = json_body {
+                req = req.body(body.as_slice().to_vec());
+            }
+
+            let resp = req
+                .send()
+                .await
+                .map_err(|err| sanitize_reqwest_error(path, &err))?;
+
+            tracing::debug!(
+                method = %method,
+                path = path,
+                status = resp.status().as_u16(),
+                "received server response"
+            );
+
+            if attempt == 0 && dpop_attached && resp.status() == StatusCode::UNAUTHORIZED {
+                let status = resp.status().as_u16();
+                let fallback_reason = resp
+                    .status()
+                    .canonical_reason()
+                    .unwrap_or("request failed")
+                    .to_owned();
+                let date_header_time = resp
+                    .headers()
+                    .get(header::DATE)
+                    .and_then(|val| val.to_str().ok())
+                    .and_then(|raw| DateTime::parse_from_rfc2822(raw.trim()).ok())
+                    .map(|dt| dt.with_timezone(&Utc));
+
+                let Ok(bytes) =
+                    read_bounded_response_bytes(resp, MAX_API_ERROR_RESPONSE_BYTES).await
+                else {
+                    return Err(CliError::Server {
+                        status,
+                        code: "HTTP_ERROR".to_owned(),
+                        message: fallback_reason,
+                        retry_after_seconds: None,
+                    });
+                };
+
+                if let Ok(env) = serde_json::from_slice::<ServerErrorEnvelope>(bytes.as_slice()) {
+                    if env.error.code == "DPOP_CLOCK_SKEW_EXCEEDED"
+                        && let Some(server_time) = env.error.server_time_utc.or(date_header_time)
+                    {
+                        self.record_server_time_utc(server_time);
+                        continue;
+                    }
+                    return Err(CliError::Server {
+                        status,
+                        code: env.error.code,
+                        message: env.error.message,
+                        retry_after_seconds: env.error.retry_after_seconds,
+                    });
+                }
+
+                return Err(CliError::Server {
+                    status,
+                    code: "HTTP_ERROR".to_owned(),
+                    message: fallback_reason,
+                    retry_after_seconds: None,
+                });
+            }
+
+            return Ok(resp);
+        }
+
+        Err(CliError::Transport(format!(
+            "request retry loop exhausted while calling {path}"
+        )))
+    }
+
+    fn maybe_attach_dpop_headers(
+        &self,
+        headers: &mut HeaderMap,
+        method: &str,
+        canonical_target: &str,
+        access_token: Option<&SecretText>,
+        step_up_token: Option<&SecretText>,
+        raw_body: &[u8],
+    ) -> Result<bool, CliError> {
+        let Some(ref dpop) = self.dpop else {
+            return Ok(false);
+        };
+
+        let raw_access_token: &[u8] = access_token.map_or(b"", |t| {
+            t.expose_secret()
+                .trim_matches(|c| c == ' ' || c == '\t')
+                .as_bytes()
+        });
+        let raw_step_up_token: &[u8] = step_up_token.map_or(b"", |t| {
+            t.expose_secret()
+                .trim_matches(|c| c == ' ' || c == '\t')
+                .as_bytes()
+        });
+
+        let ts_unix_secs = self.now_adjusted_unix_secs().max(0);
+        let ts_ascii = ts_unix_secs.to_string();
+        let mut nonce = [0u8; DPOP_NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce);
+        let nonce_b64url = encode_b64url_nopad(&nonce);
+
+        let maybe_proof: Result<Option<Zeroizing<String>>, CliError> =
+            dpop.keypair.with_lock(|kp| {
+                if kp.is_purged() {
+                    return Err(CliError::Crypto(CryptoError::SecretPurged));
+                }
+                if !kp.has_signing_key() {
+                    // Legacy v1/v2 keystore without an Ed25519 DPoP signing key: omit headers
+                    // so Phase 1/2 rolling upgrades remain backward-compatible.
+                    return Ok(None);
+                }
+
+                let transcript = build_http_dpop_transcript(
+                    method,
+                    canonical_target,
+                    dpop.device_id.as_str(),
+                    &ts_ascii,
+                    &nonce_b64url,
+                    raw_access_token,
+                    raw_step_up_token,
+                    raw_body,
+                );
+                let signature = kp.sign_ed25519(&transcript)?;
+                let proof = format_dpop_proof_header(ts_unix_secs, &nonce, &signature)?;
+                Ok(Some(Zeroizing::new(proof)))
+            });
+
+        let Some(proof) = maybe_proof? else {
+            return Ok(false);
+        };
+
+        let device_id_val = HeaderValue::from_str(dpop.device_id.as_str()).map_err(|_| {
+            CliError::InvalidInput("device_id contains invalid HTTP header characters".to_owned())
+        })?;
+        let mut dpop_val = HeaderValue::from_str(proof.as_str()).map_err(|_| {
+            CliError::InvalidInput("DPoP proof contains invalid HTTP header characters".to_owned())
+        })?;
+        dpop_val.set_sensitive(true);
+
+        headers.insert(HeaderName::from_static(DEVICE_ID_HEADER), device_id_val);
+        headers.insert(HeaderName::from_static(DPOP_HEADER), dpop_val);
+        Ok(true)
     }
 }
 

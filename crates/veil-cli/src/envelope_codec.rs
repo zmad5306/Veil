@@ -313,6 +313,15 @@ pub fn verify_server_device_against_local_keystore(
                 ks.device_id
             )));
         }
+        if ks.has_signing_key()
+            && ks.public_key_signing_b64.as_deref().map(str::trim)
+                != dto.public_key_ed25519_b64.as_deref().map(str::trim)
+        {
+            return Err(CliError::CapabilityDenied(format!(
+                "server Ed25519 DPoP public key mismatch for locally pinned v3 device `{}` (possible DPoP downgrade or key substitution)",
+                ks.device_id
+            )));
+        }
         let local_pk = RecipientDevicePublicKey::from_keystore(&ks)?;
         if local_pk != server_pk {
             return Err(CliError::CapabilityDenied(format!(
@@ -461,7 +470,6 @@ pub fn unwrap_file_dek_from_server(
     }
     let payload_cipher_suite = parse_cipher_suite_str(&dto.payload_cipher_suite)?;
     let wrapped_key = decode_wrapped_key_from_server(dto, EnvelopeScope::File)?;
-    let is_hybrid = wrapped_key.algorithm.is_hybrid();
 
     let envelope = FileKeyEnvelope {
         format_version: KEY_ENVELOPE_VERSION,
@@ -473,30 +481,14 @@ pub fn unwrap_file_dek_from_server(
         wrapped_key,
     };
 
-    let dek = if is_hybrid {
-        let hybrid_kp = client_keypair.hybrid_keypair().ok_or_else(|| {
-            CliError::CapabilityDenied(format!(
-                "device `{expected_device_id}` unlocked a legacy classical v1 keystore and cannot unwrap Post-Quantum Hybrid envelope `{}`",
-                dto.wrap_algorithm
-            ))
-        })?;
-        envelope.unwrap_hybrid_expected(
-            hybrid_kp,
-            expected_workspace_id,
-            expected_resource_id,
-            expected_device_id,
-            expected_key_version,
-            policy,
-        )?
-    } else {
-        envelope.unwrap(
-            client_keypair.x25519_secret_key(),
-            expected_workspace_id,
-            expected_resource_id,
-            expected_device_id,
-            policy,
-        )?
-    };
+    let dek = client_keypair.unwrap_file_envelope(
+        &envelope,
+        expected_workspace_id,
+        expected_resource_id,
+        expected_device_id,
+        expected_key_version,
+        policy,
+    )?;
     Ok((dek, payload_cipher_suite))
 }
 
@@ -572,7 +564,6 @@ pub fn unwrap_workspace_key_from_server(
     }
     let payload_cipher_suite = parse_cipher_suite_str(&dto.payload_cipher_suite)?;
     let wrapped_key = decode_wrapped_key_from_server(dto, EnvelopeScope::Workspace)?;
-    let is_hybrid = wrapped_key.algorithm.is_hybrid();
 
     let envelope = WorkspaceKeyEnvelope {
         format_version: KEY_ENVELOPE_VERSION,
@@ -582,28 +573,13 @@ pub fn unwrap_workspace_key_from_server(
         wrapped_key,
     };
 
-    let wkek = if is_hybrid {
-        let hybrid_kp = client_keypair.hybrid_keypair().ok_or_else(|| {
-            CliError::CapabilityDenied(format!(
-                "device `{expected_device_id}` unlocked a legacy classical v1 keystore and cannot unwrap Post-Quantum Hybrid envelope `{}`",
-                dto.wrap_algorithm
-            ))
-        })?;
-        envelope.unwrap_hybrid_expected(
-            hybrid_kp,
-            expected_workspace_id,
-            expected_device_id,
-            expected_key_version,
-            policy,
-        )?
-    } else {
-        envelope.unwrap(
-            client_keypair.x25519_secret_key(),
-            expected_workspace_id,
-            expected_device_id,
-            policy,
-        )?
-    };
+    let wkek = client_keypair.unwrap_workspace_envelope(
+        &envelope,
+        expected_workspace_id,
+        expected_device_id,
+        expected_key_version,
+        policy,
+    )?;
     Ok((wkek, payload_cipher_suite))
 }
 
@@ -1701,6 +1677,7 @@ mod tests {
             public_key_b64: ks.public_key_b64.clone(),
             algorithm: ks.algorithm.clone(),
             public_key_mlkem768_b64: ks.public_key_mlkem768_b64.clone(),
+            public_key_ed25519_b64: ks.public_key_signing_b64.clone(),
             trust_posture: "managed".to_owned(),
             hardware_isolation_posture: "unverified".to_owned(),
             label: None,

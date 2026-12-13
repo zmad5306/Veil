@@ -62,7 +62,7 @@ use crate::editor_io::{
 use crate::editor_runtime::{DocxDocument, PptxDocument, PptxSlide, XlsxDocument, XlsxSheet};
 use crate::error::DesktopError;
 use crate::ooxml::{ZIP_METHOD_DEFLATE, serialize_docx, serialize_pptx, serialize_xlsx};
-use crate::state::DesktopAppState;
+use crate::state::{DesktopAppState, ResolvedDeviceKeypair};
 use crate::workspace_browser::{MAX_TREE_DEPTH, classify_virtual_file};
 
 // ---------------------------------------------------------------------------
@@ -687,6 +687,7 @@ pub(crate) struct PreparedWorkspaceCreateSession {
     initial_display_guard: Option<(Arc<DisplayProtectionManager>, u64)>,
     session_handle: SharedSecretHandle<LocalSession>,
     device_id: DeviceId,
+    resolved_keypair: ResolvedDeviceKeypair,
     mctx: UnlockedManifestContext,
     backend: Arc<dyn StorageBackend>,
     use_restricted: bool,
@@ -741,6 +742,7 @@ impl PreparedWorkspaceCreateSession {
         if let Some(pw_handle) = passphrase_handle {
             pw_handle.purge_now();
         }
+        let dpop_api = state.api_client_for_keypair(&device_id, resolved_keypair.handle());
 
         state.verify_workspace_mutation_continuity(
             active_session_id,
@@ -765,7 +767,6 @@ impl PreparedWorkspaceCreateSession {
             Some(CapabilityAccessMode::Editable),
         )
         .await?;
-        resolved_keypair.release_if_ephemeral();
 
         state.verify_workspace_mutation_continuity(
             active_session_id,
@@ -776,6 +777,7 @@ impl PreparedWorkspaceCreateSession {
         state.ensure_fresh_step_up(active_session_id)?;
 
         let Some(mctx) = mctx_opt else {
+            resolved_keypair.release_if_ephemeral();
             return Err(DesktopError::Config(
                 "workspace manifest not initialized on server".to_owned(),
             ));
@@ -796,6 +798,7 @@ impl PreparedWorkspaceCreateSession {
             let empty_tracked = BTreeSet::new();
             let collected = collect_target_device_pubkeys_with_guard(
                 state,
+                &dpop_api,
                 &session_handle,
                 &core_ws_id,
                 None,
@@ -838,6 +841,7 @@ impl PreparedWorkspaceCreateSession {
             initial_display_guard,
             session_handle,
             device_id,
+            resolved_keypair,
             mctx,
             backend,
             use_restricted,
@@ -1050,11 +1054,12 @@ impl PreparedWorkspaceCreateSession {
         }
 
         // Register opaque resource + wrapped DEK(s) with `veil-server`.
+        let dpop_api =
+            state.api_client_for_keypair(&self.device_id, self.resolved_keypair.handle());
         let create_env_res = {
             let session_snapshot = self.session_handle.with_lock(|s| s.clone());
             let res = if let Some(ref wwd) = workspace_wrapped_dek {
-                state
-                    .api_client()
+                dpop_api
                     .create_workspace_wrapped_resource(
                         &session_snapshot.access_token,
                         session_snapshot.step_up_token.as_ref(),
@@ -1068,8 +1073,7 @@ impl PreparedWorkspaceCreateSession {
                     )
                     .await
             } else {
-                state
-                    .api_client()
+                dpop_api
                     .create_resource_envelopes(
                         &session_snapshot.access_token,
                         session_snapshot.step_up_token.as_ref(),
@@ -1182,6 +1186,7 @@ impl PreparedWorkspaceCreateSession {
     }
 
     pub(crate) fn purge_now(&self) {
+        self.resolved_keypair.release_if_ephemeral();
         self.mctx.purge_now();
         self.op_registry.on_file_close();
     }
@@ -2688,6 +2693,10 @@ mod tests {
             ),
             manifest_cipher: CipherSuite::Aes256Gcm,
         };
+        let test_kp = veil_cli::UnlockedDeviceKeypair::Classical(
+            veil_crypto::ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap(),
+        );
+        let test_kp_handle = op_registry.register_secret(test_kp);
         let prepared = PreparedWorkspaceCreateSession {
             op_registry,
             _purge_guard: purge_guard,
@@ -2701,6 +2710,7 @@ mod tests {
             initial_display_guard,
             session_handle,
             device_id: DeviceId::new("dev_unit_continuity").unwrap(),
+            resolved_keypair: ResolvedDeviceKeypair::from_test_handle(test_kp_handle, true),
             mctx,
             backend: Arc::new(InMemoryBlobStore::new()),
             use_restricted: false,

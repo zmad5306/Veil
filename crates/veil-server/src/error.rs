@@ -6,6 +6,7 @@ use core::fmt;
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use veil_core::CoreError;
 
@@ -28,6 +29,9 @@ pub struct ErrorBody {
     /// Optional retry delay in seconds for rate-limited requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_seconds: Option<u64>,
+    /// Optional authoritative server UTC timestamp (populated on `401 DPOP_CLOCK_SKEW_EXCEEDED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_time_utc: Option<DateTime<Utc>>,
 }
 
 /// Top-level error enum returned by `veil-server` handlers and services.
@@ -49,6 +53,8 @@ pub enum ServerError {
         /// Safe client-facing description.
         message: String,
     },
+    /// Request body exceeded the server's configured byte limit.
+    PayloadTooLarge(String),
     /// Caller failed identity or TOTP authentication.
     Unauthorized(String),
     /// Credentials did not match.
@@ -59,6 +65,23 @@ pub enum ServerError {
     SessionExpired,
     /// Session was explicitly revoked (logout, credential rotation, or account disable).
     SessionRevoked,
+    /// Required per-request `X-Veil-Device-Id` or `X-Veil-DPoP` proof header is missing.
+    DpopProofMissing,
+    /// Per-request `DPoP` proof, duplicate auth/DPoP header, URI canonicalization, or Ed25519 signature is invalid.
+    DpopProofInvalid(String),
+    /// Per-request `DPoP` timestamp exceeded the server's allowed clock-skew window.
+    DpopClockSkewExceeded {
+        /// Authoritative UTC timestamp from the server clock for client skew recovery.
+        server_time_utc: DateTime<Utc>,
+    },
+    /// Per-request `DPoP` nonce was already consumed within its TTL window (replay).
+    DpopReplayDetected,
+    /// `DPoP` device is revoked, nonexistent, or not owned by the authenticated user.
+    DpopDeviceRevoked,
+    /// Body or query `device_id` differed from the cryptographically proved `X-Veil-Device-Id`.
+    DpopDeviceMismatch,
+    /// Session is already bound to a different `sessions.device_id`.
+    DpopSessionDeviceMismatch,
     /// Account is suspended or permanently revoked.
     AccountInactive {
         /// Current non-active account lifecycle status.
@@ -116,11 +139,23 @@ impl ServerError {
             Self::Core(_) => (StatusCode::BAD_REQUEST, "INVALID_REQUEST"),
             Self::BadRequest { code, .. } => (StatusCode::BAD_REQUEST, code),
             Self::Conflict { code, .. } => (StatusCode::CONFLICT, code),
+            Self::PayloadTooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE"),
             Self::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED"),
             Self::InvalidCredentials => (StatusCode::UNAUTHORIZED, "INVALID_CREDENTIALS"),
             Self::SessionInvalid => (StatusCode::UNAUTHORIZED, "SESSION_INVALID"),
             Self::SessionExpired => (StatusCode::UNAUTHORIZED, "SESSION_EXPIRED"),
             Self::SessionRevoked => (StatusCode::UNAUTHORIZED, "SESSION_REVOKED"),
+            Self::DpopProofMissing => (StatusCode::UNAUTHORIZED, "DPOP_PROOF_MISSING"),
+            Self::DpopProofInvalid(_) => (StatusCode::UNAUTHORIZED, "DPOP_PROOF_INVALID"),
+            Self::DpopClockSkewExceeded { .. } => {
+                (StatusCode::UNAUTHORIZED, "DPOP_CLOCK_SKEW_EXCEEDED")
+            }
+            Self::DpopReplayDetected => (StatusCode::UNAUTHORIZED, "DPOP_REPLAY_DETECTED"),
+            Self::DpopDeviceRevoked => (StatusCode::FORBIDDEN, "DPOP_DEVICE_REVOKED"),
+            Self::DpopDeviceMismatch => (StatusCode::FORBIDDEN, "DPOP_DEVICE_MISMATCH"),
+            Self::DpopSessionDeviceMismatch => {
+                (StatusCode::FORBIDDEN, "DPOP_SESSION_DEVICE_MISMATCH")
+            }
             Self::AccountInactive {
                 status: AccountStatus::Suspended,
             } => (StatusCode::FORBIDDEN, "ACCOUNT_SUSPENDED"),
@@ -167,6 +202,10 @@ impl IntoResponse for ServerError {
             } => Some(retry_after_secs),
             _ => None,
         };
+        let server_time_utc = match self {
+            Self::DpopClockSkewExceeded { server_time_utc } => Some(server_time_utc),
+            _ => None,
+        };
 
         if let Self::Internal(detail) = &self {
             tracing::error!(error_code = code, detail = %detail, "internal server error");
@@ -177,6 +216,7 @@ impl IntoResponse for ServerError {
                 code: code.to_owned(),
                 message: self.client_message(),
                 retry_after_seconds,
+                server_time_utc,
             },
         };
 
@@ -187,6 +227,12 @@ impl IntoResponse for ServerError {
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, header_val);
+        }
+        if let Some(ts) = server_time_utc {
+            let formatted = ts.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+            if let Ok(header_val) = HeaderValue::from_str(&formatted) {
+                response.headers_mut().insert(header::DATE, header_val);
+            }
         }
         response
     }
@@ -206,11 +252,31 @@ impl fmt::Display for ServerError {
             | Self::Conflict { message, .. }
             | Self::PolicyDenied { message, .. }
             | Self::TooManyRequests { message, .. } => f.write_str(message),
+            Self::PayloadTooLarge(detail) => write!(f, "payload too large: {detail}"),
             Self::Unauthorized(detail) => write!(f, "unauthorized: {detail}"),
             Self::InvalidCredentials => f.write_str("invalid username or password"),
             Self::SessionInvalid => f.write_str("invalid session token"),
             Self::SessionExpired => f.write_str("session has expired"),
             Self::SessionRevoked => f.write_str("session has been revoked"),
+            Self::DpopProofMissing => {
+                f.write_str("device proof-of-possession headers are required")
+            }
+            Self::DpopProofInvalid(detail) => write!(f, "invalid device DPoP proof: {detail}"),
+            Self::DpopClockSkewExceeded { .. } => {
+                f.write_str("device DPoP proof timestamp exceeded allowed clock skew")
+            }
+            Self::DpopReplayDetected => {
+                f.write_str("device DPoP proof nonce has already been used")
+            }
+            Self::DpopDeviceRevoked => {
+                f.write_str("device is revoked, unknown, or not owned by the authenticated user")
+            }
+            Self::DpopDeviceMismatch => {
+                f.write_str("request device_id does not match the DPoP-authenticated device")
+            }
+            Self::DpopSessionDeviceMismatch => {
+                f.write_str("session is already bound to a different device")
+            }
             Self::AccountInactive {
                 status: AccountStatus::Suspended,
             } => f.write_str("account is suspended"),

@@ -112,6 +112,7 @@ struct BrowserTestHarness {
     sync_root: TempDir,
     work_dir: TempDir,
     gate: PathGate,
+    passphrases: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>,
     _server_handle: tokio::task::JoinHandle<()>,
 }
 
@@ -176,6 +177,7 @@ impl BrowserTestHarness {
             sync_root: tempfile::tempdir().unwrap(),
             work_dir: tempfile::tempdir().unwrap(),
             gate,
+            passphrases: std::sync::Mutex::new(std::collections::HashMap::new()),
             _server_handle: server_handle,
         }
     }
@@ -350,6 +352,10 @@ impl BrowserTestHarness {
         passphrase: &str,
     ) -> (String, String) {
         let mut reg_in = ScriptedSecretInput::from_stdin_lines([password]);
+        self.passphrases
+            .lock()
+            .unwrap()
+            .insert(config_dir.to_path_buf(), passphrase.to_owned());
         let reg = self
             .run_cli(
                 config_dir,
@@ -424,13 +430,27 @@ impl BrowserTestHarness {
         name: &str,
         role: &str,
     ) -> String {
+        let passphrase = self
+            .passphrases
+            .lock()
+            .unwrap()
+            .get(cli_cfg)
+            .cloned()
+            .expect("provisioned passphrase for cli_cfg");
         self.advance_totp_window();
         let ws_code = self.generate_totp_code(totp_secret);
-        let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+        let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, passphrase.clone()]);
         let ws_out = self
             .run_cli(
                 cli_cfg,
-                &["workspace", "create", "--name", name, "--totp-stdin"],
+                &[
+                    "workspace",
+                    "create",
+                    "--name",
+                    name,
+                    "--totp-stdin",
+                    "--passphrase-stdin",
+                ],
                 &mut ws_in,
             )
             .await;
@@ -439,7 +459,7 @@ impl BrowserTestHarness {
             .await;
         self.advance_totp_window();
         let mount_code = self.generate_totp_code(totp_secret);
-        let mut mount_in = ScriptedSecretInput::from_stdin_lines([mount_code]);
+        let mut mount_in = ScriptedSecretInput::from_stdin_lines([mount_code, passphrase]);
         let _ = self
             .run_cli(
                 cli_cfg,
@@ -449,6 +469,7 @@ impl BrowserTestHarness {
                     "--workspace-id",
                     &workspace_id,
                     "--totp-stdin",
+                    "--passphrase-stdin",
                 ],
                 &mut mount_in,
             )

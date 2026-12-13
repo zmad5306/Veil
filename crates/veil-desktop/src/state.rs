@@ -1422,6 +1422,15 @@ impl ResolvedDeviceKeypair {
             self.handle.purge_now();
         }
     }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_test_handle(
+        handle: SharedSecretHandle<UnlockedDeviceKeypair>,
+        ephemeral: bool,
+    ) -> Self {
+        Self { handle, ephemeral }
+    }
 }
 
 /// Internal session state slot protected by a short-lived `Mutex` (never held across `.await`).
@@ -1638,7 +1647,7 @@ impl DesktopAppState {
             )));
         }
         config.storage_backend.validate()?;
-        let api = VeilApiClient::new(&config.server_url)?;
+        let api = VeilApiClient::new(&config.server_url)?.with_clock(Arc::clone(&clock));
         let store = SessionStore::new(config.config_dir.clone());
         let session_registry = PurgeRegistry::new();
         let termination_guard = session_registry.termination_guard();
@@ -2765,20 +2774,54 @@ impl DesktopAppState {
         let op_registry = PurgeRegistry::new();
         let _purge_guard = ScopedFileCloseGuard::new(op_registry.clone());
 
-        let Some((refresh_token_handle, expected_session_id, expected_user_id)) =
+        let Some((refresh_token_handle, expected_session_id, expected_user_id, refresh_vault)) =
             self.prepare_refresh_token(initial_session_id, initial_refresh_epoch, &op_registry)?
         else {
             drop(refresh_guard);
             return Ok(self.session_state());
         };
 
+        let (refresh_api, dpop_attached) = match refresh_vault {
+            Some((ref dev_id, ref handle)) if !handle.is_purged() => {
+                (self.api_client_for_keypair(dev_id, handle), true)
+            }
+            _ => (self.api.with_clock(Arc::clone(&self.clock)), false),
+        };
+
         let mut token_snapshot = refresh_token_handle.with_lock(|t| t.clone());
-        let refresh_res = self.api.refresh(&token_snapshot).await;
+        let refresh_res = refresh_api.refresh(&token_snapshot).await;
         token_snapshot.purge();
         refresh_token_handle.purge_now();
         let issued = match refresh_res {
             Ok(issued) => issued,
             Err(err) => {
+                if matches!(
+                    &err,
+                    CliError::Server { status: 401, code, .. } if code == "DPOP_PROOF_MISSING"
+                ) && !dpop_attached
+                {
+                    drop(refresh_guard);
+                    return Err(DesktopError::VaultLocked(
+                        "session is bound to a device; unlock Veil to refresh session".to_owned(),
+                    ));
+                }
+                if matches!(&err, CliError::Crypto(CryptoError::SecretPurged)) {
+                    let still_authenticated = {
+                        let slot = lock_unpoisoned(&self.session);
+                        matches!(
+                            &*slot,
+                            SessionSlot::Authenticated { session_id, .. }
+                                if *session_id == expected_session_id
+                        )
+                    };
+                    if still_authenticated {
+                        drop(refresh_guard);
+                        return Err(DesktopError::VaultLocked(
+                            "local vault keypair was purged; unlock Veil to refresh session"
+                                .to_owned(),
+                        ));
+                    }
+                }
                 let desktop_err = DesktopError::from(err);
                 let force_purge = Self::is_authoritative_refresh_revocation(&desktop_err);
                 self.purge_session_if_matching(expected_session_id, !force_purge);
@@ -2826,6 +2869,8 @@ impl DesktopAppState {
             DesktopError::Server { code, .. }
                 if code.eq_ignore_ascii_case("SESSION_REVOKED")
                     || code.eq_ignore_ascii_case("ACCOUNT_INACTIVE")
+                    || code.eq_ignore_ascii_case("DPOP_DEVICE_REVOKED")
+                    || code.eq_ignore_ascii_case("DPOP_SESSION_DEVICE_MISMATCH")
         )
     }
 
@@ -2889,12 +2934,21 @@ impl DesktopAppState {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn prepare_refresh_token(
         &self,
         initial_session_id: Uuid,
         initial_refresh_epoch: u64,
         op_registry: &PurgeRegistry,
-    ) -> Result<Option<(SharedSecretHandle<SecretText>, Uuid, String)>, DesktopError> {
+    ) -> Result<
+        Option<(
+            SharedSecretHandle<SecretText>,
+            Uuid,
+            String,
+            Option<(DeviceId, SharedSecretHandle<UnlockedDeviceKeypair>)>,
+        )>,
+        DesktopError,
+    > {
         let now = self.now();
         let mut slot = lock_unpoisoned(&self.session);
         match &*slot {
@@ -2914,6 +2968,7 @@ impl DesktopAppState {
                 access_expires_at,
                 refresh_expires_at,
                 refresh_epoch,
+                unlocked_vault,
                 ..
             } => {
                 if *session_id != initial_session_id {
@@ -2954,8 +3009,14 @@ impl DesktopAppState {
                             .to_owned(),
                     ));
                 };
+                let vault_snapshot = unlocked_vault.clone();
                 let token_handle = op_registry.register_secret(refresh_token);
-                Ok(Some((token_handle, *session_id, user_id.clone())))
+                Ok(Some((
+                    token_handle,
+                    *session_id,
+                    user_id.clone(),
+                    vault_snapshot,
+                )))
             }
         }
     }
@@ -3323,11 +3384,12 @@ impl DesktopAppState {
             pw_handle.purge_now();
         }
 
+        let dpop_api = self.api_client_for_keypair(&device_id, resolved_keypair.handle());
         let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
         let retrieved = {
             let session_snapshot = session_handle.with_lock(|v| v.clone());
             let res = veil_cli::ephemeral_retrieve_best_available(
-                &self.api,
+                &dpop_api,
                 &self.store,
                 &session_snapshot,
                 self.config.pinned_capability_key_fingerprint.as_deref(),
@@ -3552,12 +3614,13 @@ impl DesktopAppState {
             pw_handle.purge_now();
         }
 
+        let dpop_api = self.api_client_for_keypair(&device_id, resolved_keypair.handle());
         let retrieved = {
             let session_snapshot = session_handle.with_lock(|v| v.clone());
             let res = match requested_mode {
                 Some(mode) => {
                     ephemeral_retrieve_verified(
-                        &self.api,
+                        &dpop_api,
                         &self.store,
                         &session_snapshot,
                         self.config.pinned_capability_key_fingerprint.as_deref(),
@@ -3571,7 +3634,7 @@ impl DesktopAppState {
                 }
                 None => {
                     veil_cli::ephemeral_retrieve_best_available(
-                        &self.api,
+                        &dpop_api,
                         &self.store,
                         &session_snapshot,
                         self.config.pinned_capability_key_fingerprint.as_deref(),
@@ -3612,7 +3675,7 @@ impl DesktopAppState {
         let unwrapped = {
             let session_snapshot = session_handle.with_lock(|v| v.clone());
             let res = unwrap_document_dek_dual_mode(
-                &self.api,
+                &dpop_api,
                 &self.store,
                 &session_snapshot,
                 self.config.pinned_capability_key_fingerprint.as_deref(),
@@ -3953,10 +4016,10 @@ impl DesktopAppState {
             self.clone_authenticated_session_with_step_up(&op_registry, 0)?;
 
         self.ensure_sharing_session_continuity(expected_session_id, "listing document access")?;
+        let dpop_api = self.require_dpop_or_legacy_api_client(expected_session_id)?;
         let roles_res = {
             let mut session_snapshot = snapshot_session_for_sharing(&session_handle)?;
-            let res = self
-                .api
+            let res = dpop_api
                 .list_workspace_roles(
                     &session_snapshot.access_token,
                     session_snapshot.step_up_token.as_ref(),
@@ -3968,7 +4031,7 @@ impl DesktopAppState {
             res
         };
         self.ensure_sharing_session_continuity(expected_session_id, "listing document access")?;
-        let roles_resp = roles_res?;
+        let roles_resp = roles_res.map_err(map_dpop_missing_to_vault_locked)?;
 
         let mut document_grants = Vec::new();
         let mut workspace_members = Vec::new();
@@ -4050,14 +4113,14 @@ impl DesktopAppState {
             None,
             &op_registry,
         )?;
+        let dpop_api = self.api_client_for_keypair(&device_id, resolved_keypair.handle());
 
         // Phase 3: Inspect current workspace roles & retrieve caller's DEK envelope BEFORE
         // mutating any server role binding.
         self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
         let existing_roles_res = {
             let mut session_snapshot = snapshot_session_for_sharing(&session_handle)?;
-            let res = self
-                .api
+            let res = dpop_api
                 .list_workspace_roles(
                     &session_snapshot.access_token,
                     session_snapshot.step_up_token.as_ref(),
@@ -4123,7 +4186,7 @@ impl DesktopAppState {
         let retrieved_res = {
             let mut session_snapshot = snapshot_session_for_sharing(&session_handle)?;
             let res = ephemeral_retrieve_verified(
-                &self.api,
+                &dpop_api,
                 &self.store,
                 &session_snapshot,
                 self.config.pinned_capability_key_fingerprint.as_deref(),
@@ -4176,8 +4239,7 @@ impl DesktopAppState {
             self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
             let assign_res = {
                 let mut session_snapshot = snapshot_session_for_sharing(&session_handle)?;
-                let res = self
-                    .api
+                let res = dpop_api
                     .assign_resource_role(
                         &session_snapshot.access_token,
                         session_snapshot.step_up_token.as_ref(),
@@ -4207,8 +4269,7 @@ impl DesktopAppState {
                 let page_offset = (page_idx > 0).then_some(current_offset);
                 let page_res = {
                     let mut session_snapshot = snapshot_session_for_sharing(&session_handle)?;
-                    let res = self
-                        .api
+                    let res = dpop_api
                         .get_user_device_public_keys_page(
                             &session_snapshot.access_token,
                             session_snapshot.step_up_token.as_ref(),
@@ -4336,8 +4397,7 @@ impl DesktopAppState {
             self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
             let batch_res = {
                 let mut session_snapshot = snapshot_session_for_sharing(&session_handle)?;
-                let res = self
-                    .api
+                let res = dpop_api
                     .share_resource_envelopes(
                         &session_snapshot.access_token,
                         session_snapshot.step_up_token.as_ref(),
@@ -4368,8 +4428,7 @@ impl DesktopAppState {
                         let single_res = {
                             let mut session_snapshot =
                                 snapshot_session_for_sharing(&session_handle)?;
-                            let res = self
-                                .api
+                            let res = dpop_api
                                 .share_resource_envelopes(
                                     &session_snapshot.access_token,
                                     session_snapshot.step_up_token.as_ref(),
@@ -4415,8 +4474,7 @@ impl DesktopAppState {
                 self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
                 let assign_res = {
                     let mut session_snapshot = snapshot_session_for_sharing(&session_handle)?;
-                    let res = self
-                        .api
+                    let res = dpop_api
                         .assign_resource_role(
                             &session_snapshot.access_token,
                             session_snapshot.step_up_token.as_ref(),
@@ -4460,16 +4518,16 @@ impl DesktopAppState {
         }
         .await;
 
-        resolved_keypair.release_if_ephemeral();
-
         let (shared_envelopes, pq_protected_devices, classical_devices) = match share_outcome {
-            Ok(summary) => summary,
+            Ok(summary) => {
+                resolved_keypair.release_if_ephemeral();
+                summary
+            }
             Err(err) => {
                 if role_newly_granted && self.is_authenticated_session(expected_session_id) {
                     if let Ok(mut rollback_session) = snapshot_session_for_sharing(&session_handle)
                     {
-                        let rollback_res = self
-                            .api
+                        let rollback_res = dpop_api
                             .revoke_workspace_role(
                                 &rollback_session.access_token,
                                 rollback_session.step_up_token.as_ref(),
@@ -4490,6 +4548,7 @@ impl DesktopAppState {
                         }
                     }
                 }
+                resolved_keypair.release_if_ephemeral();
                 return Err(err);
             }
         };
@@ -4535,10 +4594,10 @@ impl DesktopAppState {
             self.clone_authenticated_session_with_step_up(&op_registry, 0)?;
 
         self.ensure_sharing_session_continuity(expected_session_id, "revoking document access")?;
+        let dpop_api = self.require_dpop_or_legacy_api_client(expected_session_id)?;
         let revoke_res = {
             let mut session_snapshot = snapshot_session_for_sharing(&session_handle)?;
-            let res = self
-                .api
+            let res = dpop_api
                 .revoke_workspace_role(
                     &session_snapshot.access_token,
                     session_snapshot.step_up_token.as_ref(),
@@ -4551,12 +4610,11 @@ impl DesktopAppState {
             res
         };
         self.ensure_sharing_session_continuity(expected_session_id, "revoking document access")?;
-        let revoke_resp = revoke_res?;
+        let revoke_resp = revoke_res.map_err(map_dpop_missing_to_vault_locked)?;
 
         let roles_res = {
             let mut session_snapshot = snapshot_session_for_sharing(&session_handle)?;
-            let res = self
-                .api
+            let res = dpop_api
                 .list_workspace_roles(
                     &session_snapshot.access_token,
                     session_snapshot.step_up_token.as_ref(),
@@ -4568,7 +4626,7 @@ impl DesktopAppState {
             res
         };
         self.ensure_sharing_session_continuity(expected_session_id, "revoking document access")?;
-        let roles_resp = roles_res?;
+        let roles_resp = roles_res.map_err(map_dpop_missing_to_vault_locked)?;
 
         let inherited_workspace_role = roles_resp
             .roles
@@ -4818,6 +4876,9 @@ impl DesktopAppState {
         }
 
         let profile = profile_res?;
+        if let Some(server_time) = profile.server_time_utc {
+            self.api.record_server_time_utc(server_time);
+        }
 
         if profile.session_id != expected_session_id
             || profile.user_id != expected_user_id
@@ -6084,10 +6145,80 @@ impl DesktopAppState {
     // Editor In-Memory I/O & Atomic Save/Rotation Helpers (#37 / #38)
     // -----------------------------------------------------------------------
 
-    /// Returns a reference to the underlying verified [`VeilApiClient`].
+    /// Returns a shallow-cloned [`VeilApiClient`] configured to sign per-request `DPoP` proofs
+    /// with `device_id` and `keypair`, sharing the underlying connection pool and calibrated
+    /// clock-skew offset with `self.api`.
     #[must_use]
-    pub(crate) fn api_client(&self) -> &VeilApiClient {
-        &self.api
+    pub(crate) fn api_client_for_keypair(
+        &self,
+        device_id: &DeviceId,
+        keypair: &SharedSecretHandle<UnlockedDeviceKeypair>,
+    ) -> VeilApiClient {
+        self.api
+            .with_clock(Arc::clone(&self.clock))
+            .with_dpop_signer(device_id.clone(), keypair.clone())
+    }
+
+    /// Returns a `DPoP`-capable [`VeilApiClient`] backed by the RAM-cached `unlocked_vault`
+    /// for `expected_session_id` (zero extra passphrase prompts), falling back cleanly:
+    /// - If `unlocked_vault` is `Some` and live, returns [`Self::api_client_for_keypair`].
+    /// - If `unlocked_vault` is `None` and the active device's local keystore on disk is v3
+    ///   (`has_signing_key()`), returns `Err(DesktopError::VaultLocked)` so
+    ///   `JitAuthCoordinator.runWithJitAuth` triggers `"Unlock Veil"` cleanly.
+    /// - Otherwise (legacy v1/v2 keystore or unit-test session without a local v3 keystore),
+    ///   returns a clock-wired clone of `self.api`.
+    pub(crate) fn require_dpop_or_legacy_api_client(
+        &self,
+        expected_session_id: Uuid,
+    ) -> Result<VeilApiClient, DesktopError> {
+        let (vault_opt, active_device_id, user_id) = {
+            let slot = lock_unpoisoned(&self.session);
+            match &*slot {
+                SessionSlot::Authenticated {
+                    session_id,
+                    user_id,
+                    active_device_id,
+                    unlocked_vault,
+                    ..
+                } if *session_id == expected_session_id => (
+                    unlocked_vault.clone(),
+                    active_device_id.clone(),
+                    user_id.clone(),
+                ),
+                _ => {
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session locked, logged out, or switched".to_owned(),
+                    ));
+                }
+            }
+        };
+
+        if let Some((dev_id, handle)) = vault_opt {
+            if !handle.is_purged() {
+                return Ok(self.api_client_for_keypair(&dev_id, &handle));
+            }
+            return Err(DesktopError::VaultLocked(
+                "local vault keypair was purged; unlock Veil to continue".to_owned(),
+            ));
+        }
+
+        if let Some(raw_dev_id) = active_device_id
+            && let Ok(dev_id) = DeviceId::new(&raw_dev_id)
+        {
+            let ks_path = self.store.device_keystore_path(&dev_id);
+            if ks_path.exists()
+                && let Ok(ks) = EncryptedDeviceKeystore::load(&ks_path)
+                && ks.user_id == user_id
+                && ks.has_signing_key()
+            {
+                return Err(DesktopError::VaultLocked(
+                    "local vault is locked; unlock Veil to sign device proof-of-possession"
+                        .to_owned(),
+                ));
+            }
+        }
+
+        Ok(self.api.with_clock(Arc::clone(&self.clock)))
     }
 
     /// Returns a reference to the local owner-only [`SessionStore`] (keystores & pins).
@@ -7155,6 +7286,20 @@ fn to_access_grant_dto(assignment: &WorkspaceRoleAssignmentDto) -> DocumentAcces
     }
 }
 
+fn map_dpop_missing_to_vault_locked(err: CliError) -> DesktopError {
+    match &err {
+        CliError::Server {
+            status: 401, code, ..
+        } if code == "DPOP_PROOF_MISSING" => DesktopError::VaultLocked(
+            "server requires device proof-of-possession; unlock Veil to continue".to_owned(),
+        ),
+        CliError::Crypto(CryptoError::SecretPurged) => DesktopError::VaultLocked(
+            "local vault keypair was purged; unlock Veil to continue".to_owned(),
+        ),
+        _ => DesktopError::from(err),
+    }
+}
+
 fn snapshot_session_for_sharing(
     session_handle: &SharedSecretHandle<LocalSession>,
 ) -> Result<LocalSession, DesktopError> {
@@ -7242,6 +7387,7 @@ fn collect_active_recipient_devices(
                 public_key_b64: dev.public_key_b64.clone(),
                 algorithm: dev.algorithm.clone(),
                 public_key_mlkem768_b64: dev.public_key_mlkem768_b64.clone(),
+                public_key_ed25519_b64: dev.public_key_ed25519_b64.clone(),
                 trust_posture: dev.trust_posture.clone(),
                 hardware_isolation_posture: dev.hardware_isolation_posture.clone(),
                 label: None,
@@ -11278,6 +11424,7 @@ mod tests {
             public_key_b64: caller_ks.public_key_b64.clone(),
             algorithm: caller_ks.algorithm.clone(),
             public_key_mlkem768_b64: caller_ks.public_key_mlkem768_b64.clone(),
+            public_key_ed25519_b64: caller_ks.public_key_signing_b64.clone(),
             trust_posture: "trusted".to_owned(),
             hardware_isolation_posture: "software_only".to_owned(),
             status: "active".to_owned(),
@@ -12855,5 +13002,38 @@ mod tests {
             "in-flight refresh observing Unauthenticated must best-effort revoke newly rotated token; got: {logouts:?}"
         );
         harness.server_handle.abort();
+    }
+
+    #[test]
+    fn dpop_secret_purged_and_authoritative_refresh_revocation_codes() {
+        let purged_err =
+            map_dpop_missing_to_vault_locked(CliError::Crypto(CryptoError::SecretPurged));
+        assert!(matches!(purged_err, DesktopError::VaultLocked(_)));
+
+        let missing_err = map_dpop_missing_to_vault_locked(CliError::Server {
+            status: 401,
+            code: "DPOP_PROOF_MISSING".to_owned(),
+            message: "missing".to_owned(),
+            retry_after_seconds: None,
+        });
+        assert!(matches!(missing_err, DesktopError::VaultLocked(_)));
+
+        for code in [
+            "SESSION_REVOKED",
+            "ACCOUNT_INACTIVE",
+            "DPOP_DEVICE_REVOKED",
+            "DPOP_SESSION_DEVICE_MISMATCH",
+        ] {
+            let err = DesktopError::Server {
+                status: 403,
+                code: code.to_owned(),
+                message: "revoked".to_owned(),
+                retry_after_seconds: None,
+            };
+            assert!(
+                DesktopAppState::is_authoritative_refresh_revocation(&err),
+                "expected {code} to trigger authoritative refresh revocation"
+            );
+        }
     }
 }

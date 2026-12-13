@@ -30,6 +30,18 @@
         "in": "header",
         "name": "X-Veil-Bootstrap-Token",
         "description": "One-time bootstrap secret for initial administrator provisioning."
+      },
+      "deviceId": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Veil-Device-Id",
+        "description": "Opaque caller device identifier bound to the Ed25519 DPoP signature in X-Veil-DPoP."
+      },
+      "deviceDpop": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Veil-DPoP",
+        "description": "Per-request Ed25519 Device Proof-of-Possession header (`v1.<ts_unix_secs>.<nonce_b64url>.<sig_b64url>`) binding method, canonical RFC 3986 path+query, device_id, timestamp, nonce, access token, step-up token, and raw request body."
       }
     },
     "schemas": {
@@ -43,7 +55,12 @@
             "properties": {
               "code": { "type": "string" },
               "message": { "type": "string" },
-              "retry_after_seconds": { "type": "integer", "minimum": 1 }
+              "retry_after_seconds": { "type": "integer", "minimum": 1 },
+              "server_time_utc": {
+                "type": "string",
+                "format": "date-time",
+                "description": "Authoritative server UTC timestamp populated on 401 DPOP_CLOCK_SKEW_EXCEEDED for client clock-skew recovery."
+              }
             }
           }
         }
@@ -570,6 +587,26 @@
             "format": "byte",
             "description": "Base64-encoded 1,184-byte FIPS 203 ML-KEM-768 encapsulation key (required iff algorithm is x25519-mlkem768)."
           },
+          "public_key_ed25519_b64": {
+            "type": "string",
+            "format": "byte",
+            "description": "Standard Base64-encoded 32-byte Ed25519 device DPoP verifying key (required when VEIL_REQUIRE_DEVICE_POP=true)."
+          },
+          "device_self_pop_ts_unix_secs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "UTC Unix timestamp in seconds bound into the inline device_self_pop_sig_b64 proof."
+          },
+          "device_self_pop_nonce_b64": {
+            "type": "string",
+            "format": "byte",
+            "description": "Standard Base64-encoded 16-byte single-use nonce bound into the inline device_self_pop_sig_b64 proof."
+          },
+          "device_self_pop_sig_b64": {
+            "type": "string",
+            "format": "byte",
+            "description": "Standard Base64-encoded 64-byte Ed25519 self-PoP signature over the canonical veil-v1-device-self-pop binary transcript."
+          },
           "label": { "type": "string" }
         }
       },
@@ -593,6 +630,11 @@
             "type": "string",
             "format": "byte",
             "description": "Base64-encoded 1,184-byte FIPS 203 ML-KEM-768 encapsulation key (present iff algorithm is x25519-mlkem768)."
+          },
+          "public_key_ed25519_b64": {
+            "type": "string",
+            "format": "byte",
+            "description": "Standard Base64-encoded 32-byte Ed25519 device DPoP verifying key (present when enrolled with DPoP)."
           },
           "algorithm": { "type": "string", "enum": ["x25519", "x25519-mlkem768"] },
           "trust_posture": {
@@ -665,6 +707,11 @@
                   "type": "string",
                   "format": "byte",
                   "description": "Base64-encoded 1,184-byte FIPS 203 ML-KEM-768 encapsulation key (present iff algorithm is x25519-mlkem768)."
+                },
+                "public_key_ed25519_b64": {
+                  "type": "string",
+                  "format": "byte",
+                  "description": "Standard Base64-encoded 32-byte Ed25519 device DPoP verifying key (present when enrolled with DPoP)."
                 },
                 "algorithm": { "type": "string", "enum": ["x25519", "x25519-mlkem768"] },
                 "trust_posture": {
@@ -768,6 +815,7 @@
     },
     "/v1/auth/refresh": {
       "post": {
+        "security": [{ "deviceId": [], "deviceDpop": [] }, {}],
         "summary": "Rotate session access and refresh tokens",
         "responses": {
           "200": { "description": "Session rotated" },
@@ -827,7 +875,7 @@
     "/v1/auth/rotate-credentials": {
       "post": {
         "summary": "Rotate password hash and revoke all other sessions (requires fresh X-Veil-Step-Up when TOTP MFA is confirmed)",
-        "security": [{ "bearerAuth": [] }, { "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }, { "bearerAuth": [] }],
         "responses": {
           "200": { "description": "Credentials rotated" },
           "401": { "description": "Invalid current password or session" },
@@ -954,7 +1002,7 @@
     "/v1/devices/{device_id}/revoke": {
       "post": {
         "summary": "Atomically revoke a device public key and cascade-revoke its active wrapped envelopes",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "device_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -968,7 +1016,7 @@
     "/v1/users/{user_id}/devices/public-keys": {
       "get": {
         "summary": "Fetch active registered X25519 or Hybrid X25519 + ML-KEM-768 device public keys for an authorized recipient in the same workspace during sharing",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } },
           {
@@ -1019,7 +1067,7 @@
     "/v1/keys/exchange/session": {
       "post": {
         "summary": "Negotiate a short-lived, single-use ephemeral key-retrieval session and anti-replay nonce",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "requestBody": {
           "required": true,
           "content": {
@@ -1060,7 +1108,7 @@
     "/v1/keys/envelopes/{resource_id}": {
       "get": {
         "summary": "Policy-gated retrieval of active wrapped key envelope(s) for an active user device with Ed25519 SignedCapabilityClaim (use POST /v1/keys/envelopes/retrieve to redeem ephemeral exchange sessions)",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "resource_id", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "workspace_id", "in": "query", "required": true, "schema": { "type": "string" } },
@@ -1097,7 +1145,7 @@
     "/v1/keys/envelopes/retrieve": {
       "post": {
         "summary": "Ephemeral session-bound retrieval of active wrapped key envelope(s) with nonce-bound Ed25519 SignedCapabilityClaim",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "requestBody": {
           "required": true,
           "content": {
@@ -1131,7 +1179,7 @@
     "/v1/workspaces/{workspace_id}/resources/{resource_id}/envelopes": {
       "post": {
         "summary": "Create an opaque resource and atomically store initial client-wrapped key envelope(s)",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "resource_id", "in": "path", "required": true, "schema": { "type": "string" } }
@@ -1162,7 +1210,7 @@
     "/v1/workspaces/{workspace_id}/resources/{resource_id}/share": {
       "post": {
         "summary": "Publish client-re-wrapped key envelope(s) for additional authorized recipient active devices",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "resource_id", "in": "path", "required": true, "schema": { "type": "string" } }
@@ -1194,7 +1242,7 @@
     "/v1/keys/rotate": {
       "post": {
         "summary": "Atomically advance resource key_version, store re-wrapped envelopes for active devices, and revoke superseded versions",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "requestBody": {
           "required": true,
           "content": {
@@ -1222,7 +1270,7 @@
     "/v1/workspaces/{workspace_id}/resources/{resource_id}/revoke": {
       "post": {
         "summary": "Revoke specific recipient user/device envelopes or all envelopes for a resource version",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "resource_id", "in": "path", "required": true, "schema": { "type": "string" } }
@@ -1253,7 +1301,7 @@
     "/v1/admin/accounts": {
       "post": {
         "summary": "Admin: create a user or admin account",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "responses": {
           "201": { "description": "Account created" },
           "403": { "description": "Admin role and TOTP step-up required" }
@@ -1263,7 +1311,7 @@
     "/v1/admin/accounts/{user_id}": {
       "get": {
         "summary": "Admin: fetch account summary",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -1276,7 +1324,7 @@
     "/v1/admin/accounts/{user_id}/suspend": {
       "post": {
         "summary": "Admin: suspend an account and revoke active sessions",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -1286,7 +1334,7 @@
     "/v1/admin/accounts/{user_id}/revoke": {
       "post": {
         "summary": "Admin: permanently revoke an account, sessions, devices, and wrapped envelopes",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -1296,7 +1344,7 @@
     "/v1/admin/accounts/{user_id}/activate": {
       "post": {
         "summary": "Admin: reactivate a suspended account",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -1309,7 +1357,7 @@
     "/v1/admin/devices/{device_id}/posture": {
       "put": {
         "summary": "Admin: update server-controlled device trust posture (untrusted/trusted/managed)",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "device_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -1323,7 +1371,7 @@
     "/v1/admin/devices/{device_id}/hardware-posture": {
       "put": {
         "summary": "Admin: update server-controlled device hardware isolation posture",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "device_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -1345,7 +1393,7 @@
     "/v1/admin/audit-log": {
       "get": {
         "summary": "Admin: verify and list tamper-evident SHA-256 hash-chained audit entries",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "query", "required": false, "schema": { "type": "string" } }
         ],
@@ -1355,7 +1403,7 @@
     "/v1/policies/{workspace_id}": {
       "get": {
         "summary": "Admin: get workspace RBAC roles and ABAC rules",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -1363,7 +1411,7 @@
       },
       "put": {
         "summary": "Admin: atomically replace workspace ABAC rules",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -1376,7 +1424,7 @@
     "/v1/policies/{workspace_id}/roles": {
       "get": {
         "summary": "Admin: list workspace RBAC role assignments",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -1384,7 +1432,7 @@
       },
       "post": {
         "summary": "Admin: assign or update a workspace/resource RBAC role",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -1394,7 +1442,7 @@
     "/v1/policies/{workspace_id}/roles/revoke": {
       "post": {
         "summary": "Admin: revoke a workspace/resource RBAC role and cascade-revoke envelopes",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -1404,7 +1452,7 @@
     "/v1/policies/{workspace_id}/roles/{user_id}": {
       "delete": {
         "summary": "Admin: revoke a user's workspace/resource RBAC role and cascade-revoke envelopes",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } }
@@ -1415,7 +1463,7 @@
     "/v1/policies/{workspace_id}/rules": {
       "get": {
         "summary": "Admin: list workspace ABAC rules",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -1423,7 +1471,7 @@
       },
       "post": {
         "summary": "Admin: create a new ABAC rule",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -1436,7 +1484,7 @@
     "/v1/policies/{workspace_id}/rules/{rule_id}": {
       "put": {
         "summary": "Admin: update an existing ABAC rule",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "rule_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
@@ -1448,7 +1496,7 @@
       },
       "delete": {
         "summary": "Admin: delete an ABAC rule",
-        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "rule_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }

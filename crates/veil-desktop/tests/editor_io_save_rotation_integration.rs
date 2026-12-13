@@ -654,7 +654,7 @@ async fn scenario_1_in_memory_open_edit_save_close_writes_zero_plaintext_to_disk
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -666,6 +666,7 @@ async fn scenario_1_in_memory_open_edit_save_close_writes_zero_plaintext_to_disk
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -1091,7 +1092,7 @@ async fn scenario_3_atomic_save_generates_unique_csprng_nonces_and_roundtrips() 
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -1103,6 +1104,7 @@ async fn scenario_3_atomic_save_generates_unique_csprng_nonces_and_roundtrips() 
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -1447,7 +1449,7 @@ async fn scenario_4_key_rotation_advances_key_version_updates_manifest_and_rolls
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -1459,6 +1461,7 @@ async fn scenario_4_key_rotation_advances_key_version_updates_manifest_and_rolls
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -1758,7 +1761,7 @@ async fn scenario_5_optimistic_concurrency_conflict_preserves_remote_ciphertext_
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -1770,6 +1773,7 @@ async fn scenario_5_optimistic_concurrency_conflict_preserves_remote_ciphertext_
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -1950,7 +1954,7 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -1962,6 +1966,7 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -2504,7 +2509,7 @@ async fn scenario_7_multi_user_key_rotation_preserves_owner_and_alternating_coll
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -2516,6 +2521,7 @@ async fn scenario_7_multi_user_key_rotation_preserves_owner_and_alternating_coll
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -2810,7 +2816,7 @@ async fn scenario_8_lock_session_mid_rotation_after_put_blob_atomic_rolls_back_w
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -2822,6 +2828,7 @@ async fn scenario_8_lock_session_mid_rotation_after_put_blob_atomic_rolls_back_w
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -3004,7 +3011,7 @@ async fn scenario_9_post_rotation_manifest_update_failure_syncs_local_editor_ses
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -3016,6 +3023,7 @@ async fn scenario_9_post_rotation_manifest_update_failure_syncs_local_editor_ses
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -3206,7 +3214,7 @@ async fn scenario_10_concurrent_standard_save_mid_rotation_rolls_back_and_surfac
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -3218,6 +3226,7 @@ async fn scenario_10_concurrent_standard_save_mid_rotation_rolls_back_and_surfac
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -3395,7 +3404,7 @@ async fn scenario_11_failed_open_preserves_unsaved_editor_session_and_clock_skew
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -3407,6 +3416,7 @@ async fn scenario_11_failed_open_preserves_unsaved_editor_session_and_clock_skew
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -3660,12 +3670,21 @@ async fn read_manifest_shares_for_resource(
     session.step_up_token = Some(SecretText::new(
         step_up_resp["step_up_token"].as_str().unwrap(),
     ));
-    let api = veil_cli::VeilApiClient::new(&harness.server_url).unwrap();
     let core_ws = veil_core::WorkspaceId::new(ws_id).unwrap();
     let manifest_res =
         veil_core::ResourceId::new(veil_cli::envelope_codec::WORKSPACE_MANIFEST_RESOURCE_ID)
             .unwrap();
     let dev_id = veil_core::DeviceId::new(device_id_str).unwrap();
+
+    let registry = veil_crypto::PurgeRegistry::new();
+    let keystore =
+        veil_cli::EncryptedDeviceKeystore::load(&store.device_keystore_path(&dev_id)).unwrap();
+    let pass = SecretText::new(passphrase);
+    let keypair_handle = registry.register_secret(keystore.unlock(&pass, &registry).unwrap());
+    let api = veil_cli::VeilApiClient::new(&harness.server_url)
+        .unwrap()
+        .with_clock(harness.cli_clock())
+        .with_dpop_signer(dev_id.clone(), keypair_handle.clone());
 
     let retrieved = veil_cli::ephemeral_retrieve_verified(
         &api,
@@ -3687,20 +3706,18 @@ async fn read_manifest_shares_for_resource(
     )
     .unwrap();
 
-    let registry = veil_crypto::PurgeRegistry::new();
-    let keystore =
-        veil_cli::EncryptedDeviceKeystore::load(&store.device_keystore_path(&dev_id)).unwrap();
-    let pass = SecretText::new(passphrase);
-    let keypair = keystore.unlock(&pass, &registry).unwrap();
-    let (wkek_buf, _cipher) = veil_cli::envelope_codec::unwrap_workspace_key_from_server(
-        env,
-        &keypair,
-        ws_id,
-        device_id_str,
-        retrieved.current_key_version,
-        veil_crypto::MemoryLockPolicy::NoLock,
-    )
-    .unwrap();
+    let (wkek_buf, _cipher) = keypair_handle
+        .with_lock(|kp| {
+            veil_cli::envelope_codec::unwrap_workspace_key_from_server(
+                env,
+                kp,
+                ws_id,
+                device_id_str,
+                retrieved.current_key_version,
+                veil_crypto::MemoryLockPolicy::NoLock,
+            )
+        })
+        .unwrap();
     let wkek = veil_crypto::PayloadKey::from_secret_buffer(wkek_buf).unwrap();
 
     let backend = harness.nextcloud_backend();
@@ -3794,7 +3811,7 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -3806,6 +3823,7 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -3886,9 +3904,10 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
 
     // 2. Alice revokes Charlie on Secret.txt via POST /v1/workspaces/{ws}/resources/{res}/revoke
     //    (while Charlie retains his workspace Viewer role for other workspace files).
-    let alice_cli_session = SessionStore::new(alice_cfg.clone())
-        .load_required()
-        .unwrap();
+    //    Because Alice enrolled a v3 Ed25519 DPoP device, ADR-005 Phase 2 one-way ratchet
+    //    requires a valid X-Veil-Device-Id + X-Veil-DPoP proof on the revoke request.
+    let alice_store = SessionStore::new(alice_cfg.clone());
+    let alice_cli_session = alice_store.load_required().unwrap();
     harness.advance_totp_window();
     let revoke_totp = harness.generate_totp_code(&alice_totp);
     let step_up_resp: Value = harness
@@ -3904,15 +3923,47 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
         .unwrap();
     let alice_step_up = step_up_resp["step_up_token"].as_str().unwrap();
 
+    let alice_dev_id = veil_core::DeviceId::new("dev_alice_s12").unwrap();
+    let alice_ks =
+        veil_cli::EncryptedDeviceKeystore::load(&alice_store.device_keystore_path(&alice_dev_id))
+            .unwrap();
+    let alice_reg = veil_crypto::PurgeRegistry::new();
+    let alice_kp = alice_ks
+        .unlock(&SecretText::new(alice_pass), &alice_reg)
+        .unwrap();
+    let revoke_path = format!("/v1/workspaces/{ws_id}/resources/{res_id}/revoke");
+    let revoke_body_bytes = serde_json::to_vec(&json!({
+        "recipient_user_id": charlie_id,
+        "device_id": "dev_alice_s12"
+    }))
+    .unwrap();
+    let dpop_ts = harness.clock.now().timestamp();
+    let dpop_nonce = [0x42u8; veil_core::dpop::DPOP_NONCE_LEN];
+    let dpop_nonce_b64 = veil_core::dpop::encode_b64url_nopad(&dpop_nonce);
+    let dpop_transcript = veil_core::dpop::build_http_dpop_transcript(
+        "POST",
+        &revoke_path,
+        alice_dev_id.as_str(),
+        &dpop_ts.to_string(),
+        &dpop_nonce_b64,
+        alice_cli_session.access_token.expose_secret().as_bytes(),
+        alice_step_up.as_bytes(),
+        &revoke_body_bytes,
+    );
+    let dpop_sig = alice_kp.sign_ed25519(&dpop_transcript).unwrap();
+    let dpop_header =
+        veil_core::dpop::format_dpop_proof_header(dpop_ts, &dpop_nonce, &dpop_sig).unwrap();
+    drop(alice_kp);
+
     let revoke_resp = harness
         .http
-        .post(harness.url(&format!("/v1/workspaces/{ws_id}/resources/{res_id}/revoke")))
+        .post(harness.url(&revoke_path))
         .bearer_auth(alice_cli_session.access_token.expose_secret())
         .header(STEP_UP_HEADER, alice_step_up)
-        .json(&json!({
-            "recipient_user_id": charlie_id,
-            "device_id": "dev_alice_s12"
-        }))
+        .header(veil_cli::DEVICE_ID_HEADER, alice_dev_id.as_str())
+        .header(veil_cli::DPOP_HEADER, dpop_header)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(revoke_body_bytes)
         .send()
         .await
         .unwrap();
@@ -4278,7 +4329,7 @@ async fn scenario_13_key_rotating_save_fails_closed_on_http_403_and_prunes_only_
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -4290,6 +4341,7 @@ async fn scenario_13_key_rotating_save_fails_closed_on_http_403_and_prunes_only_
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -4680,7 +4732,7 @@ async fn scenario_14_editor_io_open_enforces_mandatory_watermark_before_plaintex
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -4692,6 +4744,7 @@ async fn scenario_14_editor_io_open_enforces_mandatory_watermark_before_plaintex
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -5044,7 +5097,7 @@ async fn scenario_15_watermark_exact_access_expiry_and_midflight_fail_closed_fal
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -5056,6 +5109,7 @@ async fn scenario_15_watermark_exact_access_expiry_and_midflight_fail_closed_fal
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )
@@ -5406,7 +5460,7 @@ async fn scenario_16_watermark_exact_claim_expiry_before_access_expiry() {
 
     harness.advance_totp_window();
     let ws_code = harness.generate_totp_code(&alice_totp);
-    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code, alice_pass.to_owned()]);
     let _ = harness
         .run_cli(
             &alice_cfg,
@@ -5418,6 +5472,7 @@ async fn scenario_16_watermark_exact_claim_expiry_before_access_expiry() {
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &mut ws_in,
         )

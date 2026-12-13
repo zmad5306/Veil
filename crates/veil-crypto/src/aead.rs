@@ -695,21 +695,14 @@ impl ChunkEncryptor {
         aad: &[u8],
         chunk_size: usize,
     ) -> Result<Self, CryptoError> {
-        Self::new_with_buffer_policy(cipher_suite, key, aad, chunk_size, BULK_PAYLOAD_LOCK_POLICY)
-    }
-
-    fn new_with_buffer_policy(
-        cipher_suite: CipherSuite,
-        key: &PayloadKey,
-        aad: &[u8],
-        chunk_size: usize,
-        buffer_policy: MemoryLockPolicy,
-    ) -> Result<Self, CryptoError> {
         let policy = key.policy();
         let header = StreamHeader::new(cipher_suite, chunk_size)?;
         let header_bytes = header.to_bytes();
         let engine = CipherEngine::new(cipher_suite, key, &header.base_nonce)?;
-        let external_aad = SecretBuffer::with_policy(aad, buffer_policy)?;
+        // External AAD is public authenticated context rather than secret key material;
+        // retain page-isolated + MADV_DONTDUMP + ZeroizeOnDrop protection without
+        // consuming a swap-pinned OS page (ADR-005 §3.1.2 peak page budget).
+        let external_aad = SecretBuffer::with_policy(aad, BULK_PAYLOAD_LOCK_POLICY)?;
         Ok(Self {
             header,
             header_bytes,
@@ -908,20 +901,14 @@ impl ChunkDecryptor {
         aad: &[u8],
         raw_header: &[u8],
     ) -> Result<Self, CryptoError> {
-        Self::from_header_bytes_with_buffer_policy(key, aad, raw_header, BULK_PAYLOAD_LOCK_POLICY)
-    }
-
-    fn from_header_bytes_with_buffer_policy(
-        key: &PayloadKey,
-        aad: &[u8],
-        raw_header: &[u8],
-        buffer_policy: MemoryLockPolicy,
-    ) -> Result<Self, CryptoError> {
         let policy = key.policy();
         let header = StreamHeader::from_bytes(raw_header)?;
         let header_bytes = header.to_bytes();
         let engine = CipherEngine::new(header.cipher_suite, key, &header.base_nonce)?;
-        let external_aad = SecretBuffer::with_policy(aad, buffer_policy)?;
+        // External AAD is public authenticated context rather than secret key material;
+        // retain page-isolated + MADV_DONTDUMP + ZeroizeOnDrop protection without
+        // consuming a swap-pinned OS page (ADR-005 §3.1.2 peak page budget).
+        let external_aad = SecretBuffer::with_policy(aad, BULK_PAYLOAD_LOCK_POLICY)?;
         Ok(Self {
             header,
             header_bytes,
@@ -1130,8 +1117,7 @@ fn encrypt_stream_with_buffer_policy<R: Read, W: Write>(
     mut reader: R,
     mut writer: W,
 ) -> Result<StreamHeader, CryptoError> {
-    let mut encryptor =
-        ChunkEncryptor::new_with_buffer_policy(cipher_suite, key, aad, chunk_size, buffer_policy)?;
+    let mut encryptor = ChunkEncryptor::new(cipher_suite, key, aad, chunk_size)?;
     writer.write_all(encryptor.header_bytes())?;
 
     // Allocate `chunk_size + 1` bytes inside a single page-isolated SecretBuffer:
@@ -1312,12 +1298,7 @@ fn decrypt_slice_to_secret_buffer_with_policy(
         return Err(CryptoError::TruncatedStream);
     }
 
-    let mut decryptor = ChunkDecryptor::from_header_bytes_with_buffer_policy(
-        key,
-        aad,
-        &ciphertext[..HEADER_LEN],
-        buffer_policy,
-    )?;
+    let mut decryptor = ChunkDecryptor::from_header_bytes(key, aad, &ciphertext[..HEADER_LEN])?;
     let frames = &ciphertext[HEADER_LEN..];
     let exact_len = compute_exact_stream_plaintext_len(frames, decryptor.header().chunk_size)?;
 

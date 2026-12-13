@@ -942,7 +942,8 @@ async fn cli_direct_nextcloud_webdav_full_lifecycle_basic_auth_zero_local_sync_r
     // 2. `veil workspace create` -> MKCOL collection + encrypted manifest PUT over WebDAV.
     h.advance_totp_window();
     let totp = h.generate_totp_code(&alice.totp_secret);
-    let mut create_in = ScriptedSecretInput::from_stdin_lines([totp.as_str()]);
+    let mut create_in =
+        ScriptedSecretInput::from_stdin_lines([totp.as_str(), alice.passphrase.as_str()]);
     let ws_create = h
         .run_cli_raw(
             &alice.config_dir,
@@ -954,6 +955,7 @@ async fn cli_direct_nextcloud_webdav_full_lifecycle_basic_auth_zero_local_sync_r
                 "--name",
                 "Board Confidential Vault",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &dav_env,
             &mut create_in,
@@ -977,7 +979,8 @@ async fn cli_direct_nextcloud_webdav_full_lifecycle_basic_auth_zero_local_sync_r
         .await;
     h.advance_totp_window();
     let totp = h.generate_totp_code(&alice.totp_secret);
-    let mut mount_in = ScriptedSecretInput::from_stdin_lines([totp.as_str()]);
+    let mut mount_in =
+        ScriptedSecretInput::from_stdin_lines([totp.as_str(), alice.passphrase.as_str()]);
     let ws_mount = h
         .run_cli_raw(
             &alice.config_dir,
@@ -989,6 +992,7 @@ async fn cli_direct_nextcloud_webdav_full_lifecycle_basic_auth_zero_local_sync_r
                 "--workspace-id",
                 &ws_id,
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &dav_env,
             &mut mount_in,
@@ -1334,7 +1338,8 @@ async fn cli_direct_nextcloud_webdav_bearer_token_and_stdin_password_flows() {
 
     h.advance_totp_window();
     let totp = h.generate_totp_code(&alice.totp_secret);
-    let mut create_in = ScriptedSecretInput::from_stdin_lines([totp.as_str()]);
+    let mut create_in =
+        ScriptedSecretInput::from_stdin_lines([totp.as_str(), alice.passphrase.as_str()]);
     let ws = h
         .run_cli_raw(
             &alice.config_dir,
@@ -1346,6 +1351,7 @@ async fn cli_direct_nextcloud_webdav_bearer_token_and_stdin_password_flows() {
                 "--name",
                 "Bearer Auth Vault",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &bearer_env,
             &mut create_in,
@@ -1457,7 +1463,8 @@ async fn cli_direct_nextcloud_webdav_handles_412_conflict_retry_and_persistent_f
 
     h.advance_totp_window();
     let totp = h.generate_totp_code(&alice.totp_secret);
-    let mut create_in = ScriptedSecretInput::from_stdin_lines([totp.as_str()]);
+    let mut create_in =
+        ScriptedSecretInput::from_stdin_lines([totp.as_str(), alice.passphrase.as_str()]);
     let ws = h
         .run_cli_raw(
             &alice.config_dir,
@@ -1469,6 +1476,7 @@ async fn cli_direct_nextcloud_webdav_handles_412_conflict_retry_and_persistent_f
                 "--name",
                 "Conflict Test Vault",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &dav_env,
             &mut create_in,
@@ -1687,7 +1695,8 @@ async fn cli_explicit_nextcloud_local_sync_root_regression_and_output_guard() {
     // 2. Workspace create + encrypt + list + open --output (outside sync_root) succeed locally.
     h.advance_totp_window();
     let totp = h.generate_totp_code(&alice.totp_secret);
-    let mut create_in = ScriptedSecretInput::from_stdin_lines([totp.as_str()]);
+    let mut create_in =
+        ScriptedSecretInput::from_stdin_lines([totp.as_str(), alice.passphrase.as_str()]);
     let ws = h
         .run_cli_raw(
             &alice.config_dir,
@@ -1699,6 +1708,7 @@ async fn cli_explicit_nextcloud_local_sync_root_regression_and_output_guard() {
                 "--name",
                 "Local Folder Vault",
                 "--totp-stdin",
+                "--passphrase-stdin",
             ],
             &[],
             &mut create_in,

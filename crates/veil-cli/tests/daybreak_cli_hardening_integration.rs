@@ -295,8 +295,14 @@ async fn cli_update_retains_staged_blob_on_ambiguous_502_deletes_on_409_and_esca
         &config_dir,
         &sync_root,
         true,
-        &["workspace", "create", "--name", "ANSI\x1b[31mWorkspace"],
-        vec![],
+        &[
+            "workspace",
+            "create",
+            "--name",
+            "ANSI\x1b[31mWorkspace",
+            "--passphrase-stdin",
+        ],
+        vec!["DevicePassphrase!2026"],
         Arc::clone(&cli_clock),
     )
     .await
