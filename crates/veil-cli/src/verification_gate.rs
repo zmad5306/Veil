@@ -102,11 +102,20 @@ pub const MAX_WKEK_COMMITMENT_CHAIN_HOPS: usize = veil_crypto::MAX_WORKSPACE_KEY
 /// (stale/historical read-only unwrap and `rotate-wkek` recovery).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpochVerificationMode {
-    /// **Path A:** Active-epoch writes & manifest shares (`encrypt`, `update`, `rotate-all`,
-    /// `add-member`, `add-device`, manifest `share`, Desktop writes).
-    /// Requires `wkek_epoch_status == "active"` AND signer device `Active` in its latest verified
-    /// `DeviceRosterStatement`.
+    /// **Path A (storage-backed):** Active-epoch writes (`encrypt`, `update`, `rotate-all`,
+    /// Desktop document writes). Requires `wkek_epoch_status == "active"`, signer device `Active`
+    /// in its latest verified `DeviceRosterStatement`, AND mandatory encrypted manifest decrypt
+    /// (`manifest_bytes.is_some()`).
     ActiveWrite {
+        /// When `true`, requires `head_commitment.wrap_posture == StrictPqHybrid` independently
+        /// of any unsigned server boolean.
+        require_pq: bool,
+    },
+    /// **Path A (metadata/key-share):** Active-epoch manifest/member/device sharing (`add-member`,
+    /// `add-device`, manifest `share`, Desktop pairing grant). Enforces the same Path A active
+    /// epoch, signer liveness, and PQ rules as [`Self::ActiveWrite`], decrypts the manifest when
+    /// storage is configured, and permits `manifest_bytes == None` ONLY when storage is unconfigured.
+    ActiveManifestShare {
         /// When `true`, requires `head_commitment.wrap_posture == StrictPqHybrid` independently
         /// of any unsigned server boolean.
         require_pq: bool,
@@ -124,6 +133,33 @@ pub enum EpochVerificationMode {
         /// Explicit operator confirmation to recover a stale epoch signed by a now-revoked device.
         confirm_revoked_signer: bool,
     },
+}
+
+impl EpochVerificationMode {
+    /// Returns `true` for Path A active-epoch write/share modes.
+    #[must_use]
+    pub const fn is_active_path(self) -> bool {
+        matches!(
+            self,
+            Self::ActiveWrite { .. } | Self::ActiveManifestShare { .. }
+        )
+    }
+
+    /// Returns `true` when the caller explicitly requested strict post-quantum hybrid posture.
+    #[must_use]
+    pub const fn requires_pq(self) -> bool {
+        matches!(
+            self,
+            Self::ActiveWrite { require_pq: true } | Self::ActiveManifestShare { require_pq: true }
+        )
+    }
+
+    /// Returns `true` when signed-mode verification MUST decrypt the encrypted workspace manifest
+    /// (`manifest_bytes.is_some()`) before releasing `WKEK`.
+    #[must_use]
+    pub const fn requires_manifest_decrypt(self) -> bool {
+        matches!(self, Self::ActiveWrite { .. })
+    }
 }
 
 /// Non-secret warning metadata emitted when recovering or inspecting a stale `WKEK` epoch whose
@@ -807,11 +843,9 @@ pub async fn prefetch_and_verify_workspace_epoch_metadata(
         });
     }
 
-    // Step 2 (Signed Workspace Path A): ActiveWrite fast-fail on stale WKEK epoch
+    // Step 2 (Signed Workspace Path A): ActiveWrite / ActiveManifestShare fast-fail on stale WKEK epoch
     // (zero WKEK unwrap, zero blob uploads, zero POSTs).
-    if matches!(mode, EpochVerificationMode::ActiveWrite { .. })
-        && epoch_status != WKEK_EPOCH_STATUS_ACTIVE
-    {
+    if mode.is_active_path() && epoch_status != WKEK_EPOCH_STATUS_ACTIVE {
         return Err(VerificationGateError::Security {
             code: CODE_WKEK_COMMITMENT_INVALID,
             message: format!(
@@ -868,9 +902,9 @@ pub async fn prefetch_and_verify_workspace_epoch_metadata(
             });
         }
         // Pre-ADR-005 migration window (`v < genesis_wk_version` and no commitment pinned yet):
-        // ActiveWrite fails closed; ReadOnlyUnwrap / RotateWkekRecovery permitted so Owner can
-        // rotate-wkek to mint `genesis_wk_version`!
-        if matches!(mode, EpochVerificationMode::ActiveWrite { .. }) {
+        // ActiveWrite / ActiveManifestShare fail closed; ReadOnlyUnwrap / RotateWkekRecovery
+        // permitted so Owner can rotate-wkek to mint `genesis_wk_version`!
+        if mode.is_active_path() {
             return Err(VerificationGateError::Security {
                 code: CODE_WKEK_COMMITMENT_INVALID,
                 message: format!(
@@ -1557,11 +1591,7 @@ pub async fn prefetch_and_verify_workspace_epoch_metadata(
     }
 
     // Step 5: Server-independent strict-PQ wrap_posture check (ADR-005 §3.2.3 step 4).
-    if matches!(
-        mode,
-        EpochVerificationMode::ActiveWrite { require_pq: true }
-    ) && head_commitment.wrap_posture != WkekWrapPosture::StrictPqHybrid
-    {
+    if mode.requires_pq() && head_commitment.wrap_posture != WkekWrapPosture::StrictPqHybrid {
         return Err(VerificationGateError::Security {
             code: CODE_PQ_HYBRID_KEM_REQUIRED,
             message: format!(
@@ -1574,6 +1604,14 @@ pub async fn prefetch_and_verify_workspace_epoch_metadata(
     // Step 6: Download encrypted manifest blob bytes BEFORE unwrapping WKEK (still Phase 1!).
     let (manifest_bytes, manifest_version_token) =
         download_manifest_if_backend(backend, workspace_id, &retrieved.current_blob_id).await?;
+    if mode.requires_manifest_decrypt() && manifest_bytes.is_none() {
+        return Err(VerificationGateError::Security {
+            code: CODE_WKEK_COMMITMENT_INVALID,
+            message: format!(
+                "workspace `{workspace_id}` active-write pre-publish gate requires encrypted workspace manifest verification, but storage backend is unavailable"
+            ),
+        });
+    }
 
     // Construct next WorkspaceSecurityPinV2 for Phase 3 persistence.
     let mut next_pin = local_pin.cloned().unwrap_or_default();
@@ -1630,15 +1668,19 @@ pub fn verify_and_unwrap_prefetched_epoch(
         wk_version,
     )?;
 
-    if matches!(
-        prefetched.mode,
-        EpochVerificationMode::ActiveWrite { require_pq: true }
-    ) && !envelope_is_pq_hybrid(manifest_env)?
+    // M-5: Reject classical WKEK envelopes whenever either `--require-pq` was requested OR the
+    // verified `WkekEpochCommitment` declares `wrap_posture == StrictPqHybrid`.
+    let commitment_requires_pq = prefetched
+        .head_commitment
+        .as_ref()
+        .is_some_and(|c| c.wrap_posture == WkekWrapPosture::StrictPqHybrid);
+    if (prefetched.mode.requires_pq() || commitment_requires_pq)
+        && !envelope_is_pq_hybrid(manifest_env)?
     {
         return Err(VerificationGateError::Security {
             code: CODE_PQ_HYBRID_KEM_REQUIRED,
             message: format!(
-                "workspace `{}` active WKEK envelope uses classical `{}` which is rejected under `--require-pq`",
+                "workspace `{}` WKEK envelope v{wk_version} uses classical `{}` which is rejected under strict post-quantum posture",
                 prefetched.workspace_id, manifest_env.wrap_algorithm
             ),
         });
@@ -1699,6 +1741,7 @@ pub fn verify_and_unwrap_prefetched_epoch(
     }
 
     // Step 7b: Decrypt EncryptedWorkspaceManifest under WKEK(v) BEFORE returning!
+    // M-4: `ActiveWrite` MUST verify manifest decrypt when `signed_mode == true`.
     let manifest_handle = if let Some(ref raw_manifest_bytes) = prefetched.manifest_bytes {
         let crypto_ws_id = match prefetched.workspace_id.to_crypto_id() {
             Ok(id) => id,
@@ -1730,6 +1773,17 @@ pub fn verify_and_unwrap_prefetched_epoch(
                 return Err(VerificationGateError::Cli(CliError::from(err)));
             }
         }
+    } else if prefetched.signed_mode && prefetched.mode.requires_manifest_decrypt() {
+        wkek_key_handle.purge_now();
+        wkek_buf_handle.purge_now();
+        scrub_stack_frame();
+        return Err(VerificationGateError::Security {
+            code: CODE_WKEK_COMMITMENT_INVALID,
+            message: format!(
+                "workspace `{}` active-write pre-publish gate requires encrypted workspace manifest bytes before releasing WKEK",
+                prefetched.workspace_id
+            ),
+        });
     } else {
         None
     };
@@ -1881,6 +1935,7 @@ pub fn verify_and_unwrap_prefetched_epoch(
 /// Pass `persist_wkek_pin = false` during `rotate-wkek` BEFORE `POST /v1/keys/rotate` commits so
 /// `highest_wk_version` only advances after the rotation commits (while still persisting verified
 /// authority & signer identity pins).
+#[allow(clippy::too_many_lines)]
 pub fn persist_verified_epoch_pins(
     session_store: &SessionStore,
     workspace_id: &WorkspaceId,
@@ -1900,58 +1955,131 @@ pub fn persist_verified_epoch_pins(
             Some(&updates.manifest_blob_id),
             now,
             |pin| {
-                if next_pin.authority_genesis_hash_hex.is_some() {
-                    pin.authority_genesis_hash_hex
-                        .clone_from(&next_pin.authority_genesis_hash_hex);
+                // M-6: Immutable genesis anchors — populate if empty, fail closed on conflict.
+                if let Some(ref next_gen_auth) = next_pin.authority_genesis_hash_hex {
+                    match pin.authority_genesis_hash_hex {
+                        None => pin.authority_genesis_hash_hex = Some(next_gen_auth.clone()),
+                        Some(ref old_gen_auth) if old_gen_auth != next_gen_auth => {
+                            return Err(CliError::security_code(
+                                CODE_WORKSPACE_AUTHORITY_INVALID,
+                                format!(
+                                    "refusing to overwrite pinned authority_genesis_hash for workspace `{workspace_id}`"
+                                ),
+                            ));
+                        }
+                        Some(_) => {}
+                    }
                 }
-                if next_pin.genesis_wk_version.is_some() {
-                    pin.genesis_wk_version = next_pin.genesis_wk_version;
+                if let Some(next_gen_wk) = next_pin.genesis_wk_version {
+                    match pin.genesis_wk_version {
+                        None => pin.genesis_wk_version = Some(next_gen_wk),
+                        Some(old_gen_wk) if old_gen_wk != next_gen_wk => {
+                            return Err(CliError::security_code(
+                                CODE_WORKSPACE_AUTHORITY_INVALID,
+                                format!(
+                                    "refusing to overwrite pinned genesis_wk_version ({old_gen_wk} -> {next_gen_wk}) for workspace `{workspace_id}`"
+                                ),
+                            ));
+                        }
+                        Some(_) => {}
+                    }
                 }
-                if next_pin.last_authority_seq.is_some() {
-                    pin.last_authority_seq = next_pin.last_authority_seq;
-                }
-                if next_pin.last_authority_statement_hash_hex.is_some() {
-                    pin.last_authority_statement_hash_hex
-                        .clone_from(&next_pin.last_authority_statement_hash_hex);
+                // Monotonic authority_seq merge: advance only when >= current pin; never regress.
+                if let Some(next_seq) = next_pin.last_authority_seq {
+                    let current_seq = pin.last_authority_seq.unwrap_or(0);
+                    if next_seq > current_seq {
+                        pin.last_authority_seq = Some(next_seq);
+                        if next_pin.last_authority_statement_hash_hex.is_some() {
+                            pin.last_authority_statement_hash_hex
+                                .clone_from(&next_pin.last_authority_statement_hash_hex);
+                        }
+                    } else if next_seq == current_seq {
+                        if let (Some(old_h), Some(new_h)) = (
+                            pin.last_authority_statement_hash_hex.as_ref(),
+                            next_pin.last_authority_statement_hash_hex.as_ref(),
+                        ) && old_h != new_h
+                        {
+                            return Err(CliError::security_code(
+                                CODE_WORKSPACE_AUTHORITY_INVALID,
+                                format!(
+                                    "conflicting authority hash at pinned seq {current_seq} for workspace `{workspace_id}`"
+                                ),
+                            ));
+                        }
+                        if pin.last_authority_statement_hash_hex.is_none() {
+                            pin.last_authority_statement_hash_hex
+                                .clone_from(&next_pin.last_authority_statement_hash_hex);
+                        }
+                    }
                 }
                 if persist_wkek_pin {
-                    if next_pin.genesis_commitment_hash_hex.is_some() {
-                        pin.genesis_commitment_hash_hex
-                            .clone_from(&next_pin.genesis_commitment_hash_hex);
+                    if let Some(ref next_gen_comm) = next_pin.genesis_commitment_hash_hex {
+                        match pin.genesis_commitment_hash_hex {
+                            None => pin.genesis_commitment_hash_hex = Some(next_gen_comm.clone()),
+                            Some(ref old_gen_comm) if old_gen_comm != next_gen_comm => {
+                                return Err(CliError::security_code(
+                                    CODE_WKEK_COMMITMENT_INVALID,
+                                    format!(
+                                        "refusing to overwrite pinned genesis_commitment_hash for workspace `{workspace_id}`"
+                                    ),
+                                ));
+                            }
+                            Some(_) => {}
+                        }
                     }
-                    if next_pin.highest_wk_version.is_some() {
-                        pin.highest_wk_version = next_pin.highest_wk_version;
-                    }
-                    if next_pin.last_wkek_commitment_hash_hex.is_some() {
-                        pin.last_wkek_commitment_hash_hex
-                            .clone_from(&next_pin.last_wkek_commitment_hash_hex);
-                    }
-                    if next_pin.last_wkek_authority_seq.is_some() {
-                        pin.last_wkek_authority_seq = next_pin.last_wkek_authority_seq;
-                    }
-                    if next_pin.last_wkek_key_commitment_hex.is_some() {
-                        pin.last_wkek_key_commitment_hex
-                            .clone_from(&next_pin.last_wkek_key_commitment_hex);
-                    }
-                    if next_pin.last_wkek_prev_commitment_hash_hex.is_some() {
-                        pin.last_wkek_prev_commitment_hash_hex
-                            .clone_from(&next_pin.last_wkek_prev_commitment_hash_hex);
-                    }
-                    if next_pin.last_wkek_authority_statement_hash_hex.is_some() {
-                        pin.last_wkek_authority_statement_hash_hex
-                            .clone_from(&next_pin.last_wkek_authority_statement_hash_hex);
-                    }
-                    if next_pin.last_wkek_wrap_posture.is_some() {
-                        pin.last_wkek_wrap_posture
-                            .clone_from(&next_pin.last_wkek_wrap_posture);
-                    }
-                    if next_pin.last_wkek_payload_cipher_suite.is_some() {
-                        pin.last_wkek_payload_cipher_suite
-                            .clone_from(&next_pin.last_wkek_payload_cipher_suite);
-                    }
-                    if next_pin.last_wkek_recipient_devices_hash_hex.is_some() {
-                        pin.last_wkek_recipient_devices_hash_hex
-                            .clone_from(&next_pin.last_wkek_recipient_devices_hash_hex);
+                    if let Some(next_wk) = next_pin.highest_wk_version {
+                        let current_wk = pin.highest_wk_version.unwrap_or(0);
+                        if next_wk > current_wk {
+                            pin.highest_wk_version = Some(next_wk);
+                            if next_pin.last_wkek_commitment_hash_hex.is_some() {
+                                pin.last_wkek_commitment_hash_hex
+                                    .clone_from(&next_pin.last_wkek_commitment_hash_hex);
+                            }
+                            if next_pin.last_wkek_authority_seq.is_some() {
+                                pin.last_wkek_authority_seq = next_pin.last_wkek_authority_seq;
+                            }
+                            if next_pin.last_wkek_key_commitment_hex.is_some() {
+                                pin.last_wkek_key_commitment_hex
+                                    .clone_from(&next_pin.last_wkek_key_commitment_hex);
+                            }
+                            if next_pin.last_wkek_prev_commitment_hash_hex.is_some() {
+                                pin.last_wkek_prev_commitment_hash_hex
+                                    .clone_from(&next_pin.last_wkek_prev_commitment_hash_hex);
+                            }
+                            if next_pin.last_wkek_authority_statement_hash_hex.is_some() {
+                                pin.last_wkek_authority_statement_hash_hex
+                                    .clone_from(&next_pin.last_wkek_authority_statement_hash_hex);
+                            }
+                            if next_pin.last_wkek_wrap_posture.is_some() {
+                                pin.last_wkek_wrap_posture
+                                    .clone_from(&next_pin.last_wkek_wrap_posture);
+                            }
+                            if next_pin.last_wkek_payload_cipher_suite.is_some() {
+                                pin.last_wkek_payload_cipher_suite
+                                    .clone_from(&next_pin.last_wkek_payload_cipher_suite);
+                            }
+                            if next_pin.last_wkek_recipient_devices_hash_hex.is_some() {
+                                pin.last_wkek_recipient_devices_hash_hex
+                                    .clone_from(&next_pin.last_wkek_recipient_devices_hash_hex);
+                            }
+                        } else if next_wk == current_wk {
+                            if let (Some(old_h), Some(new_h)) = (
+                                pin.last_wkek_commitment_hash_hex.as_ref(),
+                                next_pin.last_wkek_commitment_hash_hex.as_ref(),
+                            ) && old_h != new_h
+                            {
+                                return Err(CliError::security_code(
+                                    CODE_WKEK_COMMITMENT_INVALID,
+                                    format!(
+                                        "conflicting WKEK commitment hash at pinned v{current_wk} for workspace `{workspace_id}`"
+                                    ),
+                                ));
+                            }
+                            if pin.last_wkek_commitment_hash_hex.is_none() {
+                                pin.last_wkek_commitment_hash_hex
+                                    .clone_from(&next_pin.last_wkek_commitment_hash_hex);
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -3235,5 +3363,184 @@ mod tests {
             bad_status_err.error_code(),
             Some(CODE_WKEK_COMMITMENT_INVALID)
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r1_m4_active_write_requires_manifest_bytes_and_m5_strict_pq_rejects_classical_envelope() {
+        let now = Utc::now();
+        let ws_id = WorkspaceId::new("ws_11111111-2222-4333-8444-555555555557").unwrap();
+        let dev_id = DeviceId::new("dev_alice_1").unwrap();
+        let registry = PurgeRegistry::new();
+
+        let hybrid_kp = HybridClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+        let hybrid_pk = hybrid_kp.public_key().clone();
+        let hybrid_pubkey = RecipientDevicePublicKey::Hybrid(Box::new(hybrid_pk.clone()));
+        let classical_pubkey = RecipientDevicePublicKey::Classical(hybrid_pk.x25519);
+        let keypair_handle =
+            registry.register_secret(UnlockedDeviceKeypair::Hybrid(Box::new(hybrid_kp)));
+
+        let dsk = Ed25519SigningKey::generate(MemoryLockPolicy::BestEffort).unwrap();
+        let dpk = dsk.verifying_key().unwrap();
+        let rsk = Ed25519SigningKey::generate(MemoryLockPolicy::BestEffort).unwrap();
+        let rpk = rsk.verifying_key().unwrap();
+
+        let auth_stmt = sign_workspace_authority_statement(
+            UnsignedWorkspaceAuthorityStatement {
+                workspace_id: ws_id.as_str().to_owned(),
+                authority_seq: 1,
+                genesis_wk_version: 1,
+                prev_hash: [0u8; 32],
+                signer_user_id: "usr_alice".to_owned(),
+                issued_at: now.timestamp(),
+                members: vec![veil_crypto::WorkspaceAuthorityMember {
+                    user_id: "usr_alice".to_owned(),
+                    role: WorkspaceAuthorityRole::Owner,
+                    member_root_pk: rpk.as_bytes().to_vec(),
+                }],
+            },
+            &rsk,
+        )
+        .unwrap();
+        let auth_hash = hash_workspace_authority_statement(&auth_stmt).unwrap();
+        let wkek1 = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
+        let rec_hash = compute_recipient_devices_hash(&[WkekRecipientDevice {
+            user_id: "usr_alice".to_owned(),
+            device_id: "dev_alice_1".to_owned(),
+            kem_algorithm: RosterKemAlgorithm::X25519MlKem768,
+            public_key_x25519: *hybrid_pk.x25519.as_bytes(),
+            public_key_mlkem768: hybrid_pk.ml_kem_768.as_bytes().to_vec(),
+            device_signing_pk: dpk,
+        }])
+        .unwrap();
+        let kc1 = compute_wkek_key_commitment(
+            &wkek1,
+            ws_id.as_str(),
+            1,
+            &[0u8; 32],
+            1,
+            &auth_hash,
+            WkekWrapPosture::StrictPqHybrid,
+            CipherSuite::Aes256Gcm,
+            &rec_hash,
+        )
+        .unwrap();
+        let comm1 = sign_wkek_epoch_commitment(
+            UnsignedWkekEpochCommitment {
+                workspace_id: ws_id.as_str().to_owned(),
+                wk_version: 1,
+                prev_commitment_hash: [0u8; 32],
+                authority_seq: 1,
+                authority_statement_hash: auth_hash,
+                wrap_posture: WkekWrapPosture::StrictPqHybrid,
+                payload_cipher_suite: CipherSuite::Aes256Gcm,
+                recipient_devices_hash: rec_hash,
+                wkek_key_commitment: kc1,
+                issued_at: now.timestamp(),
+                signer_user_id: "usr_alice".to_owned(),
+                signer_root_generation: 1,
+                signer_roster_seq: 1,
+                signer_device_id: Some("dev_alice_1".to_owned()),
+            },
+            &dsk,
+        )
+        .unwrap();
+        let comm1_hash = comm1.commitment_hash().unwrap();
+
+        // M-4: `ActiveWrite` in signed mode MUST fail closed when `manifest_bytes` is `None`.
+        let pq_env = input_to_wrapped_dto(
+            ws_id.as_str(),
+            wrap_workspace_key_for_server(
+                &wkek1,
+                ws_id.as_str(),
+                "usr_alice",
+                "dev_alice_1",
+                CipherSuite::Aes256Gcm,
+                1,
+                &hybrid_pubkey,
+                true,
+            )
+            .unwrap(),
+        );
+        let prefetched_missing_manifest = PrefetchedWorkspaceEpoch {
+            workspace_id: ws_id.clone(),
+            mode: EpochVerificationMode::ActiveWrite { require_pq: false },
+            retrieved: dummy_retrieved(ws_id.as_str(), 1, pq_env, WKEK_EPOCH_STATUS_ACTIVE),
+            signed_mode: true,
+            verified_authority_chain: vec![auth_stmt.clone()],
+            verified_authority_hashes: vec![auth_hash],
+            genesis_wk_version: Some(1),
+            head_commitment: Some(comm1.clone()),
+            head_commitment_hash: Some(comm1_hash),
+            genesis_commitment_hash: Some(comm1_hash),
+            local_highest_wk_version: None,
+            pinned_baseline_commitment: None,
+            offline_pinned_baseline: None,
+            stale_revoked_signer_warning: None,
+            manifest_bytes: None,
+            manifest_version_token: None,
+            staged_identity_pins: IdentityPinsSnapshot::default(),
+            workspace_pin_update: None,
+        };
+        let m4_err = verify_and_unwrap_prefetched_epoch(
+            prefetched_missing_manifest,
+            &dev_id,
+            &keypair_handle,
+            &registry,
+            MemoryLockPolicy::BestEffort,
+        )
+        .unwrap_err();
+        assert_eq!(m4_err.error_code(), Some(CODE_WKEK_COMMITMENT_INVALID));
+
+        // M-5: `StrictPqHybrid` commitment MUST reject a classical X25519 manifest envelope even
+        // when `mode` does not set `require_pq = true`.
+        let classical_env = input_to_wrapped_dto(
+            ws_id.as_str(),
+            wrap_workspace_key_for_server(
+                &wkek1,
+                ws_id.as_str(),
+                "usr_alice",
+                "dev_alice_1",
+                CipherSuite::Aes256Gcm,
+                1,
+                &classical_pubkey,
+                false,
+            )
+            .unwrap(),
+        );
+        let prefetched_classical_downgrade = PrefetchedWorkspaceEpoch {
+            workspace_id: ws_id,
+            mode: EpochVerificationMode::ReadOnlyUnwrap,
+            retrieved: dummy_retrieved(
+                "ws_11111111-2222-4333-8444-555555555557",
+                1,
+                classical_env,
+                WKEK_EPOCH_STATUS_ACTIVE,
+            ),
+            signed_mode: true,
+            verified_authority_chain: vec![auth_stmt],
+            verified_authority_hashes: vec![auth_hash],
+            genesis_wk_version: Some(1),
+            head_commitment: Some(comm1),
+            head_commitment_hash: Some(comm1_hash),
+            genesis_commitment_hash: Some(comm1_hash),
+            local_highest_wk_version: None,
+            pinned_baseline_commitment: None,
+            offline_pinned_baseline: None,
+            stale_revoked_signer_warning: None,
+            manifest_bytes: None,
+            manifest_version_token: None,
+            staged_identity_pins: IdentityPinsSnapshot::default(),
+            workspace_pin_update: None,
+        };
+        let m5_err = verify_and_unwrap_prefetched_epoch(
+            prefetched_classical_downgrade,
+            &dev_id,
+            &keypair_handle,
+            &registry,
+            MemoryLockPolicy::BestEffort,
+        )
+        .unwrap_err();
+        assert_eq!(m5_err.error_code(), Some(CODE_PQ_HYBRID_KEM_REQUIRED));
     }
 }

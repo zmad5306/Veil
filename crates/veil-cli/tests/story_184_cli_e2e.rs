@@ -2186,6 +2186,12 @@ async fn t10_strict_pq_posture_enforced_server_independently_and_on_share() {
     assert!(
         err_add.has_error_code(ERR_IDENTITY_KEY_MISMATCH)
             || err_add.has_error_code(ERR_PQ_HYBRID_KEM_REQUIRED)
+            || err_add.has_error_code(ERR_WORKSPACE_AUTHORITY_INVALID)
+            || matches!(
+                err_add,
+                CliError::Server { status: 400, ref code, .. }
+                    if code == "WORKSPACE_AUTHORITY_INVALID"
+            )
             || matches!(err_add, CliError::CapabilityDenied(_)),
         "strict PQ signed workspace must reject unverified member before sharing, got {err_add:?}"
     );
@@ -4731,4 +4737,411 @@ async fn t22_share_manifest_rejects_authority_403_strip_rollback_and_non_member(
         0,
         "0 manifest POST .../share allowed on 403 strip of pinned signed workspace"
     );
+}
+
+#[tokio::test]
+async fn r1_b1_signed_roster_device_revoke_and_rotate_wkek_e2e() {
+    let h = Story184Harness::start().await;
+    let alice = h.create_actor("alice_r1_b1", "dev_alice_1", true).await;
+    let ws_id = h
+        .create_signed_workspace(&alice, "R1 B1 Signed Revoke WS", true)
+        .await;
+
+    // Pair and approve a second device `dev_alice_2` (advances Alice's roster to seq = 2).
+    let (_dev2_cfg, sas2, _pair_json) = h
+        .pair_init_on_separate_device(&alice, "dev_alice_2", "Dev2Pass-R1-B1!")
+        .await;
+    h.advance_totp_window();
+    let t_app = h.generate_totp_code(&alice.totp_secret);
+    let mut app_in = ScriptedSecretInput::from_stdin_lines([
+        &t_app,
+        &alice.dev_passphrase,
+        &alice.root_passphrase,
+    ]);
+    let app_json = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "device",
+                "pair-approve",
+                "--device-id",
+                "dev_alice_2",
+                "--sas",
+                &sas2,
+                "--passphrase-stdin",
+                "--root-passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut app_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(app_json["roster_seq"], 2);
+
+    // Grant `dev_alice_2` access to the workspace so revoking it marks the workspace stale.
+    h.advance_totp_window();
+    let t_grant = h.generate_totp_code(&alice.totp_secret);
+    let mut grant_in = ScriptedSecretInput::from_stdin_lines([&alice.dev_passphrase, &t_grant]);
+    let _ = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "add-device",
+                "--workspace-id",
+                &ws_id,
+                "--target-device-id",
+                "dev_alice_2",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut grant_in,
+        )
+        .await
+        .unwrap();
+
+    // Revoke `dev_alice_2` via `veil device revoke` (B-1: signs DeviceRosterStatement[1, 3]
+    // and submits via `POST /v1/identity/roster` instead of legacy unsigned `/revoke`).
+    h.advance_totp_window();
+    let t_rev = h.generate_totp_code(&alice.totp_secret);
+    let mut rev_in = ScriptedSecretInput::from_stdin_lines([
+        &t_rev,
+        &alice.dev_passphrase,
+        &alice.root_passphrase,
+    ]);
+    let rev_json = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "device",
+                "revoke",
+                "--device-id",
+                "dev_alice_2",
+                "--passphrase-stdin",
+                "--root-passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rev_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(rev_json["device_id"], "dev_alice_2");
+    assert_eq!(rev_json["status"], "revoked");
+    assert_eq!(
+        rev_json["affected_stale_workspace_ids"],
+        serde_json::json!([ws_id])
+    );
+
+    // Verify local IdentityPinStore advanced monotonically to roster_seq == 3.
+    let store = SessionStore::new(alice.config_dir.clone());
+    let pin = IdentityPinStore::from_session_store(&store)
+        .load_snapshot()
+        .unwrap()
+        .get_pin(&h.proxy_url, &UserId::new(&alice.user_id).unwrap())
+        .unwrap()
+        .cloned()
+        .expect("alice pin must exist");
+    assert_eq!(pin.last_verified_roster_seq, 3);
+
+    // Immediately follow with `veil workspace rotate-wkek` — MUST succeed end-to-end with zero
+    // directory/roster desync!
+    h.advance_totp_window();
+    let t_rot = h.generate_totp_code(&alice.totp_secret);
+    let mut rot_in = ScriptedSecretInput::from_stdin_lines([&alice.dev_passphrase, &t_rot]);
+    let rot_json = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "rotate-wkek",
+                "--workspace-id",
+                &ws_id,
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rot_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(rot_json["new_wk_version"], 2);
+}
+
+#[tokio::test]
+async fn r1_h5_global_admin_add_member_requires_explicit_pin_or_root_pk() {
+    let h = Story184Harness::start().await;
+    let admin_alice = h.bootstrap_admin_actor("alice_r1_h5", "dev_alice_1").await;
+    let bob = h.create_actor("bob_r1_h5", "dev_bob_1", true).await;
+    let ws_id = h
+        .create_signed_workspace(&admin_alice, "R1 H5 No Admin Fallback WS", true)
+        .await;
+
+    // GlobalAdmin Alice does NOT pin Bob and does NOT pass `--member-root-pk`:
+    // MUST fail closed (H-5 deleted the GlobalAdmin server-RPK trust fallback).
+    h.counters.reset();
+    h.advance_totp_window();
+    let t_add = h.generate_totp_code(&admin_alice.totp_secret);
+    let mut add_in = ScriptedSecretInput::from_stdin_lines([
+        &admin_alice.dev_passphrase,
+        &t_add,
+        &admin_alice.root_passphrase,
+    ]);
+    let err = h
+        .run_cli(
+            &admin_alice.config_dir,
+            &[
+                "workspace",
+                "add-member",
+                "--workspace-id",
+                &ws_id,
+                "--user-id",
+                &bob.user_id,
+                "--role",
+                "editor",
+                "--passphrase-stdin",
+                "--root-passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut add_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CliError::InvalidInput(_)),
+        "GlobalAdmin add-member without pin or --member-root-pk must fail with InvalidInput, got {err:?}"
+    );
+    assert_eq!(h.counters.share(), 0);
+}
+
+#[tokio::test]
+async fn r1_h6_identity_init_rejects_unverified_remote_active_device_and_allows_sas_approved() {
+    let h = Story184Harness::start().await;
+    // Alice enrolls `dev_alice_1` on device 1 without running `veil identity init` yet.
+    let alice = h.create_actor("alice_r1_h6", "dev_alice_1", false).await;
+
+    // Enroll a second active device `dev_alice_2` from a separate config directory (no local
+    // keystore for `dev_alice_2` in `alice.config_dir`).
+    let dev2_cfg = h.work_dir.path().join("cfg_alice_r1_h6_dev_alice_2");
+    let dev2_pass = "Dev2Pass-R1-H6!";
+    h.advance_totp_window();
+    let t_login = h.generate_totp_code(&alice.totp_secret);
+    let mut login_in = ScriptedSecretInput::from_stdin_lines([&alice.password, &t_login]);
+    let _ = h
+        .run_cli(
+            &dev2_cfg,
+            &[
+                "--json",
+                "login",
+                "--username",
+                &alice.username,
+                "--password-stdin",
+                "--totp-stdin",
+            ],
+            &mut login_in,
+        )
+        .await
+        .unwrap();
+    h.advance_totp_window();
+    let t_enr = h.generate_totp_code(&alice.totp_secret);
+    let mut enr_in = ScriptedSecretInput::from_stdin_lines([dev2_pass, &t_enr]);
+    let _ = h
+        .run_cli(
+            &dev2_cfg,
+            &[
+                "--json",
+                "device",
+                "enroll",
+                "--device-id",
+                "dev_alice_2",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut enr_in,
+        )
+        .await
+        .unwrap();
+
+    // Compute genuine out-of-band pairing SAS from `dev_alice_2`'s local v3 keystore.
+    let dev2_store = SessionStore::new(dev2_cfg.clone());
+    let dev2_ks = EncryptedDeviceKeystore::load(
+        &dev2_store.device_keystore_path(&DeviceId::new("dev_alice_2").unwrap()),
+    )
+    .unwrap();
+    let dev2_x25519: [u8; 32] = BASE64_STANDARD
+        .decode(&dev2_ks.public_key_b64)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let dev2_mlkem = BASE64_STANDARD
+        .decode(dev2_ks.public_key_mlkem768_b64.as_deref().unwrap())
+        .unwrap();
+    let dev2_dpk_bytes: [u8; 32] = BASE64_STANDARD
+        .decode(dev2_ks.public_key_signing_b64.as_deref().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let dev2_dpk = veil_crypto::Ed25519VerifyingKey::try_from_bytes(dev2_dpk_bytes).unwrap();
+    let dev2_digest = veil_crypto::compute_device_pairing_digest(
+        &alice.user_id,
+        "dev_alice_2",
+        veil_crypto::RosterKemAlgorithm::X25519MlKem768,
+        &dev2_x25519,
+        &dev2_mlkem,
+        &dev2_dpk,
+    )
+    .unwrap();
+    let good_sas = veil_crypto::format_device_pairing_sas_from_digest(&dev2_digest);
+
+    // 1. Without `--approve-remote-device`, `veil identity init` MUST fail closed (H-6).
+    h.advance_totp_window();
+    let t1 = h.generate_totp_code(&alice.totp_secret);
+    let mut in1 =
+        ScriptedSecretInput::from_stdin_lines([&t1, &alice.dev_passphrase, &alice.root_passphrase]);
+    let err_unverified = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "identity",
+                "init",
+                "--passphrase-stdin",
+                "--root-passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut in1,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_unverified.has_error_code(ERR_DEVICE_ROSTER_UNVERIFIED),
+        "expected DEVICE_ROSTER_UNVERIFIED for unverified remote active device, got {err_unverified:?}"
+    );
+
+    // 2. With a mismatched SAS, `veil identity init` MUST fail closed with SAS mismatch.
+    h.advance_totp_window();
+    let t2 = h.generate_totp_code(&alice.totp_secret);
+    let mut in2 =
+        ScriptedSecretInput::from_stdin_lines([&t2, &alice.dev_passphrase, &alice.root_passphrase]);
+    let err_bad_sas = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "identity",
+                "init",
+                "--approve-remote-device",
+                "dev_alice_2:AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA",
+                "--passphrase-stdin",
+                "--root-passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut in2,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_bad_sas.has_error_code(ERR_DEVICE_PAIRING_SAS_MISMATCH),
+        "expected DEVICE_PAIRING_SAS_MISMATCH for wrong remote device SAS, got {err_bad_sas:?}"
+    );
+
+    // 3. With the verified out-of-band SAS, `veil identity init` SUCCEEDS and includes both devices.
+    let approve_arg = format!("dev_alice_2:{good_sas}");
+    h.advance_totp_window();
+    let t3 = h.generate_totp_code(&alice.totp_secret);
+    let mut in3 =
+        ScriptedSecretInput::from_stdin_lines([&t3, &alice.dev_passphrase, &alice.root_passphrase]);
+    let init_json = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "identity",
+                "init",
+                "--approve-remote-device",
+                &approve_arg,
+                "--passphrase-stdin",
+                "--root-passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut in3,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(init_json["root_generation"], 1);
+    assert_eq!(init_json["roster_seq"], 1);
+    assert_eq!(
+        init_json["active_device_ids"],
+        serde_json::json!(["dev_alice_1", "dev_alice_2"])
+    );
+}
+
+#[test]
+fn r1_m6_workspace_state_rejects_pin_regression_and_genesis_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    let ws_store = WorkspaceStateStore::from_session_store(&store);
+    let ws_id = WorkspaceId::new("ws_r1_m6_monotonic_pin_test").unwrap();
+    let now = Utc::now();
+
+    let mut state_v2 = veil_cli::LocalWorkspaceStateV2 {
+        version: WORKSPACE_STATE_VERSION_V2,
+        workspace_id: ws_id.as_str().to_owned(),
+        manifest_resource_id: WORKSPACE_MANIFEST_RESOURCE_ID.to_owned(),
+        manifest_blob_id: None,
+        mounted_at: now,
+        pending_wkek_envelopes: Vec::new(),
+        security_pin: veil_cli::WorkspaceSecurityPinV2::default(),
+    };
+    state_v2.security_pin.authority_genesis_hash_hex = Some("aa".repeat(32));
+    state_v2.security_pin.genesis_wk_version = Some(1);
+    state_v2.security_pin.last_authority_seq = Some(2);
+    state_v2.security_pin.last_authority_statement_hash_hex = Some("bb".repeat(32));
+    state_v2.security_pin.genesis_commitment_hash_hex = Some("cc".repeat(32));
+    state_v2.security_pin.highest_wk_version = Some(2);
+    state_v2.security_pin.last_wkek_commitment_hash_hex = Some("dd".repeat(32));
+    ws_store.save_v2(&ws_id, &state_v2).unwrap();
+
+    // Regressing `last_authority_seq` from 2 -> 1 MUST fail closed.
+    let mut regressed_auth = state_v2.clone();
+    regressed_auth.security_pin.last_authority_seq = Some(1);
+    let err_auth = ws_store.save_v2(&ws_id, &regressed_auth).unwrap_err();
+    assert!(
+        err_auth.has_error_code(ERR_WORKSPACE_AUTHORITY_INVALID),
+        "expected WORKSPACE_AUTHORITY_INVALID on authority_seq regression, got {err_auth:?}"
+    );
+
+    // Regressing `highest_wk_version` from 2 -> 1 MUST fail closed.
+    let mut regressed_wk = state_v2.clone();
+    regressed_wk.security_pin.highest_wk_version = Some(1);
+    let err_wk = ws_store.save_v2(&ws_id, &regressed_wk).unwrap_err();
+    assert!(
+        err_wk.has_error_code(ERR_WKEK_COMMITMENT_INVALID),
+        "expected WKEK_COMMITMENT_INVALID on highest_wk_version regression, got {err_wk:?}"
+    );
+
+    // Overwriting populated `authority_genesis_hash_hex` MUST fail closed.
+    let mut mutated_genesis = state_v2.clone();
+    mutated_genesis.security_pin.authority_genesis_hash_hex = Some("ff".repeat(32));
+    let err_gen = ws_store.save_v2(&ws_id, &mutated_genesis).unwrap_err();
+    assert!(
+        err_gen.has_error_code(ERR_WORKSPACE_AUTHORITY_INVALID),
+        "expected WORKSPACE_AUTHORITY_INVALID on genesis hash overwrite, got {err_gen:?}"
+    );
+
+    // Advancing monotonically (seq 2 -> 3, wk_version 2 -> 3) SUCCEEDS.
+    let mut advanced = state_v2;
+    advanced.security_pin.last_authority_seq = Some(3);
+    advanced.security_pin.last_authority_statement_hash_hex = Some("ee".repeat(32));
+    advanced.security_pin.highest_wk_version = Some(3);
+    advanced.security_pin.last_wkek_commitment_hash_hex = Some("11".repeat(32));
+    ws_store.save_v2(&ws_id, &advanced).unwrap();
+    let loaded = ws_store.load_optional_v2(&ws_id).unwrap().unwrap();
+    assert_eq!(loaded.security_pin.last_authority_seq, Some(3));
+    assert_eq!(loaded.security_pin.highest_wk_version, Some(3));
 }

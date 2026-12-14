@@ -1,16 +1,19 @@
 //! Account root identity initialization, inspection, out-of-band pinning, and offline
 //! Recovery Key recovery subcommands (`veil identity init | show | pin | recover`).
 
+use std::collections::BTreeMap;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::Serialize;
 use veil_core::{DeviceId, UserId, WorkspaceId};
 use veil_crypto::{
     DeviceRosterEntry, Ed25519VerifyingKey, MemoryLockPolicy, RosterDeviceStatus,
-    RosterKemAlgorithm, SigningAlgorithm, UnsignedDeviceRosterStatement, compute_identity_sas,
-    constant_time_eq_digest, decode_recovery_key_bech32m, derive_recovery_ed25519_key,
-    encode_recovery_key_bech32m, generate_recovery_key, hash_device_roster_statement,
-    scrub_stack_frame, sha256_digest, sha256_hex_lower, sign_device_roster_statement,
+    RosterKemAlgorithm, SigningAlgorithm, UnsignedDeviceRosterStatement,
+    compute_device_pairing_digest, compute_identity_sas, constant_time_eq_digest,
+    decode_recovery_key_bech32m, derive_recovery_ed25519_key, encode_recovery_key_bech32m,
+    generate_recovery_key, hash_device_roster_statement, scrub_stack_frame, sha256_digest,
+    sha256_hex_lower, sign_device_roster_statement, verify_device_pairing_sas,
     verify_device_roster_chain, verify_device_roster_statement,
 };
 use zeroize::Zeroizing;
@@ -22,8 +25,8 @@ use crate::commands::{
 };
 use crate::envelope_codec::verify_server_device_against_local_keystore;
 use crate::error::{
-    CliError, ERR_DEVICE_ROSTER_EQUIVOCATION, ERR_DEVICE_ROSTER_ROLLBACK,
-    ERR_DEVICE_ROSTER_UNVERIFIED, ERR_IDENTITY_KEY_MISMATCH,
+    CliError, ERR_DEVICE_PAIRING_SAS_MISMATCH, ERR_DEVICE_ROSTER_EQUIVOCATION,
+    ERR_DEVICE_ROSTER_ROLLBACK, ERR_DEVICE_ROSTER_UNVERIFIED, ERR_IDENTITY_KEY_MISMATCH,
 };
 use crate::identity_pins::IdentityPinStore;
 use crate::root_keystore::EncryptedAccountRootKeystore;
@@ -305,28 +308,136 @@ async fn init_inner(
         ));
     }
 
-    // Collect every active device on the account, cross-checking any locally present keystores.
+    // Parse any explicit `--approve-remote-device <DEVICE_ID>:<SAS>` approvals BEFORE contacting
+    // the server or unlocking secrets.
+    let mut approved_remote_sas: BTreeMap<String, String> = BTreeMap::new();
+    for raw in &args.approve_remote_device {
+        let Some((raw_dev_id, raw_sas)) = raw.split_once(':') else {
+            dpop_handle.purge_now();
+            return Err(CliError::InvalidInput(format!(
+                "invalid --approve-remote-device `{raw}`: expected `<DEVICE_ID>:<SAS>`"
+            )));
+        };
+        let parsed_id = match DeviceId::new(raw_dev_id.trim()) {
+            Ok(id) => id,
+            Err(err) => {
+                dpop_handle.purge_now();
+                return Err(err.into());
+            }
+        };
+        let trimmed_sas = raw_sas.trim();
+        if trimmed_sas.is_empty() {
+            dpop_handle.purge_now();
+            return Err(CliError::InvalidInput(format!(
+                "empty SAS in --approve-remote-device for `{parsed_id}`"
+            )));
+        }
+        if approved_remote_sas
+            .insert(parsed_id.as_str().to_owned(), trimmed_sas.to_owned())
+            .is_some()
+        {
+            dpop_handle.purge_now();
+            return Err(CliError::InvalidInput(format!(
+                "duplicate --approve-remote-device entry for `{parsed_id}`"
+            )));
+        }
+    }
+
+    // Collect every active device on the account, failing closed on any remote active device that
+    // lacks a verified local v3 `.keystore.json` on disk unless explicitly confirmed out-of-band
+    // via `--approve-remote-device <ID>:<SAS>` (H-6: prevents compromised-server genesis injection).
     let mut entries: Vec<DeviceRosterEntry> = Vec::new();
     let mut caller_active = false;
     for dev in &device_list.devices {
         if dev.status != "active" {
             continue;
         }
-        let dev_id = DeviceId::new(&dev.device_id)?;
-        let _ = verify_server_device_against_local_keystore(
-            &ctx.store,
-            user_id.as_str(),
-            &dev_id,
-            dev,
-        )?;
+        let dev_id = match DeviceId::new(&dev.device_id) {
+            Ok(id) => id,
+            Err(err) => {
+                dpop_handle.purge_now();
+                return Err(err.into());
+            }
+        };
+        let local_ks_path = ctx.store.device_keystore_path(&dev_id);
+        let entry = match roster_entry_from_device_dto(dev, RosterDeviceStatus::Active, None) {
+            Ok(e) => e,
+            Err(err) => {
+                dpop_handle.purge_now();
+                return Err(err);
+            }
+        };
+        if local_ks_path.exists() {
+            if let Err(err) = verify_server_device_against_local_keystore(
+                &ctx.store,
+                user_id.as_str(),
+                &dev_id,
+                dev,
+            ) {
+                dpop_handle.purge_now();
+                return Err(err);
+            }
+            let local_ks = match crate::keystore::EncryptedDeviceKeystore::load(&local_ks_path) {
+                Ok(ks) => ks,
+                Err(err) => {
+                    dpop_handle.purge_now();
+                    return Err(err);
+                }
+            };
+            if local_ks.user_id != user_id.as_str() || !local_ks.has_signing_key() {
+                dpop_handle.purge_now();
+                return Err(CliError::security_code(
+                    ERR_DEVICE_ROSTER_UNVERIFIED,
+                    format!(
+                        "local keystore for active device `{dev_id}` is not a verified v3 keystore for `{user_id}`"
+                    ),
+                ));
+            }
+        } else {
+            let Some(expected_sas) = approved_remote_sas.get(dev_id.as_str()) else {
+                dpop_handle.purge_now();
+                return Err(CliError::security_code(
+                    ERR_DEVICE_ROSTER_UNVERIFIED,
+                    format!(
+                        "refusing to include unverified remote active device `{dev_id}` in genesis DeviceRosterStatement without a local v3 keystore; either revoke `{dev_id}` first or verify its pairing code on that device (`veil device pair-init --device-id {dev_id}`) and re-run with `--approve-remote-device {dev_id}:<SAS>`"
+                    ),
+                ));
+            };
+            let dpk = match entry.device_verifying_key() {
+                Ok(pk) => pk,
+                Err(err) => {
+                    dpop_handle.purge_now();
+                    return Err(err.into());
+                }
+            };
+            let actual_digest = match compute_device_pairing_digest(
+                user_id.as_str(),
+                &entry.device_id,
+                entry.kem_algorithm,
+                &entry.public_key_x25519,
+                &entry.public_key_mlkem,
+                &dpk,
+            ) {
+                Ok(d) => d,
+                Err(err) => {
+                    dpop_handle.purge_now();
+                    return Err(err.into());
+                }
+            };
+            if !verify_device_pairing_sas(expected_sas, &actual_digest) {
+                dpop_handle.purge_now();
+                return Err(CliError::security_code(
+                    ERR_DEVICE_PAIRING_SAS_MISMATCH,
+                    format!(
+                        "pairing SAS mismatch for remote active device `{dev_id}` during `veil identity init` (possible MITM key substitution; refusing to sign genesis roster)"
+                    ),
+                ));
+            }
+        }
         if dev_id == device_id {
             caller_active = true;
         }
-        entries.push(roster_entry_from_device_dto(
-            dev,
-            RosterDeviceStatus::Active,
-            None,
-        )?);
+        entries.push(entry);
     }
     if entries.is_empty() || !caller_active {
         dpop_handle.purge_now();

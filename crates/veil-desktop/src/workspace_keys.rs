@@ -134,7 +134,7 @@ impl fmt::Debug for ListAccountDevicesRequest {
 
 /// Request payload for `revoke_account_device` (`Deserialize` ONLY — NEVER `Serialize`,
 /// redacted [`fmt::Debug`]).
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RevokeAccountDeviceRequest {
     /// Opaque target enrolled device identifier to revoke (`dev_...`).

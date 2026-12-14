@@ -199,8 +199,22 @@ pub fn scrub_stack_frame() {
     std::hint::black_box(&scratch);
 }
 
+#[inline(never)]
+fn hkdf_sha256_extract_and_expand(
+    ikm: &[u8],
+    salt: Option<&[u8]>,
+    info: &[u8],
+    output: &mut [u8],
+) -> Result<(), hkdf::InvalidLength> {
+    let (mut prk, hkdf) = Hkdf::<Sha256>::extract(salt, ikm);
+    let res = hkdf.expand(info, output);
+    prk.as_mut_slice().zeroize();
+    res
+}
+
 /// Runs HKDF-SHA256 extract + expand directly into `output`, zeroizing the intermediate PRK
-/// and scrubbing the active stack frame immediately before returning.
+/// and scrubbing the callee stack frame (including internal `SimpleHmac<Sha256>` state)
+/// immediately before returning.
 pub(crate) fn hkdf_sha256_into(
     ikm: &[u8],
     salt: Option<&[u8]>,
@@ -219,16 +233,29 @@ pub(crate) fn hkdf_sha256_into(
         )));
     }
 
-    let expand_res = {
-        let (mut prk, hkdf) = Hkdf::<Sha256>::extract(salt, ikm);
-        let res = hkdf.expand(info, output);
-        prk.as_mut_slice().zeroize();
-        res
-    };
+    let expand_res = hkdf_sha256_extract_and_expand(ikm, salt, info, output);
     scrub_stack_frame();
     expand_res.map_err(|_| {
         CryptoError::KeyDerivationFailed("HKDF-SHA256 expand rejected output length".to_owned())
     })
+}
+
+/// Validates that a 32-byte X25519 public key is not a Curve25519 low-order (non-contributory)
+/// point (including the identity point `[0u8; 32]` and all 8-torsion curve/twist points).
+pub fn validate_x25519_public_key_contributory(
+    bytes: &[u8; X25519_PUBLIC_KEY_LEN],
+) -> Result<(), CryptoError> {
+    // Clamped scalar derived from a fixed constant is a non-zero multiple of 8 that is not a
+    // multiple of the Curve25519 prime subgroup order L or twist prime order L_t; therefore
+    // DH(scalar, pk) yields the all-zero point iff pk has low order dividing 8.
+    let probe = x25519_dalek::StaticSecret::from([0x09u8; 32]);
+    let peer = x25519_dalek::PublicKey::from(*bytes);
+    if !probe.diffie_hellman(&peer).was_contributory() {
+        return Err(CryptoError::InvalidPublicKey(
+            "X25519 public key is a non-contributory low-order Curve25519 point".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Derives a domain-separated subkey of `output_len` bytes from `input_key_material`

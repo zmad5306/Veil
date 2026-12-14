@@ -811,7 +811,7 @@ impl PreparedWorkspaceCreateSession {
         };
 
         let use_restricted = params.restricted || !params.additional_recipient_users.is_empty();
-        let (recipients, surviving_collaborators) = if use_restricted {
+        let (recipients, surviving_collaborators, _effective_require_pq) = if use_restricted {
             let empty_tracked = BTreeSet::new();
             let collected = collect_target_device_pubkeys_with_guard(
                 state,
@@ -844,7 +844,7 @@ impl PreparedWorkspaceCreateSession {
             state.ensure_fresh_step_up(active_session_id)?;
             collected
         } else {
-            (Vec::new(), BTreeSet::new())
+            (Vec::new(), BTreeSet::new(), mctx.strict_pq_posture)
         };
 
         Ok(Self {

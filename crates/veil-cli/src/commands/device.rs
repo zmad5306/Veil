@@ -33,7 +33,9 @@ use crate::error::{
     CliError, ERR_DEVICE_PAIRING_SAS_MISMATCH, ERR_DEVICE_ROSTER_UNVERIFIED,
     ERR_IDENTITY_KEY_MISMATCH,
 };
-use crate::identity_pins::IdentityPinStore;
+use crate::identity_pins::{
+    DirectoryDeviceView, IdentityPinStore, verify_directory_devices_against_roster,
+};
 use crate::keystore::EncryptedDeviceKeystore;
 use crate::root_keystore::EncryptedAccountRootKeystore;
 use crate::{DeviceEnrollArgs, DevicePairApproveArgs, DevicePairInitArgs, DeviceRevokeArgs};
@@ -509,6 +511,16 @@ pub async fn list(ctx: &mut CommandContext<'_>) -> Result<DeviceListOutput, CliE
 }
 
 /// Executes `veil device revoke --device-id <ID>`.
+///
+/// For own-account active devices on a signed-roster account (`root_identity.is_some()`), verifies
+/// the existing `DeviceRosterStatement` chain against `IdentityPinStore`, ephemerally unlocks
+/// `RSK_u` (zero `.await` while live, immediately purged + `scrub_stack_frame()`), signs
+/// `DeviceRosterStatement[gen, seq + 1]` transitioning `device_id` to `Revoked` (preserving all
+/// other entries bit-for-bit), submits via `POST /v1/identity/roster`, and updates
+/// `IdentityPinStore` (B-1). Retains legacy `POST /v1/devices/{id}/revoke` strictly for
+/// unbootstrapped accounts, pending devices not yet in the signed roster, and `GlobalAdmin`
+/// emergency revocations of foreign devices.
+#[allow(clippy::too_many_lines)]
 pub async fn revoke(
     ctx: &mut CommandContext<'_>,
     args: &DeviceRevokeArgs,
@@ -564,17 +576,192 @@ pub async fn revoke(
         None
     };
 
-    let revoke_res = ctx
-        .api
-        .revoke_device(
-            &session.access_token,
-            session.step_up_token.as_ref(),
-            &device_id,
-        )
-        .await;
+    let used_v3_dpop = dpop_handle.is_some();
+    let user_id = match UserId::new(&session.user_id) {
+        Ok(uid) => uid,
+        Err(err) => {
+            ctx.api.clear_dpop_signer();
+            if let Some(handle) = dpop_handle {
+                handle.purge_now();
+            }
+            session.purge();
+            return Err(err.into());
+        }
+    };
+
+    // Inspect caller's own device directory & signed roster metadata to detect rostered own-account
+    // revocations (B-1) without breaking unbootstrapped accounts or GlobalAdmin foreign revocations.
+    let own_device_list = match ctx.api.list_all_devices(&session.access_token).await {
+        Ok(list) => Some(list),
+        Err(_) if session.role == "admin" => None,
+        Err(err) => {
+            ctx.api.clear_dpop_signer();
+            if let Some(handle) = dpop_handle {
+                handle.purge_now();
+            }
+            session.purge();
+            return Err(err);
+        }
+    };
+
+    let own_rostered_target = own_device_list.as_ref().and_then(|list| {
+        list.root_identity.as_ref()?;
+        let target_dev = list
+            .devices
+            .iter()
+            .find(|d| d.device_id == device_id.as_str())?;
+        // Only pending_approval devices (not yet present in the signed roster) use legacy revoke.
+        if target_dev.status == "pending_approval" {
+            return None;
+        }
+        Some(list)
+    });
+
+    let revoke_res: Result<DeviceRevokeDto, CliError> = if let Some(device_list) =
+        own_rostered_target
+    {
+        if used_v3_dpop {
+            let now = ctx.now();
+            let pin_store = IdentityPinStore::from_session_store(&ctx.store);
+            let signed_submit_res: Result<DeviceRevokeDto, CliError> = async {
+                let root_ks_path = ctx.store.root_keystore_path(&user_id);
+                let root_ks = EncryptedAccountRootKeystore::load(&root_ks_path)?;
+                let local_rpk = root_ks.root_verifying_key()?;
+
+                let verified = pin_store
+                    .verify_server_roster_response(
+                        ctx.api.base_url(),
+                        &user_id,
+                        device_list.root_identity.as_ref(),
+                        device_list.roster_statement.as_ref(),
+                        &device_list.roster_statements,
+                        Some(&local_rpk),
+                        now,
+                    )?
+                    .ok_or_else(|| {
+                        CliError::security_code(
+                            ERR_DEVICE_ROSTER_UNVERIFIED,
+                            "account has no verified signed device roster on the server",
+                        )
+                    })?;
+
+                if let Some(ref srv_root) = device_list.root_identity {
+                    let srv_rpk_bytes = BASE64_STANDARD
+                        .decode(srv_root.root_public_key_b64.trim())
+                        .map_err(|_| {
+                            CliError::security_code(
+                                ERR_IDENTITY_KEY_MISMATCH,
+                                "server root_public_key_b64 is invalid Base64",
+                            )
+                        })?;
+                    let srv_rpk = Ed25519VerifyingKey::try_from_slice(&srv_rpk_bytes)?;
+                    if !constant_time_eq_digest(srv_rpk.as_bytes(), local_rpk.as_bytes()) {
+                        return Err(CliError::security_code(
+                            ERR_IDENTITY_KEY_MISMATCH,
+                            "server root public key conflicts with local root keystore",
+                        ));
+                    }
+                }
+
+                let views: Vec<DirectoryDeviceView<'_>> = device_list
+                    .devices
+                    .iter()
+                    .map(DirectoryDeviceView::from)
+                    .collect();
+                verify_directory_devices_against_roster(&user_id, &views, &verified.head)?;
+
+                let prev = &verified.head;
+                let prev_hash = hash_device_roster_statement(prev)?;
+                let mut next_entries = prev.entries.clone();
+                let mut found = false;
+                for entry in &mut next_entries {
+                    if entry.device_id == device_id.as_str() {
+                        if entry.status == RosterDeviceStatus::Revoked {
+                            return Err(CliError::InvalidInput(format!(
+                                "device `{device_id}` is already revoked in the signed device roster"
+                            )));
+                        }
+                        entry.status = RosterDeviceStatus::Revoked;
+                        entry.revoked_at = Some(now.timestamp());
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return Err(CliError::InvalidInput(format!(
+                        "device `{device_id}` not found in verified signed device roster"
+                    )));
+                }
+
+                let mut root_passphrase = read_root_passphrase(ctx, args.root_passphrase_stdin)?;
+                let unsigned = UnsignedDeviceRosterStatement {
+                    user_id: user_id.as_str().to_owned(),
+                    root_generation: prev.root_generation,
+                    roster_seq: prev.roster_seq + 1,
+                    prev_hash,
+                    issued_at: now.timestamp(),
+                    entries: next_entries,
+                };
+
+                // Synchronous ZERO-.await signing section: RSK_u + passphrase purged & stack scrubbed BEFORE `.await`!
+                let sign_res = root_ks.with_unlocked_signing_key(
+                    &root_passphrase,
+                    MemoryLockPolicy::BestEffort,
+                    &ctx.registry,
+                    |rsk| Ok(sign_device_roster_statement(unsigned, rsk)?),
+                );
+                root_passphrase.purge();
+                scrub_stack_frame();
+                let next_stmt = sign_res?;
+
+                let input = DeviceRosterStatementInputDto::from_statement(&next_stmt);
+                let resp = ctx
+                    .api
+                    .append_device_roster(
+                        &session.access_token,
+                        session.step_up_token.as_ref(),
+                        &input,
+                    )
+                    .await?;
+
+                // Persist updated roster_seq & hash into local IdentityPinStore.
+                let _ = pin_store.verify_server_roster_response(
+                    ctx.api.base_url(),
+                    &user_id,
+                    Some(&resp.root_identity),
+                    Some(&resp.roster_statement),
+                    &[],
+                    Some(&local_rpk),
+                    now,
+                )?;
+
+                Ok(DeviceRevokeDto {
+                    device_id: device_id.as_str().to_owned(),
+                    user_id: user_id.as_str().to_owned(),
+                    status: "revoked".to_owned(),
+                    revoked_at: now,
+                    revoked_envelopes: resp.revoked_envelopes,
+                    affected_stale_workspace_ids: resp.affected_stale_workspace_ids,
+                })
+            }
+            .await;
+            signed_submit_res
+        } else {
+            Err(CliError::InvalidInput(format!(
+                "revoking device `{device_id}` on a signed-roster account requires a v3 DPoP caller device keystore"
+            )))
+        }
+    } else {
+        ctx.api
+            .revoke_device(
+                &session.access_token,
+                session.step_up_token.as_ref(),
+                &device_id,
+            )
+            .await
+    };
 
     ctx.api.clear_dpop_signer();
-    let used_v3_dpop = dpop_handle.is_some();
     if let Some(handle) = dpop_handle {
         handle.purge_now();
     }

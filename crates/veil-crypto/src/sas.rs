@@ -16,7 +16,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::envelope::{
     X25519_PUBLIC_KEY_LEN, append_len_prefixed, derive_subkey, generate_symmetric_key,
-    scrub_stack_frame,
+    scrub_stack_frame, validate_x25519_public_key_contributory,
 };
 use crate::error::CryptoError;
 use crate::memory::{MemoryLockPolicy, SecretBuffer};
@@ -236,6 +236,7 @@ pub fn compute_device_pairing_digest(
             "device pairing device_id must not be empty".to_owned(),
         ));
     }
+    validate_x25519_public_key_contributory(pk_x25519)?;
     validate_kem_mlkem_key(kem_alg, pk_mlkem768)?;
     let _ = Ed25519VerifyingKey::try_from_bytes(*device_signing_pk.as_bytes())?;
 

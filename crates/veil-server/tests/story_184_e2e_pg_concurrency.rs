@@ -68,6 +68,7 @@ use veil_server::keys::{
     HardwareIsolationPosture, OpaqueResourceRecord, WkekEpochStatus, WrappedEnvelopeStatus,
     WrappedKeyEnvelopeRecord,
 };
+use veil_server::policy::{WorkspaceRole, WorkspaceRoleAssignment};
 use veil_server::signed_rosters::{
     AppendDeviceRosterRequest, AppendWorkspaceAuthorityRequest, RegisterAccountRootRequest,
     ResetAccountRootRequest, WkekCommitmentSubmission,
@@ -1287,6 +1288,35 @@ async fn run_full_pillar1_and_pillar2_lifecycle(
 
     // 3. Authority genesis + legacy role lockout.
     let ws = unique_id("ws_life");
+    let auth0 = sign_workspace_authority_statement(
+        UnsignedWorkspaceAuthorityStatement {
+            workspace_id: ws.clone(),
+            authority_seq: 1,
+            genesis_wk_version: 1,
+            prev_hash: [0u8; 32],
+            signer_user_id: alice.user_id.clone(),
+            issued_at: server.clock.now().timestamp(),
+            members: vec![WorkspaceAuthorityMember {
+                user_id: alice.user_id.clone(),
+                role: WorkspaceAuthorityRole::Owner,
+                member_root_pk: rsk_a1.verifying_key().unwrap().as_bytes().to_vec(),
+            }],
+        },
+        &rsk_a1,
+    )
+    .unwrap();
+    let ah0 = hash_workspace_authority_statement(&auth0).unwrap();
+    let (st, _) = send_http_dpop(
+        server,
+        Method::POST,
+        &format!("/v1/workspaces/{ws}/authority"),
+        &alice,
+        Some(&dev_a1),
+        Some(&http_authority_to_json(&auth0)),
+    )
+    .await;
+    assert_eq!(st, 201);
+
     let mut members = vec![
         WorkspaceAuthorityMember {
             user_id: alice.user_id.clone(),
@@ -1303,9 +1333,9 @@ async fn run_full_pillar1_and_pillar2_lifecycle(
     let auth1 = sign_workspace_authority_statement(
         UnsignedWorkspaceAuthorityStatement {
             workspace_id: ws.clone(),
-            authority_seq: 1,
+            authority_seq: 2,
             genesis_wk_version: 1,
-            prev_hash: [0u8; 32],
+            prev_hash: ah0,
             signer_user_id: alice.user_id.clone(),
             issued_at: server.clock.now().timestamp(),
             members,
@@ -1344,7 +1374,7 @@ async fn run_full_pillar1_and_pillar2_lifecycle(
         &ws,
         1,
         [0u8; 32],
-        1,
+        2,
         ah1,
         WkekWrapPosture::StrictPqHybrid,
         &[&dev_a1, &dev_a2, &dev_b1],
@@ -1383,7 +1413,7 @@ async fn run_full_pillar1_and_pillar2_lifecycle(
         &ws,
         2,
         ch1,
-        1,
+        2,
         ah1,
         WkekWrapPosture::StrictPqHybrid,
         &[&dev_a1, &dev_a2, &dev_b1],
@@ -2006,6 +2036,18 @@ async fn t1_f7_in_memory_concurrent_pillar1_and_pillar2_zero_deadlocks() {
                 .await
                 .unwrap();
 
+            policy
+                .upsert_role_assignment(WorkspaceRoleAssignment {
+                    workspace_id: WorkspaceId::new(&ws_id).unwrap(),
+                    resource_id: None,
+                    user_id: UserId::new(&alice_id).unwrap(),
+                    role: WorkspaceRole::Owner,
+                    granted_by: UserId::new(&alice_id).unwrap(),
+                    granted_at: now,
+                    revoked_at: None,
+                })
+                .await
+                .unwrap();
             let (auth1_req, ah1) = make_append_authority_req(
                 &ws_id,
                 1,
@@ -2386,6 +2428,18 @@ async fn t1_f7_pg_concurrent_authority_vs_manifest_rotate_and_share_serialized()
         let (reg_b, _) = make_register_root_req(&bob_id, &rsk_b, &[&dev_b], now);
         kv.register_account_root_identity(reg_b).await.unwrap();
 
+        policy
+            .upsert_role_assignment(WorkspaceRoleAssignment {
+                workspace_id: WorkspaceId::new(&ws_id).unwrap(),
+                resource_id: None,
+                user_id: UserId::new(&alice_id).unwrap(),
+                role: WorkspaceRole::Owner,
+                granted_by: UserId::new(&alice_id).unwrap(),
+                granted_at: now,
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
         let (auth1_req, ah1) = make_append_authority_req(
             &ws_id,
             1,
@@ -3499,6 +3553,35 @@ async fn run_rejection_matrix(server: &DualBackendServer) -> Vec<(&'static str, 
     assert_eq!(st, 201);
 
     let ws = unique_id("ws_mat");
+    let auth0 = sign_workspace_authority_statement(
+        UnsignedWorkspaceAuthorityStatement {
+            workspace_id: ws.clone(),
+            authority_seq: 1,
+            genesis_wk_version: 1,
+            prev_hash: [0u8; 32],
+            signer_user_id: alice.user_id.clone(),
+            issued_at: server.clock.now().timestamp(),
+            members: vec![WorkspaceAuthorityMember {
+                user_id: alice.user_id.clone(),
+                role: WorkspaceAuthorityRole::Owner,
+                member_root_pk: rsk_a.verifying_key().unwrap().as_bytes().to_vec(),
+            }],
+        },
+        &rsk_a,
+    )
+    .unwrap();
+    let ah0 = hash_workspace_authority_statement(&auth0).unwrap();
+    let (st, _) = send_http_dpop(
+        server,
+        Method::POST,
+        &format!("/v1/workspaces/{ws}/authority"),
+        &alice,
+        Some(&dev_a1),
+        Some(&http_authority_to_json(&auth0)),
+    )
+    .await;
+    assert_eq!(st, 201);
+
     let mut members = vec![
         WorkspaceAuthorityMember {
             user_id: alice.user_id.clone(),
@@ -3515,9 +3598,9 @@ async fn run_rejection_matrix(server: &DualBackendServer) -> Vec<(&'static str, 
     let auth1 = sign_workspace_authority_statement(
         UnsignedWorkspaceAuthorityStatement {
             workspace_id: ws.clone(),
-            authority_seq: 1,
+            authority_seq: 2,
             genesis_wk_version: 1,
-            prev_hash: [0u8; 32],
+            prev_hash: ah0,
             signer_user_id: alice.user_id.clone(),
             issued_at: server.clock.now().timestamp(),
             members,
@@ -3555,7 +3638,7 @@ async fn run_rejection_matrix(server: &DualBackendServer) -> Vec<(&'static str, 
         format_version: 1,
         signature_algorithm: SigningAlgorithm::Ed25519,
         workspace_id: ws.clone(),
-        authority_seq: 2,
+        authority_seq: 3,
         genesis_wk_version: 1,
         prev_hash: ah1,
         signer_user_id: alice.user_id.clone(),
@@ -3595,7 +3678,7 @@ async fn run_rejection_matrix(server: &DualBackendServer) -> Vec<(&'static str, 
     let esc_stmt = sign_workspace_authority_statement(
         UnsignedWorkspaceAuthorityStatement {
             workspace_id: ws.clone(),
-            authority_seq: 2,
+            authority_seq: 3,
             genesis_wk_version: 1,
             prev_hash: ah1,
             signer_user_id: bob.user_id.clone(),
@@ -3635,7 +3718,7 @@ async fn run_rejection_matrix(server: &DualBackendServer) -> Vec<(&'static str, 
         &ws,
         1,
         [0u8; 32],
-        1,
+        2,
         ah1,
         WkekWrapPosture::StrictPqHybrid,
         &[&dev_a1],
@@ -3945,6 +4028,7 @@ async fn t2_f7_pg_concurrent_double_authority_seq_exactly_one_wins() {
 #[ignore = "requires live PostgreSQL via VEIL_TEST_DATABASE_URL"]
 async fn t2_f7_pg_concurrent_double_wkek_commitment_same_version_exactly_one_wins() {
     let pool = connect_live_pg_pool(16).await;
+    let pg_kv = PostgresKeyVaultStore::new(pool.clone());
     let server = Arc::new(DualBackendServer::spawn_postgres(pool, false, false).await);
     let alice = Arc::new(provision_http_user(&server, "alice_dbl_c").await);
     let dev_a = Arc::new(enroll_http_device(&server, &alice, &unique_id("dev_a"), true).await);
@@ -4008,21 +4092,58 @@ async fn t2_f7_pg_concurrent_double_wkek_commitment_same_version_exactly_one_win
     assert_eq!(st, 201);
 
     let wkek1 = Arc::new(gen_secret_32());
-    let (st, _) = send_http_dpop(
-        &server,
-        Method::POST,
-        &format!("/v1/workspaces/{ws}/resources/{WORKSPACE_MANIFEST_RESOURCE_ID}/envelopes"),
-        &alice,
-        Some(&dev_a),
-        Some(&json!({
-            "current_blob_id": unique_id("blob_c1"),
-            "key_version": 1,
-            "device_id": dev_a.device_id,
-            "envelopes": [build_http_envelope_json(&wkek1, &dev_a, &ws, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false)],
-        })),
+    let seed_now = server.clock.now();
+    pg_kv
+        .create_opaque_resource(make_store_resource(
+            &ws,
+            WORKSPACE_MANIFEST_RESOURCE_ID,
+            &unique_id("blob_c1"),
+            &alice.user_id,
+            seed_now,
+        ))
+        .await
+        .unwrap();
+    let HttpDeviceKem::Hybrid(ref kp) = dev_a.kem else {
+        panic!("expected hybrid device");
+    };
+    let aad = format!("{ws}:{WORKSPACE_MANIFEST_RESOURCE_ID}:v1");
+    let wrapped = wrap_key_hybrid_with_options(
+        &wkek1,
+        kp.public_key(),
+        WrapOptions {
+            algorithm: KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+            scope: EnvelopeScope::Workspace,
+            key_version: 1,
+            aad: aad.as_bytes(),
+            lock_policy: Some(MemoryLockPolicy::NoLock),
+        },
     )
-    .await;
-    assert_eq!(st, 201);
+    .unwrap();
+    let (ct, tag) = wrapped
+        .wrapped_key_ciphertext
+        .split_at(wrapped.wrapped_key_ciphertext.len() - 16);
+    pg_kv
+        .store_wrapped_envelope(WrappedKeyEnvelopeRecord {
+            envelope_id: Uuid::new_v4(),
+            workspace_id: WorkspaceId::new(&ws).unwrap(),
+            resource_id: ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap(),
+            key_version: 1,
+            recipient_user_id: UserId::new(&alice.user_id).unwrap(),
+            recipient_device_id: DeviceId::new(&dev_a.device_id).unwrap(),
+            wrap_algorithm: wrapped.algorithm,
+            payload_cipher_suite: CipherSuite::Aes256Gcm,
+            ephemeral_public_key: wrapped.ephemeral_public_key.try_into().unwrap(),
+            kem_ciphertext: wrapped.kem_ciphertext,
+            nonce: wrapped.nonce.try_into().unwrap(),
+            wrapped_key_ciphertext: ct.to_vec(),
+            integrity_tag: tag.try_into().unwrap(),
+            aad_context: aad.into_bytes(),
+            status: WrappedEnvelopeStatus::Active,
+            created_at: seed_now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
 
     let barrier = Arc::new(Barrier::new(4));
     let mut handles = Vec::with_capacity(4);
@@ -4202,7 +4323,7 @@ async fn t3_07_f6_f7_migration_0012_constraints_and_inmemory_parity() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(auth_cnt, 1);
+    assert_eq!(auth_cnt, 2); // seq 1 self-only genesis + seq 2 adding bob
 
     let comm_cnt: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM workspace_wkek_epoch_commitments WHERE workspace_id = $1",
@@ -4629,6 +4750,18 @@ where
     let (reg_c, _) = make_register_root_req(&carol_id, &rsk_c, &[&dev_c], now);
     kv.register_account_root_identity(reg_c).await.unwrap();
 
+    policy
+        .upsert_role_assignment(WorkspaceRoleAssignment {
+            workspace_id: WorkspaceId::new(&ws_id).unwrap(),
+            resource_id: None,
+            user_id: UserId::new(&alice_id).unwrap(),
+            role: WorkspaceRole::Owner,
+            granted_by: UserId::new(&alice_id).unwrap(),
+            granted_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
     let (a1_req, ah1) = make_append_authority_req(
         &ws_id,
         1,
@@ -4897,6 +5030,18 @@ async fn t4_01_pg_live_docker_40p01_lock_hierarchy_and_toctou_concurrency_stress
 
         for w in 0..4 {
             let ws = unique_id(&format!("t4_ws{w}"));
+            policy
+                .upsert_role_assignment(WorkspaceRoleAssignment {
+                    workspace_id: WorkspaceId::new(&ws).unwrap(),
+                    resource_id: None,
+                    user_id: UserId::new(&alice_id).unwrap(),
+                    role: WorkspaceRole::Owner,
+                    granted_by: UserId::new(&alice_id).unwrap(),
+                    granted_at: now,
+                    revoked_at: None,
+                })
+                .await
+                .unwrap();
             let (areq, ah) = make_append_authority_req(
                 &ws,
                 1,

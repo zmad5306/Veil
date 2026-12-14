@@ -599,7 +599,14 @@ pub async fn approve_paired_device_inner(
 
             // Phase 1b: Optional storage backend resolution for manifest verification.
             continuity.verify(state)?;
-            let backend_opt = state.resolve_mounted_storage_backend(ws_id).await.ok();
+            let backend_opt = match state.resolve_mounted_storage_backend(ws_id).await {
+                Ok(b) => Some(b),
+                Err(DesktopError::Config(_)) => None,
+                Err(err) => {
+                    continuity.verify(state)?;
+                    return Err(err);
+                }
+            };
             continuity.verify(state)?;
 
             // Phase 1c: Async §3.2.3 Path A metadata & commitment verification (ZERO WKEK in RAM).
@@ -614,7 +621,7 @@ pub async fn approve_paired_device_inner(
                     local_ws.as_ref(),
                     ws_pins,
                     backend_opt.as_deref(),
-                    EpochVerificationMode::ActiveWrite { require_pq: false },
+                    EpochVerificationMode::ActiveManifestShare { require_pq: false },
                     grant_now,
                 )
                 .await;

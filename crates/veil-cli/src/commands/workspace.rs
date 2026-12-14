@@ -14,12 +14,12 @@ use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
     CipherSuite, DEFAULT_CHUNK_SIZE, Ed25519VerifyingKey, EncryptedWorkspaceManifest,
     MemoryLockPolicy, OpaqueBlobName, PayloadKey, PurgeRegistry, RosterKemAlgorithm, SealedBlob,
-    SigningAlgorithm, UnsignedWkekEpochCommitment, UnsignedWorkspaceAuthorityStatement,
-    WkekRecipientDevice, WkekWrapPosture, WorkspaceAuthorityMember, WorkspaceAuthorityRole,
-    WorkspaceManifest, WrappedWorkspaceKeyLink, compute_recipient_devices_hash,
-    compute_wkek_key_commitment, constant_time_eq_digest, generate_symmetric_key,
-    hash_wkek_epoch_commitment, hash_workspace_authority_statement, scrub_stack_frame,
-    seal_blob_stream, sign_workspace_authority_statement, validate_recipient_devices_for_posture,
+    UnsignedWkekEpochCommitment, UnsignedWorkspaceAuthorityStatement, WkekRecipientDevice,
+    WkekWrapPosture, WorkspaceAuthorityMember, WorkspaceAuthorityRole, WorkspaceManifest,
+    WrappedWorkspaceKeyLink, compute_recipient_devices_hash, compute_wkek_key_commitment,
+    constant_time_eq_digest, generate_symmetric_key, hash_wkek_epoch_commitment,
+    hash_workspace_authority_statement, scrub_stack_frame, seal_blob_stream,
+    sign_workspace_authority_statement, validate_recipient_devices_for_posture,
 };
 use veil_storage::{BlobAddress, BlobId, BlobStream, StorageBackend, WriteCondition};
 
@@ -186,53 +186,59 @@ async fn create_inner(
     // Check whether signed authority & WKEK commitment mode is active for this creator.
     let root_ks_path = ctx.store.root_keystore_path(&caller_uid);
     let local_root_ks = EncryptedAccountRootKeystore::load_optional(&root_ks_path)?;
-    let signed_authority_ctx = if let (Some(root_ks), Some(caller_roster_head)) =
-        (local_root_ks, verified_caller_roster)
-    {
-        let rpk = root_ks.root_verifying_key()?;
-        let mut root_passphrase = read_root_passphrase(ctx, args.root_passphrase_stdin)?;
-        let unsigned_auth = UnsignedWorkspaceAuthorityStatement {
-            workspace_id: core_ws_id.as_str().to_owned(),
-            authority_seq: 1,
-            genesis_wk_version: 1,
-            prev_hash: [0u8; 32],
-            signer_user_id: caller_uid.as_str().to_owned(),
-            issued_at: now.timestamp(),
-            members: vec![WorkspaceAuthorityMember {
-                user_id: caller_uid.as_str().to_owned(),
-                role: WorkspaceAuthorityRole::Owner,
-                member_root_pk: rpk.as_bytes().to_vec(),
-            }],
-        };
-        // Synchronous zero-.await RSK_u signing: purged + stack scrubbed BEFORE `.await`!
-        let auth_sign_res = root_ks.with_unlocked_signing_key(
-            &root_passphrase,
-            MemoryLockPolicy::BestEffort,
-            &ctx.registry,
-            |rsk| Ok(sign_workspace_authority_statement(unsigned_auth, rsk)?),
-        );
-        root_passphrase.purge();
-        scrub_stack_frame();
-        let genesis_auth_stmt = auth_sign_res?;
-        let genesis_auth_hash = hash_workspace_authority_statement(&genesis_auth_stmt)?;
-        let auth_input = WorkspaceAuthorityStatementInputDto::from_statement(&genesis_auth_stmt);
-        let _ = ctx
-            .api
-            .append_workspace_authority(
-                &session.access_token,
-                session.step_up_token.as_ref(),
-                core_ws_id,
-                &auth_input,
-            )
-            .await?;
-        Some((
-            genesis_auth_stmt,
-            genesis_auth_hash,
-            caller_roster_head.root_generation,
-            caller_roster_head.roster_seq,
-        ))
-    } else {
-        None
+    let signed_authority_ctx = match (local_root_ks, verified_caller_roster) {
+        (Some(root_ks), Some(caller_roster_head)) => {
+            let rpk = root_ks.root_verifying_key()?;
+            let mut root_passphrase = read_root_passphrase(ctx, args.root_passphrase_stdin)?;
+            let unsigned_auth = UnsignedWorkspaceAuthorityStatement {
+                workspace_id: core_ws_id.as_str().to_owned(),
+                authority_seq: 1,
+                genesis_wk_version: 1,
+                prev_hash: [0u8; 32],
+                signer_user_id: caller_uid.as_str().to_owned(),
+                issued_at: now.timestamp(),
+                members: vec![WorkspaceAuthorityMember {
+                    user_id: caller_uid.as_str().to_owned(),
+                    role: WorkspaceAuthorityRole::Owner,
+                    member_root_pk: rpk.as_bytes().to_vec(),
+                }],
+            };
+            // Synchronous zero-.await RSK_u signing: purged + stack scrubbed BEFORE `.await`!
+            let auth_sign_res = root_ks.with_unlocked_signing_key(
+                &root_passphrase,
+                MemoryLockPolicy::BestEffort,
+                &ctx.registry,
+                |rsk| Ok(sign_workspace_authority_statement(unsigned_auth, rsk)?),
+            );
+            root_passphrase.purge();
+            scrub_stack_frame();
+            let genesis_auth_stmt = auth_sign_res?;
+            let genesis_auth_hash = hash_workspace_authority_statement(&genesis_auth_stmt)?;
+            let auth_input =
+                WorkspaceAuthorityStatementInputDto::from_statement(&genesis_auth_stmt);
+            let _ = ctx
+                .api
+                .append_workspace_authority(
+                    &session.access_token,
+                    session.step_up_token.as_ref(),
+                    core_ws_id,
+                    &auth_input,
+                )
+                .await?;
+            Some((
+                genesis_auth_stmt,
+                genesis_auth_hash,
+                caller_roster_head.root_generation,
+                caller_roster_head.roster_seq,
+            ))
+        }
+        (None, Some(_)) => {
+            return Err(CliError::Config(format!(
+                "account `{caller_uid}` has a signed device roster on the server, but local root keystore `{}` is missing; run `veil identity recover` before creating a workspace",
+                root_ks_path.display()
+            )));
+        }
+        (_, None) => None,
     };
 
     // Mount ONLY this workspace in blind storage BEFORE generating/unsealing plaintext WKEK so
@@ -1216,7 +1222,13 @@ async fn add_member_inner(
                 return Err(err);
             }
         };
-        let mounted_opt = open_mounted_storage(ctx, core_ws_id).await.ok();
+        let mounted_opt = match super::open_mounted_storage_optional(ctx, core_ws_id).await {
+            Ok(m) => m,
+            Err(err) => {
+                keypair_handle.purge_now();
+                return Err(err);
+            }
+        };
         let backend_opt = mounted_opt.as_ref().map(super::MountedCliStorage::as_dyn);
         let pin_store = IdentityPinStore::from_session_store(&ctx.store);
         let initial_identity_pins = pin_store.load_snapshot()?;
@@ -1229,7 +1241,7 @@ async fn add_member_inner(
             local_ws.as_ref(),
             initial_identity_pins,
             backend_opt,
-            EpochVerificationMode::ActiveWrite {
+            EpochVerificationMode::ActiveManifestShare {
                 require_pq: args.require_pq,
             },
             now,
@@ -1405,11 +1417,14 @@ async fn add_member_inner(
                 keypair_handle.purge_now();
                 return Err(err);
             }
-            let _ = ws_store.update_security_pin(core_ws_id, None, ctx.now(), |pin| {
+            if let Err(err) = ws_store.update_security_pin(core_ws_id, None, ctx.now(), |pin| {
                 pin.last_authority_seq = Some(next_auth_stmt.authority_seq);
                 pin.last_authority_statement_hash_hex = Some(hex::encode(next_auth_hash));
                 Ok(())
-            });
+            }) {
+                keypair_handle.purge_now();
+                return Err(err);
+            }
         }
 
         // 4) Fetch & verify target user's signed DeviceRosterStatement anchored in `target_rpk`
@@ -1905,7 +1920,13 @@ async fn add_device_inner(
             return Err(err);
         }
     };
-    let mounted_opt = open_mounted_storage(ctx, core_ws_id).await.ok();
+    let mounted_opt = match super::open_mounted_storage_optional(ctx, core_ws_id).await {
+        Ok(m) => m,
+        Err(err) => {
+            keypair_handle.purge_now();
+            return Err(err);
+        }
+    };
     let backend_opt = mounted_opt.as_ref().map(super::MountedCliStorage::as_dyn);
     let ws_store = WorkspaceStateStore::from_session_store(&ctx.store);
     let local_ws = ws_store.load_optional_v2(core_ws_id)?;
@@ -1920,7 +1941,7 @@ async fn add_device_inner(
         local_ws.as_ref(),
         initial_identity_pins,
         backend_opt,
-        EpochVerificationMode::ActiveWrite {
+        EpochVerificationMode::ActiveManifestShare {
             require_pq: args.require_pq,
         },
         now,
@@ -2915,7 +2936,7 @@ async fn rotate_wkek_inner(
     keypair_handle.purge_now();
 
     // Step 8: Update local WorkspaceStateStore v2 pins ONLY AFTER server commit succeeds!
-    let _ = ws_store.update_security_pin(
+    ws_store.update_security_pin(
         core_ws_id,
         Some(new_manifest_blob_name.as_str()),
         now,
@@ -2928,7 +2949,7 @@ async fn rotate_wkek_inner(
             }
             Ok(())
         },
-    );
+    )?;
 
     let superseded_manifest_conflict = match backend
         .delete_blob(&old_manifest_addr, Some(&old_manifest_version))
@@ -3519,16 +3540,16 @@ fn build_sorted_wkek_recipient_devices(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::unused_async)]
 async fn resolve_member_root_pk_for_add_member(
     ctx: &CommandContext<'_>,
-    session: &crate::session::LocalSession,
+    _session: &crate::session::LocalSession,
     core_ws_id: &WorkspaceId,
     target_user_id: &UserId,
     explicit_member_root_pk_b64: Option<&str>,
     verified_authority: &crate::verification_gate::VerifiedWorkspaceAuthorityChain,
     identity_pins: &crate::identity_pins::IdentityPinsSnapshot,
-    caller_device_id: &DeviceId,
+    _caller_device_id: &DeviceId,
 ) -> Result<Ed25519VerifyingKey, CliError> {
     if let Some(raw_b64) = explicit_member_root_pk_b64 {
         let decoded = BASE64_STANDARD.decode(raw_b64.trim()).map_err(|_| {
@@ -3555,34 +3576,6 @@ async fn resolve_member_root_pk_for_add_member(
 
     if let Some(pin) = identity_pins.get_pin(ctx.api.base_url(), target_user_id)? {
         return pin.verifying_key();
-    }
-
-    if session.role == "admin" {
-        let resp = ctx
-            .api
-            .get_all_user_device_public_keys_with_roster(
-                &session.access_token,
-                session.step_up_token.as_ref(),
-                target_user_id,
-                Some(core_ws_id),
-                None,
-                Some(caller_device_id),
-                None,
-            )
-            .await?;
-        if let Some(root_summary) = resp.root_identity {
-            let decoded = BASE64_STANDARD
-                .decode(root_summary.root_public_key_b64.trim())
-                .map_err(|_| {
-                    CliError::security_code(
-                        ERR_IDENTITY_KEY_MISMATCH,
-                        "server root_public_key_b64 is invalid Base64",
-                    )
-                })?;
-            let vk = Ed25519VerifyingKey::try_from_slice(&decoded)?;
-            let _ = SigningAlgorithm::from_str_name(&root_summary.signature_algorithm)?;
-            return Ok(vk);
-        }
     }
 
     Err(CliError::InvalidInput(format!(

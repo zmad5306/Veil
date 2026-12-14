@@ -19,9 +19,11 @@ import {
   isDpopDeviceRevokedError,
   isDpopError,
   isForbiddenError,
+  isIdentityVerificationError,
   isSessionEndedError,
   isTotpStepUpError,
   isVaultLockedError,
+  isWorkspaceIntegrityError,
   parseIpcError,
   type AccountDevicesDto,
   type AccountDeviceSummaryDto,
@@ -61,6 +63,7 @@ export interface DevicesSettingsPanelDeps {
   resolveWorkspaceLabel: (workspaceId: string) => string;
   onStateChanged: () => void;
   onToast: (message: string, tone?: ToastTone) => void;
+  onVerificationAlert?: (code: string) => void;
   onSelfDeviceRevoked: (
     result: RevokeAccountDeviceResponseDto,
   ) => void | Promise<void>;
@@ -165,6 +168,10 @@ export function formatFriendlyDeviceError(
   if (isDpopError(err)) {
     return formatDpopError(err);
   }
+  const parsed = parseIpcError(err);
+  if (action === "revoke" && parsed?.code === "SIGNED_AUTHORITY_REQUIRED") {
+    return "Enter your account identity passphrase to confirm removing this device.";
+  }
   const story3Msg = formatStory3SecurityError(err);
   if (story3Msg) {
     return story3Msg;
@@ -177,12 +184,17 @@ export function formatFriendlyDeviceError(
       ? "You don't have permission to remove this device."
       : "You don't have permission to view enrolled devices.";
   }
-  const parsed = parseIpcError(err);
   if (parsed) {
-    if (action === "approve" && parsed.code === "crypto_error") {
+    if (
+      (action === "approve" || action === "revoke") &&
+      parsed.code === "crypto_error"
+    ) {
       return "Incorrect account identity passphrase. Please try again.";
     }
-    if (action === "approve" && parsed.code === "config_error") {
+    if (
+      (action === "approve" || action === "revoke") &&
+      parsed.code === "config_error"
+    ) {
       return "Your account identity key was not found on this device.";
     }
     if (parsed.code === "TOTP_ENROLLMENT_REQUIRED") {
@@ -468,6 +480,12 @@ export class DevicesSettingsPanelController {
         this.deps.onSessionEnded?.();
         return;
       }
+      if (isWorkspaceIntegrityError(err) || isIdentityVerificationError(err)) {
+        const alertCode = parseIpcError(err)?.code;
+        if (alertCode) {
+          this.deps.onVerificationAlert?.(alertCode);
+        }
+      }
       this.loadError = formatFriendlyDeviceError(err, "list");
       this.deps.onStateChanged();
     }
@@ -588,6 +606,7 @@ export class DevicesSettingsPanelController {
             device_id: deviceId,
             expected_sas_digest: code,
             root_passphrase: rootPassphrase,
+            caller_device_id: callerDeviceId ?? null,
             expected_session_id: expectedSessionId ?? null,
           });
         },
@@ -662,6 +681,12 @@ export class DevicesSettingsPanelController {
         );
         this.deps.onSessionEnded?.();
         return false;
+      }
+      if (isWorkspaceIntegrityError(err) || isIdentityVerificationError(err)) {
+        const alertCode = parseIpcError(err)?.code;
+        if (alertCode) {
+          this.deps.onVerificationAlert?.(alertCode);
+        }
       }
       this.actionError = formatFriendlyDeviceError(err, "approve");
       this.deps.onStateChanged();
@@ -747,10 +772,44 @@ export class DevicesSettingsPanelController {
               expected_session_id: expectedSessionId ?? null,
             });
           }
-          return this.deps.revokeAccountDevice({
-            device_id: deviceId,
-            expected_session_id: expectedSessionId ?? null,
-          });
+          try {
+            return await this.deps.revokeAccountDevice({
+              device_id: deviceId,
+              expected_session_id: expectedSessionId ?? null,
+            });
+          } catch (revokeErr) {
+            const parsedRevokeErr = parseIpcError(revokeErr);
+            if (
+              parsedRevokeErr?.code === "SIGNED_AUTHORITY_REQUIRED" &&
+              typeof this.deps.requestRootPassphrase === "function"
+            ) {
+              const rootPassphrase = await this.deps.requestRootPassphrase(
+                "remove this device from your account",
+              );
+              if (!this.isCurrentGeneration(generation)) {
+                throw new JitAuthCancelledError("stale_generation");
+              }
+              if (this.deps.isDisplayProtectionBlocked?.()) {
+                this.teardown("display_protection_blocked");
+                this.deps.onStateChanged();
+                throw new JitAuthCancelledError("display_protection_blocked");
+              }
+              if (
+                expectedSessionId !== undefined &&
+                this.deps.getExpectedSessionId() !== expectedSessionId
+              ) {
+                this.teardown("session_changed");
+                this.deps.onSessionEnded?.();
+                throw new JitAuthCancelledError("session_changed");
+              }
+              return this.deps.revokeAccountDevice({
+                device_id: deviceId,
+                root_passphrase: rootPassphrase,
+                expected_session_id: expectedSessionId ?? null,
+              });
+            }
+            throw revokeErr;
+          }
         },
       );
       if (!this.isCurrentGeneration(generation)) {
@@ -847,6 +906,12 @@ export class DevicesSettingsPanelController {
         );
         this.deps.onSessionEnded?.();
         return false;
+      }
+      if (isWorkspaceIntegrityError(err) || isIdentityVerificationError(err)) {
+        const alertCode = parseIpcError(err)?.code;
+        if (alertCode) {
+          this.deps.onVerificationAlert?.(alertCode);
+        }
       }
       this.actionError = formatFriendlyDeviceError(err, "revoke");
       this.deps.onStateChanged();

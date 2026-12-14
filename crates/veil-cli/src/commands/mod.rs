@@ -474,6 +474,18 @@ pub(crate) async fn open_mounted_storage(
     }
 }
 
+/// Mounts the workspace storage backend when configured, returning `Ok(None)` ONLY when
+/// `ctx.storage` is `CliStorageConfig::Unconfigured` (never swallowing real storage I/O errors).
+pub(crate) async fn open_mounted_storage_optional(
+    ctx: &CommandContext<'_>,
+    workspace_id: &WorkspaceId,
+) -> Result<Option<MountedCliStorage>, CliError> {
+    if matches!(ctx.storage, CliStorageConfig::Unconfigured) {
+        return Ok(None);
+    }
+    open_mounted_storage(ctx, workspace_id).await.map(Some)
+}
+
 /// Inspects `path` via `lstat`/`symlink_metadata` without following symlinks and without creating
 /// any directories on disk.
 ///

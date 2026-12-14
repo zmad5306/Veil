@@ -568,13 +568,27 @@ impl IdentityPinsSnapshot {
             updated_at: now,
         };
 
-        if existing_opt.as_ref() != Some(&updated_pin) {
+        let unchanged = existing_opt.as_ref().is_some_and(|prev| {
+            prev.root_generation == updated_pin.root_generation
+                && prev.root_signing_alg == updated_pin.root_signing_alg
+                && prev.root_public_key_b64 == updated_pin.root_public_key_b64
+                && prev.last_verified_roster_seq == updated_pin.last_verified_roster_seq
+                && prev.last_verified_roster_hash_hex == updated_pin.last_verified_roster_hash_hex
+                && prev.device_kem_floors == updated_pin.device_kem_floors
+                && prev.trust_level == updated_pin.trust_level
+                && prev.pinned_at == updated_pin.pinned_at
+        });
+
+        let final_pin = if unchanged {
+            existing_opt.unwrap_or(updated_pin)
+        } else {
             self.file.pins.insert(key, updated_pin.clone());
             self.dirty = true;
-        }
+            updated_pin
+        };
 
         Ok(VerifiedRosterOutcome {
-            pin: updated_pin,
+            pin: final_pin,
             head: head.clone(),
             head_hash,
         })
@@ -1384,7 +1398,18 @@ fn enforce_and_update_kem_floor(
                 DEVICE_KEY_ALGORITHM_X25519_MLKEM768.to_owned(),
             );
         }
-        Some(_) => {}
+        Some(DEVICE_KEY_ALGORITHM_X25519_MLKEM768)
+            if entry.kem_algorithm == RosterKemAlgorithm::X25519MlKem768 => {}
+        Some(DEVICE_KEY_ALGORITHM_X25519) if entry.kem_algorithm == RosterKemAlgorithm::X25519 => {}
+        Some(other) => {
+            return Err(CliError::security_code(
+                ERR_DEVICE_ROSTER_UNVERIFIED,
+                format!(
+                    "unrecognized pinned KEM floor `{other}` for device `{}` in local IdentityPinStore",
+                    entry.device_id
+                ),
+            ));
+        }
         None => {
             floors.insert(entry.device_id.clone(), current_alg.to_owned());
         }

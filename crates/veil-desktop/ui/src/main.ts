@@ -442,6 +442,10 @@ const keyRefreshModal = new WorkspaceKeyRefreshModalController({
       );
     }
   },
+  onVerificationAlert: (code) => {
+    state.verificationAlertCode = code;
+    updateAmbientHealthDom();
+  },
   onSessionEnded: () => {
     void refreshSnapshot();
   },
@@ -467,6 +471,10 @@ const devicesSettingsPanel = new DevicesSettingsPanelController({
     render();
   },
   onToast: showToast,
+  onVerificationAlert: (code) => {
+    state.verificationAlertCode = code;
+    updateAmbientHealthDom();
+  },
   onSelfDeviceRevoked: async (result) => {
     await handleSelfDeviceRevoked(result);
   },

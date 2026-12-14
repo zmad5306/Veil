@@ -1710,3 +1710,141 @@ test("12. Tier 5 (C-5 follow-up): Stale totp/vault cancelBtn, form submit, and o
   }
 });
 
+// ---------------------------------------------------------------------------
+// 13. Round-1 Review Regressions (M-8, M-9, caller_device_id, onVerificationAlert)
+// ---------------------------------------------------------------------------
+
+test("13. Round-1 UI fixes: M-8 revoke/approve errors, M-9 --font-mono, caller_device_id, and onVerificationAlert propagation", async () => {
+  // M-8: crypto_error & config_error map cleanly for BOTH approve and revoke.
+  for (const action of ["approve", "revoke"]) {
+    const cryptoMsg = formatFriendlyDeviceError(
+      { code: "crypto_error", message: "bad root passphrase" },
+      action,
+    );
+    assert.ok(cryptoMsg.includes("account identity passphrase"), `M-8 crypto_error for ${action}: ${cryptoMsg}`);
+    assert.equal(EXTENDED_USER_COPY_JARGON_RE.test(cryptoMsg), false);
+
+    const cfgMsg = formatFriendlyDeviceError(
+      { code: "config_error", message: "missing local root keystore" },
+      action,
+    );
+    assert.ok(cfgMsg.includes("account identity key"), `M-8 config_error for ${action}: ${cfgMsg}`);
+    assert.equal(EXTENDED_USER_COPY_JARGON_RE.test(cfgMsg), false);
+  }
+
+  // M-8: revoke + SIGNED_AUTHORITY_REQUIRED returns device-removal passphrase copy (not workspace-membership copy).
+  const revokeSignedMsg = formatFriendlyDeviceError(
+    { code: "SIGNED_AUTHORITY_REQUIRED", message: "root passphrase needed" },
+    "revoke",
+  );
+  assert.ok(
+    revokeSignedMsg.includes("Enter your account identity passphrase to confirm removing this device."),
+    `M-8 revoke SIGNED_AUTHORITY_REQUIRED copy: ${revokeSignedMsg}`,
+  );
+  assert.equal(EXTENDED_USER_COPY_JARGON_RE.test(revokeSignedMsg), false);
+
+  // M-9: styles.css defines --font-mono in :root.
+  const stylesCss = fs.readFileSync(path.join(UI_SRC_DIR, "styles.css"), "utf8");
+  assert.ok(/--font-mono\s*:/.test(stylesCss), "M-9: styles.css must define --font-mono in :root");
+
+  // Low: confirmApproveDevice forwards caller_device_id AND DevicesSettingsPanel + KeyRefreshModal propagate onVerificationAlert.
+  const restoreDoc = installMockDocument();
+  try {
+    const approvedPayloads = [];
+    const alerts = [];
+    const panel = new DevicesSettingsPanelController({
+      listAccountDevices: async () => ({
+        current_device_id: "dev_caller_primary",
+        devices: [
+          {
+            device_id: "dev_caller_primary",
+            label: "Primary",
+            algorithm: "x25519-mlkem768",
+            is_post_quantum: true,
+            status: "active",
+            is_current_device: true,
+            enrolled_at: "2026-01-01T00:00:00Z",
+            revoked_at: null,
+            roster_verified: true,
+          },
+          {
+            device_id: "dev_pending_new",
+            label: "New Tablet",
+            algorithm: "x25519-mlkem768",
+            is_post_quantum: true,
+            status: "pending_approval",
+            is_current_device: false,
+            enrolled_at: "2026-04-01T00:00:00Z",
+            revoked_at: null,
+            roster_verified: false,
+          },
+        ],
+      }),
+      revokeAccountDevice: async () => {
+        throw { code: "IDENTITY_KEY_MISMATCH", message: "mismatch" };
+      },
+      approvePairedDevice: async (req) => {
+        approvedPayloads.push(req);
+        return {
+          device_id: req.device_id,
+          roster_seq: 2,
+          granted_workspace_ids: [],
+          skipped_workspace_ids: [],
+        };
+      },
+      requestRootPassphrase: async () => "test-root-passphrase",
+      runWithJitAuth: async (_opts, fn) => fn(),
+      getSession: () => makeAuthenticatedSession(),
+      getDeviceId: () => "dev_caller_primary",
+      getExpectedSessionId: () => "11111111-2222-4333-8444-555555555555",
+      resolveWorkspaceLabel: (id) => id,
+      onStateChanged: () => {},
+      onToast: () => {},
+      onSelfDeviceRevoked: () => {},
+      onRefreshAffectedWorkspaces: () => {},
+      onVerificationAlert: (code) => alerts.push(code),
+    });
+
+    await panel.activate();
+    await panel.confirmApproveDevice(
+      "dev_pending_new",
+      "ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-2345-6789",
+    );
+    assert.equal(approvedPayloads.length, 1);
+    assert.equal(approvedPayloads[0].caller_device_id, "dev_caller_primary");
+
+    // Revoke raising IDENTITY_KEY_MISMATCH triggers onVerificationAlert.
+    await panel.confirmRemoveDevice("dev_caller_primary");
+    assert.ok(alerts.includes("IDENTITY_KEY_MISMATCH"));
+
+    // WorkspaceKeyRefreshModalController raising WORKSPACE_AUTHORITY_INVALID triggers onVerificationAlert.
+    const modalAlerts = [];
+    const modal = new WorkspaceKeyRefreshModalController({
+      rotateWorkspaceWkek: async () => {
+        throw {
+          code: "WORKSPACE_AUTHORITY_INVALID",
+          message: "authority broken",
+        };
+      },
+      runWithJitAuth: async (_opts, fn) => fn(),
+      getDeviceId: () => "dev_caller_primary",
+      getExpectedSessionId: () => "11111111-2222-4333-8444-555555555555",
+      onStateChanged: () => {},
+      onToast: () => {},
+      onRefreshSucceeded: () => {},
+      onVerificationAlert: (code) => modalAlerts.push(code),
+    });
+    modal.open({
+      workspaceId: "ws_alert_test",
+      workspaceDisplayName: "Alert Workspace",
+      staleReason: "device_revoked",
+      staleSince: "2026-04-01T00:00:00Z",
+    });
+    await modal.submitRefresh();
+    assert.deepEqual(modalAlerts, ["WORKSPACE_AUTHORITY_INVALID"]);
+  } finally {
+    restoreDoc();
+  }
+});
+
+

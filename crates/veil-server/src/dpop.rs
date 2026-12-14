@@ -565,10 +565,20 @@ fn extract_referenced_device_ids(uri: &Uri, body_bytes: &[u8]) -> Vec<DeviceId> 
     if !body_bytes.is_empty()
         && let Ok(serde_json::Value::Object(map)) =
             serde_json::from_slice::<serde_json::Value>(body_bytes)
-        && let Some(serde_json::Value::String(raw_id)) = map.get("device_id")
-        && let Ok(dev_id) = DeviceId::new(raw_id.clone())
     {
-        push_unique_device_id(&mut referenced, dev_id);
+        for field in ["device_id", "signer_device_id"] {
+            if let Some(serde_json::Value::String(raw_id)) = map.get(field)
+                && let Ok(dev_id) = DeviceId::new(raw_id.clone())
+            {
+                push_unique_device_id(&mut referenced, dev_id);
+            }
+        }
+        if let Some(serde_json::Value::Object(commitment_obj)) = map.get("wkek_commitment")
+            && let Some(serde_json::Value::String(raw_id)) = commitment_obj.get("signer_device_id")
+            && let Ok(dev_id) = DeviceId::new(raw_id.clone())
+        {
+            push_unique_device_id(&mut referenced, dev_id);
+        }
     }
 
     if let Some(path_dev_id) = extract_path_device_id(uri.path()) {

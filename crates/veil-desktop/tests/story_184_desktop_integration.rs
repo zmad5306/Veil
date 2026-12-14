@@ -51,11 +51,13 @@ use veil_crypto::{
 };
 use veil_desktop::{
     ApprovePairedDeviceRequest, CreateOfficeDocumentRequest, DesktopAppState, DesktopRuntimeConfig,
-    ListAccountDevicesRequest, ListWorkspaceEntriesRequest, LoginRequest, OfficeDocumentFormat,
-    OpenDocumentSessionRequest, RevokeAccountDeviceRequest, RotateWorkspaceWkekRequest,
-    SessionLifecycleStatus, ShareDocumentWithUserRequest, StorageBackendConfig, UnlockVaultRequest,
-    VerifyTotpRequest, approve_paired_device_inner, create_office_document_inner,
-    list_account_devices_inner, revoke_account_device_inner, rotate_workspace_wkek_inner,
+    EditorApplyEditRequest, EditorEditOperation, EditorIoOpenRequest, EditorIoService,
+    EditorRuntimeManager, EditorSaveDocumentRequest, ListAccountDevicesRequest,
+    ListWorkspaceEntriesRequest, LoginRequest, OfficeDocumentFormat, OpenDocumentSessionRequest,
+    RevokeAccountDeviceRequest, RotateWorkspaceWkekRequest, SessionLifecycleStatus,
+    ShareDocumentWithUserRequest, StorageBackendConfig, UnlockVaultRequest, VerifyTotpRequest,
+    approve_paired_device_inner, create_office_document_inner, list_account_devices_inner,
+    revoke_account_device_inner, rotate_workspace_wkek_inner,
 };
 use veil_server::{
     AppState, Argon2Config, Clock as _, InMemoryAuditStore, InMemoryIdentityStore,
@@ -74,6 +76,8 @@ use veil_storage::{
 
 type ResponseMutator = Arc<dyn Fn(&str, &str, Value) -> Value + Send + Sync>;
 type RequestInterceptor = Arc<dyn Fn(&str, &str) -> Option<(StatusCode, Value)> + Send + Sync>;
+type BodyRequestInterceptor =
+    Arc<dyn Fn(&str, &str, &str) -> Option<(StatusCode, Value)> + Send + Sync>;
 
 #[derive(Clone, Default)]
 #[allow(clippy::struct_field_names)]
@@ -122,6 +126,7 @@ struct MitmProxyState {
     counters: ProxyCounters,
     mutator: Arc<Mutex<Option<ResponseMutator>>>,
     interceptor: Arc<Mutex<Option<RequestInterceptor>>>,
+    body_interceptor: Arc<Mutex<Option<BodyRequestInterceptor>>>,
     captured_rotates: Arc<Mutex<Vec<Value>>>,
 }
 
@@ -181,6 +186,20 @@ async fn mitm_proxy_handler(
     let body_bytes = axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024)
         .await
         .unwrap();
+    let body_interceptor_opt = state.body_interceptor.lock().unwrap().clone();
+    if let Some(body_interceptor) = body_interceptor_opt {
+        let req_body_str = String::from_utf8_lossy(&body_bytes);
+        if let Some((override_status, override_json)) =
+            body_interceptor(method.as_str(), &path_and_query, &req_body_str)
+        {
+            let body = serde_json::to_vec(&override_json).unwrap();
+            return Response::builder()
+                .status(override_status)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+        }
+    }
     if method == axum::http::Method::POST
         && path_only == "/v1/keys/rotate"
         && let Ok(parsed_req) = serde_json::from_slice::<Value>(&body_bytes)
@@ -324,6 +343,7 @@ struct TestHarness {
     counters: ProxyCounters,
     mutator: Arc<Mutex<Option<ResponseMutator>>>,
     interceptor: Arc<Mutex<Option<RequestInterceptor>>>,
+    body_interceptor: Arc<Mutex<Option<BodyRequestInterceptor>>>,
     captured_rotates: Arc<Mutex<Vec<Value>>>,
     sync_root: TempDir,
     work_dir: TempDir,
@@ -379,6 +399,8 @@ impl TestHarness {
         let counters = ProxyCounters::default();
         let mutator: Arc<Mutex<Option<ResponseMutator>>> = Arc::new(Mutex::new(None));
         let interceptor: Arc<Mutex<Option<RequestInterceptor>>> = Arc::new(Mutex::new(None));
+        let body_interceptor: Arc<Mutex<Option<BodyRequestInterceptor>>> =
+            Arc::new(Mutex::new(None));
         let captured_rotates: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let proxy_state = MitmProxyState {
             upstream_base_url: server_url.clone(),
@@ -389,6 +411,7 @@ impl TestHarness {
             counters: counters.clone(),
             mutator: mutator.clone(),
             interceptor: interceptor.clone(),
+            body_interceptor: body_interceptor.clone(),
             captured_rotates: captured_rotates.clone(),
         };
         let proxy_app = Router::new()
@@ -408,6 +431,7 @@ impl TestHarness {
             counters,
             mutator,
             interceptor,
+            body_interceptor,
             captured_rotates,
             sync_root: tempfile::tempdir().unwrap(),
             work_dir: tempfile::tempdir().unwrap(),
@@ -441,6 +465,17 @@ impl TestHarness {
 
     fn clear_interceptor(&self) {
         *self.interceptor.lock().unwrap() = None;
+    }
+
+    fn set_body_interceptor<F>(&self, f: F)
+    where
+        F: Fn(&str, &str, &str) -> Option<(StatusCode, Value)> + Send + Sync + 'static,
+    {
+        *self.body_interceptor.lock().unwrap() = Some(Arc::new(f));
+    }
+
+    fn clear_body_interceptor(&self) {
+        *self.body_interceptor.lock().unwrap() = None;
     }
 
     fn advance_totp(&self) {
@@ -1156,6 +1191,9 @@ async fn t03_desktop_stale_revoked_signer_confirm_flow_and_forged_keychain_rejec
     let saved_v1_pin = ws_store.load_optional_v2(&core_ws).unwrap().unwrap();
     let mut forged_pin = saved_v1_pin.clone();
     forged_pin.security_pin.last_wkek_commitment_hash_hex = Some("ee".repeat(32));
+    // M-6 monotonic guard blocks in-place conflicting overwrites via `save_v2`, so remove the file
+    // first to simulate an out-of-band tampered baseline pin on disk.
+    std::fs::remove_file(ws_store.state_path(&core_ws)).unwrap();
     ws_store.save_v2(&core_ws, &forged_pin).unwrap();
 
     spy.reset();
@@ -1177,6 +1215,7 @@ async fn t03_desktop_stale_revoked_signer_confirm_flow_and_forged_keychain_rejec
     assert_eq!(h.counters.rotate(), 0);
 
     // Restore genuine v1 baseline pin.
+    std::fs::remove_file(ws_store.state_path(&core_ws)).unwrap();
     ws_store.save_v2(&core_ws, &saved_v1_pin).unwrap();
 
     // Step B: Confirmed rotate_workspace_wkek recovers cleanly to v3 & emits signed commitment.
@@ -2018,9 +2057,11 @@ async fn t10_path_b_open_document_session_stale_revoked_signer_valid_and_forged_
 
     // Subcase B: Rewind Alice's local pin back to v1 and tamper the manifest's `key_chain`
     // (re-sealing the manifest with valid WKEK v2 but an empty `key_chain`).
-    WorkspaceStateStore::from_session_store(&SessionStore::new(alice.config_dir.clone()))
-        .save_v2(&WorkspaceId::new(&ws_id).unwrap(), &ws_pin_v1)
-        .unwrap();
+    let alice_ws_store =
+        WorkspaceStateStore::from_session_store(&SessionStore::new(alice.config_dir.clone()));
+    let alice_core_ws = WorkspaceId::new(&ws_id).unwrap();
+    std::fs::remove_file(alice_ws_store.state_path(&alice_core_ws)).unwrap();
+    alice_ws_store.save_v2(&alice_core_ws, &ws_pin_v1).unwrap();
 
     // Decrypt the live v2 manifest using Alice's keystore, strip `key_chain`, and overwrite on storage.
     let store_a = SessionStore::new(alice.config_dir.clone());
@@ -2537,4 +2578,524 @@ async fn t12_tier5_unpinned_share_403_authority_stripping_blocks_member_allows_e
     assert_eq!(shared_ext.pq_protected_devices, 1);
     assert_eq!(h.counters.share(), 1);
     h.clear_interceptor();
+}
+
+// ---------------------------------------------------------------------------
+// T13 (Round-1 H-7): Manifest-404 Stripping & Branch A StrictPqHybrid Enforcement
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn t13_r1_h7_manifest_404_stripping_and_branch_a_strict_pq_enforcement() {
+    let h = TestHarness::start_with_dpop(false).await;
+    let alice = h
+        .create_actor("alice_t13_r1", "dev_alice_t13", true, false)
+        .await;
+    let bob = h
+        .create_actor("bob_t13_r1", "dev_bob_t13", true, false)
+        .await;
+    let carol_classical = h
+        .create_actor("carol_t13_r1", "dev_carol_t13_legacy", false, true)
+        .await;
+
+    // Alice creates a signed `StrictPqHybrid` workspace and adds PQ Admin Bob.
+    let ws_id = h
+        .create_signed_workspace(&alice, "R1 H7 StrictPQ WS", true)
+        .await;
+    h.add_member(&alice, &ws_id, &bob, "admin").await;
+
+    let (desktop_alice, _spy_a, sid_alice) = h.build_desktop_state(&alice).await;
+    // Creating a restricted `.docx` pins the signed workspace locally on Alice's device.
+    let created = create_office_document_inner(
+        &desktop_alice,
+        CreateOfficeDocumentRequest {
+            workspace_id: ws_id.clone(),
+            folder_path: "/".to_owned(),
+            title: "h7_restricted_doc".to_owned(),
+            format: OfficeDocumentFormat::Docx,
+            cipher_suite: None,
+            device_id: Some(alice.device_id.clone()),
+            passphrase: None,
+            restricted: true,
+            additional_recipient_users: vec![],
+            expected_session_id: Some(sid_alice),
+        },
+    )
+    .await
+    .unwrap();
+    desktop_alice
+        .share_document_with_user(ShareDocumentWithUserRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: created.resource_id.clone(),
+            recipient_user_id: bob.user_id.clone(),
+            role: "editor".to_owned(),
+            device_id: Some(alice.device_id.clone()),
+        })
+        .await
+        .unwrap();
+    // Grant classical Carol a resource-scoped viewer role on `created.resource_id` so
+    // `GET /users/{carol}/devices/public-keys?workspace_id=...&resource_id=...` returns her
+    // classical X25519 device key during Bob's Branch A key rotation in Subcase B.
+    let alice_store = SessionStore::new(alice.config_dir.clone());
+    let alice_sess = alice_store.load_for_server(&h.proxy_url).unwrap();
+    let alice_ks = EncryptedDeviceKeystore::load(
+        &alice_store.device_keystore_path(&DeviceId::new(&alice.device_id).unwrap()),
+    )
+    .unwrap();
+    let alice_reg = PurgeRegistry::new();
+    let alice_kp = alice_reg.register_secret(
+        alice_ks
+            .unlock(&SecretText::new(&alice.dev_passphrase), &alice_reg)
+            .unwrap(),
+    );
+    let mut alice_api = VeilApiClient::new(&h.server_url)
+        .unwrap()
+        .with_clock(h.cli_clock());
+    alice_api.set_dpop_signer(DeviceId::new(&alice.device_id).unwrap(), alice_kp.clone());
+    h.advance_totp();
+    let alice_step = alice_api
+        .totp_verify(
+            &alice_sess.access_token,
+            &SecretText::new(h.totp_code(&alice.totp_secret)),
+        )
+        .await
+        .unwrap();
+    alice_api
+        .assign_resource_role(
+            &alice_sess.access_token,
+            Some(&alice_step.step_up_token),
+            &WorkspaceId::new(&ws_id).unwrap(),
+            &veil_core::ResourceId::new(&created.resource_id).unwrap(),
+            &UserId::new(&carol_classical.user_id).unwrap(),
+            "viewer",
+        )
+        .await
+        .unwrap();
+    alice_kp.purge_now();
+
+    // Subcase A (H-7a): Alice (locally pinned signed workspace) edits & saves with key rotation
+    // while MITM returns HTTP 404 on manifest retrieve (`res_workspace_manifest`).
+    // `unlock_manifest_with_mode` MUST fail closed with `WKEK_COMMITMENT_INVALID` and 0 rotates!
+    let editor_alice = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _ed_hook_a = editor_alice.attach_to_desktop_state(&desktop_alice);
+    let io_alice = Arc::new(EditorIoService::new());
+    let _io_hook_a = io_alice.attach_to_desktop_state(&desktop_alice);
+    let opened_a = io_alice
+        .open_editable_document(
+            &desktop_alice,
+            &editor_alice,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: created.resource_id.clone(),
+                device_id: Some(alice.device_id.clone()),
+                passphrase: None,
+                expected_session_id: Some(sid_alice),
+                close_previous_editor_sessions: false,
+            },
+        )
+        .await
+        .unwrap();
+    editor_alice
+        .apply_edit(
+            &desktop_alice,
+            EditorApplyEditRequest {
+                document_session_id: opened_a.document.document_session_id,
+                operation: EditorEditOperation::SetDocxParagraphs {
+                    paragraphs: vec!["h7a manifest-404 strip attempt".to_owned()],
+                },
+            },
+        )
+        .unwrap();
+
+    h.counters.reset();
+    h.set_body_interceptor(|method, path_and_query, req_body| {
+        if method == "POST"
+            && path_and_query == "/v1/keys/envelopes/retrieve"
+            && req_body.contains(WORKSPACE_MANIFEST_RESOURCE_ID)
+        {
+            return Some((
+                StatusCode::NOT_FOUND,
+                json!({ "error": { "code": "NOT_FOUND", "message": "simulated manifest 404 strip" } }),
+            ));
+        }
+        None
+    });
+    h.advance_totp();
+    desktop_alice
+        .verify_totp(VerifyTotpRequest {
+            code: SecretText::new(h.totp_code(&alice.totp_secret)),
+        })
+        .await
+        .unwrap();
+    let err_h7a = io_alice
+        .save_document(
+            &desktop_alice,
+            &editor_alice,
+            EditorSaveDocumentRequest {
+                document_session_id: opened_a.document.document_session_id,
+                passphrase: None,
+                device_id: Some(alice.device_id.clone()),
+                expected_session_id: Some(sid_alice),
+                rotate_key: true,
+                additional_recipient_users: vec![],
+                cipher_suite: None,
+                close_after_save: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_h7a.ipc_code(), ERR_WKEK_COMMITMENT_INVALID);
+    assert_eq!(h.counters.rotate(), 0);
+    h.clear_body_interceptor();
+
+    // Subcase B (H-7b): Unpinned workspace Admin Bob edits the restricted doc and attempts a
+    // key-rotating save adding classical Carol while MITM returns HTTP 404 on manifest retrieve.
+    // Even with `manifest_ctx == None`, `collect_target_device_pubkeys` MUST verify the signed
+    // `WkekEpochCommitment` (`StrictPqHybrid`) and reject classical Carol with
+    // `PQ_HYBRID_KEM_REQUIRED` and 0 rotates!
+    assert!(
+        WorkspaceStateStore::from_session_store(&SessionStore::new(bob.config_dir.clone()))
+            .load_optional_v2(&WorkspaceId::new(&ws_id).unwrap())
+            .unwrap()
+            .is_none(),
+        "Bob must start with zero local workspace pins"
+    );
+    let (desktop_bob, _spy_b, sid_bob) = h.build_desktop_state(&bob).await;
+    let editor_bob = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _ed_hook_b = editor_bob.attach_to_desktop_state(&desktop_bob);
+    let io_bob = Arc::new(EditorIoService::new());
+    let _io_hook_b = io_bob.attach_to_desktop_state(&desktop_bob);
+    let opened_b = io_bob
+        .open_editable_document(
+            &desktop_bob,
+            &editor_bob,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: created.resource_id.clone(),
+                device_id: Some(bob.device_id.clone()),
+                passphrase: None,
+                expected_session_id: Some(sid_bob),
+                close_previous_editor_sessions: false,
+            },
+        )
+        .await
+        .unwrap();
+    editor_bob
+        .apply_edit(
+            &desktop_bob,
+            EditorApplyEditRequest {
+                document_session_id: opened_b.document.document_session_id,
+                operation: EditorEditOperation::SetDocxParagraphs {
+                    paragraphs: vec!["h7b unpinned strict-pq check".to_owned()],
+                },
+            },
+        )
+        .unwrap();
+
+    // Remove Bob's local workspace state if `open_editable_document` created one so Bob stays
+    // strictly unpinned entering Branch A!
+    let bob_ws_store =
+        WorkspaceStateStore::from_session_store(&SessionStore::new(bob.config_dir.clone()));
+    let bob_ws_path = bob_ws_store.state_path(&WorkspaceId::new(&ws_id).unwrap());
+    if bob_ws_path.exists() {
+        std::fs::remove_file(&bob_ws_path).unwrap();
+    }
+
+    h.counters.reset();
+    h.set_body_interceptor(|method, path_and_query, req_body| {
+        if method == "POST"
+            && path_and_query == "/v1/keys/envelopes/retrieve"
+            && req_body.contains(WORKSPACE_MANIFEST_RESOURCE_ID)
+        {
+            return Some((
+                StatusCode::NOT_FOUND,
+                json!({ "error": { "code": "NOT_FOUND", "message": "simulated manifest 404" } }),
+            ));
+        }
+        None
+    });
+    h.advance_totp();
+    desktop_bob
+        .verify_totp(VerifyTotpRequest {
+            code: SecretText::new(h.totp_code(&bob.totp_secret)),
+        })
+        .await
+        .unwrap();
+    let err_h7b = io_bob
+        .save_document(
+            &desktop_bob,
+            &editor_bob,
+            EditorSaveDocumentRequest {
+                document_session_id: opened_b.document.document_session_id,
+                passphrase: None,
+                device_id: Some(bob.device_id.clone()),
+                expected_session_id: Some(sid_bob),
+                rotate_key: true,
+                additional_recipient_users: vec![carol_classical.user_id.clone()],
+                cipher_suite: None,
+                close_after_save: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_h7b.ipc_code(), ERR_PQ_HYBRID_KEM_REQUIRED);
+    assert_eq!(h.counters.rotate(), 0);
+
+    // Subcase C (H-7b 403 cross-check): Unpinned workspace Admin Bob with manifest 404 AND
+    // `GET /authority` returning 403 MUST fail closed with `WORKSPACE_AUTHORITY_INVALID`!
+    h.counters.reset();
+    h.set_body_interceptor(|method, path_and_query, req_body| {
+        if method == "POST"
+            && path_and_query == "/v1/keys/envelopes/retrieve"
+            && req_body.contains(WORKSPACE_MANIFEST_RESOURCE_ID)
+        {
+            return Some((
+                StatusCode::NOT_FOUND,
+                json!({ "error": { "code": "NOT_FOUND", "message": "simulated manifest 404" } }),
+            ));
+        }
+        if method == "GET" && path_and_query.ends_with("/authority") {
+            return Some((
+                StatusCode::FORBIDDEN,
+                json!({ "error": { "code": "FORBIDDEN", "message": "simulated authority 403 strip" } }),
+            ));
+        }
+        None
+    });
+    let err_h7c = io_bob
+        .save_document(
+            &desktop_bob,
+            &editor_bob,
+            EditorSaveDocumentRequest {
+                document_session_id: opened_b.document.document_session_id,
+                passphrase: None,
+                device_id: Some(bob.device_id.clone()),
+                expected_session_id: Some(sid_bob),
+                rotate_key: true,
+                additional_recipient_users: vec![carol_classical.user_id],
+                cipher_suite: None,
+                close_after_save: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_h7c.ipc_code(), ERR_WORKSPACE_AUTHORITY_INVALID);
+    assert_eq!(h.counters.rotate(), 0);
+    h.clear_body_interceptor();
+}
+
+// ---------------------------------------------------------------------------
+// T14 (Round-1 M-7): `verify_workspace_wkek_commitment_for_share` Verifies
+// `prev_commitment_hash` Linkage (Delta == 1 and Multi-Version Intermediate Links)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn t14_r1_m7_verify_wkek_commitment_for_share_rejects_broken_prev_link() {
+    let h = TestHarness::start_with_dpop(false).await;
+    let alice = h
+        .create_actor("alice_t14_r1", "dev_alice_t14", true, false)
+        .await;
+    let bob = h
+        .create_actor("bob_t14_r1", "dev_bob_t14", true, false)
+        .await;
+    let carol = h
+        .create_actor("carol_t14_r1", "dev_carol_t14", true, false)
+        .await;
+
+    let ws_id = h
+        .create_signed_workspace(&alice, "R1 M7 PrevHash WS", true)
+        .await;
+    h.add_member(&alice, &ws_id, &bob, "admin").await;
+
+    let (desktop_alice, _spy_a, sid_alice) = h.build_desktop_state(&alice).await;
+    let created = create_office_document_inner(
+        &desktop_alice,
+        CreateOfficeDocumentRequest {
+            workspace_id: ws_id.clone(),
+            folder_path: "/".to_owned(),
+            title: "m7_shared_doc".to_owned(),
+            format: OfficeDocumentFormat::Docx,
+            cipher_suite: None,
+            device_id: Some(alice.device_id.clone()),
+            passphrase: None,
+            restricted: true,
+            additional_recipient_users: vec![],
+            expected_session_id: Some(sid_alice),
+        },
+    )
+    .await
+    .unwrap();
+    desktop_alice
+        .share_document_with_user(ShareDocumentWithUserRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: created.resource_id.clone(),
+            recipient_user_id: bob.user_id.clone(),
+            role: "editor".to_owned(),
+            device_id: Some(alice.device_id.clone()),
+        })
+        .await
+        .unwrap();
+
+    // Bob lists workspace entries so Bob locally pins `highest_wk_version = 1` and
+    // `last_wkek_commitment_hash_hex = comm1_hash`.
+    let (desktop_bob, _spy_b, _sid_bob) = h.build_desktop_state(&bob).await;
+    let _ = desktop_bob
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: ws_id.clone(),
+            device_id: Some(bob.device_id.clone()),
+            passphrase: None,
+        })
+        .await
+        .unwrap();
+    let bob_pin_v1 =
+        WorkspaceStateStore::from_session_store(&SessionStore::new(bob.config_dir.clone()))
+            .load_optional_v2(&WorkspaceId::new(&ws_id).unwrap())
+            .unwrap()
+            .unwrap();
+    assert_eq!(bob_pin_v1.security_pin.highest_wk_version, Some(1));
+    assert!(
+        bob_pin_v1
+            .security_pin
+            .last_wkek_commitment_hash_hex
+            .is_some()
+    );
+
+    // Alice rotates WKEK twice (`v1 -> v2 -> v3`) while Bob stays pinned at `v1`.
+    for expected_ver in [2u32, 3u32] {
+        h.advance_totp();
+        desktop_alice
+            .verify_totp(VerifyTotpRequest {
+                code: SecretText::new(h.totp_code(&alice.totp_secret)),
+            })
+            .await
+            .unwrap();
+        let rot = rotate_workspace_wkek_inner(
+            &desktop_alice,
+            RotateWorkspaceWkekRequest {
+                workspace_id: ws_id.clone(),
+                require_pq: true,
+                confirm_revoked_signer: None,
+                device_id: Some(alice.device_id.clone()),
+                expected_session_id: Some(sid_alice),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rot.new_wk_version, expected_ver);
+    }
+
+    // Fetch genuine v2 commitment directly from upstream server, then construct a validly-signed
+    // copy of v2 (signed by Alice's real active device key!) whose ONLY defect is a broken
+    // `prev_commitment_hash = [0x55; 32]` that does not chain to Bob's pinned v1 hash.
+    let alice_store = SessionStore::new(alice.config_dir.clone());
+    let alice_sess = alice_store.load_for_server(&h.proxy_url).unwrap();
+    let upstream_api = VeilApiClient::new(&h.server_url)
+        .unwrap()
+        .with_clock(h.cli_clock());
+    let real_v2_dto = upstream_api
+        .get_wkek_commitment(
+            &alice_sess.access_token,
+            &WorkspaceId::new(&ws_id).unwrap(),
+            Some(2),
+        )
+        .await
+        .unwrap();
+    let mut broken_v2_comm = real_v2_dto.to_commitment().unwrap();
+    broken_v2_comm.prev_commitment_hash = [0x55; 32];
+    let alice_ks = EncryptedDeviceKeystore::load(
+        &alice_store.device_keystore_path(&DeviceId::new(&alice.device_id).unwrap()),
+    )
+    .unwrap();
+    let alice_reg = PurgeRegistry::new();
+    let alice_kp = alice_reg.register_secret(
+        alice_ks
+            .unlock(&SecretText::new(&alice.dev_passphrase), &alice_reg)
+            .unwrap(),
+    );
+    let forged_transcript =
+        veil_crypto::encode_wkek_epoch_commitment_transcript(&broken_v2_comm).unwrap();
+    let forged_sig = alice_kp
+        .with_lock(|kp| kp.sign_ed25519(&forged_transcript))
+        .unwrap();
+    alice_kp.purge_now();
+    broken_v2_comm.signature = forged_sig;
+    let broken_v2_hash = broken_v2_comm.commitment_hash().unwrap();
+    let broken_v2_input = WkekEpochCommitmentInputDto::from_commitment(&broken_v2_comm);
+    let mut broken_v2_dto = real_v2_dto;
+    broken_v2_dto.prev_commitment_hash_hex = broken_v2_input.prev_commitment_hash_hex;
+    broken_v2_dto.signature_b64 = broken_v2_input.signature_b64;
+    broken_v2_dto.commitment_hash_hex = hex::encode(broken_v2_hash);
+    let broken_v2_json = serde_json::to_value(&broken_v2_dto).unwrap();
+
+    // Subcase A (`delta == 1`): MITM serves validly-signed `broken_v2` as head commitment on
+    // `GET /wkek-commitment`. `verify_workspace_wkek_commitment_for_share` MUST reject broken
+    // `prev_commitment_hash`!
+    h.counters.reset();
+    let broken_v2_a = broken_v2_json.clone();
+    h.set_body_interceptor(move |method, path_and_query, _| {
+        if method == "GET" && path_and_query.ends_with("/wkek-commitment") {
+            return Some((StatusCode::OK, broken_v2_a.clone()));
+        }
+        None
+    });
+    let err_delta1 = desktop_bob
+        .share_document_with_user(ShareDocumentWithUserRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: created.resource_id.clone(),
+            recipient_user_id: carol.user_id.clone(),
+            role: "viewer".to_owned(),
+            device_id: Some(bob.device_id.clone()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_delta1.ipc_code(), ERR_WKEK_COMMITMENT_INVALID);
+    assert!(
+        err_delta1.to_string().contains("prev_commitment_hash"),
+        "expected prev_commitment_hash linkage rejection, got {err_delta1}"
+    );
+    assert_eq!(h.counters.share(), 0);
+
+    // Subcase B (`delta == 2` intermediate link): Head v3 passes through honestly, but MITM
+    // tampers intermediate `GET /wkek-commitment?wk_version=2` so `v2.prev_commitment_hash != pin_v1`.
+    // MUST fail closed with `WKEK_COMMITMENT_INVALID` and 0 `/share` calls!
+    h.counters.reset();
+    let broken_v2_b = broken_v2_json;
+    h.set_body_interceptor(move |method, path_and_query, _| {
+        if method == "GET" && path_and_query.ends_with("/wkek-commitment?wk_version=2") {
+            return Some((StatusCode::OK, broken_v2_b.clone()));
+        }
+        None
+    });
+    let err_delta2 = desktop_bob
+        .share_document_with_user(ShareDocumentWithUserRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: created.resource_id.clone(),
+            recipient_user_id: carol.user_id.clone(),
+            role: "viewer".to_owned(),
+            device_id: Some(bob.device_id.clone()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_delta2.ipc_code(), ERR_WKEK_COMMITMENT_INVALID);
+    assert!(
+        err_delta2.to_string().contains("prev_commitment_hash"),
+        "expected intermediate prev_commitment_hash rejection, got {err_delta2}"
+    );
+    assert_eq!(h.counters.share(), 0);
+    h.clear_body_interceptor();
+
+    // Control: With MITM cleared, Bob walks genuine `v1 -> v2 -> v3` and shares cleanly!
+    h.counters.reset();
+    let shared_ok = desktop_bob
+        .share_document_with_user(ShareDocumentWithUserRequest {
+            workspace_id: ws_id,
+            resource_id: created.resource_id,
+            recipient_user_id: carol.user_id,
+            role: "viewer".to_owned(),
+            device_id: Some(bob.device_id),
+        })
+        .await
+        .unwrap();
+    assert_eq!(shared_ok.shared_envelopes, 1);
+    assert_eq!(shared_ok.pq_protected_devices, 1);
+    assert_eq!(h.counters.share(), 1);
 }

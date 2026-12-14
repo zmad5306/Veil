@@ -502,6 +502,12 @@ pub struct IdentityInitArgs {
     /// Read a fresh TOTP code from stdin to obtain a step-up assertion before registering root identity.
     #[arg(long, default_value_t = false)]
     pub totp_stdin: bool,
+
+    /// Explicitly approve a pre-existing remote active device during genesis root init by out-of-band
+    /// pairing SAS (`<DEVICE_ID>:<SAS>`), repeatable. Remote active devices without a verified local
+    /// keystore are rejected fail-closed unless explicitly approved here.
+    #[arg(long = "approve-remote-device", value_name = "DEVICE_ID:SAS")]
+    pub approve_remote_device: Vec<String>,
 }
 
 /// Arguments for `veil identity show`.
@@ -694,6 +700,11 @@ pub struct DeviceRevokeArgs {
     /// Read a fresh TOTP code from stdin to obtain a step-up assertion before revoking.
     #[arg(long, default_value_t = false)]
     pub totp_stdin: bool,
+
+    /// Read the account root keystore passphrase from stdin (required when revoking own device on a
+    /// signed-roster account via `POST /v1/identity/roster`).
+    #[arg(long, default_value_t = false)]
+    pub root_passphrase_stdin: bool,
 }
 
 /// Arguments for `veil workspace`.

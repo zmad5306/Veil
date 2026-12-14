@@ -25,7 +25,7 @@ use veil_core::WorkspaceId;
 
 use crate::client::WrappedEnvelopeInputDto;
 use crate::envelope_codec::WORKSPACE_MANIFEST_RESOURCE_ID;
-use crate::error::CliError;
+use crate::error::{CliError, ERR_WKEK_COMMITMENT_INVALID, ERR_WORKSPACE_AUTHORITY_INVALID};
 use crate::session::{
     SessionStore, ensure_secure_dir, read_secure_file_nofollow_bounded, write_secure_file_atomic,
 };
@@ -298,7 +298,8 @@ impl WorkspaceStateStore {
     }
 
     /// Atomically persists a full v2 local workspace mount + security pin record with `0o600`
-    /// permissions (Unix) / owner-only protected DACL (Windows).
+    /// permissions (Unix) / owner-only protected DACL (Windows), enforcing strict monotonicity
+    /// and immutable genesis hashes against any previously persisted local pins (ADR-005 M-6).
     pub fn save_v2(
         &self,
         workspace_id: &WorkspaceId,
@@ -313,6 +314,14 @@ impl WorkspaceStateStore {
         }
         let mut normalized = state.clone();
         normalized.version = WORKSPACE_STATE_VERSION_V2;
+
+        if let Some(existing) = self.load_optional_v2(workspace_id)? {
+            enforce_monotonic_security_pin_merge(
+                workspace_id,
+                &existing.security_pin,
+                &mut normalized.security_pin,
+            )?;
+        }
 
         ensure_secure_dir(&self.workspaces_dir)?;
         let bytes = serde_json::to_vec_pretty(&normalized).map_err(|_| {
@@ -379,6 +388,169 @@ impl WorkspaceStateStore {
         self.save_v2(workspace_id, &record)?;
         Ok(record)
     }
+}
+
+/// Validates and monotonically merges `next` against an already-persisted `existing` security pin
+/// (ADR-005 M-6):
+/// - Immutable genesis anchors (`authority_genesis_hash_hex`, `genesis_wk_version`,
+///   `genesis_commitment_hash_hex`) cannot be stripped or overwritten with conflicting values.
+/// - `last_authority_seq` and `highest_wk_version` can never regress; equal sequences/versions
+///   must carry matching hashes (fail closed on equivocation).
+/// - If a concurrent writer already persisted a strictly newer `last_authority_seq` or
+///   `highest_wk_version`, fail closed rather than regressing the on-disk pin.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn enforce_monotonic_security_pin_merge(
+    workspace_id: &WorkspaceId,
+    existing: &WorkspaceSecurityPinV2,
+    next: &mut WorkspaceSecurityPinV2,
+) -> Result<(), CliError> {
+    if let Some(ref old_gen) = existing.authority_genesis_hash_hex {
+        match next.authority_genesis_hash_hex {
+            None => next.authority_genesis_hash_hex = Some(old_gen.clone()),
+            Some(ref new_gen) if new_gen != old_gen => {
+                return Err(CliError::security_code(
+                    ERR_WORKSPACE_AUTHORITY_INVALID,
+                    format!(
+                        "refusing to overwrite pinned authority_genesis_hash for workspace `{workspace_id}`"
+                    ),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(old_gen_wk) = existing.genesis_wk_version {
+        match next.genesis_wk_version {
+            None => next.genesis_wk_version = Some(old_gen_wk),
+            Some(new_gen_wk) if new_gen_wk != old_gen_wk => {
+                return Err(CliError::security_code(
+                    ERR_WORKSPACE_AUTHORITY_INVALID,
+                    format!(
+                        "refusing to overwrite pinned genesis_wk_version ({old_gen_wk} -> {new_gen_wk}) for workspace `{workspace_id}`"
+                    ),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(old_seq) = existing.last_authority_seq {
+        match next.last_authority_seq {
+            None => {
+                next.last_authority_seq = Some(old_seq);
+                if next.last_authority_statement_hash_hex.is_none() {
+                    next.last_authority_statement_hash_hex
+                        .clone_from(&existing.last_authority_statement_hash_hex);
+                }
+            }
+            Some(new_seq) if new_seq < old_seq => {
+                return Err(CliError::security_code(
+                    ERR_WORKSPACE_AUTHORITY_INVALID,
+                    format!(
+                        "refusing to regress pinned last_authority_seq ({old_seq} -> {new_seq}) for workspace `{workspace_id}`"
+                    ),
+                ));
+            }
+            Some(new_seq) if new_seq == old_seq => {
+                if let (Some(old_h), Some(new_h)) = (
+                    existing.last_authority_statement_hash_hex.as_ref(),
+                    next.last_authority_statement_hash_hex.as_ref(),
+                ) && old_h != new_h
+                {
+                    return Err(CliError::security_code(
+                        ERR_WORKSPACE_AUTHORITY_INVALID,
+                        format!(
+                            "refusing to overwrite pinned authority hash at seq {old_seq} for workspace `{workspace_id}`"
+                        ),
+                    ));
+                }
+                if next.last_authority_statement_hash_hex.is_none() {
+                    next.last_authority_statement_hash_hex
+                        .clone_from(&existing.last_authority_statement_hash_hex);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    if let Some(ref old_gen_comm) = existing.genesis_commitment_hash_hex {
+        match next.genesis_commitment_hash_hex {
+            None => next.genesis_commitment_hash_hex = Some(old_gen_comm.clone()),
+            Some(ref new_gen_comm) if new_gen_comm != old_gen_comm => {
+                return Err(CliError::security_code(
+                    ERR_WKEK_COMMITMENT_INVALID,
+                    format!(
+                        "refusing to overwrite pinned genesis_commitment_hash for workspace `{workspace_id}`"
+                    ),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(old_wk) = existing.highest_wk_version {
+        match next.highest_wk_version {
+            None => {
+                next.highest_wk_version = Some(old_wk);
+                if next.last_wkek_commitment_hash_hex.is_none() {
+                    next.last_wkek_commitment_hash_hex
+                        .clone_from(&existing.last_wkek_commitment_hash_hex);
+                }
+                if next.last_wkek_authority_seq.is_none() {
+                    next.last_wkek_authority_seq = existing.last_wkek_authority_seq;
+                }
+                if next.last_wkek_key_commitment_hex.is_none() {
+                    next.last_wkek_key_commitment_hex
+                        .clone_from(&existing.last_wkek_key_commitment_hex);
+                }
+                if next.last_wkek_prev_commitment_hash_hex.is_none() {
+                    next.last_wkek_prev_commitment_hash_hex
+                        .clone_from(&existing.last_wkek_prev_commitment_hash_hex);
+                }
+                if next.last_wkek_authority_statement_hash_hex.is_none() {
+                    next.last_wkek_authority_statement_hash_hex
+                        .clone_from(&existing.last_wkek_authority_statement_hash_hex);
+                }
+                if next.last_wkek_wrap_posture.is_none() {
+                    next.last_wkek_wrap_posture
+                        .clone_from(&existing.last_wkek_wrap_posture);
+                }
+                if next.last_wkek_payload_cipher_suite.is_none() {
+                    next.last_wkek_payload_cipher_suite
+                        .clone_from(&existing.last_wkek_payload_cipher_suite);
+                }
+                if next.last_wkek_recipient_devices_hash_hex.is_none() {
+                    next.last_wkek_recipient_devices_hash_hex
+                        .clone_from(&existing.last_wkek_recipient_devices_hash_hex);
+                }
+            }
+            Some(new_wk) if new_wk < old_wk => {
+                return Err(CliError::security_code(
+                    ERR_WKEK_COMMITMENT_INVALID,
+                    format!(
+                        "refusing to regress pinned highest_wk_version (v{old_wk} -> v{new_wk}) for workspace `{workspace_id}`"
+                    ),
+                ));
+            }
+            Some(new_wk) if new_wk == old_wk => {
+                if let (Some(old_h), Some(new_h)) = (
+                    existing.last_wkek_commitment_hash_hex.as_ref(),
+                    next.last_wkek_commitment_hash_hex.as_ref(),
+                ) && old_h != new_h
+                {
+                    return Err(CliError::security_code(
+                        ERR_WKEK_COMMITMENT_INVALID,
+                        format!(
+                            "refusing to overwrite pinned WKEK commitment hash at v{old_wk} for workspace `{workspace_id}`"
+                        ),
+                    ));
+                }
+                if next.last_wkek_commitment_hash_hex.is_none() {
+                    next.last_wkek_commitment_hash_hex
+                        .clone_from(&existing.last_wkek_commitment_hash_hex);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

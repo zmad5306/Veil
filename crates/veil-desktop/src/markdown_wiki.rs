@@ -4270,7 +4270,7 @@ pub async fn wiki_create_subpage_inner(
             // or explicit collaborators were requested.
             let use_restricted =
                 request.restricted || !request.additional_recipient_users.is_empty();
-            let (recipients, surviving_collaborators) = if use_restricted {
+            let (recipients, surviving_collaborators, _effective_require_pq) = if use_restricted {
                 let empty_tracked = BTreeSet::new();
                 collect_target_device_pubkeys_with_guard(
                     state,
@@ -4294,7 +4294,7 @@ pub async fn wiki_create_subpage_inner(
                 )
                 .await?
             } else {
-                (Vec::new(), BTreeSet::new())
+                (Vec::new(), BTreeSet::new(), mctx.strict_pq_posture)
             };
 
             let resource_id = ResourceId::new(format!("res_{}", Uuid::new_v4()))?;
@@ -4810,47 +4810,48 @@ pub async fn wiki_create_subpage_inner(
                 || request.restricted
                 || !request.additional_recipient_users.is_empty();
 
-            let (subpage_recipients, surviving_collaborators) = if subpage_restricted {
-                if !parent_is_workspace_wrapped
-                    && parent_retrieved.active_recipient_user_ids.is_empty()
-                {
-                    return Err(DesktopError::CapabilityDenied(
-                        "cannot promote a restricted leaf page without server-authoritative recipient metadata (requires Admin/Owner permission on the restricted parent page to preserve all existing collaborators)"
-                            .to_owned(),
-                    ));
-                }
-                let mut tracked_collaborators: BTreeSet<String> = parent_retrieved
-                    .active_recipient_user_ids
-                    .iter()
-                    .cloned()
-                    .collect();
-                let caller_user_id = session_handle.with_lock(|s| s.user_id.clone());
-                tracked_collaborators.remove(&caller_user_id);
+            let (subpage_recipients, surviving_collaborators, _effective_require_pq) =
+                if subpage_restricted {
+                    if !parent_is_workspace_wrapped
+                        && parent_retrieved.active_recipient_user_ids.is_empty()
+                    {
+                        return Err(DesktopError::CapabilityDenied(
+                            "cannot promote a restricted leaf page without server-authoritative recipient metadata (requires Admin/Owner permission on the restricted parent page to preserve all existing collaborators)"
+                                .to_owned(),
+                        ));
+                    }
+                    let mut tracked_collaborators: BTreeSet<String> = parent_retrieved
+                        .active_recipient_user_ids
+                        .iter()
+                        .cloned()
+                        .collect();
+                    let caller_user_id = session_handle.with_lock(|s| s.user_id.clone());
+                    tracked_collaborators.remove(&caller_user_id);
 
-                collect_target_device_pubkeys_with_guard(
-                    state,
-                    &dpop_api,
-                    &session_handle,
-                    &core_ws_id,
-                    Some(&parent_resource_id),
-                    &device_id,
-                    &request.additional_recipient_users,
-                    &tracked_collaborators,
-                    mctx.verified_authority.as_ref(),
-                    mctx.strict_pq_posture,
-                    || {
-                        state.verify_workspace_mutation_continuity(
-                            active_session_id,
-                            initial_switch_epoch,
-                            initial_display_purge_epoch,
-                            initial_display_guard.as_ref(),
-                        )
-                    },
-                )
-                .await?
-            } else {
-                (Vec::new(), BTreeSet::new())
-            };
+                    collect_target_device_pubkeys_with_guard(
+                        state,
+                        &dpop_api,
+                        &session_handle,
+                        &core_ws_id,
+                        Some(&parent_resource_id),
+                        &device_id,
+                        &request.additional_recipient_users,
+                        &tracked_collaborators,
+                        mctx.verified_authority.as_ref(),
+                        mctx.strict_pq_posture,
+                        || {
+                            state.verify_workspace_mutation_continuity(
+                                active_session_id,
+                                initial_switch_epoch,
+                                initial_display_purge_epoch,
+                                initial_display_guard.as_ref(),
+                            )
+                        },
+                    )
+                    .await?
+                } else {
+                    (Vec::new(), BTreeSet::new(), mctx.strict_pq_posture)
+                };
 
             // Step D: Encrypt new subpage strictly in memory with fresh DEK + fresh CSPRNG nonces.
             let subpage_resource_id = ResourceId::new(format!("res_{}", Uuid::new_v4()))?;

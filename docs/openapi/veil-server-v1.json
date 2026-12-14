@@ -1494,8 +1494,8 @@
             }
           },
           "400": { "description": "Invalid roster signature, prev_hash, sorting, or device key mismatch (DEVICE_ROSTER_INVALID)" },
-          "401": { "description": "Unauthenticated or missing/invalid DPoP proof (DPOP_PROOF_MISSING / DPOP_PROOF_INVALID)" },
-          "403": { "description": "Missing TOTP step-up, user_id mismatch, or rejected pending_approval recovery condition (DPOP_DEVICE_REVOKED)" },
+          "401": { "description": "Unauthenticated, invalid/revoked session, or missing/invalid DPoP proof (DPOP_PROOF_MISSING / DPOP_PROOF_INVALID)" },
+          "403": { "description": "Missing TOTP step-up, user_id mismatch, rejected pending_approval recovery condition (DPOP_DEVICE_REVOKED), or session already bound to another device (DPOP_SESSION_DEVICE_MISMATCH)" },
           "404": { "description": "Root identity not registered (ROOT_IDENTITY_NOT_FOUND)" },
           "409": { "description": "Sequence/generation conflict (ROSTER_SEQUENCE_CONFLICT) or workspace churn retry limit (CONCURRENT_WORKSPACE_CHURN)" }
         }
@@ -1552,13 +1552,14 @@
               }
             }
           },
+          "400": { "description": "Invalid query parameters (INVALID_QUERY)" },
           "401": { "description": "Unauthenticated" },
           "403": { "description": "Caller is neither an active workspace member nor a GlobalAdmin" }
         }
       },
       "post": {
         "summary": "Append a signed WorkspaceAuthorityStatement, atomically sync workspace_roles, revoke removed members' envelopes, and mark workspace WKEK stale on removal",
-        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -1579,9 +1580,10 @@
               }
             }
           },
-          "400": { "description": "Invalid authority signature, genesis_wk_version, prev_hash, or structure (WORKSPACE_AUTHORITY_INVALID)" },
-          "403": { "description": "Insufficient role privilege (e.g. Admin attempting Owner modification), ABAC deny, or missing step-up" },
-          "404": { "description": "Caller root identity (ROOT_IDENTITY_NOT_FOUND) or member account not found" },
+          "400": { "description": "Invalid authority signature, genesis_wk_version, prev_hash, structure, or newly added member account/RPK mismatch (uniform WORKSPACE_AUTHORITY_INVALID)" },
+          "401": { "description": "Unauthenticated or missing/invalid DPoP proof (DPOP_PROOF_MISSING / DPOP_PROOF_INVALID)" },
+          "403": { "description": "Insufficient role privilege, pre-existing workspace genesis hijack, non-self brand-new genesis, ABAC WorkspaceManage/KeyRevoke deny, or missing step-up" },
+          "404": { "description": "Caller root identity not found (ROOT_IDENTITY_NOT_FOUND)" },
           "409": { "description": "Sequence conflict (AUTHORITY_SEQUENCE_CONFLICT) or LAST_WORKSPACE_OWNER" }
         }
       }
@@ -1616,7 +1618,7 @@
       },
       "post": {
         "summary": "Publish a standalone signed WkekEpochCommitment for the workspace manifest's current wk_version",
-        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }, { "bearerAuth": [], "totpStepUp": [] }],
+        "security": [{ "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }],
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -1637,10 +1639,11 @@
               }
             }
           },
-          "400": { "description": "Invalid commitment signature, recipient_devices_hash, or posture (WKEK_COMMITMENT_INVALID / PQ_HYBRID_KEM_REQUIRED)" },
+          "400": { "description": "Invalid commitment signature, recipient_devices_hash, or classical envelope taint under strict_pq_hybrid (WKEK_COMMITMENT_INVALID / PQ_HYBRID_KEM_REQUIRED)" },
+          "401": { "description": "Unauthenticated or missing/invalid DPoP proof (DPOP_PROOF_MISSING / DPOP_PROOF_INVALID)" },
           "403": { "description": "Policy denied KeyRotate, non-Owner/Admin signer, or missing step-up" },
           "404": { "description": "Workspace manifest not found" },
-          "409": { "description": "Missing authority chain (SIGNED_AUTHORITY_REQUIRED) or duplicate/mismatched wk_version (WKEK_COMMITMENT_CONFLICT)" }
+          "409": { "description": "Missing authority chain (SIGNED_AUTHORITY_REQUIRED), stale workspace epoch (WKEK_EPOCH_STALE), or duplicate/mismatched wk_version / invalid active envelope target (WKEK_COMMITMENT_CONFLICT)" }
         }
       }
     },
@@ -1674,7 +1677,7 @@
               }
             }
           },
-          "400": { "description": "Invalid query parameters (INVALID_QUERY)" },
+          "400": { "description": "Invalid query parameters or identifier (INVALID_QUERY / INVALID_REQUEST)" },
           "401": { "description": "Unauthenticated" },
           "403": { "description": "Uniform access denied whenever caller is not an active workspace member or target user never appeared in the workspace's authority history" }
         }
@@ -1694,7 +1697,7 @@
         },
         "responses": {
           "200": {
-            "description": "Device enrolled",
+            "description": "Device enrolled (status `pending_approval` once account_root_identities exists; `active` on unbootstrapped accounts)",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/DeviceKeyResponse" }
@@ -1709,7 +1712,8 @@
               }
             }
           },
-          "403": { "description": "Missing or expired TOTP step-up" },
+          "401": { "description": "Unauthenticated or invalid session" },
+          "403": { "description": "Missing/expired TOTP step-up or inactive account" },
           "409": { "description": "Device ID conflict or per-user device quota exceeded (DEVICE_QUOTA_EXCEEDED)" }
         }
       }

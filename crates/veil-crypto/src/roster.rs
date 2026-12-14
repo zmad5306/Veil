@@ -19,6 +19,7 @@ use subtle::ConstantTimeEq;
 
 use crate::envelope::{
     MlKem768PublicKey, X25519_PUBLIC_KEY_LEN, X25519PublicKey, append_len_prefixed,
+    validate_x25519_public_key_contributory,
 };
 use crate::error::CryptoError;
 use crate::signing::{
@@ -467,6 +468,7 @@ fn validate_roster_entry(entry: &DeviceRosterEntry) -> Result<(), CryptoError> {
             "device roster entry device_id must not be empty".to_owned(),
         ));
     }
+    validate_x25519_public_key_contributory(&entry.public_key_x25519)?;
     validate_kem_mlkem_key(entry.kem_algorithm, &entry.public_key_mlkem)?;
     let _ = Ed25519VerifyingKey::try_from_bytes(entry.device_signing_pk)?;
     match (entry.status, entry.revoked_at) {
@@ -572,7 +574,9 @@ fn decode_device_roster_entry(
     let status = RosterDeviceStatus::from_wire_id(cursor.read_u8()?)?;
     let kem_algorithm = RosterKemAlgorithm::from_wire_id(cursor.read_u8()?)?;
     let public_key_x25519 = cursor.read_array::<X25519_PUBLIC_KEY_LEN>()?;
-    let public_key_mlkem = cursor.read_len_prefixed_bytes()?.to_vec();
+    let public_key_mlkem_slice = cursor.read_len_prefixed_bytes()?;
+    validate_kem_mlkem_key(kem_algorithm, public_key_mlkem_slice)?;
+    let public_key_mlkem = public_key_mlkem_slice.to_vec();
     let device_signing_pk = cursor.read_array::<ED25519_PUBLIC_KEY_LEN>()?;
     let enrolled_at = cursor.read_i64_be()?;
     let revoked_at = match cursor.read_u8()? {
@@ -648,8 +652,9 @@ pub fn decode_device_roster_transcript(
     let prev_hash = cursor.read_array::<32>()?;
     validate_prev_hash_for_seq(roster_seq, &prev_hash, "device roster")?;
 
-    let root_pk = cursor.read_len_prefixed_bytes()?.to_vec();
-    let _ = Ed25519VerifyingKey::try_from_slice(&root_pk)?;
+    let root_pk_slice = cursor.read_len_prefixed_bytes()?;
+    let _ = Ed25519VerifyingKey::try_from_slice(root_pk_slice)?;
+    let root_pk = root_pk_slice.to_vec();
 
     let issued_at = cursor.read_i64_be()?;
     let entry_count = cursor.read_u32_be()?;
@@ -1026,6 +1031,7 @@ pub fn encode_workspace_authority_transcript(
 
 /// Decodes a canonical ADR-005 §3.2.1 binary transcript back into a [`WorkspaceAuthorityStatement`],
 /// enforcing bounded allocation, exact EOF, key validity, and canonical ordering fail-closed.
+#[allow(clippy::too_many_lines)]
 pub fn decode_workspace_authority_transcript(
     canonical_payload: &[u8],
     signature: Ed25519Signature,
@@ -1081,8 +1087,9 @@ pub fn decode_workspace_authority_transcript(
         ));
     }
 
-    let signer_root_pk = cursor.read_len_prefixed_bytes()?.to_vec();
-    let _ = Ed25519VerifyingKey::try_from_slice(&signer_root_pk)?;
+    let signer_root_pk_slice = cursor.read_len_prefixed_bytes()?;
+    let _ = Ed25519VerifyingKey::try_from_slice(signer_root_pk_slice)?;
+    let signer_root_pk = signer_root_pk_slice.to_vec();
 
     let issued_at = cursor.read_i64_be()?;
     let member_count = cursor.read_u32_be()?;
@@ -1111,8 +1118,9 @@ pub fn decode_workspace_authority_transcript(
             ));
         }
         let role = WorkspaceAuthorityRole::from_wire_id(cursor.read_u8()?)?;
-        let member_root_pk = cursor.read_len_prefixed_bytes()?.to_vec();
-        let _ = Ed25519VerifyingKey::try_from_slice(&member_root_pk)?;
+        let member_root_pk_slice = cursor.read_len_prefixed_bytes()?;
+        let _ = Ed25519VerifyingKey::try_from_slice(member_root_pk_slice)?;
+        let member_root_pk = member_root_pk_slice.to_vec();
 
         if let Some(prev) = &prev_user_id
             && user_id.as_bytes() <= prev.as_bytes()

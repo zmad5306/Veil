@@ -1713,7 +1713,13 @@ async fn share_inner(
             }
         };
         let current_key_version = retrieved.current_key_version;
-        let mounted_opt = open_mounted_storage(ctx, core_ws_id).await.ok();
+        let mounted_opt = match super::open_mounted_storage_optional(ctx, core_ws_id).await {
+            Ok(m) => m,
+            Err(err) => {
+                keypair_handle.purge_now();
+                return Err(err);
+            }
+        };
         let backend_opt = mounted_opt.as_ref().map(super::MountedCliStorage::as_dyn);
         let initial_identity_pins = match pin_store.load_snapshot() {
             Ok(p) => p,
@@ -1732,7 +1738,7 @@ async fn share_inner(
             local_ws.as_ref(),
             initial_identity_pins,
             backend_opt,
-            EpochVerificationMode::ActiveWrite {
+            EpochVerificationMode::ActiveManifestShare {
                 require_pq: args.require_pq,
             },
             now,
@@ -2244,7 +2250,7 @@ async fn share_and_record_in_manifest_best_effort(
         return Ok(false);
     };
 
-    let mounted_opt = open_mounted_storage(ctx, core_ws_id).await.ok();
+    let mounted_opt = super::open_mounted_storage_optional(ctx, core_ws_id).await?;
     let backend_opt = mounted_opt.as_ref().map(super::MountedCliStorage::as_dyn);
     let ws_store = WorkspaceStateStore::from_session_store(&ctx.store);
     let local_ws = ws_store.load_optional_v2(core_ws_id)?;
@@ -2262,7 +2268,7 @@ async fn share_and_record_in_manifest_best_effort(
         local_ws.as_ref(),
         initial_identity_pins,
         backend_opt,
-        EpochVerificationMode::ActiveWrite { require_pq },
+        EpochVerificationMode::ActiveManifestShare { require_pq },
         now,
     )
     .await

@@ -66,6 +66,7 @@ use veil_server::keys::{
     HardwareIsolationPosture, OpaqueResourceRecord, WkekEpochStatus, WrappedEnvelopeStatus,
     WrappedKeyEnvelopeRecord,
 };
+use veil_server::policy::{WorkspaceRole, WorkspaceRoleAssignment};
 use veil_server::signed_rosters::{
     AppendDeviceRosterRequest, AppendWorkspaceAuthorityRequest, RegisterAccountRootRequest,
     ResetAccountRootRequest, WkekCommitmentSubmission,
@@ -1095,6 +1096,7 @@ async fn story_184_scoped_pending_approval_dpop_recovery_activation_and_admin_ro
         &rsk_gen1,
     )
     .unwrap();
+    let auth1_hash = hash_workspace_authority_statement(&auth1).unwrap();
     let (status, _) = send_dpop_json(
         &server,
         reqwest::Method::POST,
@@ -1107,11 +1109,28 @@ async fn story_184_scoped_pending_approval_dpop_recovery_activation_and_admin_ro
     assert_eq!(status, 201);
 
     let wkek = gen_wkek();
+    let comm1 = build_signed_commitment(
+        &wkek,
+        ws,
+        1,
+        [0u8; 32],
+        1,
+        auth1_hash,
+        WkekWrapPosture::StrictPqHybrid,
+        &[&dev1],
+        &alice.user_id,
+        1,
+        1,
+        Some(&dev1.device_id),
+        &dev1.dsk,
+        server.clock.now().timestamp(),
+    );
     let manifest_body = json!({
         "current_blob_id": "blob_rec_v1",
         "key_version": 1,
         "device_id": dev1.device_id,
         "envelopes": [build_wrapped_envelope_json(&wkek, &dev1, ws, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false)],
+        "wkek_commitment": wkek_commitment_to_json(&comm1),
     });
     let (status, _) = send_dpop_json(
         &server,
@@ -1365,8 +1384,24 @@ async fn story_184_workspace_authority_chain_rbac_legacy_lockout_and_member_remo
     .await;
     assert_eq!(status, 201);
 
-    // Create manifest with Alice, Bob, Carol envelopes.
+    // Create manifest with Alice, Bob, Carol envelopes + inline WkekEpochCommitment (H-3).
     let wkek = gen_wkek();
+    let comm1 = build_signed_commitment(
+        &wkek,
+        ws,
+        1,
+        [0u8; 32],
+        2,
+        hash2,
+        WkekWrapPosture::StrictPqHybrid,
+        &[&dev_a, &dev_b, &dev_c],
+        &alice.user_id,
+        1,
+        1,
+        Some(&dev_a.device_id),
+        &dev_a.dsk,
+        now_ts,
+    );
     let (status, _) = send_dpop_json(
         &server,
         reqwest::Method::POST,
@@ -1382,6 +1417,7 @@ async fn story_184_workspace_authority_chain_rbac_legacy_lockout_and_member_remo
                 build_wrapped_envelope_json(&wkek, &dev_b, ws, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false),
                 build_wrapped_envelope_json(&wkek, &dev_c, ws, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false),
             ],
+            "wkek_commitment": wkek_commitment_to_json(&comm1),
         })),
     )
     .await;
@@ -1585,7 +1621,36 @@ async fn story_184_wkek_epoch_commitment_inline_standalone_strict_pq_and_require
     let ws = "ws_wkek_184";
     let now_ts = server.clock.now().timestamp();
 
-    // Genesis authority with Alice (Owner) & Bob (Editor).
+    // Genesis authority seq=1 (Alice Owner only, per H-1) followed by seq=2 adding Bob (Editor).
+    let auth1 = sign_workspace_authority_statement(
+        UnsignedWorkspaceAuthorityStatement {
+            workspace_id: ws.to_owned(),
+            authority_seq: 1,
+            genesis_wk_version: 1,
+            prev_hash: [0u8; 32],
+            signer_user_id: alice.user_id.clone(),
+            issued_at: now_ts,
+            members: vec![WorkspaceAuthorityMember {
+                user_id: alice.user_id.clone(),
+                role: WorkspaceAuthorityRole::Owner,
+                member_root_pk: rsk_a.verifying_key().unwrap().as_bytes().to_vec(),
+            }],
+        },
+        &rsk_a,
+    )
+    .unwrap();
+    let auth1_hash = hash_workspace_authority_statement(&auth1).unwrap();
+    let (status, _) = send_dpop_json(
+        &server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws}/authority"),
+        &alice,
+        Some(&dev_a),
+        Some(&authority_statement_to_json(&auth1)),
+    )
+    .await;
+    assert_eq!(status, 201);
+
     let mut members = vec![
         WorkspaceAuthorityMember {
             user_id: alice.user_id.clone(),
@@ -1599,12 +1664,12 @@ async fn story_184_wkek_epoch_commitment_inline_standalone_strict_pq_and_require
         },
     ];
     members.sort_by(|a, b| a.user_id.as_bytes().cmp(b.user_id.as_bytes()));
-    let auth1 = sign_workspace_authority_statement(
+    let auth2 = sign_workspace_authority_statement(
         UnsignedWorkspaceAuthorityStatement {
             workspace_id: ws.to_owned(),
-            authority_seq: 1,
+            authority_seq: 2,
             genesis_wk_version: 1,
-            prev_hash: [0u8; 32],
+            prev_hash: auth1_hash,
             signer_user_id: alice.user_id.clone(),
             issued_at: now_ts,
             members,
@@ -1612,14 +1677,14 @@ async fn story_184_wkek_epoch_commitment_inline_standalone_strict_pq_and_require
         &rsk_a,
     )
     .unwrap();
-    let auth1_hash = hash_workspace_authority_statement(&auth1).unwrap();
+    let auth2_hash = hash_workspace_authority_statement(&auth2).unwrap();
     let (status, _) = send_dpop_json(
         &server,
         reqwest::Method::POST,
         &format!("/v1/workspaces/{ws}/authority"),
         &alice,
         Some(&dev_a),
-        Some(&authority_statement_to_json(&auth1)),
+        Some(&authority_statement_to_json(&auth2)),
     )
     .await;
     assert_eq!(status, 201);
@@ -1650,8 +1715,8 @@ async fn story_184_wkek_epoch_commitment_inline_standalone_strict_pq_and_require
         ws,
         1,
         [0u8; 32],
-        1,
-        auth1_hash,
+        2,
+        auth2_hash,
         WkekWrapPosture::StrictPqHybrid,
         &[&dev_a],
         &alice.user_id,
@@ -1748,8 +1813,8 @@ async fn story_184_wkek_epoch_commitment_inline_standalone_strict_pq_and_require
         ws,
         2,
         comm1_hash,
-        1,
-        auth1_hash,
+        2,
+        auth2_hash,
         WkekWrapPosture::MixedClassical,
         &[&dev_a, &dev_b_classical],
         &alice.user_id,
@@ -1845,6 +1910,35 @@ async fn story_184_historical_signer_roster_anti_oracle_and_post_reset_preservat
     register_root_for_user(&server, &eve, &dev_e, &rsk_e).await;
 
     let ws = "ws_hist_184";
+    let auth1 = sign_workspace_authority_statement(
+        UnsignedWorkspaceAuthorityStatement {
+            workspace_id: ws.to_owned(),
+            authority_seq: 1,
+            genesis_wk_version: 1,
+            prev_hash: [0u8; 32],
+            signer_user_id: alice.user_id.clone(),
+            issued_at: server.clock.now().timestamp(),
+            members: vec![WorkspaceAuthorityMember {
+                user_id: alice.user_id.clone(),
+                role: WorkspaceAuthorityRole::Owner,
+                member_root_pk: rsk_a1.verifying_key().unwrap().as_bytes().to_vec(),
+            }],
+        },
+        &rsk_a1,
+    )
+    .unwrap();
+    let auth1_hash = hash_workspace_authority_statement(&auth1).unwrap();
+    let (status, _) = send_dpop_json(
+        &server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws}/authority"),
+        &alice,
+        Some(&dev_a),
+        Some(&authority_statement_to_json(&auth1)),
+    )
+    .await;
+    assert_eq!(status, 201);
+
     let mut members = vec![
         WorkspaceAuthorityMember {
             user_id: alice.user_id.clone(),
@@ -1858,12 +1952,12 @@ async fn story_184_historical_signer_roster_anti_oracle_and_post_reset_preservat
         },
     ];
     members.sort_by(|a, b| a.user_id.as_bytes().cmp(b.user_id.as_bytes()));
-    let auth1 = sign_workspace_authority_statement(
+    let auth2 = sign_workspace_authority_statement(
         UnsignedWorkspaceAuthorityStatement {
             workspace_id: ws.to_owned(),
-            authority_seq: 1,
+            authority_seq: 2,
             genesis_wk_version: 1,
-            prev_hash: [0u8; 32],
+            prev_hash: auth1_hash,
             signer_user_id: alice.user_id.clone(),
             issued_at: server.clock.now().timestamp(),
             members,
@@ -1877,7 +1971,7 @@ async fn story_184_historical_signer_roster_anti_oracle_and_post_reset_preservat
         &format!("/v1/workspaces/{ws}/authority"),
         &alice,
         Some(&dev_a),
-        Some(&authority_statement_to_json(&auth1)),
+        Some(&authority_statement_to_json(&auth2)),
     )
     .await;
     assert_eq!(status, 201);
@@ -2254,6 +2348,18 @@ async fn story_184_pg_migration_0012_idempotency_constraints_and_full_e2e_parity
 
     // Workspace authority + inline WKEK commitment + standalone duplicate 409 on PG!
     let ws = format!("ws_pg_{suffix}");
+    PostgresPolicyStore::new(pool.clone())
+        .upsert_role_assignment(WorkspaceRoleAssignment {
+            workspace_id: WorkspaceId::new(&ws).unwrap(),
+            resource_id: None,
+            user_id: UserId::new(&alice.user_id).unwrap(),
+            role: WorkspaceRole::Owner,
+            granted_by: UserId::new(&admin.user_id).unwrap(),
+            granted_at: server.clock.now(),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
     let mut members = vec![
         WorkspaceAuthorityMember {
             user_id: alice.user_id.clone(),
@@ -3247,6 +3353,18 @@ async fn story_184_in_memory_lock_dag_multi_task_concurrency_stress() {
             .unwrap();
             let auth1_hash = hash_workspace_authority_statement(&auth1).unwrap();
             policy
+                .upsert_role_assignment(WorkspaceRoleAssignment {
+                    workspace_id: WorkspaceId::new(&ws_id).unwrap(),
+                    resource_id: None,
+                    user_id: UserId::new(&alice_id).unwrap(),
+                    role: WorkspaceRole::Owner,
+                    granted_by: UserId::new(&alice_id).unwrap(),
+                    granted_at: now,
+                    revoked_at: None,
+                })
+                .await
+                .unwrap();
+            policy
                 .append_workspace_authority_statement(AppendWorkspaceAuthorityRequest {
                     workspace_id: WorkspaceId::new(&ws_id).unwrap(),
                     caller_user_id: UserId::new(&alice_id).unwrap(),
@@ -3266,15 +3384,23 @@ async fn story_184_in_memory_lock_dag_multi_task_concurrency_stress() {
                 &alice_id,
                 now,
             );
-            kv.create_resource_with_envelopes_and_commitment(
-                manifest_rec,
-                vec![
-                    dev_a1.wrap_envelope(&ws_id, WORKSPACE_MANIFEST_RESOURCE_ID, 1, &wkek1, now),
-                    dev_b1.wrap_envelope(&ws_id, WORKSPACE_MANIFEST_RESOURCE_ID, 1, &wkek1, now),
-                ],
-                None,
-                false,
-            )
+            kv.create_opaque_resource(manifest_rec).await.unwrap();
+            kv.store_wrapped_envelope(dev_a1.wrap_envelope(
+                &ws_id,
+                WORKSPACE_MANIFEST_RESOURCE_ID,
+                1,
+                &wkek1,
+                now,
+            ))
+            .await
+            .unwrap();
+            kv.store_wrapped_envelope(dev_b1.wrap_envelope(
+                &ws_id,
+                WORKSPACE_MANIFEST_RESOURCE_ID,
+                1,
+                &wkek1,
+                now,
+            ))
             .await
             .unwrap();
 
@@ -3582,18 +3708,22 @@ async fn story_184_pg_stress_wkek_commitment_vs_roster_activation_zero_40p01() {
             .unwrap();
 
         let wkek1 = gen_wkek();
-        kv.create_resource_with_envelopes_and_commitment(
-            make_store_resource(
-                &ws_id,
-                WORKSPACE_MANIFEST_RESOURCE_ID,
-                &format!("blob_m1_{suffix}"),
-                &alice_id,
-                now,
-            ),
-            vec![dev_a1.wrap_envelope(&ws_id, WORKSPACE_MANIFEST_RESOURCE_ID, 1, &wkek1, now)],
-            None,
-            false,
-        )
+        kv.create_opaque_resource(make_store_resource(
+            &ws_id,
+            WORKSPACE_MANIFEST_RESOURCE_ID,
+            &format!("blob_m1_{suffix}"),
+            &alice_id,
+            now,
+        ))
+        .await
+        .unwrap();
+        kv.store_wrapped_envelope(dev_a1.wrap_envelope(
+            &ws_id,
+            WORKSPACE_MANIFEST_RESOURCE_ID,
+            1,
+            &wkek1,
+            now,
+        ))
         .await
         .unwrap();
 
@@ -4019,6 +4149,18 @@ async fn story_184_pg_stress_multi_way_story3_chaos_zero_40p01() {
         .unwrap();
         let auth1_hash = hash_workspace_authority_statement(&auth1).unwrap();
         policy
+            .upsert_role_assignment(WorkspaceRoleAssignment {
+                workspace_id: WorkspaceId::new(&ws_id).unwrap(),
+                resource_id: None,
+                user_id: UserId::new(&alice_id).unwrap(),
+                role: WorkspaceRole::Owner,
+                granted_by: UserId::new(&alice_id).unwrap(),
+                granted_at: now,
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+        policy
             .append_workspace_authority_statement(AppendWorkspaceAuthorityRequest {
                 workspace_id: WorkspaceId::new(&ws_id).unwrap(),
                 caller_user_id: UserId::new(&alice_id).unwrap(),
@@ -4031,24 +4173,22 @@ async fn story_184_pg_stress_multi_way_story3_chaos_zero_40p01() {
             .unwrap();
 
         let wkek1 = gen_wkek();
-        kv.create_resource_with_envelopes_and_commitment(
-            make_store_resource(
-                &ws_id,
-                WORKSPACE_MANIFEST_RESOURCE_ID,
-                &format!("blob_cm1_{suffix}"),
-                &alice_id,
-                now,
-            ),
-            vec![
-                dev_a1.wrap_envelope(&ws_id, WORKSPACE_MANIFEST_RESOURCE_ID, 1, &wkek1, now),
-                dev_a2.wrap_envelope(&ws_id, WORKSPACE_MANIFEST_RESOURCE_ID, 1, &wkek1, now),
-                dev_b1.wrap_envelope(&ws_id, WORKSPACE_MANIFEST_RESOURCE_ID, 1, &wkek1, now),
-            ],
-            None,
-            false,
-        )
+        kv.create_opaque_resource(make_store_resource(
+            &ws_id,
+            WORKSPACE_MANIFEST_RESOURCE_ID,
+            &format!("blob_cm1_{suffix}"),
+            &alice_id,
+            now,
+        ))
         .await
         .unwrap();
+        for env in [
+            dev_a1.wrap_envelope(&ws_id, WORKSPACE_MANIFEST_RESOURCE_ID, 1, &wkek1, now),
+            dev_a2.wrap_envelope(&ws_id, WORKSPACE_MANIFEST_RESOURCE_ID, 1, &wkek1, now),
+            dev_b1.wrap_envelope(&ws_id, WORKSPACE_MANIFEST_RESOURCE_ID, 1, &wkek1, now),
+        ] {
+            kv.store_wrapped_envelope(env).await.unwrap();
+        }
 
         let barrier = Arc::new(Barrier::new(8));
 
@@ -4482,6 +4622,35 @@ async fn run_t5_b1_b2_post_reset_revoked_and_superseded_rsk_suite(
 
     let ws = format!("ws_t5_rst_{suffix}");
     let now_ts = server.clock.now().timestamp();
+    let auth0 = sign_workspace_authority_statement(
+        UnsignedWorkspaceAuthorityStatement {
+            workspace_id: ws.clone(),
+            authority_seq: 1,
+            genesis_wk_version: 1,
+            prev_hash: [0u8; 32],
+            signer_user_id: alice.user_id.clone(),
+            issued_at: now_ts,
+            members: vec![WorkspaceAuthorityMember {
+                user_id: alice.user_id.clone(),
+                role: WorkspaceAuthorityRole::Owner,
+                member_root_pk: rsk_a1.verifying_key().unwrap().as_bytes().to_vec(),
+            }],
+        },
+        &rsk_a1,
+    )
+    .unwrap();
+    let auth0_hash = hash_workspace_authority_statement(&auth0).unwrap();
+    let (st, body) = send_dpop_json(
+        server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws}/authority"),
+        &alice,
+        Some(&dev_a1),
+        Some(&authority_statement_to_json(&auth0)),
+    )
+    .await;
+    assert_eq!(st, 201, "authority seq=1 failed: {body}");
+
     let mut members_1 = vec![
         WorkspaceAuthorityMember {
             user_id: alice.user_id.clone(),
@@ -4498,9 +4667,9 @@ async fn run_t5_b1_b2_post_reset_revoked_and_superseded_rsk_suite(
     let auth1 = sign_workspace_authority_statement(
         UnsignedWorkspaceAuthorityStatement {
             workspace_id: ws.clone(),
-            authority_seq: 1,
+            authority_seq: 2,
             genesis_wk_version: 1,
-            prev_hash: [0u8; 32],
+            prev_hash: auth0_hash,
             signer_user_id: alice.user_id.clone(),
             issued_at: now_ts,
             members: members_1,
@@ -4518,7 +4687,7 @@ async fn run_t5_b1_b2_post_reset_revoked_and_superseded_rsk_suite(
         Some(&authority_statement_to_json(&auth1)),
     )
     .await;
-    assert_eq!(st, 201, "authority seq=1 failed: {body}");
+    assert_eq!(st, 201, "authority seq=2 failed: {body}");
 
     // Genesis manifest + WKEK commitment v1.
     let wkek1 = gen_wkek();
@@ -4527,7 +4696,7 @@ async fn run_t5_b1_b2_post_reset_revoked_and_superseded_rsk_suite(
         &ws,
         1,
         [0u8; 32],
-        1,
+        2,
         auth1_hash,
         WkekWrapPosture::StrictPqHybrid,
         &[&dev_a1, &dev_b1],
@@ -4607,7 +4776,7 @@ async fn run_t5_b1_b2_post_reset_revoked_and_superseded_rsk_suite(
     .await;
     assert_eq!(st, 201, "Bob gen2 activation failed: {body}");
 
-    // B-2 Attack: Compromised revoked `RSK_b1` attempts to append `authority_seq = 2` adding `eve` as Admin
+    // B-2 Attack: Compromised revoked `RSK_b1` attempts to append `authority_seq = 3` adding `eve` as Admin
     // BEFORE Owner Alice updates the workspace authority chain -> MUST fail with `400 WORKSPACE_AUTHORITY_INVALID`!
     let mut hijack_members = vec![
         WorkspaceAuthorityMember {
@@ -4630,7 +4799,7 @@ async fn run_t5_b1_b2_post_reset_revoked_and_superseded_rsk_suite(
     let hijack_auth2 = sign_workspace_authority_statement(
         UnsignedWorkspaceAuthorityStatement {
             workspace_id: ws.clone(),
-            authority_seq: 2,
+            authority_seq: 3,
             genesis_wk_version: 1,
             prev_hash: auth1_hash,
             signer_user_id: bob.user_id.clone(),
@@ -4651,11 +4820,11 @@ async fn run_t5_b1_b2_post_reset_revoked_and_superseded_rsk_suite(
     .await;
     assert_eq!(
         st, 400,
-        "B-2: revoked RSK_b1 must be rejected on authority_seq=2: {body}"
+        "B-2: revoked RSK_b1 must be rejected on authority_seq=3: {body}"
     );
     assert_eq!(body["error"]["code"], "WORKSPACE_AUTHORITY_INVALID");
 
-    // B-1 Pre-Rotation Attack: Revoked `RSK_b1` tries to mint active WKEK epoch v2 referencing `authority_seq = 1`.
+    // B-1 Pre-Rotation Attack: Revoked `RSK_b1` tries to mint active WKEK epoch v2 referencing `authority_seq = 2`.
     let wkek2 = gen_wkek();
     for tried_gen in [1u64, 2u64] {
         let poisoned_comm = build_signed_commitment(
@@ -4663,7 +4832,7 @@ async fn run_t5_b1_b2_post_reset_revoked_and_superseded_rsk_suite(
             &ws,
             2,
             comm1_hash,
-            1,
+            2,
             auth1_hash,
             WkekWrapPosture::StrictPqHybrid,
             &[&dev_a1, &dev_b2],
@@ -4701,7 +4870,7 @@ async fn run_t5_b1_b2_post_reset_revoked_and_superseded_rsk_suite(
         assert_eq!(body["error"]["code"], "WKEK_COMMITMENT_INVALID");
     }
 
-    // Owner Alice now appends `authority_seq = 2` rotating Bob's pinned `member_root_pk` to `RPK_b2`.
+    // Owner Alice now appends `authority_seq = 3` rotating Bob's pinned `member_root_pk` to `RPK_b2`.
     let mut members_2 = vec![
         WorkspaceAuthorityMember {
             user_id: alice.user_id.clone(),
@@ -4718,7 +4887,7 @@ async fn run_t5_b1_b2_post_reset_revoked_and_superseded_rsk_suite(
     let auth2 = sign_workspace_authority_statement(
         UnsignedWorkspaceAuthorityStatement {
             workspace_id: ws.clone(),
-            authority_seq: 2,
+            authority_seq: 3,
             genesis_wk_version: 1,
             prev_hash: auth1_hash,
             signer_user_id: alice.user_id.clone(),
@@ -4738,16 +4907,16 @@ async fn run_t5_b1_b2_post_reset_revoked_and_superseded_rsk_suite(
         Some(&authority_statement_to_json(&auth2)),
     )
     .await;
-    assert_eq!(st, 201, "Alice authority seq=2 failed: {body}");
+    assert_eq!(st, 201, "Alice authority seq=3 failed: {body}");
 
-    // B-1 Post-Rotation Stale `authority_seq = 1` Replay Attack:
-    // Superseded `RSK_b1` references old `authority_seq = 1` where `RPK_b1` used to be pinned -> MUST fail closed!
+    // B-1 Post-Rotation Stale `authority_seq = 2` Replay Attack:
+    // Superseded `RSK_b1` references old `authority_seq = 2` where `RPK_b1` used to be pinned -> MUST fail closed!
     let stale_replay_comm = build_signed_commitment(
         &wkek2,
         &ws,
         2,
         comm1_hash,
-        1,
+        2,
         auth1_hash,
         WkekWrapPosture::StrictPqHybrid,
         &[&dev_a1, &dev_b2],
@@ -4780,17 +4949,17 @@ async fn run_t5_b1_b2_post_reset_revoked_and_superseded_rsk_suite(
     .await;
     assert_eq!(
         st, 400,
-        "B-1 post-rotation: stale authority_seq=1 replay with superseded RSK_b1 must be rejected: {body}"
+        "B-1 post-rotation: stale authority_seq=2 replay with superseded RSK_b1 must be rejected: {body}"
     );
     assert_eq!(body["error"]["code"], "WKEK_COMMITMENT_INVALID");
 
-    // Control: Bob signing with active gen2 `dev_b2` referencing `authority_seq = 2` SUCCEEDS cleanly!
+    // Control: Bob signing with active gen2 `dev_b2` referencing `authority_seq = 3` SUCCEEDS cleanly!
     let valid_v2_comm = build_signed_commitment(
         &wkek2,
         &ws,
         2,
         comm1_hash,
-        2,
+        3,
         auth2_hash,
         WkekWrapPosture::StrictPqHybrid,
         &[&dev_a1, &dev_b2],
@@ -5141,11 +5310,13 @@ async fn t5_pg_parity_b1_b2_b4_wkek_authority_and_bounds_hardening() {
     let cfg = Arc::new(test_config(false, false));
     let clock = Arc::new(ManualClock::new(1_771_000_000));
     let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let pg_policy: Arc<dyn PolicyStore> = Arc::new(PostgresPolicyStore::new(pool.clone()));
+    let pg_kv: Arc<dyn KeyVaultStore> = Arc::new(PostgresKeyVaultStore::new(pool.clone()));
     let state = AppState::with_all_stores_and_dpop(
         cfg,
         Arc::new(pg_identity),
-        Arc::new(PostgresPolicyStore::new(pool.clone())),
-        Arc::new(PostgresKeyVaultStore::new(pool.clone())),
+        Arc::clone(&pg_policy),
+        Arc::clone(&pg_kv),
         Arc::new(PostgresAuditStore::new(pool.clone())),
         Arc::new(PostgresExchangeSessionStore::new(pool.clone())),
         Arc::new(PostgresDpopNonceStore::new(pool.clone())),
@@ -5179,4 +5350,801 @@ async fn t5_pg_parity_b1_b2_b4_wkek_authority_and_bounds_hardening() {
         .await;
     run_t5_b1_concurrent_add_member_allowed_suite(&server, suffix).await;
     run_t5_b4_query_bounds_parity_suite(&server, suffix).await;
+    run_r1_security_regression_suite(&server, &admin, &admin_dev, &pg_policy, &pg_kv, suffix).await;
+}
+
+async fn spawn_in_memory_server_with_stores(
+    require_signed_rosters: bool,
+    require_device_pop: bool,
+) -> (TestServer, Arc<dyn PolicyStore>, Arc<dyn KeyVaultStore>) {
+    let cfg = Arc::new(test_config(require_signed_rosters, require_device_pop));
+    let clock = Arc::new(ManualClock::new(1_772_000_000));
+    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let (identity, policy, key_vault) =
+        InMemoryIdentityStore::new_linked_triple(DEFAULT_MAX_DEVICES_PER_USER);
+    let policy_dyn: Arc<dyn PolicyStore> = Arc::new(policy);
+    let kv_dyn: Arc<dyn KeyVaultStore> = Arc::new(key_vault);
+    let state = AppState::with_all_stores_and_dpop(
+        cfg,
+        Arc::new(identity),
+        Arc::clone(&policy_dyn),
+        Arc::clone(&kv_dyn),
+        Arc::new(InMemoryAuditStore::new()),
+        Arc::new(ExchangeSessionManager::new()),
+        Arc::new(InMemoryDpopNonceStore::new()),
+        clock_dyn,
+    )
+    .expect("build AppState");
+    let server = spawn_router(state, clock).await;
+    (server, policy_dyn, kv_dyn)
+}
+
+async fn run_r1_security_regression_suite(
+    server: &TestServer,
+    admin: &Actor,
+    admin_dev: &EnrolledDevice,
+    policy: &Arc<dyn PolicyStore>,
+    kv: &Arc<dyn KeyVaultStore>,
+    suffix: &str,
+) {
+    let alice = register_and_enroll_user(
+        server,
+        &format!("r1_a_{suffix}@veil.test"),
+        "Alice!R1Pass184",
+    )
+    .await;
+    let bob =
+        register_and_enroll_user(server, &format!("r1_b_{suffix}@veil.test"), "Bob!R1Pass184")
+            .await;
+    let eve =
+        register_and_enroll_user(server, &format!("r1_e_{suffix}@veil.test"), "Eve!R1Pass184")
+            .await;
+    let carol = register_and_enroll_user(
+        server,
+        &format!("r1_c_{suffix}@veil.test"),
+        "Carol!R1Pass184",
+    )
+    .await;
+    let dev_a = enroll_v3_device(server, &alice, &format!("dev_r1_a_{suffix}"), true).await;
+    let dev_b = enroll_v3_device(server, &bob, &format!("dev_r1_b_{suffix}"), true).await;
+    let dev_b_cls =
+        enroll_v3_device(server, &carol, &format!("dev_r1_c_cls_{suffix}"), false).await;
+    let dev_e = enroll_v3_device(server, &eve, &format!("dev_r1_e_{suffix}"), true).await;
+
+    let rsk_a = gen_ed25519();
+    let rsk_b = gen_ed25519();
+    let rsk_e = gen_ed25519();
+    register_root_for_user(server, &alice, &dev_a, &rsk_a).await;
+    register_root_for_user(server, &bob, &dev_b, &rsk_b).await;
+    register_root_for_user(server, &eve, &dev_e, &rsk_e).await;
+
+    let now = server.clock.now();
+    let now_ts = now.timestamp();
+
+    // [M-1] POST /authority unconditionally requires DPoP even when VEIL_REQUIRE_DEVICE_POP=false.
+    let ws_h1 = format!("ws_r1_h1_{suffix}");
+    let self_genesis = sign_workspace_authority_statement(
+        UnsignedWorkspaceAuthorityStatement {
+            workspace_id: ws_h1.clone(),
+            authority_seq: 1,
+            genesis_wk_version: 1,
+            prev_hash: [0u8; 32],
+            signer_user_id: alice.user_id.clone(),
+            issued_at: now_ts,
+            members: vec![WorkspaceAuthorityMember {
+                user_id: alice.user_id.clone(),
+                role: WorkspaceAuthorityRole::Owner,
+                member_root_pk: rsk_a.verifying_key().unwrap().as_bytes().to_vec(),
+            }],
+        },
+        &rsk_a,
+    )
+    .unwrap();
+    let (st_nodpop, body_nodpop) = send_dpop_json(
+        server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws_h1}/authority"),
+        &alice,
+        None,
+        Some(&authority_statement_to_json(&self_genesis)),
+    )
+    .await;
+    assert_eq!(
+        st_nodpop, 401,
+        "M-1: POST /authority without DPoP must be 401: {body_nodpop}"
+    );
+    assert_eq!(body_nodpop["error"]["code"], "DPOP_PROOF_MISSING");
+
+    // [H-1a] Brand-new self-service genesis listing a non-caller member MUST be 403 FORBIDDEN.
+    let mut multi_members = vec![
+        WorkspaceAuthorityMember {
+            user_id: alice.user_id.clone(),
+            role: WorkspaceAuthorityRole::Owner,
+            member_root_pk: rsk_a.verifying_key().unwrap().as_bytes().to_vec(),
+        },
+        WorkspaceAuthorityMember {
+            user_id: bob.user_id.clone(),
+            role: WorkspaceAuthorityRole::Viewer,
+            member_root_pk: rsk_b.verifying_key().unwrap().as_bytes().to_vec(),
+        },
+    ];
+    multi_members.sort_by(|a, b| a.user_id.as_bytes().cmp(b.user_id.as_bytes()));
+    let bad_multi_genesis = sign_workspace_authority_statement(
+        UnsignedWorkspaceAuthorityStatement {
+            workspace_id: ws_h1.clone(),
+            authority_seq: 1,
+            genesis_wk_version: 1,
+            prev_hash: [0u8; 32],
+            signer_user_id: alice.user_id.clone(),
+            issued_at: now_ts,
+            members: multi_members,
+        },
+        &rsk_a,
+    )
+    .unwrap();
+    let (st_multi, _) = send_dpop_json(
+        server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws_h1}/authority"),
+        &alice,
+        Some(&dev_a),
+        Some(&authority_statement_to_json(&bad_multi_genesis)),
+    )
+    .await;
+    assert_eq!(
+        st_multi, 403,
+        "H-1a: multi-member self-service genesis must be 403"
+    );
+
+    // [H-1b] Workspace with pre-existing resource-scoped role or opaque resource cannot be hijacked by outsider Eve!
+    let ws_hijack = format!("ws_r1_hijack_{suffix}");
+    kv.create_opaque_resource(make_store_resource(
+        &ws_hijack,
+        "res_preexisting_doc",
+        &format!("blob_pre_{suffix}"),
+        &alice.user_id,
+        now,
+    ))
+    .await
+    .unwrap();
+    let eve_hijack_genesis = sign_workspace_authority_statement(
+        UnsignedWorkspaceAuthorityStatement {
+            workspace_id: ws_hijack.clone(),
+            authority_seq: 1,
+            genesis_wk_version: 1,
+            prev_hash: [0u8; 32],
+            signer_user_id: eve.user_id.clone(),
+            issued_at: now_ts,
+            members: vec![WorkspaceAuthorityMember {
+                user_id: eve.user_id.clone(),
+                role: WorkspaceAuthorityRole::Owner,
+                member_root_pk: rsk_e.verifying_key().unwrap().as_bytes().to_vec(),
+            }],
+        },
+        &rsk_e,
+    )
+    .unwrap();
+    let (st_hj, _) = send_dpop_json(
+        server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws_hijack}/authority"),
+        &eve,
+        Some(&dev_e),
+        Some(&authority_statement_to_json(&eve_hijack_genesis)),
+    )
+    .await;
+    assert_eq!(
+        st_hj, 403,
+        "H-1b: outsider must not hijack workspace with existing opaque_resources"
+    );
+
+    // Valid self-only genesis succeeds (201).
+    let ah1 = hash_workspace_authority_statement(&self_genesis).unwrap();
+    let (st, body) = send_dpop_json(
+        server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws_h1}/authority"),
+        &alice,
+        Some(&dev_a),
+        Some(&authority_statement_to_json(&self_genesis)),
+    )
+    .await;
+    assert_eq!(st, 201, "self-only genesis failed: {body}");
+
+    // [H-1c] Adding nonexistent user vs existing user with wrong RPK returns UNIFORM 400 WORKSPACE_AUTHORITY_INVALID (zero 404 oracle!).
+    let wrong_rpk = gen_ed25519().verifying_key().unwrap().as_bytes().to_vec();
+    for (label, target_uid, target_rpk) in [
+        (
+            "nonexistent_user",
+            "usr_does_not_exist_r1".to_owned(),
+            wrong_rpk.clone(),
+        ),
+        ("wrong_rpk_bob", bob.user_id.clone(), wrong_rpk),
+    ] {
+        let mut m = vec![
+            WorkspaceAuthorityMember {
+                user_id: alice.user_id.clone(),
+                role: WorkspaceAuthorityRole::Owner,
+                member_root_pk: rsk_a.verifying_key().unwrap().as_bytes().to_vec(),
+            },
+            WorkspaceAuthorityMember {
+                user_id: target_uid,
+                role: WorkspaceAuthorityRole::Editor,
+                member_root_pk: target_rpk,
+            },
+        ];
+        m.sort_by(|a, b| a.user_id.as_bytes().cmp(b.user_id.as_bytes()));
+        let bad_add = sign_workspace_authority_statement(
+            UnsignedWorkspaceAuthorityStatement {
+                workspace_id: ws_h1.clone(),
+                authority_seq: 2,
+                genesis_wk_version: 1,
+                prev_hash: ah1,
+                signer_user_id: alice.user_id.clone(),
+                issued_at: now_ts + 1,
+                members: m,
+            },
+            &rsk_a,
+        )
+        .unwrap();
+        let (st_add, b_add) = send_dpop_json(
+            server,
+            reqwest::Method::POST,
+            &format!("/v1/workspaces/{ws_h1}/authority"),
+            &alice,
+            Some(&dev_a),
+            Some(&authority_statement_to_json(&bad_add)),
+        )
+        .await;
+        assert_eq!(
+            st_add, 400,
+            "H-1c ({label}): must return uniform 400, got: {b_add}"
+        );
+        assert_eq!(b_add["error"]["code"], "WORKSPACE_AUTHORITY_INVALID");
+    }
+
+    // [H-3] Per-workspace one-way WKEK commitment ratchet under VEIL_REQUIRE_SIGNED_ROSTERS=false!
+    let wkek1 = gen_wkek();
+    let (st_h3, b_h3) = send_dpop_json(
+        server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws_h1}/resources/{WORKSPACE_MANIFEST_RESOURCE_ID}/envelopes"),
+        &alice,
+        Some(&dev_a),
+        Some(&json!({
+            "current_blob_id": format!("blob_h3_{suffix}"),
+            "key_version": 1,
+            "device_id": dev_a.device_id,
+            "envelopes": [build_wrapped_envelope_json(&wkek1, &dev_a, &ws_h1, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false)],
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_h3, 409,
+        "H-3: uncommitted manifest create after genesis authority must be 409: {b_h3}"
+    );
+    assert_eq!(b_h3["error"]["code"], "WKEK_COMMITMENT_REQUIRED");
+
+    // [H-2] Add Bob at seq=2, grant Bob a resource-scoped Editor role + ABAC Deny on KeyRevoke -> removal blocked (403);
+    // once Deny rule is removed, removing Bob at seq=3 cascade-revokes Bob's resource-scoped role!
+    let mut members_ab = vec![
+        WorkspaceAuthorityMember {
+            user_id: alice.user_id.clone(),
+            role: WorkspaceAuthorityRole::Owner,
+            member_root_pk: rsk_a.verifying_key().unwrap().as_bytes().to_vec(),
+        },
+        WorkspaceAuthorityMember {
+            user_id: bob.user_id.clone(),
+            role: WorkspaceAuthorityRole::Editor,
+            member_root_pk: rsk_b.verifying_key().unwrap().as_bytes().to_vec(),
+        },
+    ];
+    members_ab.sort_by(|a, b| a.user_id.as_bytes().cmp(b.user_id.as_bytes()));
+    let auth2 = sign_workspace_authority_statement(
+        UnsignedWorkspaceAuthorityStatement {
+            workspace_id: ws_h1.clone(),
+            authority_seq: 2,
+            genesis_wk_version: 1,
+            prev_hash: ah1,
+            signer_user_id: alice.user_id.clone(),
+            issued_at: now_ts + 2,
+            members: members_ab,
+        },
+        &rsk_a,
+    )
+    .unwrap();
+    let ah2 = hash_workspace_authority_statement(&auth2).unwrap();
+    let (st, body) = send_dpop_json(
+        server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws_h1}/authority"),
+        &alice,
+        Some(&dev_a),
+        Some(&authority_statement_to_json(&auth2)),
+    )
+    .await;
+    assert_eq!(st, 201, "authority seq=2 adding Bob failed: {body}");
+
+    let doc_id = format!("res_r1_doc_{suffix}");
+    policy
+        .upsert_role_assignment(WorkspaceRoleAssignment {
+            workspace_id: WorkspaceId::new(&ws_h1).unwrap(),
+            resource_id: Some(ResourceId::new(&doc_id).unwrap()),
+            user_id: UserId::new(&bob.user_id).unwrap(),
+            role: WorkspaceRole::Editor,
+            granted_by: UserId::new(&alice.user_id).unwrap(),
+            granted_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+    // Add ABAC Deny rule blocking KeyRevoke on ws_h1.
+    let (st_rule, rule_body) = send_dpop_json(
+        server,
+        reqwest::Method::POST,
+        &format!("/v1/policies/{ws_h1}/rules"),
+        admin,
+        Some(admin_dev),
+        Some(&json!({
+            "effect": "deny",
+            "priority": 10,
+            "enabled": true,
+            "condition": {
+                "type": "action_in",
+                "actions": ["key_revoke"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_rule, 201,
+        "create ABAC KeyRevoke Deny rule failed: {rule_body}"
+    );
+    let rule_id = rule_body["rule_id"].as_str().unwrap().to_owned();
+
+    let auth3_remove_bob = sign_workspace_authority_statement(
+        UnsignedWorkspaceAuthorityStatement {
+            workspace_id: ws_h1.clone(),
+            authority_seq: 3,
+            genesis_wk_version: 1,
+            prev_hash: ah2,
+            signer_user_id: alice.user_id.clone(),
+            issued_at: now_ts + 3,
+            members: vec![WorkspaceAuthorityMember {
+                user_id: alice.user_id.clone(),
+                role: WorkspaceAuthorityRole::Owner,
+                member_root_pk: rsk_a.verifying_key().unwrap().as_bytes().to_vec(),
+            }],
+        },
+        &rsk_a,
+    )
+    .unwrap();
+    let (st_deny, _) = send_dpop_json(
+        server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws_h1}/authority"),
+        &alice,
+        Some(&dev_a),
+        Some(&authority_statement_to_json(&auth3_remove_bob)),
+    )
+    .await;
+    assert_eq!(
+        st_deny, 403,
+        "H-2: ABAC KeyRevoke Deny must block member removal via POST /authority"
+    );
+
+    // Delete Deny rule -> removal succeeds AND Bob's resource-scoped role on doc_id is cascade-revoked!
+    let (st_del, _) = send_dpop_json(
+        server,
+        reqwest::Method::DELETE,
+        &format!("/v1/policies/{ws_h1}/rules/{rule_id}"),
+        admin,
+        Some(admin_dev),
+        None,
+    )
+    .await;
+    assert_eq!(st_del, 200);
+
+    let (st_rem, body_rem) = send_dpop_json(
+        server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws_h1}/authority"),
+        &alice,
+        Some(&dev_a),
+        Some(&authority_statement_to_json(&auth3_remove_bob)),
+    )
+    .await;
+    assert_eq!(
+        st_rem, 201,
+        "H-2 removal after deleting Deny rule failed: {body_rem}"
+    );
+
+    let active_roles = policy
+        .list_role_assignments(&WorkspaceId::new(&ws_h1).unwrap(), false)
+        .await
+        .unwrap();
+    assert!(
+        !active_roles
+            .iter()
+            .any(|r| r.user_id.as_str() == bob.user_id && r.revoked_at.is_none()),
+        "H-2: removed member must retain ZERO active workspace or resource-scoped roles: {active_roles:?}"
+    );
+
+    // [H-4 & M-1 & M-3] Standalone POST /wkek-commitment hardening:
+    // 1. Missing DPoP -> 401 DPOP_PROOF_MISSING even with VEIL_REQUIRE_DEVICE_POP=false
+    // 2. Stale manifest -> 409 WKEK_EPOCH_STALE
+    // 3. HNDL-tainted epoch (even a REVOKED classical envelope at current_wk_ver) -> 400 PQ_HYBRID_KEM_REQUIRED for StrictPqHybrid
+    let ws_h4 = format!("ws_r1_h4_{suffix}");
+    let h4_auth1 = sign_workspace_authority_statement(
+        UnsignedWorkspaceAuthorityStatement {
+            workspace_id: ws_h4.clone(),
+            authority_seq: 1,
+            genesis_wk_version: 1,
+            prev_hash: [0u8; 32],
+            signer_user_id: alice.user_id.clone(),
+            issued_at: now_ts + 4,
+            members: vec![WorkspaceAuthorityMember {
+                user_id: alice.user_id.clone(),
+                role: WorkspaceAuthorityRole::Owner,
+                member_root_pk: rsk_a.verifying_key().unwrap().as_bytes().to_vec(),
+            }],
+        },
+        &rsk_a,
+    )
+    .unwrap();
+    let h4_ah1 = hash_workspace_authority_statement(&h4_auth1).unwrap();
+    let (st, _) = send_dpop_json(
+        server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws_h4}/authority"),
+        &alice,
+        Some(&dev_a),
+        Some(&authority_statement_to_json(&h4_auth1)),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    // Seed pre-H-3 uncommitted manifest + active PQ envelope for dev_a + REVOKED classical envelope for dev_b_cls!
+    let wkek_h4 = gen_wkek();
+    let aad_h4 = format!("{ws_h4}:{WORKSPACE_MANIFEST_RESOURCE_ID}:v1");
+    kv.create_opaque_resource(make_store_resource(
+        &ws_h4,
+        WORKSPACE_MANIFEST_RESOURCE_ID,
+        &format!("blob_h4_{suffix}"),
+        &alice.user_id,
+        now,
+    ))
+    .await
+    .unwrap();
+    let kp_a = match &dev_a.kem {
+        DeviceKem::Hybrid(kp) => Some(kp),
+        DeviceKem::Classical(_) => None,
+    }
+    .expect("expected hybrid dev_a");
+    let w_a = wrap_key_hybrid_with_options(
+        &wkek_h4,
+        kp_a.public_key(),
+        WrapOptions {
+            algorithm: KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+            scope: EnvelopeScope::Workspace,
+            key_version: 1,
+            aad: aad_h4.as_bytes(),
+            lock_policy: Some(MemoryLockPolicy::NoLock),
+        },
+    )
+    .unwrap();
+    let (ct_a, tag_a) = w_a
+        .wrapped_key_ciphertext
+        .split_at(w_a.wrapped_key_ciphertext.len() - 16);
+    kv.store_wrapped_envelope(WrappedKeyEnvelopeRecord {
+        envelope_id: Uuid::new_v4(),
+        workspace_id: WorkspaceId::new(&ws_h4).unwrap(),
+        resource_id: ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap(),
+        key_version: 1,
+        recipient_user_id: UserId::new(&alice.user_id).unwrap(),
+        recipient_device_id: DeviceId::new(&dev_a.device_id).unwrap(),
+        wrap_algorithm: w_a.algorithm,
+        payload_cipher_suite: CipherSuite::Aes256Gcm,
+        ephemeral_public_key: w_a.ephemeral_public_key.try_into().unwrap(),
+        kem_ciphertext: w_a.kem_ciphertext,
+        nonce: w_a.nonce.try_into().unwrap(),
+        wrapped_key_ciphertext: ct_a.to_vec(),
+        integrity_tag: tag_a.try_into().unwrap(),
+        aad_context: aad_h4.as_bytes().to_vec(),
+        status: WrappedEnvelopeStatus::Active,
+        created_at: now,
+        revoked_at: None,
+    })
+    .await
+    .unwrap();
+    // Grant Carol an active workspace role on ws_h4 so the revoked classical envelope passes membership checks.
+    policy
+        .upsert_role_assignment(WorkspaceRoleAssignment {
+            workspace_id: WorkspaceId::new(&ws_h4).unwrap(),
+            resource_id: None,
+            user_id: UserId::new(&carol.user_id).unwrap(),
+            role: WorkspaceRole::Editor,
+            granted_by: UserId::new(&alice.user_id).unwrap(),
+            granted_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    // Insert a REVOKED classical envelope at version 1 (HNDL-tainted epoch!).
+    let w_cls = wrap_key_with_options(
+        &wkek_h4,
+        &X25519PublicKey::from_bytes(dev_b_cls.x25519_pk_bytes()),
+        WrapOptions {
+            algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+            scope: EnvelopeScope::Workspace,
+            key_version: 1,
+            aad: aad_h4.as_bytes(),
+            lock_policy: Some(MemoryLockPolicy::NoLock),
+        },
+    )
+    .unwrap();
+    let (ct_c, tag_c) = w_cls
+        .wrapped_key_ciphertext
+        .split_at(w_cls.wrapped_key_ciphertext.len() - 16);
+    let eph_c: [u8; 32] = w_cls.ephemeral_public_key.clone().try_into().unwrap();
+    let nonce_c: [u8; 12] = w_cls.nonce.clone().try_into().unwrap();
+    let integrity_tag_c: [u8; 16] = tag_c.try_into().unwrap();
+    kv.store_wrapped_envelope(WrappedKeyEnvelopeRecord {
+        envelope_id: Uuid::new_v4(),
+        workspace_id: WorkspaceId::new(&ws_h4).unwrap(),
+        resource_id: ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap(),
+        key_version: 1,
+        recipient_user_id: UserId::new(&carol.user_id).unwrap(),
+        recipient_device_id: DeviceId::new(&dev_b_cls.device_id).unwrap(),
+        wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+        payload_cipher_suite: CipherSuite::Aes256Gcm,
+        ephemeral_public_key: eph_c,
+        kem_ciphertext: None,
+        nonce: nonce_c,
+        wrapped_key_ciphertext: ct_c.to_vec(),
+        integrity_tag: integrity_tag_c,
+        aad_context: aad_h4.as_bytes().to_vec(),
+        status: WrappedEnvelopeStatus::Revoked,
+        created_at: now,
+        revoked_at: Some(now),
+    })
+    .await
+    .unwrap();
+
+    let h4_strict_comm = build_signed_commitment(
+        &wkek_h4,
+        &ws_h4,
+        1,
+        [0u8; 32],
+        1,
+        h4_ah1,
+        WkekWrapPosture::StrictPqHybrid,
+        &[&dev_a],
+        &alice.user_id,
+        1,
+        1,
+        Some(&dev_a.device_id),
+        &dev_a.dsk,
+        now_ts + 5,
+    );
+
+    // [M-1] POST /wkek-commitment without DPoP -> 401 DPOP_PROOF_MISSING.
+    let (st_c_nodpop, b_c_nodpop) = send_dpop_json(
+        server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws_h4}/wkek-commitment"),
+        &alice,
+        None,
+        Some(&wkek_commitment_to_json(&h4_strict_comm)),
+    )
+    .await;
+    assert_eq!(
+        st_c_nodpop, 401,
+        "M-1: POST /wkek-commitment without DPoP must be 401: {b_c_nodpop}"
+    );
+    assert_eq!(b_c_nodpop["error"]["code"], "DPOP_PROOF_MISSING");
+
+    // [H-4a] HNDL-tainted epoch (revoked classical envelope present at v1) -> 400 PQ_HYBRID_KEM_REQUIRED!
+    let (st_hndl, b_hndl) = send_dpop_json(
+        server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws_h4}/wkek-commitment"),
+        &alice,
+        Some(&dev_a),
+        Some(&wkek_commitment_to_json(&h4_strict_comm)),
+    )
+    .await;
+    assert_eq!(
+        st_hndl, 400,
+        "H-4: StrictPqHybrid commitment on HNDL-tainted epoch must be 400: {b_hndl}"
+    );
+    assert_eq!(b_hndl["error"]["code"], "PQ_HYBRID_KEM_REQUIRED");
+
+    // [H-4b] Stale manifest -> 409 WKEK_EPOCH_STALE!
+    let ws_stale = format!("ws_r1_stale_{suffix}");
+    let st_auth1 = sign_workspace_authority_statement(
+        UnsignedWorkspaceAuthorityStatement {
+            workspace_id: ws_stale.clone(),
+            authority_seq: 1,
+            genesis_wk_version: 1,
+            prev_hash: [0u8; 32],
+            signer_user_id: alice.user_id.clone(),
+            issued_at: now_ts + 6,
+            members: vec![WorkspaceAuthorityMember {
+                user_id: alice.user_id.clone(),
+                role: WorkspaceAuthorityRole::Owner,
+                member_root_pk: rsk_a.verifying_key().unwrap().as_bytes().to_vec(),
+            }],
+        },
+        &rsk_a,
+    )
+    .unwrap();
+    let st_ah1 = hash_workspace_authority_statement(&st_auth1).unwrap();
+    let (st, _) = send_dpop_json(
+        server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws_stale}/authority"),
+        &alice,
+        Some(&dev_a),
+        Some(&authority_statement_to_json(&st_auth1)),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let mut stale_rec = make_store_resource(
+        &ws_stale,
+        WORKSPACE_MANIFEST_RESOURCE_ID,
+        &format!("blob_stale_{suffix}"),
+        &alice.user_id,
+        now,
+    );
+    stale_rec.wkek_epoch_status = WkekEpochStatus::Stale;
+    stale_rec.wkek_stale_reason =
+        Some(veil_server::keys::WKEK_STALE_REASON_DEVICE_REVOKED.to_owned());
+    stale_rec.wkek_stale_since = Some(now);
+    kv.create_opaque_resource(stale_rec).await.unwrap();
+    let stale_comm = build_signed_commitment(
+        &wkek_h4,
+        &ws_stale,
+        1,
+        [0u8; 32],
+        1,
+        st_ah1,
+        WkekWrapPosture::StrictPqHybrid,
+        &[&dev_a],
+        &alice.user_id,
+        1,
+        1,
+        Some(&dev_a.device_id),
+        &dev_a.dsk,
+        now_ts + 7,
+    );
+    let (st_stale, b_stale) = send_dpop_json(
+        server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws_stale}/wkek-commitment"),
+        &alice,
+        Some(&dev_a),
+        Some(&wkek_commitment_to_json(&stale_comm)),
+    )
+    .await;
+    assert_eq!(
+        st_stale, 409,
+        "H-4: stale manifest commitment must be 409: {b_stale}"
+    );
+    assert_eq!(b_stale["error"]["code"], "WKEK_EPOCH_STALE");
+
+    // [M-3] Single-envelope `store_wrapped_envelope` enforces strict_pq_hybrid on a committed manifest!
+    let ws_m3 = format!("ws_r1_m3_{suffix}");
+    let m3_auth1 = sign_workspace_authority_statement(
+        UnsignedWorkspaceAuthorityStatement {
+            workspace_id: ws_m3.clone(),
+            authority_seq: 1,
+            genesis_wk_version: 1,
+            prev_hash: [0u8; 32],
+            signer_user_id: alice.user_id.clone(),
+            issued_at: now_ts + 8,
+            members: vec![WorkspaceAuthorityMember {
+                user_id: alice.user_id.clone(),
+                role: WorkspaceAuthorityRole::Owner,
+                member_root_pk: rsk_a.verifying_key().unwrap().as_bytes().to_vec(),
+            }],
+        },
+        &rsk_a,
+    )
+    .unwrap();
+    let m3_ah1 = hash_workspace_authority_statement(&m3_auth1).unwrap();
+    let (st, _) = send_dpop_json(
+        server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws_m3}/authority"),
+        &alice,
+        Some(&dev_a),
+        Some(&authority_statement_to_json(&m3_auth1)),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let m3_comm = build_signed_commitment(
+        &wkek_h4,
+        &ws_m3,
+        1,
+        [0u8; 32],
+        1,
+        m3_ah1,
+        WkekWrapPosture::StrictPqHybrid,
+        &[&dev_a],
+        &alice.user_id,
+        1,
+        1,
+        Some(&dev_a.device_id),
+        &dev_a.dsk,
+        now_ts + 9,
+    );
+    let (st, _) = send_dpop_json(
+        server,
+        reqwest::Method::POST,
+        &format!("/v1/workspaces/{ws_m3}/resources/{WORKSPACE_MANIFEST_RESOURCE_ID}/envelopes"),
+        &alice,
+        Some(&dev_a),
+        Some(&json!({
+            "current_blob_id": format!("blob_m3_{suffix}"),
+            "key_version": 1,
+            "device_id": dev_a.device_id,
+            "envelopes": [build_wrapped_envelope_json(&wkek_h4, &dev_a, &ws_m3, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false)],
+            "wkek_commitment": wkek_commitment_to_json(&m3_comm),
+        })),
+    )
+    .await;
+    assert_eq!(st, 201);
+    policy
+        .upsert_role_assignment(WorkspaceRoleAssignment {
+            workspace_id: WorkspaceId::new(&ws_m3).unwrap(),
+            resource_id: None,
+            user_id: UserId::new(&carol.user_id).unwrap(),
+            role: WorkspaceRole::Editor,
+            granted_by: UserId::new(&alice.user_id).unwrap(),
+            granted_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    let m3_res = kv
+        .store_wrapped_envelope(WrappedKeyEnvelopeRecord {
+            envelope_id: Uuid::new_v4(),
+            workspace_id: WorkspaceId::new(&ws_m3).unwrap(),
+            resource_id: ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap(),
+            key_version: 1,
+            recipient_user_id: UserId::new(&carol.user_id).unwrap(),
+            recipient_device_id: DeviceId::new(&dev_b_cls.device_id).unwrap(),
+            wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+            payload_cipher_suite: CipherSuite::Aes256Gcm,
+            ephemeral_public_key: eph_c,
+            kem_ciphertext: None,
+            nonce: nonce_c,
+            wrapped_key_ciphertext: ct_c.to_vec(),
+            integrity_tag: integrity_tag_c,
+            aad_context: aad_h4.as_bytes().to_vec(),
+            status: WrappedEnvelopeStatus::Active,
+            created_at: now,
+            revoked_at: None,
+        })
+        .await;
+    assert!(
+        matches!(
+            m3_res,
+            Err(ServerError::BadRequest {
+                code: "PQ_HYBRID_KEM_REQUIRED",
+                ..
+            })
+        ),
+        "M-3: store_wrapped_envelope must reject classical wrap on strict_pq_hybrid manifest, got: {m3_res:?}"
+    );
+}
+
+#[tokio::test]
+async fn r1_inmemory_security_regression_h1_h2_h3_h4_m1_m3() {
+    let (server, policy, kv) = spawn_in_memory_server_with_stores(false, false).await;
+    let admin = bootstrap_admin(&server, "r1_adm_mem@veil.test", "Admin!R1Pass184").await;
+    let admin_dev = enroll_v3_device(&server, &admin, "dev_r1_adm_mem", true).await;
+    run_r1_security_regression_suite(&server, &admin, &admin_dev, &policy, &kv, "mem").await;
 }

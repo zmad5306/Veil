@@ -845,29 +845,41 @@ impl SecretBuffer {
     /// returning [`CryptoError::SecretPurged`] without invoking `f` if [`Self::purge`] ran.
     ///
     /// Immediately scrubs the transient stack frame via [`crate::envelope::scrub_stack_frame`]
-    /// before returning (on both `Ok` and `Err` paths) so intermediate registers or stack
-    /// copies created inside `f` do not linger.
+    /// on return (including `Ok`, `Err`, and panic unwind paths via an RAII drop guard) so
+    /// intermediate registers or stack copies created inside `f` do not linger.
     pub fn with_lock<T, F>(&self, f: F) -> Result<T, CryptoError>
     where
         F: FnOnce(&[u8]) -> Result<T, CryptoError>,
     {
+        struct StackScrubGuard;
+        impl Drop for StackScrubGuard {
+            fn drop(&mut self) {
+                crate::envelope::scrub_stack_frame();
+            }
+        }
+
         let slice = self.try_as_slice()?;
-        let result = f(slice);
-        crate::envelope::scrub_stack_frame();
-        result
+        let _scrub_guard = StackScrubGuard;
+        f(slice)
     }
 
     /// Executes `f` with scoped mutable access to the underlying secret bytes,
     /// returning [`CryptoError::SecretPurged`] without invoking `f` if [`Self::purge`] ran,
-    /// and scrubbing the transient stack frame immediately before returning.
+    /// and scrubbing the transient stack frame via an RAII drop guard on all exit paths.
     pub fn with_lock_mut<T, F>(&mut self, f: F) -> Result<T, CryptoError>
     where
         F: FnOnce(&mut [u8]) -> Result<T, CryptoError>,
     {
+        struct StackScrubGuard;
+        impl Drop for StackScrubGuard {
+            fn drop(&mut self) {
+                crate::envelope::scrub_stack_frame();
+            }
+        }
+
         let slice = self.try_as_mut_slice()?;
-        let result = f(slice);
-        crate::envelope::scrub_stack_frame();
-        result
+        let _scrub_guard = StackScrubGuard;
+        f(slice)
     }
 
     /// Returns the logical secret length in bytes.

@@ -19,12 +19,14 @@ import {
   isDpopDeviceRevokedError,
   isDpopError,
   isForbiddenError,
+  isIdentityVerificationError,
   isRecipientNotInWorkspaceError,
   isRotationRosterBlockedError,
   isSessionEndedError,
   isStaleRevokedSignerConfirmationRequiredError,
   isTotpStepUpError,
   isVaultLockedError,
+  isWorkspaceIntegrityError,
   isWorkspaceKeysStaleError,
   parseIpcError,
   RECIPIENT_NOT_IN_WORKSPACE_ERROR_MESSAGE,
@@ -68,6 +70,7 @@ export interface WorkspaceKeyRefreshModalDeps {
   onRefreshCompleted?: (
     result: RotateWorkspaceWkekResponseDto,
   ) => void | Promise<void>;
+  onVerificationAlert?: (code: string) => void;
   onSessionEnded?: () => void;
   cancelJitPrompt?: (reason: string) => void;
 }
@@ -486,6 +489,12 @@ export class WorkspaceKeyRefreshModalController {
         this.pendingInitialFocus = true;
         this.deps.onStateChanged();
         return false;
+      }
+      if (isWorkspaceIntegrityError(err) || isIdentityVerificationError(err)) {
+        const alertCode = parseIpcError(err)?.code;
+        if (alertCode) {
+          this.deps.onVerificationAlert?.(alertCode);
+        }
       }
       if (isForbiddenError(err)) {
         this.permissionDenied = true;

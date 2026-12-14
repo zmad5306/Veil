@@ -16,7 +16,10 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::aead::{CipherSuite, KEY_LEN};
-use crate::envelope::{X25519_PUBLIC_KEY_LEN, append_len_prefixed, hkdf_sha256_into};
+use crate::envelope::{
+    X25519_PUBLIC_KEY_LEN, append_len_prefixed, hkdf_sha256_into,
+    validate_x25519_public_key_contributory,
+};
 use crate::error::CryptoError;
 use crate::memory::SecretBuffer;
 use crate::roster::BinaryCursor;
@@ -289,6 +292,7 @@ pub fn compute_recipient_devices_hash(
         }
         prev_key = Some(key);
 
+        validate_x25519_public_key_contributory(&dev.public_key_x25519)?;
         validate_kem_mlkem_key(dev.kem_algorithm, &dev.public_key_mlkem768)?;
         let _ = Ed25519VerifyingKey::try_from_bytes(*dev.device_signing_pk.as_bytes())?;
 
@@ -728,6 +732,11 @@ pub fn verify_wkek_epoch_commitment_against_prev_pin(
                     "previous wk_version {prev_wk_version} cannot precede genesis_wk_version {genesis_wk_version}"
                 )));
             }
+            if prev_authority_seq == 0 {
+                return Err(CryptoError::EnvelopeValidationFailed(
+                    "previous WKEK epoch commitment authority_seq must be >= 1".to_owned(),
+                ));
+            }
             let expected_wk = prev_wk_version
                 .checked_add(1)
                 .ok_or(CryptoError::SequenceOverflow)?;
@@ -764,6 +773,14 @@ pub fn verify_wkek_epoch_commitment_against_prev_pin(
 /// Verifies a genesis (`prev == None`) or consecutive (`prev == Some(p)`)
 /// [`WkekEpochCommitment`] transition (ADR-005 §3.2.2) and returns `next`'s verified
 /// `commitment_hash`.
+///
+/// # Preconditions
+/// When `prev` is `Some(p)`, the caller MUST have already cryptographically verified `p`'s
+/// signature (and signer authorization) against the workspace's verified authority/roster state
+/// (or loaded `p` from a trusted store). This function validates `p`'s structural genesis/chain
+/// hash invariant (`prev_commitment_hash == [0; 32]` iff `p.wk_version == genesis_wk_version`),
+/// workspace identity match, strict `wk_version` increment, `prev_commitment_hash` linkage,
+/// monotonic `authority_seq`, and `next`'s Ed25519 signature under `next_signer_vk`.
 pub fn verify_wkek_epoch_commitment_transition(
     genesis_wk_version: u32,
     prev: Option<&WkekEpochCommitment>,
@@ -783,6 +800,19 @@ pub fn verify_wkek_epoch_commitment_transition(
                     "WKEK epoch commitment workspace_id mismatch: expected `{}`, got `{}`",
                     prev_c.workspace_id, next.workspace_id
                 )));
+            }
+            let prev_is_zero = bool::from(prev_c.prev_commitment_hash.ct_eq(&[0u8; 32]));
+            if prev_c.wk_version == genesis_wk_version && !prev_is_zero {
+                return Err(CryptoError::EnvelopeValidationFailed(
+                    "previous genesis WKEK epoch commitment must have all-zero prev_commitment_hash"
+                        .to_owned(),
+                ));
+            }
+            if prev_c.wk_version > genesis_wk_version && prev_is_zero {
+                return Err(CryptoError::EnvelopeValidationFailed(
+                    "previous non-genesis WKEK epoch commitment must not have all-zero prev_commitment_hash"
+                        .to_owned(),
+                ));
             }
             let prev_hash = prev_c.commitment_hash()?;
             verify_wkek_epoch_commitment_against_prev_pin(

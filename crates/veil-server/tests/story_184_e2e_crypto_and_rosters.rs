@@ -66,14 +66,18 @@ use veil_core::dpop::{
     DEVICE_SELF_POP_KEM_ALG_X25519, DEVICE_SELF_POP_KEM_ALG_X25519_MLKEM768,
     build_device_self_pop_transcript, build_http_dpop_transcript, canonicalize_dpop_path_and_query,
 };
-use veil_core::{CoreError, WORKSPACE_MANIFEST_RESOURCE_ID};
+use veil_core::{CoreError, UserId, WORKSPACE_MANIFEST_RESOURCE_ID, WorkspaceId};
 
 use veil_server::audit::verify_audit_chain;
 use veil_server::capability::ExchangeSessionManager;
 use veil_server::config::{Argon2Config, DEFAULT_MAX_DEVICES_PER_USER, ServerConfig};
 use veil_server::dpop::{DEVICE_ID_HEADER, DPOP_HEADER, InMemoryDpopNonceStore};
 use veil_server::http::{AppState, BOOTSTRAP_TOKEN_HEADER, STEP_UP_HEADER, build_router};
-use veil_server::store::{AuditStore, Clock, InMemoryAuditStore, InMemoryIdentityStore, TestClock};
+use veil_server::policy::{WorkspaceRole, WorkspaceRoleAssignment};
+use veil_server::store::{
+    AuditStore, Clock, InMemoryAuditStore, InMemoryIdentityStore, InMemoryPolicyStore, PolicyStore,
+    TestClock,
+};
 
 const BOOTSTRAP_TOKEN: &str = "bootstrap-story184-e2e-crypto-rosters-0123456789abcdef";
 
@@ -161,6 +165,7 @@ struct Story184TestServer {
     client: Client,
     clock: Arc<TestClock>,
     audit_store: Arc<InMemoryAuditStore>,
+    policy_store: Arc<InMemoryPolicyStore>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -179,11 +184,12 @@ impl Story184TestServer {
         let clock_dyn: Arc<dyn Clock> = clock.clone();
         let (identity, policy, key_vault) =
             InMemoryIdentityStore::new_linked_triple(DEFAULT_MAX_DEVICES_PER_USER);
+        let policy_store = Arc::new(policy);
         let audit_store = Arc::new(InMemoryAuditStore::new());
         let state = AppState::with_all_stores_and_dpop(
             cfg,
             Arc::new(identity),
-            Arc::new(policy),
+            policy_store.clone(),
             Arc::new(key_vault),
             audit_store.clone(),
             Arc::new(ExchangeSessionManager::new()),
@@ -206,6 +212,7 @@ impl Story184TestServer {
             client: Client::new(),
             clock,
             audit_store,
+            policy_store,
             handle,
         }
     }
@@ -1138,6 +1145,30 @@ async fn post_genesis_authority(
         role: WorkspaceAuthorityRole::Owner,
         member_root_pk: owner_rsk.verifying_key().unwrap().as_bytes().to_vec(),
     }];
+    if !extra_members.is_empty() {
+        let ws_id = WorkspaceId::new(ws).unwrap();
+        let existing = server
+            .policy_store
+            .list_role_assignments(&ws_id, true)
+            .await
+            .unwrap();
+        if existing.is_empty() {
+            let owner_uid = UserId::new(&owner.user_id).unwrap();
+            server
+                .policy_store
+                .upsert_role_assignment(WorkspaceRoleAssignment {
+                    workspace_id: ws_id,
+                    resource_id: None,
+                    user_id: owner_uid.clone(),
+                    role: WorkspaceRole::Owner,
+                    granted_by: owner_uid,
+                    granted_at: server.clock.now(),
+                    revoked_at: None,
+                })
+                .await
+                .unwrap();
+        }
+    }
     for (uid, role, rsk) in extra_members {
         members.push(WorkspaceAuthorityMember {
             user_id: (*uid).to_owned(),
@@ -4453,8 +4484,24 @@ async fn t1_f10_roster_revoke_device_atomically_kills_sessions_and_stales_worksp
         register_root_with_devices(&server, &alice, &dev_a, &[&dev_a, &dev_b], &rsk_a).await;
 
     let ws = "ws_f10b";
-    let (_auth, _) = post_genesis_authority(&server, ws, &alice, &dev_a, &rsk_a, &[], 1).await;
+    let (_auth, ah1) = post_genesis_authority(&server, ws, &alice, &dev_a, &rsk_a, &[], 1).await;
     let wkek = gen_secret_32();
+    let comm1 = build_signed_commitment(
+        &wkek,
+        ws,
+        1,
+        [0u8; 32],
+        1,
+        ah1,
+        WkekWrapPosture::StrictPqHybrid,
+        &[&dev_a, &dev_b],
+        &alice.user_id,
+        1,
+        1,
+        Some(&dev_a.device_id),
+        &dev_a.dsk,
+        server.clock.now().timestamp(),
+    );
     let (status, _) = send_dpop_json(
         &server,
         Method::POST,
@@ -4469,6 +4516,7 @@ async fn t1_f10_roster_revoke_device_atomically_kills_sessions_and_stales_worksp
                 build_wrapped_envelope_json(&wkek, &dev_a, ws, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false),
                 build_wrapped_envelope_json(&wkek, &dev_b, ws, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false),
             ],
+            "wkek_commitment": wkek_commitment_to_json(&comm1),
         })),
     )
     .await;
@@ -4603,8 +4651,24 @@ async fn t1_f10_roster_scoped_pending_dpop_condition_b_single_device_loss_recove
         register_root_with_devices(&server, &alice, &dev_lost, &[&dev_lost], &rsk_a).await;
 
     let ws = "ws_f10d";
-    let (_auth, _) = post_genesis_authority(&server, ws, &alice, &dev_lost, &rsk_a, &[], 1).await;
+    let (_auth, ah1) = post_genesis_authority(&server, ws, &alice, &dev_lost, &rsk_a, &[], 1).await;
     let wkek = gen_secret_32();
+    let comm1 = build_signed_commitment(
+        &wkek,
+        ws,
+        1,
+        [0u8; 32],
+        1,
+        ah1,
+        WkekWrapPosture::StrictPqHybrid,
+        &[&dev_lost],
+        &alice.user_id,
+        1,
+        1,
+        Some(&dev_lost.device_id),
+        &dev_lost.dsk,
+        server.clock.now().timestamp(),
+    );
     let (status, _) = send_dpop_json(
         &server,
         Method::POST,
@@ -4616,6 +4680,7 @@ async fn t1_f10_roster_scoped_pending_dpop_condition_b_single_device_loss_recove
             "key_version": 1,
             "device_id": dev_lost.device_id,
             "envelopes": [build_wrapped_envelope_json(&wkek, &dev_lost, ws, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false)],
+            "wkek_commitment": wkek_commitment_to_json(&comm1),
         })),
     )
     .await;
@@ -4813,8 +4878,24 @@ async fn t1_f11_root_reset_increments_generation_revokes_all_and_stales_workspac
     register_root_with_devices(&server, &alice, &dev_1, &[&dev_1, &dev_2], &rsk1).await;
 
     for ws in ["ws_f11a_1", "ws_f11a_2"] {
-        post_genesis_authority(&server, ws, &alice, &dev_1, &rsk1, &[], 1).await;
+        let (_a, ah1) = post_genesis_authority(&server, ws, &alice, &dev_1, &rsk1, &[], 1).await;
         let wkek = gen_secret_32();
+        let comm1 = build_signed_commitment(
+            &wkek,
+            ws,
+            1,
+            [0u8; 32],
+            1,
+            ah1,
+            WkekWrapPosture::StrictPqHybrid,
+            &[&dev_1],
+            &alice.user_id,
+            1,
+            1,
+            Some(&dev_1.device_id),
+            &dev_1.dsk,
+            server.clock.now().timestamp(),
+        );
         let (st, _) = send_dpop_json(
             &server,
             Method::POST,
@@ -4826,6 +4907,7 @@ async fn t1_f11_root_reset_increments_generation_revokes_all_and_stales_workspac
                 "key_version": 1,
                 "device_id": dev_1.device_id,
                 "envelopes": [build_wrapped_envelope_json(&wkek, &dev_1, ws, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false)],
+                "wkek_commitment": wkek_commitment_to_json(&comm1),
             })),
         )
         .await;
@@ -5068,8 +5150,24 @@ async fn t1_f11_root_reset_records_audit_entry_with_stale_workspaces() {
     register_root_with_devices(&server, &alice, &dev1, &[&dev1], &rsk1).await;
 
     let ws = "ws_f11e";
-    post_genesis_authority(&server, ws, &alice, &dev1, &rsk1, &[], 1).await;
+    let (_a, ah1) = post_genesis_authority(&server, ws, &alice, &dev1, &rsk1, &[], 1).await;
     let wkek = gen_secret_32();
+    let comm1 = build_signed_commitment(
+        &wkek,
+        ws,
+        1,
+        [0u8; 32],
+        1,
+        ah1,
+        WkekWrapPosture::StrictPqHybrid,
+        &[&dev1],
+        &alice.user_id,
+        1,
+        1,
+        Some(&dev1.device_id),
+        &dev1.dsk,
+        server.clock.now().timestamp(),
+    );
     let (st, _) = send_dpop_json(
         &server,
         Method::POST,
@@ -5081,6 +5179,7 @@ async fn t1_f11_root_reset_records_audit_entry_with_stale_workspaces() {
             "key_version": 1,
             "device_id": dev1.device_id,
             "envelopes": [build_wrapped_envelope_json(&wkek, &dev1, ws, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false)],
+            "wkek_commitment": wkek_commitment_to_json(&comm1),
         })),
     )
     .await;
@@ -6790,7 +6889,7 @@ async fn t2_f15_pending_approval_device_cannot_receive_manifest_or_file_envelope
     assert_eq!(dev_p.status, "pending_approval");
 
     let ws = "ws_t2f15b";
-    post_genesis_authority(&server, ws, &alice, &dev_a, &rsk_a, &[], 1).await;
+    let (_a, ah1) = post_genesis_authority(&server, ws, &alice, &dev_a, &rsk_a, &[], 1).await;
     let wkek = gen_secret_32();
 
     // Manifest create targeting pending device -> 409 DEVICE_KEY_REVOKED.
@@ -6815,6 +6914,22 @@ async fn t2_f15_pending_approval_device_cannot_receive_manifest_or_file_envelope
     assert_error_code(&resp, "DEVICE_KEY_REVOKED");
 
     // Create valid manifest for dev_a only, then attempt /share to pending dev_p -> 409 DEVICE_KEY_REVOKED.
+    let comm1 = build_signed_commitment(
+        &wkek,
+        ws,
+        1,
+        [0u8; 32],
+        1,
+        ah1,
+        WkekWrapPosture::StrictPqHybrid,
+        &[&dev_a],
+        &alice.user_id,
+        1,
+        1,
+        Some(&dev_a.device_id),
+        &dev_a.dsk,
+        server.clock.now().timestamp(),
+    );
     let (st, _) = send_dpop_json(
         &server,
         Method::POST,
@@ -6826,6 +6941,7 @@ async fn t2_f15_pending_approval_device_cannot_receive_manifest_or_file_envelope
             "key_version": 1,
             "device_id": dev_a.device_id,
             "envelopes": [build_wrapped_envelope_json(&wkek, &dev_a, ws, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false)],
+            "wkek_commitment": wkek_commitment_to_json(&comm1),
         })),
     )
     .await;
@@ -6861,8 +6977,25 @@ async fn t2_f15_pending_approval_device_excluded_from_strict_pq_and_roster_rotat
     assert_eq!(dev_cl_pending.status, "pending_approval");
 
     let ws = "ws_t2f15c";
-    post_genesis_authority(&server, ws, &alice, &dev_pq, &rsk_a, &[], 1).await;
+    let (_a, ah1) = post_genesis_authority(&server, ws, &alice, &dev_pq, &rsk_a, &[], 1).await;
     let wkek1 = gen_secret_32();
+    let comm1 = build_signed_commitment(
+        &wkek1,
+        ws,
+        1,
+        [0u8; 32],
+        1,
+        ah1,
+        WkekWrapPosture::StrictPqHybrid,
+        &[&dev_pq],
+        &alice.user_id,
+        1,
+        1,
+        Some(&dev_pq.device_id),
+        &dev_pq.dsk,
+        server.clock.now().timestamp(),
+    );
+    let ch1 = hash_wkek_epoch_commitment(&comm1).unwrap();
     let (st, _) = send_dpop_json(
         &server,
         Method::POST,
@@ -6874,6 +7007,7 @@ async fn t2_f15_pending_approval_device_excluded_from_strict_pq_and_roster_rotat
             "key_version": 1,
             "device_id": dev_pq.device_id,
             "envelopes": [build_wrapped_envelope_json(&wkek1, &dev_pq, ws, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false)],
+            "wkek_commitment": wkek_commitment_to_json(&comm1),
         })),
     )
     .await;
@@ -6881,6 +7015,22 @@ async fn t2_f15_pending_approval_device_excluded_from_strict_pq_and_roster_rotat
 
     // Rotate with require_pq=true covering ONLY active dev_pq -> MUST succeed 200 OK!
     let wkek2 = gen_secret_32();
+    let comm2 = build_signed_commitment(
+        &wkek2,
+        ws,
+        2,
+        ch1,
+        1,
+        ah1,
+        WkekWrapPosture::StrictPqHybrid,
+        &[&dev_pq],
+        &alice.user_id,
+        1,
+        1,
+        Some(&dev_pq.device_id),
+        &dev_pq.dsk,
+        server.clock.now().timestamp(),
+    );
     let (st, resp) = send_dpop_json(
         &server,
         Method::POST,
@@ -6896,6 +7046,7 @@ async fn t2_f15_pending_approval_device_excluded_from_strict_pq_and_roster_rotat
             "require_pq": true,
             "device_id": dev_pq.device_id,
             "envelopes": [build_wrapped_envelope_json(&wkek2, &dev_pq, ws, WORKSPACE_MANIFEST_RESOURCE_ID, 2, false)],
+            "wkek_commitment": wkek_commitment_to_json(&comm2),
         })),
     )
     .await;
@@ -7686,8 +7837,24 @@ async fn t3_11_f10_f7_failed_recovery_keeps_session_unbound_then_atomic_conditio
     let (_s1, h1, _) = register_root_with_devices(&server, &alice, &dev_a, &[&dev_a], &rsk_a).await;
 
     let ws = "ws_t311";
-    post_genesis_authority(&server, ws, &alice, &dev_a, &rsk_a, &[], 1).await;
+    let (_a, ah1) = post_genesis_authority(&server, ws, &alice, &dev_a, &rsk_a, &[], 1).await;
     let wkek = gen_secret_32();
+    let comm1 = build_signed_commitment(
+        &wkek,
+        ws,
+        1,
+        [0u8; 32],
+        1,
+        ah1,
+        WkekWrapPosture::StrictPqHybrid,
+        &[&dev_a],
+        &alice.user_id,
+        1,
+        1,
+        Some(&dev_a.device_id),
+        &dev_a.dsk,
+        server.clock.now().timestamp(),
+    );
     let (st, _) = send_dpop_json(
         &server,
         Method::POST,
@@ -7699,6 +7866,7 @@ async fn t3_11_f10_f7_failed_recovery_keeps_session_unbound_then_atomic_conditio
             "key_version": 1,
             "device_id": dev_a.device_id,
             "envelopes": [build_wrapped_envelope_json(&wkek, &dev_a, ws, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false)],
+            "wkek_commitment": wkek_commitment_to_json(&comm1),
         })),
     )
     .await;

@@ -2989,6 +2989,7 @@ async fn e2e_force_overwrite_branch_a_remote_key_rotation_and_wk_version_advance
             expected_session_id: Some(alice_sid),
             device_id: Some(alice.device_id.clone()),
             require_pq: true,
+            confirm_revoked_signer: None,
         },
     )
     .await
@@ -3568,6 +3569,7 @@ async fn e2e_security_negative_cases_and_wkek_epoch_stale_fail_closed_rollback()
             expected_session_id: Some(alice_sid),
             device_id: Some(alice.device_id.clone()),
             require_pq: true,
+            confirm_revoked_signer: None,
         },
     )
     .await
@@ -3577,6 +3579,7 @@ async fn e2e_security_negative_cases_and_wkek_epoch_stale_fail_closed_rollback()
         &bob_stack.state,
         RevokeAccountDeviceRequest {
             device_id: "dev_bob_sec_2".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(bob_sid),
         },
     )
@@ -3643,6 +3646,7 @@ async fn e2e_security_negative_cases_and_wkek_epoch_stale_fail_closed_rollback()
             expected_session_id: Some(alice_sid),
             device_id: Some(alice.device_id.clone()),
             require_pq: true,
+            confirm_revoked_signer: None,
         },
     )
     .await
@@ -6021,6 +6025,7 @@ async fn e2e_round1_manifest_deletion_revocation_format_transition_watermark_esc
             expected_session_id: Some(alice_sid),
             device_id: Some(alice.device_id.clone()),
             require_pq: true,
+            confirm_revoked_signer: None,
         },
     )
     .await
@@ -6030,6 +6035,7 @@ async fn e2e_round1_manifest_deletion_revocation_format_transition_watermark_esc
         &bob_stack.state,
         RevokeAccountDeviceRequest {
             device_id: "dev_bob_r1_sec_stale_extra".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(bob_sid),
         },
     )

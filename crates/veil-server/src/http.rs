@@ -3056,30 +3056,32 @@ async fn load_user_root_and_roster_metadata(
     ),
     ServerError,
 > {
+    if let Some(seq) = since_roster_seq
+        && i64::try_from(seq).is_err()
+    {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_QUERY",
+            message: "since_roster_seq exceeds supported range".to_owned(),
+        });
+    }
     let Some(root) = state.key_vault.find_account_root_identity(user_id).await? else {
         return Ok((None, None, Vec::new()));
     };
     let root_dto = AccountRootIdentitySummaryDto::from(&root);
-    let records = state
+    let all_for_gen = state
         .key_vault
-        .list_device_roster_statements(user_id, Some(root.root_generation), since_roster_seq)
+        .list_device_roster_statements(user_id, Some(root.root_generation), None)
         .await?;
-    let mut statement_dtos = Vec::with_capacity(records.len());
-    for rec in &records {
-        statement_dtos.push(DeviceRosterStatementDto::from_record(rec)?);
+    let latest_dto = all_for_gen
+        .last()
+        .map(DeviceRosterStatementDto::from_record)
+        .transpose()?;
+    let mut statement_dtos = Vec::new();
+    for rec in &all_for_gen {
+        if since_roster_seq.is_none_or(|since| rec.roster_seq > since) {
+            statement_dtos.push(DeviceRosterStatementDto::from_record(rec)?);
+        }
     }
-    let latest_dto = if since_roster_seq.is_none() {
-        statement_dtos.last().cloned()
-    } else {
-        let all_for_gen = state
-            .key_vault
-            .list_device_roster_statements(user_id, Some(root.root_generation), None)
-            .await?;
-        all_for_gen
-            .last()
-            .map(DeviceRosterStatementDto::from_record)
-            .transpose()?
-    };
     Ok((Some(root_dto), latest_dto, statement_dtos))
 }
 
@@ -4784,7 +4786,9 @@ async fn execute_envelope_retrieval(
         state.config.capability_claim_ttl_secs,
     )?;
 
-    let wkek_commitment = if is_manifest {
+    let wkek_commitment = if is_manifest
+        && user_has_active_workspace_role(state, &params.workspace_id, &claims.user_id).await?
+    {
         state
             .key_vault
             .find_wkek_epoch_commitment(&params.workspace_id, Some(resource.current_key_version))
@@ -6270,9 +6274,11 @@ async fn register_identity_root_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     verified_pop: Option<Extension<VerifiedDevicePop>>,
+    observed_ip: ObservedClientIp,
     Json(payload): Json<RegisterIdentityRootRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
     let pop = verified_pop.ok_or(ServerError::DpopProofMissing)?.0;
+    let client_ip = observed_ip.abac_client_ip();
     let now = state.clock.now();
 
     let (signature_algorithm, pq_signing_pk) = parse_phase1_signing_algorithm_and_pq_pk(
@@ -6337,6 +6343,7 @@ async fn register_identity_root_handler(
                     "root_generation": res.root_identity.root_generation,
                     "roster_seq": res.genesis_statement.roster_seq,
                     "statement_hash_hex": stmt_dto.statement_hash_hex,
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
                 }),
             )
             .with_device(Some(pop.device.device_id)),
@@ -6356,8 +6363,10 @@ async fn append_device_roster_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(verified_pop): Extension<VerifiedDevicePop>,
+    observed_ip: ObservedClientIp,
     Json(payload): Json<DeviceRosterStatementInput>,
 ) -> Result<impl IntoResponse, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let now = state.clock.now();
     let statement = parse_device_roster_statement_input(payload)?;
     if statement.user_id != claims.user_id.as_str() {
@@ -6432,6 +6441,7 @@ async fn append_device_roster_handler(
                     "revoked_sessions": res.revoked_sessions,
                     "revoked_envelopes": res.revoked_envelopes,
                     "affected_stale_workspace_ids": affected_stale_workspace_ids,
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
                 }),
             )
             .with_device(Some(verified_pop.device.device_id)),
@@ -6457,8 +6467,10 @@ async fn admin_reset_identity_root_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
     verified_pop: Option<Extension<VerifiedDevicePop>>,
+    observed_ip: ObservedClientIp,
     Json(payload): Json<ResetIdentityRootRequest>,
 ) -> Result<Json<ResetIdentityRootResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let now = state.clock.now();
     let target_user_id = UserId::new(payload.user_id)?;
     let (signature_algorithm, new_pq_signing_pk) = parse_phase1_signing_algorithm_and_pq_pk(
@@ -6502,6 +6514,7 @@ async fn admin_reset_identity_root_handler(
                     "revoked_sessions": res.revoked_sessions,
                     "revoked_envelopes": res.revoked_envelopes,
                     "affected_stale_workspace_ids": affected_stale_workspace_ids,
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
                 }),
             )
             .with_device(verified_pop.map(|Extension(pop)| pop.device.device_id)),
@@ -6557,6 +6570,7 @@ async fn get_workspace_authority_handler(
     }))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn append_workspace_authority_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
@@ -6566,8 +6580,9 @@ async fn append_workspace_authority_handler(
     Path(raw_workspace_id): Path<String>,
     Json(payload): Json<WorkspaceAuthorityStatementInput>,
 ) -> Result<impl IntoResponse, ServerError> {
+    let pop = verified_pop.ok_or(ServerError::DpopProofMissing)?.0;
     let client_ip = observed_ip.abac_client_ip();
-    let pop_device = verified_pop.as_ref().map(|Extension(pop)| &pop.device);
+    let pop_device = Some(&pop.device);
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let now = state.clock.now();
 
@@ -6585,14 +6600,20 @@ async fn append_workspace_authority_handler(
     }
 
     // If active workspace-level roles already exist, enforce `PolicyAction::WorkspaceManage`
-    // (including ABAC deny/allow rules and device posture) BEFORE mutating authority.
-    let existing_active_ws_roles = state
+    // (including ABAC deny/allow rules and device posture) BEFORE mutating authority, AND if any
+    // active workspace-level member is being removed, enforce `PolicyAction::KeyRevoke` at both
+    // workspace scope and every affected non-manifest resource scope (full parity with
+    // `delete_role_assignment_handler`).
+    let existing_active_roles = state
         .policy_store
         .list_role_assignments(&workspace_id, false)
-        .await?
-        .into_iter()
-        .any(|r| r.resource_id.is_none() && r.revoked_at.is_none());
-    if existing_active_ws_roles {
+        .await?;
+    let active_ws_member_ids: std::collections::BTreeSet<UserId> = existing_active_roles
+        .iter()
+        .filter(|r| r.resource_id.is_none() && r.revoked_at.is_none())
+        .map(|r| r.user_id.clone())
+        .collect();
+    if !active_ws_member_ids.is_empty() {
         let _ = enforce_policy_allow(
             &state,
             &actor,
@@ -6607,6 +6628,79 @@ async fn append_workspace_authority_handler(
             now,
         )
         .await?;
+
+        let new_member_ids: std::collections::HashSet<&str> = statement
+            .members
+            .iter()
+            .map(|m| m.user_id.as_str())
+            .collect();
+        let removed_members: Vec<UserId> = active_ws_member_ids
+            .into_iter()
+            .filter(|uid| !new_member_ids.contains(uid.as_str()))
+            .collect();
+        if !removed_members.is_empty() {
+            let _ = enforce_policy_allow(
+                &state,
+                &actor,
+                &step_up,
+                client_ip,
+                pop_device,
+                PolicyAction::KeyRevoke,
+                &PolicyScope::Workspace {
+                    workspace_id: workspace_id.clone(),
+                },
+                Vec::new(),
+                now,
+            )
+            .await?;
+
+            let mut affected_resources: std::collections::BTreeSet<ResourceId> =
+                std::collections::BTreeSet::new();
+            let removed_set: std::collections::HashSet<&str> =
+                removed_members.iter().map(UserId::as_str).collect();
+            for assignment in &existing_active_roles {
+                if assignment.revoked_at.is_none()
+                    && removed_set.contains(assignment.user_id.as_str())
+                    && let Some(res_id) = assignment.resource_id.as_ref()
+                    && !is_workspace_manifest_resource_id(res_id.as_str())
+                {
+                    affected_resources.insert(res_id.clone());
+                }
+            }
+            for removed_uid in &removed_members {
+                for res_id in state
+                    .key_vault
+                    .list_active_envelope_resources_for_user(&workspace_id, removed_uid)
+                    .await?
+                {
+                    if !is_workspace_manifest_resource_id(res_id.as_str()) {
+                        affected_resources.insert(res_id);
+                    }
+                }
+            }
+            for res_id in affected_resources {
+                let tags = state
+                    .key_vault
+                    .find_opaque_resource(&workspace_id, &res_id)
+                    .await?
+                    .map_or_else(Vec::new, |r| r.classification_tags);
+                let _ = enforce_policy_allow(
+                    &state,
+                    &actor,
+                    &step_up,
+                    client_ip,
+                    pop_device,
+                    PolicyAction::KeyRevoke,
+                    &PolicyScope::Resource {
+                        workspace_id: workspace_id.clone(),
+                        resource_id: res_id,
+                    },
+                    tags,
+                    now,
+                )
+                .await?;
+            }
+        }
     }
 
     let canonical_payload =
@@ -6657,7 +6751,7 @@ async fn append_workspace_authority_handler(
                     "client_ip": client_ip.map(|ip| ip.to_string()),
                 }),
             )
-            .with_device(pop_device.map(|d| d.device_id.clone()))
+            .with_device(Some(pop.device.device_id.clone()))
             .with_workspace(Some(workspace_id)),
         )
         .await?;
@@ -6711,8 +6805,9 @@ async fn publish_wkek_commitment_handler(
     Path(raw_workspace_id): Path<String>,
     Json(payload): Json<WkekEpochCommitmentInput>,
 ) -> Result<impl IntoResponse, ServerError> {
+    let pop = verified_pop.ok_or(ServerError::DpopProofMissing)?.0;
     let client_ip = observed_ip.abac_client_ip();
-    let pop_device = verified_pop.as_ref().map(|Extension(pop)| &pop.device);
+    let pop_device = Some(&pop.device);
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let now = state.clock.now();
 
@@ -6734,7 +6829,7 @@ async fn publish_wkek_commitment_handler(
     let submission = build_wkek_commitment_submission(
         payload,
         &actor.user_id,
-        pop_device.map(|d| &d.device_id),
+        Some(&pop.device.device_id),
         state.config.require_pq_hybrid_kem,
         now,
     )?;
@@ -6762,7 +6857,7 @@ async fn publish_wkek_commitment_handler(
                     "client_ip": client_ip.map(|ip| ip.to_string()),
                 }),
             )
-            .with_device(pop_device.map(|d| d.device_id.clone()))
+            .with_device(Some(pop.device.device_id.clone()))
             .with_workspace(Some(workspace_id)),
         )
         .await?;

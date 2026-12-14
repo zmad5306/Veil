@@ -302,17 +302,170 @@ where
                     ));
                 }
             }
-            if commitment.wk_version > pin_wk
-                && let Some(pin_auth_seq) = pin.last_wkek_authority_seq
-                && commitment.authority_seq < pin_auth_seq
-            {
-                return Err(DesktopError::security_verification(
-                    ERR_WKEK_COMMITMENT_INVALID,
-                    format!(
-                        "workspace `{core_ws_id}` WKEK commitment authority_seq regressed from {pin_auth_seq} to {}",
-                        commitment.authority_seq
-                    ),
-                ));
+            if commitment.wk_version > pin_wk {
+                if let Some(pin_auth_seq) = pin.last_wkek_authority_seq
+                    && commitment.authority_seq < pin_auth_seq
+                {
+                    return Err(DesktopError::security_verification(
+                        ERR_WKEK_COMMITMENT_INVALID,
+                        format!(
+                            "workspace `{core_ws_id}` WKEK commitment authority_seq regressed from {pin_auth_seq} to {}",
+                            commitment.authority_seq
+                        ),
+                    ));
+                }
+                // M-7: Verify cryptographic hash-chain continuity (`prev_commitment_hash`) back to
+                // the locally pinned `last_wkek_commitment_hash_hex` across both single-step and
+                // multi-version jumps so an unlinked forked commitment cannot be accepted.
+                if let Some(ref pin_hash_hex) = pin.last_wkek_commitment_hash_hex {
+                    let pin_hash = decode_hex_32_commitment_pin(
+                        pin_hash_hex,
+                        "local last_wkek_commitment_hash_hex",
+                    )?;
+                    let version_delta = commitment.wk_version.saturating_sub(pin_wk);
+                    if version_delta == 1 {
+                        if !constant_time_eq_digest(&commitment.prev_commitment_hash, &pin_hash) {
+                            return Err(DesktopError::security_verification(
+                                ERR_WKEK_COMMITMENT_INVALID,
+                                format!(
+                                    "workspace `{core_ws_id}` WKEK commitment v{} prev_commitment_hash does not link to locally pinned v{pin_wk}",
+                                    commitment.wk_version
+                                ),
+                            ));
+                        }
+                    } else {
+                        const MAX_SHARE_CHAIN_WALK: u32 = 64;
+                        if version_delta > MAX_SHARE_CHAIN_WALK {
+                            return Err(DesktopError::security_verification(
+                                ERR_WKEK_COMMITMENT_INVALID,
+                                format!(
+                                    "workspace `{core_ws_id}` WKEK commitment jump from v{pin_wk} to v{} exceeds bounded chain verification limit ({MAX_SHARE_CHAIN_WALK})",
+                                    commitment.wk_version
+                                ),
+                            ));
+                        }
+                        let mut expected_prev_hash = pin_hash;
+                        let mut prev_auth_seq = pin.last_wkek_authority_seq.unwrap_or(1);
+                        for intermediate_ver in (pin_wk + 1)..commitment.wk_version {
+                            check_continuity()?;
+                            let inter_res = {
+                                let mut session_snapshot = session_handle.with_lock(|s| {
+                                    if s.is_purged() || s.access_token.is_empty() {
+                                        return Err(DesktopError::SessionLocked(
+                                            "desktop session locked while verifying intermediate WKEK commitment"
+                                                .to_owned(),
+                                        ));
+                                    }
+                                    Ok(s.clone())
+                                })?;
+                                let res = dpop_api
+                                    .get_wkek_commitment(
+                                        &session_snapshot.access_token,
+                                        core_ws_id,
+                                        Some(intermediate_ver),
+                                    )
+                                    .await;
+                                session_snapshot.purge();
+                                res
+                            };
+                            check_continuity()?;
+                            let inter_dto = match inter_res {
+                                Ok(dto) => dto,
+                                Err(CliError::Server { status: 404, .. }) => {
+                                    return Err(DesktopError::security_verification(
+                                        ERR_WKEK_COMMITMENT_INVALID,
+                                        format!(
+                                            "missing intermediate WkekEpochCommitment v{intermediate_ver} linking pinned v{pin_wk} to v{} for workspace `{core_ws_id}`",
+                                            commitment.wk_version
+                                        ),
+                                    ));
+                                }
+                                Err(err) => return Err(map_dpop_missing_to_vault_locked(err)),
+                            };
+                            let inter = inter_dto.to_commitment().map_err(|err| {
+                                DesktopError::security_verification(
+                                    ERR_WKEK_COMMITMENT_INVALID,
+                                    format!(
+                                        "malformed intermediate WkekEpochCommitment v{intermediate_ver}: {err}"
+                                    ),
+                                )
+                            })?;
+                            if inter.workspace_id != core_ws_id.as_str()
+                                || inter.wk_version != intermediate_ver
+                            {
+                                return Err(DesktopError::security_verification(
+                                    ERR_WKEK_COMMITMENT_INVALID,
+                                    format!(
+                                        "intermediate WkekEpochCommitment v{intermediate_ver} workspace/version mismatch"
+                                    ),
+                                ));
+                            }
+                            if !constant_time_eq_digest(
+                                &inter.prev_commitment_hash,
+                                &expected_prev_hash,
+                            ) {
+                                return Err(DesktopError::security_verification(
+                                    ERR_WKEK_COMMITMENT_INVALID,
+                                    format!(
+                                        "workspace `{core_ws_id}` WKEK commitment chain broken at v{intermediate_ver}: prev_commitment_hash mismatch"
+                                    ),
+                                ));
+                            }
+                            if inter.authority_seq < prev_auth_seq {
+                                return Err(DesktopError::security_verification(
+                                    ERR_WKEK_COMMITMENT_INVALID,
+                                    format!(
+                                        "workspace `{core_ws_id}` intermediate WKEK commitment v{intermediate_ver} authority_seq regressed from {prev_auth_seq} to {}",
+                                        inter.authority_seq
+                                    ),
+                                ));
+                            }
+                            verify_single_wkek_commitment_for_share(
+                                dpop_api,
+                                session_handle,
+                                core_ws_id,
+                                auth_chain,
+                                &inter,
+                                identity_pins,
+                                now,
+                                false,
+                                &mut check_continuity,
+                            )
+                            .await?;
+                            expected_prev_hash = inter.commitment_hash().map_err(|err| {
+                                DesktopError::security_verification(
+                                    ERR_WKEK_COMMITMENT_INVALID,
+                                    format!(
+                                        "failed to hash intermediate WkekEpochCommitment v{intermediate_ver}: {err}"
+                                    ),
+                                )
+                            })?;
+                            prev_auth_seq = inter.authority_seq;
+                        }
+                        if commitment.authority_seq < prev_auth_seq {
+                            return Err(DesktopError::security_verification(
+                                ERR_WKEK_COMMITMENT_INVALID,
+                                format!(
+                                    "workspace `{core_ws_id}` WKEK commitment v{} authority_seq regressed from {prev_auth_seq} to {}",
+                                    commitment.wk_version, commitment.authority_seq
+                                ),
+                            ));
+                        }
+                        if !constant_time_eq_digest(
+                            &commitment.prev_commitment_hash,
+                            &expected_prev_hash,
+                        ) {
+                            return Err(DesktopError::security_verification(
+                                ERR_WKEK_COMMITMENT_INVALID,
+                                format!(
+                                    "workspace `{core_ws_id}` WKEK commitment v{} prev_commitment_hash does not link to verified v{}",
+                                    commitment.wk_version,
+                                    commitment.wk_version - 1
+                                ),
+                            ));
+                        }
+                    }
+                }
             }
         }
         if commitment.wk_version == genesis_wk_version
@@ -331,6 +484,37 @@ where
         }
     }
 
+    verify_single_wkek_commitment_for_share(
+        dpop_api,
+        session_handle,
+        core_ws_id,
+        auth_chain,
+        &commitment,
+        identity_pins,
+        now,
+        true,
+        &mut check_continuity,
+    )
+    .await?;
+
+    Ok(commitment)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn verify_single_wkek_commitment_for_share<F>(
+    dpop_api: &veil_cli::VeilApiClient,
+    session_handle: &SharedSecretHandle<LocalSession>,
+    core_ws_id: &WorkspaceId,
+    auth_chain: &VerifiedWorkspaceAuthorityChain,
+    commitment: &WkekEpochCommitment,
+    identity_pins: &mut IdentityPinsSnapshot,
+    now: DateTime<Utc>,
+    require_active_head_signer: bool,
+    check_continuity: &mut F,
+) -> Result<(), DesktopError>
+where
+    F: FnMut() -> Result<(), DesktopError>,
+{
     if commitment.authority_seq == 0
         || commitment.authority_seq > auth_chain.statements.len() as u64
     {
@@ -421,7 +605,7 @@ where
     };
 
     let signer_vk = if commitment.signer_roster_seq == 0 && commitment.signer_device_id.is_none() {
-        if superseded_by_authority || superseded_by_pin {
+        if require_active_head_signer && (superseded_by_authority || superseded_by_pin) {
             return Err(DesktopError::security_verification(
                 ERR_WKEK_COMMITMENT_INVALID,
                 format!(
@@ -580,23 +764,25 @@ where
             ));
         }
 
-        let latest_stmt_in_gen = &gen_stmts[gen_stmts.len() - 1];
-        let latest_entry = latest_stmt_in_gen
-            .entries
-            .iter()
-            .find(|e| e.device_id == *signer_dev_id);
-        let is_revoked_now = higher_gen_exists
-            || superseded_by_authority
-            || superseded_by_pin
-            || latest_entry.is_none_or(|e| e.status != RosterDeviceStatus::Active);
-        if is_revoked_now {
-            return Err(DesktopError::security_verification(
-                ERR_WKEK_COMMITMENT_INVALID,
-                format!(
-                    "WKEK commitment v{} was signed by revoked or superseded device `{signer_dev_id}` of `{}`",
-                    commitment.wk_version, commitment.signer_user_id
-                ),
-            ));
+        if require_active_head_signer {
+            let latest_stmt_in_gen = &gen_stmts[gen_stmts.len() - 1];
+            let latest_entry = latest_stmt_in_gen
+                .entries
+                .iter()
+                .find(|e| e.device_id == *signer_dev_id);
+            let is_revoked_now = higher_gen_exists
+                || superseded_by_authority
+                || superseded_by_pin
+                || latest_entry.is_none_or(|e| e.status != RosterDeviceStatus::Active);
+            if is_revoked_now {
+                return Err(DesktopError::security_verification(
+                    ERR_WKEK_COMMITMENT_INVALID,
+                    format!(
+                        "WKEK commitment v{} was signed by revoked or superseded device `{signer_dev_id}` of `{}`",
+                        commitment.wk_version, commitment.signer_user_id
+                    ),
+                ));
+            }
         }
 
         entry_at_signing.device_verifying_key().map_err(|err| {
@@ -615,7 +801,7 @@ where
         ));
     };
 
-    verify_wkek_epoch_commitment(&commitment, &signer_vk).map_err(|err| {
+    verify_wkek_epoch_commitment(commitment, &signer_vk).map_err(|err| {
         DesktopError::security_verification(
             ERR_WKEK_COMMITMENT_INVALID,
             format!(
@@ -625,7 +811,7 @@ where
         )
     })?;
 
-    Ok(commitment)
+    Ok(())
 }
 
 /// Atomically saves a dirty `IdentityPinsSnapshot` strictly off Tokio async worker threads.

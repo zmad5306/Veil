@@ -49,8 +49,12 @@ use veil_core::dpop::{
     DEVICE_SELF_POP_KEM_ALG_X25519, DEVICE_SELF_POP_KEM_ALG_X25519_MLKEM768,
     build_device_self_pop_transcript, build_http_dpop_transcript, canonicalize_dpop_path_and_query,
 };
-use veil_core::{LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, WORKSPACE_MANIFEST_RESOURCE_ID};
+use veil_core::{
+    DeviceId, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, ResourceId, UserId,
+    WORKSPACE_MANIFEST_RESOURCE_ID, WorkspaceId,
+};
 
+use veil_core::storage::BlobId;
 use veil_server::audit::verify_audit_chain;
 use veil_server::capability::ExchangeSessionManager;
 use veil_server::config::{Argon2Config, DEFAULT_MAX_DEVICES_PER_USER, ServerConfig};
@@ -58,7 +62,11 @@ use veil_server::dpop::{DEVICE_ID_HEADER, DPOP_HEADER, InMemoryDpopNonceStore};
 use veil_server::http::{
     API_ROUTES, AppState, BOOTSTRAP_TOKEN_HEADER, STEP_UP_HEADER, build_router,
 };
-use veil_server::store::{AuditStore, Clock, InMemoryAuditStore, InMemoryIdentityStore, TestClock};
+use veil_server::policy::{WorkspaceRole, WorkspaceRoleAssignment};
+use veil_server::store::{
+    AuditStore, Clock, InMemoryAuditStore, InMemoryIdentityStore, InMemoryKeyVaultStore,
+    InMemoryPolicyStore, KeyVaultStore, PolicyStore, TestClock,
+};
 
 const BOOTSTRAP_TOKEN: &str = "bootstrap-story184-e2e-authority-wkek-0123456789abcdef";
 const OPENAPI_SPEC_STR: &str = include_str!("../../../docs/openapi/veil-server-v1.json");
@@ -79,6 +87,8 @@ struct Story184TestServer {
     client: Client,
     clock: Arc<TestClock>,
     audit_store: Arc<InMemoryAuditStore>,
+    policy_store: Arc<InMemoryPolicyStore>,
+    key_vault: Arc<InMemoryKeyVaultStore>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -133,12 +143,14 @@ impl Story184TestServer {
         let clock_dyn: Arc<dyn Clock> = clock.clone();
         let (identity, policy, key_vault) =
             InMemoryIdentityStore::new_linked_triple(DEFAULT_MAX_DEVICES_PER_USER);
+        let policy_store = Arc::new(policy);
+        let key_vault_store = Arc::new(key_vault);
         let audit_store = Arc::new(InMemoryAuditStore::new());
         let state = AppState::with_all_stores_and_dpop(
             Arc::new(cfg),
             Arc::new(identity),
-            Arc::new(policy),
-            Arc::new(key_vault),
+            policy_store.clone(),
+            key_vault_store.clone(),
             audit_store.clone(),
             Arc::new(ExchangeSessionManager::new()),
             Arc::new(InMemoryDpopNonceStore::new()),
@@ -160,6 +172,8 @@ impl Story184TestServer {
             client: Client::new(),
             clock,
             audit_store,
+            policy_store,
+            key_vault: key_vault_store,
             handle,
         }
     }
@@ -712,6 +726,109 @@ fn build_wrapped_envelope_json(
     }
 }
 
+fn build_wrapped_envelope_record(
+    wkek: &SecretBuffer,
+    dev: &DeviceBundle,
+    workspace_id: &str,
+    resource_id: &str,
+    key_version: u32,
+    use_classical_wrap: bool,
+    now: DateTime<Utc>,
+) -> veil_server::keys::WrappedKeyEnvelopeRecord {
+    let aad = format!("{workspace_id}:{resource_id}:v{key_version}");
+    let wrapped = if !use_classical_wrap && let DeviceKem::Hybrid(ref kp) = dev.kem {
+        wrap_key_hybrid_with_options(
+            wkek,
+            kp.public_key(),
+            WrapOptions {
+                algorithm: KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+                scope: EnvelopeScope::Workspace,
+                key_version,
+                aad: aad.as_bytes(),
+                lock_policy: Some(MemoryLockPolicy::NoLock),
+            },
+        )
+        .unwrap()
+    } else {
+        wrap_key_with_options(
+            wkek,
+            &X25519PublicKey::from_bytes(dev.x25519_pk_bytes()),
+            WrapOptions {
+                algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+                scope: EnvelopeScope::Workspace,
+                key_version,
+                aad: aad.as_bytes(),
+                lock_policy: Some(MemoryLockPolicy::NoLock),
+            },
+        )
+        .unwrap()
+    };
+    let (ct, tag) = wrapped
+        .wrapped_key_ciphertext
+        .split_at(wrapped.wrapped_key_ciphertext.len() - 16);
+    veil_server::keys::WrappedKeyEnvelopeRecord {
+        envelope_id: Uuid::new_v4(),
+        workspace_id: WorkspaceId::new(workspace_id).unwrap(),
+        resource_id: ResourceId::new(resource_id).unwrap(),
+        recipient_user_id: UserId::new(&dev.user_id).unwrap(),
+        recipient_device_id: DeviceId::new(&dev.device_id).unwrap(),
+        key_version,
+        wrap_algorithm: wrapped.algorithm,
+        payload_cipher_suite: CipherSuite::Aes256Gcm,
+        ephemeral_public_key: wrapped.ephemeral_public_key.try_into().unwrap(),
+        kem_ciphertext: wrapped.kem_ciphertext,
+        nonce: wrapped.nonce.try_into().unwrap(),
+        wrapped_key_ciphertext: ct.to_vec(),
+        integrity_tag: tag.try_into().unwrap(),
+        aad_context: aad.into_bytes(),
+        status: veil_server::keys::WrappedEnvelopeStatus::Active,
+        created_at: now,
+        revoked_at: None,
+    }
+}
+
+async fn seed_uncommitted_manifest(
+    server: &Story184TestServer,
+    ws: &str,
+    blob_id: &str,
+    created_by: &str,
+    wkek: &SecretBuffer,
+    devs: &[&DeviceBundle],
+) {
+    let ws_id = WorkspaceId::new(ws).unwrap();
+    let res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap();
+    let now = server.clock.now();
+    server
+        .key_vault
+        .create_opaque_resource(veil_server::keys::OpaqueResourceRecord {
+            workspace_id: ws_id,
+            resource_id: res_id,
+            current_blob_id: BlobId::new(blob_id).unwrap(),
+            current_key_version: 1,
+            classification_tags: Vec::new(),
+            created_by: UserId::new(created_by).unwrap(),
+            created_at: now,
+            updated_at: now,
+            wkek_epoch_status: veil_server::keys::WkekEpochStatus::Active,
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
+        })
+        .await
+        .unwrap();
+    for dev in devs {
+        let env = build_wrapped_envelope_record(
+            wkek,
+            dev,
+            ws,
+            WORKSPACE_MANIFEST_RESOURCE_ID,
+            1,
+            false,
+            now,
+        );
+        server.key_vault.store_wrapped_envelope(env).await.unwrap();
+    }
+}
+
 fn unwrap_pq_envelope_json(env: &Value, dev: &DeviceBundle) -> SecretBuffer {
     let DeviceKem::Hybrid(ref kp) = dev.kem else {
         panic!("expected hybrid device");
@@ -892,6 +1009,30 @@ async fn post_authority_step(
     signer_rsk: &Ed25519SigningKey,
     members_raw: &[(&str, WorkspaceAuthorityRole, &Ed25519SigningKey)],
 ) -> (WorkspaceAuthorityStatement, [u8; 32], Value) {
+    if seq == 1 && members_raw.len() > 1 {
+        let ws_id = WorkspaceId::new(ws).unwrap();
+        let existing = server
+            .policy_store
+            .list_role_assignments(&ws_id, true)
+            .await
+            .unwrap();
+        if existing.is_empty() {
+            let signer_uid = UserId::new(&signer.user_id).unwrap();
+            server
+                .policy_store
+                .upsert_role_assignment(WorkspaceRoleAssignment {
+                    workspace_id: ws_id,
+                    resource_id: None,
+                    user_id: signer_uid.clone(),
+                    role: WorkspaceRole::Owner,
+                    granted_by: signer_uid,
+                    granted_at: server.clock.now(),
+                    revoked_at: None,
+                })
+                .await
+                .unwrap();
+        }
+    }
     let mut members: Vec<WorkspaceAuthorityMember> = members_raw
         .iter()
         .map(|(uid, role, rsk)| WorkspaceAuthorityMember {
@@ -1110,6 +1251,22 @@ async fn t1_f12_authority_member_removal_atomically_revokes_envelopes_and_stales
     .await;
 
     let wkek = gen_secret_32();
+    let comm1 = build_signed_commitment(
+        &wkek,
+        ws,
+        1,
+        [0u8; 32],
+        1,
+        h1,
+        WkekWrapPosture::StrictPqHybrid,
+        &[&dev_a, &dev_b],
+        &alice.user_id,
+        1,
+        1,
+        Some(&dev_a.device_id),
+        &dev_a.dsk,
+        server.clock.now().timestamp(),
+    );
     let (st, _) = send_dpop_json(
         &server,
         Method::POST,
@@ -1124,6 +1281,7 @@ async fn t1_f12_authority_member_removal_atomically_revokes_envelopes_and_stales
                 build_wrapped_envelope_json(&wkek, &dev_a, ws, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false),
                 build_wrapped_envelope_json(&wkek, &dev_b, ws, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false),
             ],
+            "wkek_commitment": wkek_commitment_to_json(&comm1),
         })),
     )
     .await;
@@ -1726,9 +1884,10 @@ async fn t1_f13_standalone_post_wkek_commitment_persists_and_retrieves() {
         &[(&alice.user_id, WorkspaceAuthorityRole::Owner, &rsk_a)],
     )
     .await;
-    // Create manifest first without inline commitment (flag=false rolling compat), then POST standalone commitment.
+    // H-3: Creating a manifest without inline commitment after genesis authority is now rejected
+    // fail-closed with 409 WKEK_COMMITMENT_REQUIRED even when VEIL_REQUIRE_SIGNED_ROSTERS=false.
     let wkek1 = gen_secret_32();
-    let (st, _) = send_dpop_json(
+    let (st_uncommitted, resp_uncommitted) = send_dpop_json(
         &server,
         Method::POST,
         &format!("/v1/workspaces/{ws}/resources/{WORKSPACE_MANIFEST_RESOURCE_ID}/envelopes"),
@@ -1742,7 +1901,45 @@ async fn t1_f13_standalone_post_wkek_commitment_persists_and_retrieves() {
         })),
     )
     .await;
-    assert_eq!(st, 201);
+    assert_eq!(st_uncommitted, 409);
+    assert_error_code(&resp_uncommitted, "WKEK_COMMITMENT_REQUIRED");
+
+    // Simulate a pre-H-3 uncommitted manifest epoch in storage, then backfill via standalone
+    // `POST /v1/workspaces/{ws}/wkek-commitment`.
+    let ws_id = WorkspaceId::new(ws).unwrap();
+    let res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap();
+    let now = server.clock.now();
+    server
+        .key_vault
+        .create_opaque_resource(veil_server::keys::OpaqueResourceRecord {
+            workspace_id: ws_id.clone(),
+            resource_id: res_id.clone(),
+            current_blob_id: BlobId::new("blob_f13c_v1").unwrap(),
+            current_key_version: 1,
+            classification_tags: Vec::new(),
+            created_by: UserId::new(&alice.user_id).unwrap(),
+            created_at: now,
+            updated_at: now,
+            wkek_epoch_status: veil_server::keys::WkekEpochStatus::Active,
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
+        })
+        .await
+        .unwrap();
+    let wrapped_env = build_wrapped_envelope_record(
+        &wkek1,
+        &dev_a,
+        ws,
+        WORKSPACE_MANIFEST_RESOURCE_ID,
+        1,
+        false,
+        now,
+    );
+    server
+        .key_vault
+        .store_wrapped_envelope(wrapped_env)
+        .await
+        .unwrap();
 
     let comm1 = build_signed_commitment(
         &wkek1,
@@ -3623,7 +3820,8 @@ async fn t2_f12_authority_rejects_dsk_signed_statement_and_unregistered_member_r
         &rsk_a,
     )
     .unwrap();
-    let (st, resp) = send_dpop_json(
+    // H-1: Brand-new self-service genesis listing a non-caller member is rejected with 403.
+    let (st_gen_multi, _) = send_dpop_json(
         &server,
         Method::POST,
         &format!("/v1/workspaces/{ws}/authority"),
@@ -3632,8 +3830,46 @@ async fn t2_f12_authority_rejects_dsk_signed_statement_and_unregistered_member_r
         Some(&authority_statement_to_json(&ghost_stmt)),
     )
     .await;
-    assert_eq!(st, 404);
-    assert_error_code(&resp, "NOT_FOUND");
+    assert_eq!(st_gen_multi, 403);
+
+    // After valid self-only genesis seq=1, adding a nonexistent user on seq=2 returns uniform
+    // 400 WORKSPACE_AUTHORITY_INVALID (closing the 404 account-existence oracle).
+    let (_s1, h1, _) = post_authority_step(
+        &server,
+        ws,
+        1,
+        1,
+        [0u8; 32],
+        &alice,
+        &dev_a,
+        &rsk_a,
+        &[(&alice.user_id, WorkspaceAuthorityRole::Owner, &rsk_a)],
+    )
+    .await;
+    let ghost_stmt_seq2 = sign_workspace_authority_statement(
+        UnsignedWorkspaceAuthorityStatement {
+            workspace_id: ws.to_owned(),
+            authority_seq: 2,
+            genesis_wk_version: 1,
+            prev_hash: h1,
+            signer_user_id: alice.user_id.clone(),
+            issued_at: server.clock.now().timestamp(),
+            members: ghost_stmt.members.clone(),
+        },
+        &rsk_a,
+    )
+    .unwrap();
+    let (st, resp) = send_dpop_json(
+        &server,
+        Method::POST,
+        &format!("/v1/workspaces/{ws}/authority"),
+        &alice,
+        Some(&dev_a),
+        Some(&authority_statement_to_json(&ghost_stmt_seq2)),
+    )
+    .await;
+    assert_eq!(st, 400);
+    assert_error_code(&resp, "WORKSPACE_AUTHORITY_INVALID");
 }
 
 #[tokio::test]
@@ -4011,21 +4247,15 @@ async fn t2_f13_commitment_rejects_non_owner_admin_or_revoked_signer_device() {
     .await;
 
     let wkek1 = gen_secret_32();
-    let (st, _) = send_dpop_json(
+    seed_uncommitted_manifest(
         &server,
-        Method::POST,
-        &format!("/v1/workspaces/{ws}/resources/{WORKSPACE_MANIFEST_RESOURCE_ID}/envelopes"),
-        &alice,
-        Some(&dev_a1),
-        Some(&json!({
-            "current_blob_id": "blob_t2f13c_v1",
-            "key_version": 1,
-            "device_id": dev_a1.device_id,
-            "envelopes": [build_wrapped_envelope_json(&wkek1, &dev_a1, ws, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false)],
-        })),
+        ws,
+        "blob_t2f13c_v1",
+        &alice.user_id,
+        &wkek1,
+        &[&dev_a1],
     )
     .await;
-    assert_eq!(st, 201);
 
     // Editor tries to POST commitment -> 403.
     let ed_comm = build_signed_commitment(
@@ -5709,26 +5939,17 @@ async fn t3_17_f13_f12_atomic_manifest_attach_standalone_post_and_retrieve_embed
     )
     .await;
 
-    // Step 1: manifest v1 created without inline commitment, then standalone POST /wkek-commitment.
+    // Step 1: simulate a pre-H-3 uncommitted manifest v1 epoch, then standalone POST /wkek-commitment.
     let wkek1 = gen_secret_32();
-    let (st, _) = send_dpop_json(
+    seed_uncommitted_manifest(
         &server,
-        Method::POST,
-        &format!("/v1/workspaces/{ws}/resources/{WORKSPACE_MANIFEST_RESOURCE_ID}/envelopes"),
-        &alice,
-        Some(&dev_a),
-        Some(&json!({
-            "current_blob_id": "blob_t317_v1",
-            "key_version": 1,
-            "device_id": dev_a.device_id,
-            "envelopes": [
-                build_wrapped_envelope_json(&wkek1, &dev_a, ws, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false),
-                build_wrapped_envelope_json(&wkek1, &dev_b, ws, WORKSPACE_MANIFEST_RESOURCE_ID, 1, false),
-            ],
-        })),
+        ws,
+        "blob_t317_v1",
+        &alice.user_id,
+        &wkek1,
+        &[&dev_a, &dev_b],
     )
     .await;
-    assert_eq!(st, 201);
 
     let comm1 = build_signed_commitment(
         &wkek1,

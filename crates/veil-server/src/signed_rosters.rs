@@ -1431,24 +1431,26 @@ pub fn reconcile_genesis_roster_with_devices(
         verify_roster_entry_matches_db_device(entry, db_dev, user_id)?;
         match entry.status {
             RosterDeviceStatus::Active => {
-                if db_dev.status == DeviceKeyStatus::Revoked {
+                if db_dev.status != DeviceKeyStatus::Active {
                     return Err(ServerError::BadRequest {
                         code: "DEVICE_ROSTER_INVALID",
                         message: format!(
-                            "genesis roster cannot mark already-revoked device `{}` as active",
-                            entry.device_id
+                            "genesis roster can only mark currently active device `{}` as active (found status `{}`)",
+                            entry.device_id,
+                            db_dev.status.as_db_str()
                         ),
                     });
                 }
                 active_entry_count += 1;
             }
             RosterDeviceStatus::Revoked => {
-                if db_dev.status == DeviceKeyStatus::Active {
+                if db_dev.status != DeviceKeyStatus::Revoked {
                     return Err(ServerError::BadRequest {
                         code: "DEVICE_ROSTER_INVALID",
                         message: format!(
-                            "genesis roster cannot mark currently active device `{}` as revoked",
-                            entry.device_id
+                            "genesis roster can only mark already-revoked device `{}` as revoked (found status `{}`)",
+                            entry.device_id,
+                            db_dev.status.as_db_str()
                         ),
                     });
                 }
