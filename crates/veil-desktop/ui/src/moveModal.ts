@@ -13,6 +13,7 @@
 import { createFileTypeIcon, createNavIcon } from "./icons.ts";
 import {
   formatDpopError,
+  formatStory3SecurityError,
   isDpopDeviceRevokedError,
   isDpopError,
   isForbiddenError,
@@ -133,6 +134,10 @@ export function formatFriendlyMoveError(
   }
   if (isRecipientNotInWorkspaceError(err)) {
     return RECIPIENT_NOT_IN_WORKSPACE_ERROR_MESSAGE;
+  }
+  const story3Msg = formatStory3SecurityError(err);
+  if (story3Msg) {
+    return story3Msg;
   }
   const parsed = parseIpcError(err);
   if (parsed) {

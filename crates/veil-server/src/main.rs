@@ -165,6 +165,9 @@ fn print_help() {
     println!(
         "    VEIL_ENFORCE_STALE_WKEK_ON_REVOCATION   Fail closed (409 WKEK_EPOCH_STALE) on team-pool writes & manifest share while stale (default: true)"
     );
+    println!(
+        "    VEIL_REQUIRE_SIGNED_ROSTERS             Require signed device rosters, workspace authority chains, and WKEK commitments (default: false)"
+    );
 }
 
 fn init_tracing() {

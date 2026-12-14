@@ -96,13 +96,74 @@
   line-height: 1.4;
 }
 
+.key-refresh-revoked-warning {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.key-refresh-revoked-warning-title {
+  margin: 0;
+  font-size: 0.86rem;
+  font-weight: 700;
+}
+
+.key-refresh-revoked-warning-text {
+  margin: 0;
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.key-refresh-warning-meta {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.78rem;
+}
+
+.key-refresh-warning-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.key-refresh-warning-key {
+  margin: 0;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.key-refresh-warning-val {
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.key-refresh-confirm-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+}
+
 .key-refresh-modal-footer {
   margin-top: 4px;
 }
 
 @media print {
   .key-refresh-modal-backdrop,
-  .key-refresh-modal {
+  .key-refresh-modal,
+  .key-refresh-revoked-warning {
     display: none !important;
   }
 }

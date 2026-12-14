@@ -23,6 +23,16 @@ export type SessionLifecycleStatus =
 
 export type CapabilityAccessMode = "view_only" | "editable";
 
+export interface StaleRevokedSignerWarningDto {
+  workspace_id: string;
+  wk_version: number;
+  signer_user_id: string;
+  signer_device_id: string;
+  signer_root_generation: number;
+  signer_roster_seq: number;
+  revoked_at?: number | null;
+}
+
 export interface IpcErrorDto {
   code: string;
   message: string;
@@ -32,6 +42,7 @@ export interface IpcErrorDto {
   child_folder_count?: number;
   child_count?: number;
   restricted_file_count?: number;
+  stale_revoked_signer_warning?: StaleRevokedSignerWarningDto;
 }
 
 export interface AppStatusDto {
@@ -198,6 +209,8 @@ export interface WorkspaceEntriesDto {
   wkek_stale_reason?: string | null;
   wkek_stale_since?: string | null;
   caller_can_rotate_wkek?: boolean;
+  authority_seq?: number | null;
+  security_alert_code?: string | null;
 }
 
 export interface OpenDocumentSessionRequest {
@@ -411,6 +424,7 @@ export interface RevokeDocumentAccessResponseDto {
 export interface RotateWorkspaceWkekRequest {
   workspace_id: string;
   require_pq?: boolean;
+  confirm_revoked_signer?: boolean;
   device_id?: string | null;
   expected_session_id?: string | null;
 }
@@ -430,15 +444,22 @@ export interface ListAccountDevicesRequest {
   expected_session_id?: string | null;
 }
 
+export type AccountDeviceStatus =
+  | "pending_approval"
+  | "active"
+  | "revoked"
+  | string;
+
 export interface AccountDeviceSummaryDto {
   device_id: string;
   label: string | null;
   algorithm: string;
   is_post_quantum: boolean;
-  status: string;
+  status: AccountDeviceStatus;
   is_current_device: boolean;
   enrolled_at: string;
   revoked_at: string | null;
+  roster_verified?: boolean;
 }
 
 export interface AccountDevicesDto {
@@ -448,6 +469,7 @@ export interface AccountDevicesDto {
 
 export interface RevokeAccountDeviceRequest {
   device_id: string;
+  root_passphrase?: string;
   expected_session_id?: string | null;
 }
 
@@ -458,6 +480,26 @@ export interface RevokeAccountDeviceResponseDto {
   revoked_envelopes: number;
   affected_stale_workspace_ids: string[];
   revoked_current_device: boolean;
+}
+
+export interface ApprovePairedDeviceRequest {
+  device_id: string;
+  expected_sas_digest: string;
+  root_passphrase: string;
+  workspace_ids_to_grant?: string[];
+  caller_device_id?: string | null;
+  expected_session_id?: string | null;
+}
+
+export interface ApprovePairedDeviceResponseDto {
+  device_id: string;
+  status: string;
+  root_generation: number;
+  roster_seq: number;
+  roster_hash_hex: string;
+  activated_device_ids: string[];
+  pairing_sas: string;
+  granted_workspace_ids: string[];
 }
 
 export type DraftEditorKind = "Basic" | "RichOffice" | "MarkdownWiki";
@@ -829,6 +871,14 @@ export function revokeAccountDevice(
   });
 }
 
+export function approvePairedDevice(
+  request: ApprovePairedDeviceRequest,
+): Promise<ApprovePairedDeviceResponseDto> {
+  return invoke<ApprovePairedDeviceResponseDto>("approve_paired_device", {
+    request,
+  });
+}
+
 export function saveDocumentDraft(
   request: SaveDocumentDraftRequest,
 ): Promise<SaveDocumentDraftResponseDto> {
@@ -993,6 +1043,55 @@ function tryParseJsonIpcError(raw: string): Partial<IpcErrorDto> | null {
   }
 }
 
+function parseStaleRevokedSignerWarning(
+  raw: unknown,
+): StaleRevokedSignerWarningDto | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.workspace_id !== "string" ||
+    obj.workspace_id.trim().length === 0 ||
+    typeof obj.signer_user_id !== "string" ||
+    obj.signer_user_id.trim().length === 0 ||
+    typeof obj.signer_device_id !== "string" ||
+    obj.signer_device_id.trim().length === 0
+  ) {
+    return undefined;
+  }
+  const wkVersion = parseNonNegativeCount(obj.wk_version);
+  const signerRootGeneration = parseNonNegativeCount(
+    obj.signer_root_generation,
+  );
+  const signerRosterSeq = parseNonNegativeCount(obj.signer_roster_seq);
+  if (
+    wkVersion === undefined ||
+    signerRootGeneration === undefined ||
+    signerRosterSeq === undefined
+  ) {
+    return undefined;
+  }
+  const revokedAt =
+    typeof obj.revoked_at === "number" && Number.isFinite(obj.revoked_at)
+      ? Math.trunc(obj.revoked_at)
+      : obj.revoked_at === null || obj.revoked_at === undefined
+        ? null
+        : undefined;
+  if (revokedAt === undefined) {
+    return undefined;
+  }
+  return {
+    workspace_id: obj.workspace_id,
+    wk_version: wkVersion,
+    signer_user_id: obj.signer_user_id,
+    signer_device_id: obj.signer_device_id,
+    signer_root_generation: signerRootGeneration,
+    signer_roster_seq: signerRosterSeq,
+    revoked_at: revokedAt,
+  };
+}
+
 export function parseIpcError(err: unknown): IpcErrorDto | null {
   let candidate: Partial<IpcErrorDto>;
   if (typeof err === "string") {
@@ -1022,6 +1121,18 @@ export function parseIpcError(err: unknown): IpcErrorDto | null {
   const restrictedFileCount = parseNonNegativeCount(
     candidate.restricted_file_count,
   );
+  const rawDetails = (candidate as { details?: unknown }).details;
+  const staleRevokedSignerWarning =
+    parseStaleRevokedSignerWarning(candidate.stale_revoked_signer_warning) ??
+    parseStaleRevokedSignerWarning(rawDetails) ??
+    (typeof rawDetails === "object" &&
+    rawDetails !== null &&
+    !Array.isArray(rawDetails)
+      ? parseStaleRevokedSignerWarning(
+          (rawDetails as { stale_revoked_signer_warning?: unknown })
+            .stale_revoked_signer_warning,
+        )
+      : undefined);
   return {
     code: typeof candidate.code === "string" ? candidate.code : "unknown_error",
     message:
@@ -1037,6 +1148,9 @@ export function parseIpcError(err: unknown): IpcErrorDto | null {
     child_folder_count: childFolderCount,
     child_count: childCount,
     restricted_file_count: restrictedFileCount,
+    ...(staleRevokedSignerWarning
+      ? { stale_revoked_signer_warning: staleRevokedSignerWarning }
+      : {}),
   };
 }
 
@@ -1092,7 +1206,8 @@ export function isSessionEndedError(err: unknown): boolean {
   if (
     INVALID_TOTP_ERROR_CODES.has(parsed.code) ||
     parsed.code === "INVALID_CREDENTIALS" ||
-    isDpopError(err)
+    isDpopError(err) ||
+    isStory3SecurityError(err)
   ) {
     return false;
   }
@@ -1117,7 +1232,7 @@ export function isSessionRefreshAuthError(err: unknown): boolean {
   if (!parsed) {
     return false;
   }
-  if (isDpopError(err)) {
+  if (isDpopError(err) || isStory3SecurityError(err)) {
     return false;
   }
   return (
@@ -1155,6 +1270,7 @@ export function isForbiddenError(err: unknown): boolean {
   if (
     isTotpStepUpError(err) ||
     isDpopError(err) ||
+    isStory3SecurityError(err) ||
     parsed.code === "TOTP_ENROLLMENT_REQUIRED" ||
     ACCOUNT_INACTIVE_ERROR_CODES.has(parsed.code)
   ) {
@@ -1242,6 +1358,126 @@ export function isRecipientNotInWorkspaceError(err: unknown): boolean {
   return parsed?.code === "RECIPIENT_NOT_IN_WORKSPACE";
 }
 
+export const WORKSPACE_AUTHORITY_INVALID_ERROR_MESSAGE =
+  "Veil could not verify the signed membership history for this workspace. Editing and sharing are paused until workspace security is verified.";
+
+export const WKEK_COMMITMENT_INVALID_ERROR_MESSAGE =
+  "Veil could not verify this workspace's encryption key signature. Editing and sharing are paused to protect your files.";
+
+export const IDENTITY_KEY_MISMATCH_ERROR_MESSAGE =
+  "An account security identity did not match what Veil previously verified. Verify the account identity out of band before continuing.";
+
+export const DEVICE_ROSTER_UNVERIFIED_ERROR_MESSAGE =
+  "Veil could not verify the signed list of approved devices for this account. Ask the account owner to verify their devices and try again.";
+
+export const DEVICE_ROSTER_ROLLBACK_ERROR_MESSAGE =
+  "Veil detected an outdated device list from the server and blocked this action to protect your workspace.";
+
+export const DEVICE_ROSTER_EQUIVOCATION_ERROR_MESSAGE =
+  "Veil detected conflicting device list histories from the server and blocked this action to protect your workspace.";
+
+export const SIGNED_AUTHORITY_REQUIRED_ERROR_MESSAGE =
+  "This workspace requires signed membership approvals. Use the updated Veil workspace controls to change member roles.";
+
+export const PQ_HYBRID_KEM_REQUIRED_ERROR_MESSAGE =
+  "This workspace requires post-quantum protection for all devices. Update legacy Veil apps before sharing or refreshing keys.";
+
+export const DEVICE_PAIRING_SAS_MISMATCH_ERROR_MESSAGE =
+  "The pairing verification code did not match. Compare the code shown on the new device and try approving again.";
+
+export const STALE_REVOKED_SIGNER_CONFIRMATION_ERROR_MESSAGE =
+  "This workspace's previous key update was signed by a device that has since been removed. Review the details and confirm before continuing the key refresh.";
+
+export const STORY3_SECURITY_ERROR_MESSAGES: Readonly<Record<string, string>> = {
+  WORKSPACE_AUTHORITY_INVALID: WORKSPACE_AUTHORITY_INVALID_ERROR_MESSAGE,
+  WKEK_COMMITMENT_INVALID: WKEK_COMMITMENT_INVALID_ERROR_MESSAGE,
+  IDENTITY_KEY_MISMATCH: IDENTITY_KEY_MISMATCH_ERROR_MESSAGE,
+  DEVICE_ROSTER_UNVERIFIED: DEVICE_ROSTER_UNVERIFIED_ERROR_MESSAGE,
+  DEVICE_ROSTER_ROLLBACK: DEVICE_ROSTER_ROLLBACK_ERROR_MESSAGE,
+  DEVICE_ROSTER_EQUIVOCATION: DEVICE_ROSTER_EQUIVOCATION_ERROR_MESSAGE,
+  SIGNED_AUTHORITY_REQUIRED: SIGNED_AUTHORITY_REQUIRED_ERROR_MESSAGE,
+  PQ_HYBRID_KEM_REQUIRED: PQ_HYBRID_KEM_REQUIRED_ERROR_MESSAGE,
+  DEVICE_PAIRING_SAS_MISMATCH: DEVICE_PAIRING_SAS_MISMATCH_ERROR_MESSAGE,
+  WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED:
+    STALE_REVOKED_SIGNER_CONFIRMATION_ERROR_MESSAGE,
+};
+
+const WORKSPACE_INTEGRITY_ERROR_CODES = new Set([
+  "WORKSPACE_AUTHORITY_INVALID",
+  "WKEK_COMMITMENT_INVALID",
+  "SIGNED_AUTHORITY_REQUIRED",
+  "PQ_HYBRID_KEM_REQUIRED",
+]);
+
+const IDENTITY_VERIFICATION_ERROR_CODES = new Set([
+  "IDENTITY_KEY_MISMATCH",
+  "DEVICE_ROSTER_UNVERIFIED",
+  "DEVICE_ROSTER_ROLLBACK",
+  "DEVICE_ROSTER_EQUIVOCATION",
+]);
+
+export function isStory3SecurityError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  if (!parsed) {
+    return false;
+  }
+  return Object.prototype.hasOwnProperty.call(
+    STORY3_SECURITY_ERROR_MESSAGES,
+    parsed.code,
+  );
+}
+
+export function isWorkspaceIntegrityError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  return parsed !== null && WORKSPACE_INTEGRITY_ERROR_CODES.has(parsed.code);
+}
+
+export function isIdentityVerificationError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  return parsed !== null && IDENTITY_VERIFICATION_ERROR_CODES.has(parsed.code);
+}
+
+export function isDevicePairingSasMismatchError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  return parsed?.code === "DEVICE_PAIRING_SAS_MISMATCH";
+}
+
+export function isStaleRevokedSignerConfirmationRequiredError(
+  err: unknown,
+): boolean {
+  const parsed = parseIpcError(err);
+  return parsed?.code === "WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED";
+}
+
+export function extractStaleRevokedSignerWarning(
+  err: unknown,
+): StaleRevokedSignerWarningDto | null {
+  const parsed = parseIpcError(err);
+  if (
+    !parsed ||
+    parsed.code !== "WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED"
+  ) {
+    return null;
+  }
+  return parsed.stale_revoked_signer_warning ?? null;
+}
+
+export function formatStory3SecurityError(err: unknown): string | null {
+  const parsed = parseIpcError(err);
+  if (!parsed) {
+    return null;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(
+      STORY3_SECURITY_ERROR_MESSAGES,
+      parsed.code,
+    )
+  ) {
+    return STORY3_SECURITY_ERROR_MESSAGES[parsed.code] ?? null;
+  }
+  return null;
+}
+
 export const UNEXPECTED_IPC_ERROR_MESSAGE =
   "An unexpected error occurred. Please try again.";
 
@@ -1261,6 +1497,10 @@ export function formatFriendlyAuthError(
   }
   if (isDpopError(err)) {
     return formatDpopError(err);
+  }
+  const story3Msg = formatStory3SecurityError(err);
+  if (story3Msg) {
+    return story3Msg;
   }
   if (parsed.code === "TOTP_RATE_LIMITED" || parsed.status === 429) {
     const wait = parsed.retry_after_seconds;
@@ -1351,6 +1591,10 @@ export function formatIpcError(err: unknown): string {
     }
     if (isDpopError(err)) {
       return formatDpopError(err);
+    }
+    const story3Msg = formatStory3SecurityError(err);
+    if (story3Msg) {
+      return story3Msg;
     }
     if (rawCode === "storage_conflict") {
       return "This item already exists or was changed elsewhere. Refresh the workspace and try again.";

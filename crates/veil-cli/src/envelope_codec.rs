@@ -846,6 +846,8 @@ pub async fn unwrap_document_dek_dual_mode(
         }
 
         let mut owned_wkek_handle: Option<SharedSecretHandle<SecretBuffer>> = None;
+        let mut owned_manifest_handle: Option<SharedSecretHandle<veil_crypto::WorkspaceManifest>> =
+            None;
         let (wkek_ref_handle, current_wk_version, manifest_blob_id) =
             if let Some(pre) = pre_unlocked_wkek {
                 (
@@ -867,28 +869,28 @@ pub async fn unwrap_document_dek_dual_mode(
                     now,
                 )
                 .await?;
-                let manifest_env = find_active_device_envelope(
-                    &manifest_retrieved.envelopes,
-                    device_id.as_str(),
-                    manifest_retrieved.current_key_version,
-                )?;
-                let (wkek_buf, _) = keypair_handle.with_lock(|kp| {
-                    unwrap_workspace_key_from_server(
-                        manifest_env,
-                        kp,
-                        workspace_id.as_str(),
-                        device_id.as_str(),
-                        manifest_retrieved.current_key_version,
-                        policy,
-                    )
-                })?;
-                let h = op_registry.register_secret(wkek_buf);
-                let h_ref: &SharedSecretHandle<SecretBuffer> = owned_wkek_handle.insert(h);
-                (
-                    h_ref,
-                    manifest_retrieved.current_key_version,
-                    manifest_retrieved.current_blob_id,
+                let unlocked = crate::verification_gate::verify_and_unlock_workspace_epoch(
+                    api,
+                    store,
+                    session,
+                    workspace_id,
+                    device_id,
+                    manifest_retrieved,
+                    keypair_handle,
+                    op_registry,
+                    Some(backend),
+                    crate::verification_gate::EpochVerificationMode::ReadOnlyUnwrap,
+                    true,
+                    now,
+                    policy,
                 )
+                .await
+                .map_err(CliError::from)?;
+                unlocked.wkek_key_handle.purge_now();
+                owned_manifest_handle = unlocked.manifest_handle;
+                let h_ref: &SharedSecretHandle<SecretBuffer> =
+                    owned_wkek_handle.insert(unlocked.wkek_buf_handle);
+                (h_ref, unlocked.wk_version, unlocked.manifest_blob_id)
             };
 
         let unwrap_res: Result<(SecretBuffer, CipherSuite), CliError> = match wwd
@@ -911,31 +913,37 @@ pub async fn unwrap_document_dek_dual_mode(
                 )
             }),
             core::cmp::Ordering::Less => {
-                // Historical WKEK chain resolution: decrypt manifest under current WKEK,
-                // walk `key_chain` in O(1) pinned memory pages, unwrap DEK, and scrub immediately.
-                let crypto_ws_id = workspace_id.to_crypto_id()?;
-                let storage_ws_id = workspace_id.to_storage_id()?;
-                let manifest_addr =
-                    BlobAddress::new(storage_ws_id, BlobId::new(&manifest_blob_id)?);
+                // Historical WKEK chain resolution: reuse verified decrypted manifest if already
+                // opened by the Pre-Publish Gate, else decrypt under current WKEK, walk `key_chain`
+                // in O(1) pinned memory pages, unwrap DEK, and scrub immediately.
+                let manifest_handle = if let Some(existing_mh) = owned_manifest_handle.take() {
+                    existing_mh
+                } else {
+                    let crypto_ws_id = workspace_id.to_crypto_id()?;
+                    let storage_ws_id = workspace_id.to_storage_id()?;
+                    let manifest_addr =
+                        BlobAddress::new(storage_ws_id, BlobId::new(&manifest_blob_id)?);
 
-                let (manifest_bytes, _) = backend
-                    .get_blob(&manifest_addr)
-                    .await?
-                    .into_bytes_bounded(crate::commands::MAX_MANIFEST_BLOB_BYTES)
-                    .await?;
-                let encrypted_manifest = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
+                    let (manifest_bytes, _) = backend
+                        .get_blob(&manifest_addr)
+                        .await?
+                        .into_bytes_bounded(crate::commands::MAX_MANIFEST_BLOB_BYTES)
+                        .await?;
+                    let encrypted_manifest =
+                        EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
 
-                let manifest_key = wkek_ref_handle.with_lock(|wkek| {
-                    let cloned = wkek.try_clone()?;
-                    PayloadKey::from_secret_buffer(cloned)
-                })?;
-                let manifest_key_handle = op_registry.register_secret(manifest_key);
-                let opened_manifest = manifest_key_handle.with_lock(|key| {
-                    encrypted_manifest.open(&crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
-                });
-                manifest_key_handle.purge_now();
-                let manifest = opened_manifest?;
-                let manifest_handle = op_registry.register_secret(manifest);
+                    let manifest_key = wkek_ref_handle.with_lock(|wkek| {
+                        let cloned = wkek.try_clone()?;
+                        PayloadKey::from_secret_buffer(cloned)
+                    })?;
+                    let manifest_key_handle = op_registry.register_secret(manifest_key);
+                    let opened_manifest = manifest_key_handle.with_lock(|key| {
+                        encrypted_manifest.open(&crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
+                    });
+                    manifest_key_handle.purge_now();
+                    let manifest = opened_manifest?;
+                    op_registry.register_secret(manifest)
+                };
 
                 let resolved_wkek_res = manifest_handle.with_lock(|m| {
                     wkek_ref_handle.with_lock(|current_wkek| {
@@ -969,6 +977,9 @@ pub async fn unwrap_document_dek_dual_mode(
             }
         };
 
+        if let Some(mh) = owned_manifest_handle {
+            mh.purge_now();
+        }
         if let Some(owned) = owned_wkek_handle {
             owned.purge_now();
         }

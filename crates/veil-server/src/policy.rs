@@ -1055,11 +1055,20 @@ pub fn evaluate_policy(
         };
     }
 
-    if context.device_status == Some(DeviceKeyStatus::Revoked) {
-        return PolicyDecision::Deny {
-            reason: "DEVICE_REVOKED",
-            matched_rule_ids: Vec::new(),
-        };
+    match context.device_status {
+        Some(DeviceKeyStatus::Revoked) => {
+            return PolicyDecision::Deny {
+                reason: "DEVICE_REVOKED",
+                matched_rule_ids: Vec::new(),
+            };
+        }
+        Some(DeviceKeyStatus::PendingApproval) => {
+            return PolicyDecision::Deny {
+                reason: "DEVICE_PENDING_APPROVAL",
+                matched_rule_ids: Vec::new(),
+            };
+        }
+        Some(DeviceKeyStatus::Active) | None => {}
     }
 
     let effective_role = resolve_effective_role(&principal.user_id, scope, role_assignments);
@@ -1128,6 +1137,7 @@ pub fn evaluate_policy(
 /// `PolicyAction::KeyRotate` ABAC policy (explicit `Deny` rules AND `Allow` allowlists)
 /// under the exact same `principal`, `context`, `scope`, `role_assignments`, and `rules`.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn evaluate_editor_team_pool_rotation_policy(
     principal: &PolicyPrincipal,
     context: &EvaluationContext,
@@ -1172,11 +1182,20 @@ pub fn evaluate_editor_team_pool_rotation_policy(
         };
     }
 
-    if context.device_status == Some(DeviceKeyStatus::Revoked) {
-        return PolicyDecision::Deny {
-            reason: "DEVICE_REVOKED",
-            matched_rule_ids: Vec::new(),
-        };
+    match context.device_status {
+        Some(DeviceKeyStatus::Revoked) => {
+            return PolicyDecision::Deny {
+                reason: "DEVICE_REVOKED",
+                matched_rule_ids: Vec::new(),
+            };
+        }
+        Some(DeviceKeyStatus::PendingApproval) => {
+            return PolicyDecision::Deny {
+                reason: "DEVICE_PENDING_APPROVAL",
+                matched_rule_ids: Vec::new(),
+            };
+        }
+        Some(DeviceKeyStatus::Active) | None => {}
     }
 
     let effective_role = resolve_effective_role(&principal.user_id, scope, role_assignments);

@@ -190,6 +190,9 @@ const CURVE25519_LOW_ORDER_POINTS: [[u8; 32]; 7] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceKeyStatus {
+    /// Device key has been enrolled on a rooted account and awaits `RSK_u`-signed
+    /// roster approval (`#124` pairing) before participating in key distribution or `DPoP`.
+    PendingApproval,
     /// Device key is active and eligible to receive wrapped key envelopes.
     Active,
     /// Device key has been revoked and must be excluded from future key distribution.
@@ -201,6 +204,7 @@ impl DeviceKeyStatus {
     #[must_use]
     pub const fn as_db_str(self) -> &'static str {
         match self {
+            Self::PendingApproval => "pending_approval",
             Self::Active => "active",
             Self::Revoked => "revoked",
         }
@@ -209,6 +213,7 @@ impl DeviceKeyStatus {
     /// Parses a database status string into [`DeviceKeyStatus`].
     pub fn from_db_str(raw: &str) -> Result<Self, ServerError> {
         match raw {
+            "pending_approval" => Ok(Self::PendingApproval),
             "active" => Ok(Self::Active),
             "revoked" => Ok(Self::Revoked),
             other => Err(ServerError::Internal(format!(
@@ -367,6 +372,15 @@ impl DevicePublicKeyAlgorithm {
     #[must_use]
     pub const fn is_hybrid(self) -> bool {
         matches!(self, Self::X25519MlKem768)
+    }
+
+    /// Converts this device algorithm into the canonical ADR-005 [`veil_core::crypto::RosterKemAlgorithm`].
+    #[must_use]
+    pub const fn to_roster_kem_algorithm(self) -> veil_core::crypto::RosterKemAlgorithm {
+        match self {
+            Self::X25519 => veil_core::crypto::RosterKemAlgorithm::X25519,
+            Self::X25519MlKem768 => veil_core::crypto::RosterKemAlgorithm::X25519MlKem768,
+        }
     }
 }
 
@@ -1054,7 +1068,12 @@ pub fn validate_device_record(record: &DevicePublicKeyRecord) -> Result<(), Serv
         }
     }
     match (record.status, record.revoked_at) {
-        (DeviceKeyStatus::Active, None) | (DeviceKeyStatus::Revoked, Some(_)) => Ok(()),
+        (DeviceKeyStatus::PendingApproval | DeviceKeyStatus::Active, None)
+        | (DeviceKeyStatus::Revoked, Some(_)) => Ok(()),
+        (DeviceKeyStatus::PendingApproval, Some(_)) => Err(ServerError::BadRequest {
+            code: "INVALID_DEVICE_RECORD",
+            message: "pending_approval device key record must not have revoked_at set".to_owned(),
+        }),
         (DeviceKeyStatus::Active, Some(_)) => Err(ServerError::BadRequest {
             code: "INVALID_DEVICE_RECORD",
             message: "active device key record must not have revoked_at set".to_owned(),

@@ -127,6 +127,14 @@ pub enum ServerError {
     },
     /// Requested opaque resource or account was not found.
     NotFound(String),
+    /// Requested resource was not found, with a deterministic machine-readable code
+    /// (e.g. `ROOT_IDENTITY_NOT_FOUND`).
+    NotFoundCoded {
+        /// Deterministic error code.
+        code: &'static str,
+        /// Safe client-facing description.
+        message: String,
+    },
     /// Internal server or database failure (safe to log, redacted externally).
     Internal(String),
 }
@@ -174,6 +182,7 @@ impl ServerError {
             Self::TotpRateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "TOTP_RATE_LIMITED"),
             Self::TooManyRequests { code, .. } => (StatusCode::TOO_MANY_REQUESTS, code),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
+            Self::NotFoundCoded { code, .. } => (StatusCode::NOT_FOUND, code),
             Self::AccountInactive {
                 status: AccountStatus::Active,
             }
@@ -251,7 +260,8 @@ impl fmt::Display for ServerError {
             Self::BadRequest { message, .. }
             | Self::Conflict { message, .. }
             | Self::PolicyDenied { message, .. }
-            | Self::TooManyRequests { message, .. } => f.write_str(message),
+            | Self::TooManyRequests { message, .. }
+            | Self::NotFoundCoded { message, .. } => f.write_str(message),
             Self::PayloadTooLarge(detail) => write!(f, "payload too large: {detail}"),
             Self::Unauthorized(detail) => write!(f, "unauthorized: {detail}"),
             Self::InvalidCredentials => f.write_str("invalid username or password"),

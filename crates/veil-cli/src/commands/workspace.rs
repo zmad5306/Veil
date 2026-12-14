@@ -6,19 +6,29 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::Cursor;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
-    CipherSuite, DEFAULT_CHUNK_SIZE, EncryptedWorkspaceManifest, MemoryLockPolicy, OpaqueBlobName,
-    PayloadKey, PurgeRegistry, SealedBlob, WorkspaceManifest, WrappedWorkspaceKeyLink,
-    generate_symmetric_key, seal_blob_stream,
+    CipherSuite, DEFAULT_CHUNK_SIZE, Ed25519VerifyingKey, EncryptedWorkspaceManifest,
+    MemoryLockPolicy, OpaqueBlobName, PayloadKey, PurgeRegistry, RosterKemAlgorithm, SealedBlob,
+    SigningAlgorithm, UnsignedWkekEpochCommitment, UnsignedWorkspaceAuthorityStatement,
+    WkekRecipientDevice, WkekWrapPosture, WorkspaceAuthorityMember, WorkspaceAuthorityRole,
+    WorkspaceManifest, WrappedWorkspaceKeyLink, compute_recipient_devices_hash,
+    compute_wkek_key_commitment, constant_time_eq_digest, generate_symmetric_key,
+    hash_wkek_epoch_commitment, hash_workspace_authority_statement, scrub_stack_frame,
+    seal_blob_stream, sign_workspace_authority_statement, validate_recipient_devices_for_posture,
 };
 use veil_storage::{BlobAddress, BlobId, BlobStream, StorageBackend, WriteCondition};
 
 use crate::CliStorageConfig;
 use crate::capability::CapabilityAccessMode;
-use crate::client::{WKEK_EPOCH_STATUS_ACTIVE, WKEK_EPOCH_STATUS_STALE, WrappedEnvelopeInputDto};
+use crate::client::{
+    WKEK_EPOCH_STATUS_ACTIVE, WKEK_EPOCH_STATUS_STALE, WkekEpochCommitmentInputDto,
+    WorkspaceAuthorityStatementInputDto, WrappedEnvelopeInputDto,
+};
 use crate::commands::documents::{
     UnlockedManifestContext, ensure_workspace_members_pq_only, update_workspace_manifest_with_retry,
 };
@@ -26,17 +36,28 @@ use crate::commands::{
     CommandContext, MAX_DOCUMENT_BLOB_BYTES, MAX_MANIFEST_BLOB_BYTES, ensure_step_up,
     ephemeral_retrieve_best_available, ephemeral_retrieve_verified,
     is_safe_copy_paste_workspace_id, load_device_keystore, open_mounted_storage,
-    read_blob_bounded_read_only, resolve_device_id, sanitize_terminal_text,
+    read_blob_bounded_read_only, read_root_passphrase, resolve_device_id, sanitize_terminal_text,
     sync_pending_workspace_manifest_envelope, unlock_device_keypair, unlock_device_keypair_if_v3,
 };
 use crate::envelope_codec::{
     RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
-    collect_verified_caller_active_devices, envelope_is_pq_hybrid, find_active_device_envelope,
-    manifest_resource_attr_key, unwrap_document_dek_dual_mode, unwrap_workspace_key_from_server,
+    manifest_resource_attr_key, unwrap_document_dek_dual_mode,
     wrap_dek_with_workspace_key_for_server, wrap_workspace_key_for_server,
 };
-use crate::error::CliError;
-use crate::workspace_state::{LocalWorkspaceState, WORKSPACE_STATE_VERSION, WorkspaceStateStore};
+use crate::error::{CliError, ERR_IDENTITY_KEY_MISMATCH, ERR_WORKSPACE_AUTHORITY_INVALID};
+use crate::identity_pins::{DirectoryDeviceView, IdentityPinStore};
+use crate::root_keystore::EncryptedAccountRootKeystore;
+use crate::verification_gate::{
+    EpochVerificationMode, VerifiedRecipientDevice, fetch_and_verify_workspace_authority,
+    persist_verified_epoch_pins, prefetch_and_verify_workspace_epoch_metadata,
+    reconcile_verified_authority_with_prefetched, update_authority_pin_fields,
+    update_wkek_pin_fields, verify_and_unlock_workspace_epoch, verify_and_unwrap_prefetched_epoch,
+    verify_recipient_devices_against_roster,
+};
+use crate::workspace_state::{
+    LocalWorkspaceState, LocalWorkspaceStateV2, WORKSPACE_STATE_VERSION, WorkspaceSecurityPinV2,
+    WorkspaceStateStore,
+};
 use crate::{
     WorkspaceAddDeviceArgs, WorkspaceAddMemberArgs, WorkspaceCreateArgs, WorkspaceMountArgs,
     WorkspaceRotateAllArgs, WorkspaceRotateWkekArgs, WorkspaceStatusArgs,
@@ -129,78 +150,216 @@ async fn create_inner(
     let device_id = resolve_device_id(session, args.device_id.as_deref())?;
     let keystore = load_device_keystore(ctx, session, &device_id)?;
     let _local_pubkey = RecipientDevicePublicKey::from_keystore(&keystore)?;
+    let caller_uid = UserId::new(&session.user_id)?;
 
     ensure_step_up(ctx, session, args.totp_stdin).await?;
-    let _dpop_handle =
-        unlock_device_keypair_if_v3(ctx, session, &device_id, args.passphrase_stdin)?;
+    let dpop_handle = unlock_device_keypair_if_v3(ctx, session, &device_id, args.passphrase_stdin)?;
 
-    // Collect all active enrolled devices for the authenticated user so every active device
-    // receives a wrapped WKEK envelope (hybrid PQ devices always receive hybrid envelopes),
-    // pinning every locally present device keystore fail-closed and asserting `device_id` is
-    // present and active in GET /v1/devices.
+    // Collect & verify all active enrolled devices for the authenticated user (verifying signed
+    // device roster when account root identity exists, plus local AEAD keystore pinning).
     let device_list = ctx.api.list_all_devices(&session.access_token).await?;
-    let target_devices: Vec<(String, RecipientDevicePublicKey)> =
-        collect_verified_caller_active_devices(
-            &ctx.store,
-            &session.user_id,
-            &device_id,
-            &device_list.devices,
-            args.require_pq,
-        )?
-        .into_iter()
-        .map(|(_, dev_id, pk)| (dev_id, pk))
+    let pin_store = IdentityPinStore::from_session_store(&ctx.store);
+    let mut identity_pins = pin_store.load_snapshot()?;
+    let now = ctx.now();
+    let own_views: Vec<DirectoryDeviceView<'_>> = device_list
+        .devices
+        .iter()
+        .map(DirectoryDeviceView::from)
         .collect();
-
-    // Generate 256-bit WKEK inside swap-pinned SecretBuffer and register with PurgeRegistry.
-    let wkek_buf = generate_symmetric_key(MemoryLockPolicy::BestEffort)?;
-    let wkek_for_manifest = PayloadKey::from_secret_buffer(wkek_buf.try_clone()?)?;
-    let wkek_handle = ctx.registry.register_secret(wkek_buf);
-    let manifest_key_handle = ctx.registry.register_secret(wkek_for_manifest);
-
-    // Wrap WKEK for each active device (auto-hybrid for PQ devices; fail-closed if --require-pq).
-    let mut wrapped_envelopes = Vec::with_capacity(target_devices.len());
-    for (target_dev_id, target_pk) in &target_devices {
-        let wrapped = wkek_handle.with_lock(|wkek| {
-            wrap_workspace_key_for_server(
-                wkek,
-                core_ws_id.as_str(),
-                &session.user_id,
-                target_dev_id,
-                cipher_suite,
-                1,
-                target_pk,
-                args.require_pq,
-            )
-        })?;
-        wrapped_envelopes.push(wrapped);
+    let (verified_own_devices, verified_caller_roster) = verify_recipient_devices_against_roster(
+        ctx.api.base_url(),
+        &caller_uid,
+        &own_views,
+        device_list.root_identity.as_ref(),
+        device_list.roster_statement.as_ref(),
+        &device_list.roster_statements,
+        None,
+        &mut identity_pins,
+        Some((&ctx.store, &device_id)),
+        args.require_pq,
+        now,
+    )?;
+    if identity_pins.is_dirty() {
+        pin_store.save_snapshot(&identity_pins)?;
     }
 
-    // Mount ONLY this workspace in blind storage and initialize the encrypted manifest.
+    // Check whether signed authority & WKEK commitment mode is active for this creator.
+    let root_ks_path = ctx.store.root_keystore_path(&caller_uid);
+    let local_root_ks = EncryptedAccountRootKeystore::load_optional(&root_ks_path)?;
+    let signed_authority_ctx = if let (Some(root_ks), Some(caller_roster_head)) =
+        (local_root_ks, verified_caller_roster)
+    {
+        let rpk = root_ks.root_verifying_key()?;
+        let mut root_passphrase = read_root_passphrase(ctx, args.root_passphrase_stdin)?;
+        let unsigned_auth = UnsignedWorkspaceAuthorityStatement {
+            workspace_id: core_ws_id.as_str().to_owned(),
+            authority_seq: 1,
+            genesis_wk_version: 1,
+            prev_hash: [0u8; 32],
+            signer_user_id: caller_uid.as_str().to_owned(),
+            issued_at: now.timestamp(),
+            members: vec![WorkspaceAuthorityMember {
+                user_id: caller_uid.as_str().to_owned(),
+                role: WorkspaceAuthorityRole::Owner,
+                member_root_pk: rpk.as_bytes().to_vec(),
+            }],
+        };
+        // Synchronous zero-.await RSK_u signing: purged + stack scrubbed BEFORE `.await`!
+        let auth_sign_res = root_ks.with_unlocked_signing_key(
+            &root_passphrase,
+            MemoryLockPolicy::BestEffort,
+            &ctx.registry,
+            |rsk| Ok(sign_workspace_authority_statement(unsigned_auth, rsk)?),
+        );
+        root_passphrase.purge();
+        scrub_stack_frame();
+        let genesis_auth_stmt = auth_sign_res?;
+        let genesis_auth_hash = hash_workspace_authority_statement(&genesis_auth_stmt)?;
+        let auth_input = WorkspaceAuthorityStatementInputDto::from_statement(&genesis_auth_stmt);
+        let _ = ctx
+            .api
+            .append_workspace_authority(
+                &session.access_token,
+                session.step_up_token.as_ref(),
+                core_ws_id,
+                &auth_input,
+            )
+            .await?;
+        Some((
+            genesis_auth_stmt,
+            genesis_auth_hash,
+            caller_roster_head.root_generation,
+            caller_roster_head.roster_seq,
+        ))
+    } else {
+        None
+    };
+
+    // Mount ONLY this workspace in blind storage BEFORE generating/unsealing plaintext WKEK so
+    // ZERO `.await` points occur while plaintext WKEK is live in RAM.
     let mounted = open_mounted_storage(ctx, core_ws_id).await?;
     let backend = mounted.as_dyn();
     let storage_ws_id = core_ws_id.to_storage_id()?;
     let workspace_dir = mounted.workspace_location(&storage_ws_id)?;
 
-    let now = ctx.now();
-    let manifest = WorkspaceManifest::new(crypto_ws_id.clone(), &args.name, 1, now, now)?;
-    let manifest_handle = ctx.registry.register_secret(manifest);
-    let manifest_wire = manifest_handle.with_lock(|m| {
-        manifest_key_handle.with_lock(|key| {
-            let encrypted = EncryptedWorkspaceManifest::seal(
-                crypto_ws_id,
-                m,
-                cipher_suite,
-                key,
-                WORKSPACE_MANIFEST_AAD_CONTEXT,
-            )?;
-            encrypted.to_bytes()
-        })
-    })?;
+    // Synchronous ZERO-.await crypto critical section: generate WKEK -> wrap envelopes ->
+    // seal manifest -> compute & sign WkekEpochCommitment[1] -> purge ALL secrets before `.await`!
+    let (wrapped_envelopes, manifest_wire, signed_commitment_and_hash) = {
+        let wkek_buf = generate_symmetric_key(MemoryLockPolicy::BestEffort)?;
+        let wkek_for_manifest = PayloadKey::from_secret_buffer(wkek_buf.try_clone()?)?;
+        let wkek_handle = ctx.registry.register_secret(wkek_buf);
+        let manifest_key_handle = ctx.registry.register_secret(wkek_for_manifest);
 
-    // Immediately scrub WKEK and plaintext WorkspaceManifest from RAM.
-    manifest_handle.purge_now();
-    manifest_key_handle.purge_now();
-    wkek_handle.purge_now();
+        let mut wrapped_envelopes = Vec::with_capacity(verified_own_devices.len());
+        for dev in &verified_own_devices {
+            let wrapped = wkek_handle.with_lock(|wkek| {
+                wrap_workspace_key_for_server(
+                    wkek,
+                    core_ws_id.as_str(),
+                    &session.user_id,
+                    &dev.device_id,
+                    cipher_suite,
+                    1,
+                    &dev.pubkey,
+                    args.require_pq,
+                )
+            });
+            match wrapped {
+                Ok(env) => wrapped_envelopes.push(env),
+                Err(err) => {
+                    manifest_key_handle.purge_now();
+                    wkek_handle.purge_now();
+                    scrub_stack_frame();
+                    return Err(err);
+                }
+            }
+        }
+
+        let manifest = WorkspaceManifest::new(crypto_ws_id.clone(), &args.name, 1, now, now)?;
+        let manifest_handle = ctx.registry.register_secret(manifest);
+        let manifest_wire_res = manifest_handle.with_lock(|m| {
+            manifest_key_handle.with_lock(|key| {
+                let encrypted = EncryptedWorkspaceManifest::seal(
+                    crypto_ws_id,
+                    m,
+                    cipher_suite,
+                    key,
+                    WORKSPACE_MANIFEST_AAD_CONTEXT,
+                )?;
+                encrypted.to_bytes()
+            })
+        });
+        manifest_handle.purge_now();
+        manifest_key_handle.purge_now();
+        let manifest_wire = match manifest_wire_res {
+            Ok(w) => w,
+            Err(err) => {
+                wkek_handle.purge_now();
+                scrub_stack_frame();
+                return Err(err.into());
+            }
+        };
+
+        let commitment_res: Result<Option<(veil_crypto::WkekEpochCommitment, [u8; 32])>, CliError> =
+            if let Some((_, auth_hash, signer_root_gen, signer_roster_seq)) =
+                signed_authority_ctx.as_ref()
+            {
+                let wrap_posture = if args.require_pq {
+                    WkekWrapPosture::StrictPqHybrid
+                } else {
+                    WkekWrapPosture::MixedClassical
+                };
+                let recipient_devices = build_sorted_wkek_recipient_devices(&verified_own_devices)?;
+                validate_recipient_devices_for_posture(wrap_posture, &recipient_devices)?;
+                let recipient_devices_hash = compute_recipient_devices_hash(&recipient_devices)?;
+                let wkek_key_commitment = wkek_handle.with_lock(|wkek| {
+                    compute_wkek_key_commitment(
+                        wkek,
+                        core_ws_id.as_str(),
+                        1,
+                        &[0u8; 32],
+                        1,
+                        auth_hash,
+                        wrap_posture,
+                        cipher_suite,
+                        &recipient_devices_hash,
+                    )
+                })?;
+                let unsigned_comm = UnsignedWkekEpochCommitment {
+                    workspace_id: core_ws_id.as_str().to_owned(),
+                    wk_version: 1,
+                    prev_commitment_hash: [0u8; 32],
+                    authority_seq: 1,
+                    authority_statement_hash: *auth_hash,
+                    wrap_posture,
+                    payload_cipher_suite: cipher_suite,
+                    recipient_devices_hash,
+                    wkek_key_commitment,
+                    issued_at: now.timestamp(),
+                    signer_user_id: caller_uid.as_str().to_owned(),
+                    signer_root_generation: *signer_root_gen,
+                    signer_roster_seq: *signer_roster_seq,
+                    signer_device_id: Some(device_id.as_str().to_owned()),
+                };
+                let dpop = dpop_handle.as_ref().ok_or_else(|| {
+                    CliError::Config(
+                        "v3 device signing keypair required to sign genesis WkekEpochCommitment"
+                            .to_owned(),
+                    )
+                })?;
+                let signed_comm =
+                    dpop.with_lock(|kp| kp.sign_wkek_epoch_commitment(unsigned_comm))?;
+                let comm_hash = hash_wkek_epoch_commitment(&signed_comm)?;
+                Ok(Some((signed_comm, comm_hash)))
+            } else {
+                Ok(None)
+            };
+
+        // Immediately scrub WKEK from RAM BEFORE any `.await`!
+        wkek_handle.purge_now();
+        scrub_stack_frame();
+        (wrapped_envelopes, manifest_wire, commitment_res?)
+    };
 
     let manifest_blob_name = OpaqueBlobName::random();
     let manifest_blob_id = BlobId::new(manifest_blob_name.as_str())?;
@@ -213,16 +372,15 @@ async fn create_inner(
         )
         .await?;
 
-    // If the authenticated caller is a server admin, assign themselves Owner on the new workspace.
-    if session.role == "admin" {
-        let user_id = UserId::new(&session.user_id)?;
+    // In legacy unsigned mode, if the caller is a server admin, assign themselves Owner.
+    if signed_authority_ctx.is_none() && session.role == "admin" {
         let assign_res = ctx
             .api
             .assign_workspace_role(
                 &session.access_token,
                 session.step_up_token.as_ref(),
                 core_ws_id,
-                &user_id,
+                &caller_uid,
                 "owner",
             )
             .await;
@@ -234,10 +392,14 @@ async fn create_inner(
         }
     }
 
+    let commitment_input_opt = signed_commitment_and_hash
+        .as_ref()
+        .map(|(c, _)| WkekEpochCommitmentInputDto::from_commitment(c));
+
     let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
     let publish_res = ctx
         .api
-        .create_resource_envelopes(
+        .create_resource_envelopes_with_commitment(
             &session.access_token,
             session.step_up_token.as_ref(),
             core_ws_id,
@@ -247,6 +409,7 @@ async fn create_inner(
             &[],
             &device_id,
             &wrapped_envelopes,
+            commitment_input_opt.as_ref(),
         )
         .await;
 
@@ -273,15 +436,26 @@ async fn create_inner(
     };
 
     let ws_store = WorkspaceStateStore::from_session_store(&ctx.store);
-    let local_state = LocalWorkspaceState {
+    let mut security_pin = WorkspaceSecurityPinV2::default();
+    if let Some((ref auth_stmt, ref auth_hash, _, _)) = signed_authority_ctx {
+        security_pin.authority_genesis_hash_hex = Some(hex::encode(auth_hash));
+        security_pin.genesis_wk_version = Some(auth_stmt.genesis_wk_version);
+        security_pin.last_authority_seq = Some(auth_stmt.authority_seq);
+        security_pin.last_authority_statement_hash_hex = Some(hex::encode(auth_hash));
+    }
+    if server_synced && let Some((ref comm, ref comm_hash)) = signed_commitment_and_hash {
+        update_wkek_pin_fields(&mut security_pin, comm, comm_hash);
+    }
+    let local_state_v2 = LocalWorkspaceStateV2 {
         version: WORKSPACE_STATE_VERSION,
         workspace_id: core_ws_id.as_str().to_owned(),
         manifest_resource_id: WORKSPACE_MANIFEST_RESOURCE_ID.to_owned(),
         manifest_blob_id: Some(manifest_blob_name.as_str().to_owned()),
         mounted_at: now,
         pending_wkek_envelopes: pending_envelopes,
+        security_pin,
     };
-    ws_store.save(core_ws_id, &local_state)?;
+    ws_store.save_v2(core_ws_id, &local_state_v2)?;
 
     let output = WorkspaceCreateOutput {
         workspace_id: core_ws_id.as_str().to_owned(),
@@ -509,6 +683,24 @@ pub struct WorkspaceStatusOutput {
     /// and the manifest blob is available; omitted otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_revision: Option<u64>,
+    /// Verified latest `WorkspaceAuthorityStatement.authority_seq` (present on signed workspaces).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authority_seq: Option<u64>,
+    /// 64-char lowercase hex hash of verified `WorkspaceAuthorityStatement[authority_seq]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authority_statement_hash_hex: Option<String>,
+    /// Verified immutable `genesis_wk_version` (present on signed workspaces).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub genesis_wk_version: Option<u32>,
+    /// `true` when `WkekEpochCommitment[wk_version]` passed full signature & HKDF verification.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wkek_commitment_verified: Option<bool>,
+    /// 64-char lowercase hex hash of verified `WkekEpochCommitment[wk_version]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wkek_commitment_hash_hex: Option<String>,
+    /// Verified `WkekEpochCommitment.wrap_posture` (`"mixed_classical"` or `"strict_pq_hybrid"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wkek_wrap_posture: Option<String>,
 }
 
 /// Executes `veil workspace status --workspace-id <WS_ID>`.
@@ -538,7 +730,7 @@ async fn status_inner(
     ctx: &mut CommandContext<'_>,
     session: &mut crate::session::LocalSession,
     args: &WorkspaceStatusArgs,
-    crypto_ws_id: &veil_crypto::WorkspaceId,
+    _crypto_ws_id: &veil_crypto::WorkspaceId,
     core_ws_id: &WorkspaceId,
 ) -> Result<WorkspaceStatusOutput, CliError> {
     let device_id = resolve_device_id(session, args.device_id.as_deref())?;
@@ -590,87 +782,140 @@ async fn status_inner(
         }
     };
 
-    let manifest_revision = if storage_configured {
-        let Some(handle) = keypair_handle else {
-            return Err(CliError::Config(
-                "local device keypair handle unavailable for manifest inspection".to_owned(),
-            ));
-        };
+    let caller_can_rotate = retrieved.caller_can_rotate_wkek();
+    let manifest_resource_id_str = retrieved.resource_id.clone();
+    let manifest_blob_id_str = retrieved.current_blob_id.clone();
+    let wk_version = retrieved.current_key_version;
+    let wkek_epoch_status = retrieved
+        .wkek_epoch_status
+        .clone()
+        .unwrap_or_else(|| WKEK_EPOCH_STATUS_ACTIVE.to_owned());
+    let wkek_stale_reason = retrieved.wkek_stale_reason.clone();
+    let wkek_stale_since = retrieved.wkek_stale_since;
+    let all_active_envelopes_pq_hybrid = retrieved.all_active_envelopes_pq_hybrid;
+    let access_mode = retrieved.capability_claim.claims.access_mode;
 
-        let unwrap_res = (|| {
-            let manifest_env = find_active_device_envelope(
-                &retrieved.envelopes,
-                device_id.as_str(),
-                retrieved.current_key_version,
-            )?;
-            handle.with_lock(|kp| {
-                unwrap_workspace_key_from_server(
-                    manifest_env,
-                    kp,
-                    core_ws_id.as_str(),
-                    device_id.as_str(),
-                    retrieved.current_key_version,
-                    MemoryLockPolicy::BestEffort,
-                )
-            })
-        })();
-        handle.purge_now();
-        let (wkek_buf, _manifest_cipher) = unwrap_res?;
+    // Run ADR-005 §3.2.3 Path B ReadOnlyUnwrap verification gate (strictly read-only storage
+    // read via `read_blob_bounded_read_only` so 0o500 local roots & zero-MKCOL WebDAV stay intact!).
+    let now = ctx.now();
+    let ws_store = WorkspaceStateStore::from_session_store(&ctx.store);
+    let local_ws = ws_store.load_optional_v2(core_ws_id)?;
+    let pin_store = IdentityPinStore::from_session_store(&ctx.store);
+    let identity_pins = pin_store.load_snapshot()?;
 
-        let wkek_key = PayloadKey::from_secret_buffer(wkek_buf)?;
-        let wkek_handle = ctx.registry.register_secret(wkek_key);
-
-        let rev_res: Result<Option<u64>, CliError> = async {
-            let manifest_blob_id = BlobId::new(&retrieved.current_blob_id)?;
-            let Some(manifest_bytes) = read_blob_bounded_read_only(
-                ctx,
-                core_ws_id,
-                &manifest_blob_id,
-                MAX_MANIFEST_BLOB_BYTES,
-            )
-            .await?
-            else {
-                return Ok(None);
-            };
-            let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
-            let manifest = wkek_handle.with_lock(|key| {
-                encrypted.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
-            })?;
-            let manifest_handle = ctx.registry.register_secret(manifest);
-            let rev = manifest_handle.with_lock(|m| m.revision);
-            manifest_handle.purge_now();
-            Ok(Some(rev))
+    let mut prefetched = match prefetch_and_verify_workspace_epoch_metadata(
+        &ctx.api,
+        session,
+        core_ws_id,
+        retrieved,
+        local_ws.as_ref(),
+        identity_pins,
+        None,
+        EpochVerificationMode::ReadOnlyUnwrap,
+        now,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            if let Some(handle) = keypair_handle {
+                handle.purge_now();
+            }
+            return Err(err.into_cli_error());
         }
-        .await;
-        wkek_handle.purge_now();
-        rev_res?
-    } else {
-        if let Some(handle) = keypair_handle {
-            handle.purge_now();
-        }
-        None
     };
 
-    let caller_can_rotate = retrieved.caller_can_rotate_wkek();
+    if storage_configured {
+        let blob_id = match BlobId::new(&manifest_blob_id_str) {
+            Ok(id) => id,
+            Err(err) => {
+                if let Some(handle) = keypair_handle {
+                    handle.purge_now();
+                }
+                return Err(err.into());
+            }
+        };
+        prefetched.manifest_bytes =
+            match read_blob_bounded_read_only(ctx, core_ws_id, &blob_id, MAX_MANIFEST_BLOB_BYTES)
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if let Some(handle) = keypair_handle {
+                        handle.purge_now();
+                    }
+                    return Err(err);
+                }
+            };
+    }
+
+    let authority_seq = prefetched
+        .verified_authority_chain
+        .last()
+        .map(|s| s.authority_seq);
+    let authority_statement_hash_hex = prefetched.verified_authority_hashes.last().map(hex::encode);
+    let genesis_wk_version = prefetched.genesis_wk_version;
+    let wkek_commitment_hash_hex = prefetched.head_commitment_hash.map(hex::encode);
+    let wkek_wrap_posture = prefetched
+        .head_commitment
+        .as_ref()
+        .map(|c| c.wrap_posture.as_str().to_owned());
+
+    let (manifest_revision, wkek_commitment_verified) = if let Some(handle) = keypair_handle {
+        let unwrap_res = verify_and_unwrap_prefetched_epoch(
+            prefetched,
+            &device_id,
+            &handle,
+            &ctx.registry,
+            MemoryLockPolicy::BestEffort,
+        );
+        handle.purge_now();
+        let unlocked = unwrap_res.map_err(CliError::from)?;
+        let rev = unlocked
+            .manifest_handle
+            .as_ref()
+            .map(|mh| mh.with_lock(|m| m.revision));
+        let comm_ok = unlocked.head_commitment.as_ref().map(|_| true);
+        let pin_updates = unlocked.pin_updates.clone();
+        unlocked.purge_secrets();
+        persist_verified_epoch_pins(&ctx.store, core_ws_id, &pin_updates, true, now)?;
+        (rev, comm_ok)
+    } else {
+        // Legacy v1/v2 device with unconfigured storage: persist verified authority pins if any.
+        let comm_ok = prefetched.head_commitment.as_ref().map(|_| false);
+        let pin_updates = crate::verification_gate::VerifiedEpochPinUpdates {
+            staged_identity_pins: prefetched.staged_identity_pins,
+            workspace_pin_update: prefetched.workspace_pin_update,
+            manifest_blob_id: manifest_blob_id_str.clone(),
+        };
+        persist_verified_epoch_pins(&ctx.store, core_ws_id, &pin_updates, false, now)?;
+        (None, comm_ok)
+    };
+
     let output = WorkspaceStatusOutput {
         workspace_id: core_ws_id.as_str().to_owned(),
-        manifest_resource_id: retrieved.resource_id,
-        manifest_blob_id: retrieved.current_blob_id,
-        wk_version: retrieved.current_key_version,
-        wkek_epoch_status: retrieved
-            .wkek_epoch_status
-            .unwrap_or_else(|| WKEK_EPOCH_STATUS_ACTIVE.to_owned()),
-        wkek_stale_reason: retrieved.wkek_stale_reason,
-        wkek_stale_since: retrieved.wkek_stale_since,
-        all_active_envelopes_pq_hybrid: retrieved.all_active_envelopes_pq_hybrid,
-        access_mode: retrieved.capability_claim.claims.access_mode,
+        manifest_resource_id: manifest_resource_id_str,
+        manifest_blob_id: manifest_blob_id_str,
+        wk_version,
+        wkek_epoch_status,
+        wkek_stale_reason,
+        wkek_stale_since,
+        all_active_envelopes_pq_hybrid,
+        access_mode,
         manifest_revision,
+        authority_seq,
+        authority_statement_hash_hex,
+        genesis_wk_version,
+        wkek_commitment_verified,
+        wkek_commitment_hash_hex,
+        wkek_wrap_posture,
     };
 
     tracing::info!(
         workspace_id = %output.workspace_id,
         wk_version = output.wk_version,
         wkek_epoch_status = %output.wkek_epoch_status,
+        authority_seq = ?output.authority_seq,
         manifest_revision = ?output.manifest_revision,
         "inspected workspace WKEK epoch status"
     );
@@ -726,6 +971,17 @@ fn format_workspace_status_text(output: &WorkspaceStatusOutput, caller_can_rotat
     );
     if let Some(rev) = output.manifest_revision {
         let _ = writeln!(buf, "  manifest_revision:  {rev}");
+    }
+    if let Some(seq) = output.authority_seq {
+        let _ = writeln!(buf, "  authority_seq:      {seq}");
+    }
+    if output.wkek_commitment_verified == Some(true) {
+        let posture = output.wkek_wrap_posture.as_deref().unwrap_or("verified");
+        let _ = writeln!(
+            buf,
+            "  wkek_commitment:    verified ({})",
+            sanitize_terminal_text(posture)
+        );
     }
     if output.wkek_epoch_status == WKEK_EPOCH_STATUS_STALE {
         if is_safe_copy_paste_workspace_id(&output.workspace_id) {
@@ -920,6 +1176,378 @@ async fn add_member_inner(
         return Err(err);
     }
 
+    let ws_store = WorkspaceStateStore::from_session_store(&ctx.store);
+    let local_ws = ws_store.load_optional_v2(core_ws_id)?;
+    let mut verified_authority = match fetch_and_verify_workspace_authority(
+        &ctx.api,
+        session,
+        core_ws_id,
+        local_ws.as_ref(),
+    )
+    .await
+    {
+        Ok(auth) => auth,
+        Err(err) => {
+            keypair_handle.purge_now();
+            return Err(err.into_cli_error());
+        }
+    };
+    let signed_authority_active = !verified_authority.statements.is_empty();
+    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+
+    if signed_authority_active {
+        // Signed-authority workspace (3-Phase Gate — ZERO `.await` while plaintext WKEK is live,
+        // keeping peak swap-pinned RAM `<= 3` OS pages even during `RSK_u` Argon2id unlock!):
+        // 1) Phase 1 (Async, ZERO WKEK in RAM): fetch & verify authority, commitment chain,
+        //    Path A active signer, server-independent PQ posture, and manifest ciphertext.
+        let retrieved = match ephemeral_retrieve_verified(
+            ctx,
+            session,
+            core_ws_id,
+            &manifest_res_id,
+            &device_id,
+            None,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                keypair_handle.purge_now();
+                return Err(err);
+            }
+        };
+        let mounted_opt = open_mounted_storage(ctx, core_ws_id).await.ok();
+        let backend_opt = mounted_opt.as_ref().map(super::MountedCliStorage::as_dyn);
+        let pin_store = IdentityPinStore::from_session_store(&ctx.store);
+        let initial_identity_pins = pin_store.load_snapshot()?;
+        let now = ctx.now();
+        let prefetched = match prefetch_and_verify_workspace_epoch_metadata(
+            &ctx.api,
+            session,
+            core_ws_id,
+            retrieved,
+            local_ws.as_ref(),
+            initial_identity_pins,
+            backend_opt,
+            EpochVerificationMode::ActiveWrite {
+                require_pq: args.require_pq,
+            },
+            now,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                keypair_handle.purge_now();
+                return Err(err.into_cli_error());
+            }
+        };
+        verified_authority =
+            match reconcile_verified_authority_with_prefetched(&verified_authority, &prefetched) {
+                Ok(auth) => auth,
+                Err(err) => {
+                    keypair_handle.purge_now();
+                    return Err(err);
+                }
+            };
+        let wk_version = prefetched.retrieved.current_key_version;
+        let effective_require_pq = args.require_pq
+            || prefetched
+                .head_commitment
+                .as_ref()
+                .is_some_and(|c| c.wrap_posture.is_strict_pq_hybrid());
+
+        // 1b) Synchronous Phase 2 pre-flight verification STRICTLY BEFORE any authority mutation
+        //     or `RSK_u` prompt: rejects forged WKEK / broken manifest, persists verified baseline
+        //     pins, and IMMEDIATELY purges WKEK & manifest before any `.await`!
+        let preflight_pin_updates = {
+            let preflight = match verify_and_unwrap_prefetched_epoch(
+                prefetched.clone(),
+                &device_id,
+                &keypair_handle,
+                &ctx.registry,
+                MemoryLockPolicy::BestEffort,
+            ) {
+                Ok(u) => u,
+                Err(err) => {
+                    keypair_handle.purge_now();
+                    scrub_stack_frame();
+                    return Err(err.into_cli_error());
+                }
+            };
+            let updates = preflight.pin_updates.clone();
+            preflight.purge_secrets();
+            scrub_stack_frame();
+            updates
+        };
+        persist_verified_epoch_pins(&ctx.store, core_ws_id, &preflight_pin_updates, true, now)?;
+
+        // 2) Async network phase with ZERO plaintext WKEK in RAM:
+        //    Resolve target member's RPK_u in strict priority order:
+        //    --member-root-pk -> existing authority member -> IdentityPinStore -> GlobalAdmin lookup.
+        let mut identity_pins = preflight_pin_updates.staged_identity_pins;
+        let target_rpk = match resolve_member_root_pk_for_add_member(
+            ctx,
+            session,
+            core_ws_id,
+            target_user_id,
+            args.member_root_pk.as_deref(),
+            &verified_authority,
+            &identity_pins,
+            &device_id,
+        )
+        .await
+        {
+            Ok(vk) => vk,
+            Err(err) => {
+                keypair_handle.purge_now();
+                return Err(err);
+            }
+        };
+
+        // 3) Append signed WorkspaceAuthorityStatement[seq+1] if target is new or role changed
+        //    (ZERO WKEK in RAM during blocking root passphrase prompt & RSK_u unlock!).
+        let latest_auth = verified_authority.latest().ok_or_else(|| {
+            CliError::Config("verified authority chain unexpectedly empty".to_owned())
+        })?;
+        let latest_auth_hash = verified_authority.latest_hash().ok_or_else(|| {
+            CliError::Config("verified authority hash unexpectedly empty".to_owned())
+        })?;
+        let existing_member = latest_auth
+            .members
+            .iter()
+            .find(|m| m.user_id == target_user_id.as_str());
+        let desired_role = match normalized_role.as_deref() {
+            Some(r) => Some(WorkspaceAuthorityRole::from_str_name(r)?),
+            None => None,
+        };
+        let needs_authority_append = match (existing_member, desired_role) {
+            (None, Some(_)) => true,
+            (Some(m), Some(r)) => {
+                m.role != r
+                    || !constant_time_eq_digest(
+                        m.verifying_key()?.as_bytes(),
+                        target_rpk.as_bytes(),
+                    )
+            }
+            (None, None) => {
+                keypair_handle.purge_now();
+                return Err(CliError::InvalidInput(format!(
+                    "target user `{target_user_id}` is not yet a member of signed workspace `{core_ws_id}`; pass `--role <viewer|editor|admin|owner>` to add them via signed WorkspaceAuthorityStatement"
+                )));
+            }
+            (Some(_), None) => false,
+        };
+
+        if needs_authority_append {
+            let role_to_set = desired_role.ok_or_else(|| {
+                CliError::InvalidInput("role is required to update workspace authority".to_owned())
+            })?;
+            let caller_uid = UserId::new(&session.user_id)?;
+            let root_ks =
+                EncryptedAccountRootKeystore::load(&ctx.store.root_keystore_path(&caller_uid))?;
+            let mut next_members: Vec<WorkspaceAuthorityMember> = latest_auth
+                .members
+                .iter()
+                .filter(|m| m.user_id != target_user_id.as_str())
+                .cloned()
+                .collect();
+            next_members.push(WorkspaceAuthorityMember {
+                user_id: target_user_id.as_str().to_owned(),
+                role: role_to_set,
+                member_root_pk: target_rpk.as_bytes().to_vec(),
+            });
+            next_members.sort_by(|a, b| a.user_id.as_bytes().cmp(b.user_id.as_bytes()));
+
+            let mut root_passphrase = match read_root_passphrase(ctx, args.root_passphrase_stdin) {
+                Ok(pw) => pw,
+                Err(err) => {
+                    keypair_handle.purge_now();
+                    return Err(err);
+                }
+            };
+            let unsigned_auth = UnsignedWorkspaceAuthorityStatement {
+                workspace_id: core_ws_id.as_str().to_owned(),
+                authority_seq: latest_auth.authority_seq + 1,
+                genesis_wk_version: latest_auth.genesis_wk_version,
+                prev_hash: latest_auth_hash,
+                signer_user_id: caller_uid.as_str().to_owned(),
+                issued_at: ctx.now().timestamp(),
+                members: next_members,
+            };
+            let sign_res = root_ks.with_unlocked_signing_key(
+                &root_passphrase,
+                MemoryLockPolicy::BestEffort,
+                &ctx.registry,
+                |rsk| Ok(sign_workspace_authority_statement(unsigned_auth, rsk)?),
+            );
+            root_passphrase.purge();
+            scrub_stack_frame();
+            let next_auth_stmt = match sign_res {
+                Ok(s) => s,
+                Err(err) => {
+                    keypair_handle.purge_now();
+                    return Err(err);
+                }
+            };
+            let next_auth_hash = hash_workspace_authority_statement(&next_auth_stmt)?;
+            let auth_input = WorkspaceAuthorityStatementInputDto::from_statement(&next_auth_stmt);
+            if let Err(err) = ctx
+                .api
+                .append_workspace_authority(
+                    &session.access_token,
+                    session.step_up_token.as_ref(),
+                    core_ws_id,
+                    &auth_input,
+                )
+                .await
+            {
+                keypair_handle.purge_now();
+                return Err(err);
+            }
+            let _ = ws_store.update_security_pin(core_ws_id, None, ctx.now(), |pin| {
+                pin.last_authority_seq = Some(next_auth_stmt.authority_seq);
+                pin.last_authority_statement_hash_hex = Some(hex::encode(next_auth_hash));
+                Ok(())
+            });
+        }
+
+        // 4) Fetch & verify target user's signed DeviceRosterStatement anchored in `target_rpk`
+        //    with ZERO plaintext WKEK in RAM!
+        let recipient_keys_resp = match ctx
+            .api
+            .get_all_user_device_public_keys_with_roster(
+                &session.access_token,
+                session.step_up_token.as_ref(),
+                target_user_id,
+                Some(core_ws_id),
+                Some(&manifest_res_id),
+                Some(&device_id),
+                None,
+            )
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                keypair_handle.purge_now();
+                return Err(err);
+            }
+        };
+        let dir_views: Vec<DirectoryDeviceView<'_>> = recipient_keys_resp
+            .devices
+            .iter()
+            .map(DirectoryDeviceView::from)
+            .collect();
+        let (verified_devs, _) = match verify_recipient_devices_against_roster(
+            ctx.api.base_url(),
+            target_user_id,
+            &dir_views,
+            recipient_keys_resp.root_identity.as_ref(),
+            recipient_keys_resp.roster_statement.as_ref(),
+            &recipient_keys_resp.roster_statements,
+            Some(&target_rpk),
+            &mut identity_pins,
+            None,
+            effective_require_pq,
+            ctx.now(),
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                keypair_handle.purge_now();
+                return Err(err);
+            }
+        };
+        if identity_pins.is_dirty() {
+            pin_store.save_snapshot(&identity_pins)?;
+        }
+        if verified_devs.is_empty() {
+            keypair_handle.purge_now();
+            return Err(CliError::InvalidInput(format!(
+                "target user `{target_user_id}` has no active enrolled devices"
+            )));
+        }
+
+        // 5) Synchronous ZERO-`.await` Phase 2: unwrap WKEK(v), wrap strictly for verified
+        //    roster devices, and IMMEDIATELY purge WKEK + scrub stack before sharing!
+        let wrapped_envelopes = {
+            let unlocked = match verify_and_unwrap_prefetched_epoch(
+                prefetched,
+                &device_id,
+                &keypair_handle,
+                &ctx.registry,
+                MemoryLockPolicy::BestEffort,
+            ) {
+                Ok(u) => u,
+                Err(err) => {
+                    keypair_handle.purge_now();
+                    scrub_stack_frame();
+                    return Err(err.into_cli_error());
+                }
+            };
+            if let Some(ref mh) = unlocked.manifest_handle {
+                mh.purge_now();
+            }
+            unlocked.wkek_key_handle.purge_now();
+            let cipher_suite = unlocked.manifest_cipher;
+            let mut envelopes: Vec<WrappedEnvelopeInputDto> =
+                Vec::with_capacity(verified_devs.len());
+            for dev in &verified_devs {
+                let wrapped = unlocked.wkek_buf_handle.with_lock(|wkek| {
+                    wrap_workspace_key_for_server(
+                        wkek,
+                        core_ws_id.as_str(),
+                        target_user_id.as_str(),
+                        &dev.device_id,
+                        cipher_suite,
+                        wk_version,
+                        &dev.pubkey,
+                        effective_require_pq,
+                    )
+                });
+                match wrapped {
+                    Ok(env) => envelopes.push(env),
+                    Err(err) => {
+                        unlocked.purge_secrets();
+                        keypair_handle.purge_now();
+                        scrub_stack_frame();
+                        return Err(err);
+                    }
+                }
+            }
+            unlocked.purge_secrets();
+            scrub_stack_frame();
+            envelopes
+        };
+
+        let shared_envelopes = share_wkek_envelopes_idempotent(
+            ctx,
+            session,
+            core_ws_id,
+            &manifest_res_id,
+            &device_id,
+            target_user_id,
+            wk_version,
+            &wrapped_envelopes,
+        )
+        .await;
+        keypair_handle.purge_now();
+        let shared_envelopes = shared_envelopes?;
+        let wrapped_device_ids: Vec<String> =
+            verified_devs.into_iter().map(|d| d.device_id).collect();
+
+        let output = WorkspaceAddMemberOutput {
+            workspace_id: core_ws_id.as_str().to_owned(),
+            user_id: target_user_id.as_str().to_owned(),
+            assigned_role: normalized_role,
+            wk_version,
+            wrapped_device_ids,
+            shared_envelopes,
+        };
+        render_add_member_output(ctx, &output)?;
+        return Ok(output);
+    }
+
+    // Legacy unsigned workspace path (100% rolling-compatible, zero extra prompts).
     let mut role_newly_granted = false;
     let mut prior_workspace_role: Option<String> = None;
     if let Some(ref role) = normalized_role {
@@ -949,11 +1577,6 @@ async fn add_member_inner(
             })
             .map(|r| r.role.clone());
 
-        // Only assign the workspace-level role up front when the target user does not already hold
-        // an active workspace role (required so device-key lookup and manifest share succeed).
-        // For users who already hold an active workspace role (e.g., upgrading `viewer` -> `editor`),
-        // defer the role update until after wrap+share succeeds so a downstream failure never leaves
-        // their pre-existing role modified or revoked.
         if prior_workspace_role.is_none() {
             let assign_res = ctx
                 .api
@@ -969,7 +1592,11 @@ async fn add_member_inner(
                 Ok(()) => {
                     role_newly_granted = true;
                 }
-                Err(err) if err.http_status() == Some(409) => {}
+                Err(CliError::Server {
+                    status: 409,
+                    ref code,
+                    ..
+                }) if code != "SIGNED_AUTHORITY_REQUIRED" => {}
                 Err(err) => {
                     keypair_handle.purge_now();
                     return Err(err);
@@ -979,27 +1606,43 @@ async fn add_member_inner(
     }
 
     let wrap_and_share_res: Result<(u32, Vec<String>, u64), CliError> = async {
-        let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
         let recipient_keys_resp = ctx
             .api
-            .get_all_user_device_public_keys(
+            .get_all_user_device_public_keys_with_roster(
                 &session.access_token,
                 session.step_up_token.as_ref(),
                 target_user_id,
-                core_ws_id,
+                Some(core_ws_id),
                 Some(&manifest_res_id),
-                &device_id,
+                Some(&device_id),
+                None,
             )
             .await?;
 
-        let mut target_devices: Vec<(String, RecipientDevicePublicKey)> = Vec::new();
-        for dev in &recipient_keys_resp.devices {
-            if dev.status == "active" {
-                let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
-                target_devices.push((dev.device_id.clone(), pk));
-            }
+        let pin_store = IdentityPinStore::from_session_store(&ctx.store);
+        let mut identity_pins = pin_store.load_snapshot()?;
+        let dir_views: Vec<DirectoryDeviceView<'_>> = recipient_keys_resp
+            .devices
+            .iter()
+            .map(DirectoryDeviceView::from)
+            .collect();
+        let (verified_devs, _) = verify_recipient_devices_against_roster(
+            ctx.api.base_url(),
+            target_user_id,
+            &dir_views,
+            recipient_keys_resp.root_identity.as_ref(),
+            recipient_keys_resp.roster_statement.as_ref(),
+            &recipient_keys_resp.roster_statements,
+            None,
+            &mut identity_pins,
+            None,
+            args.require_pq,
+            ctx.now(),
+        )?;
+        if identity_pins.is_dirty() {
+            pin_store.save_snapshot(&identity_pins)?;
         }
-        if target_devices.is_empty() {
+        if verified_devs.is_empty() {
             return Err(CliError::InvalidInput(format!(
                 "target user `{target_user_id}` has no active enrolled devices"
             )));
@@ -1014,36 +1657,52 @@ async fn add_member_inner(
             None,
         )
         .await?;
-        let wk_version = retrieved.current_key_version;
-        let caller_env =
-            find_active_device_envelope(&retrieved.envelopes, device_id.as_str(), wk_version)?;
+        let unlocked = verify_and_unlock_workspace_epoch(
+            &ctx.api,
+            &ctx.store,
+            session,
+            core_ws_id,
+            &device_id,
+            retrieved,
+            &keypair_handle,
+            &ctx.registry,
+            None,
+            EpochVerificationMode::ActiveWrite {
+                require_pq: args.require_pq,
+            },
+            true,
+            ctx.now(),
+            MemoryLockPolicy::BestEffort,
+        )
+        .await
+        .map_err(CliError::from)?;
+        if unlocked.signed_mode {
+            unlocked.purge_secrets();
+            return Err(CliError::security_code(
+                ERR_WORKSPACE_AUTHORITY_INVALID,
+                "workspace authority activated between fetches; retry add-member",
+            ));
+        }
+        if let Some(mh) = unlocked.manifest_handle {
+            mh.purge_now();
+        }
+        unlocked.wkek_key_handle.purge_now();
+        let wk_version = unlocked.wk_version;
+        let cipher_suite = unlocked.manifest_cipher;
+        let wkek_handle = unlocked.wkek_buf_handle;
 
-        let (wkek_buf, cipher_suite) = keypair_handle.with_lock(|kp| {
-            unwrap_workspace_key_from_server(
-                caller_env,
-                kp,
-                core_ws_id.as_str(),
-                device_id.as_str(),
-                wk_version,
-                MemoryLockPolicy::BestEffort,
-            )
-        })?;
-
-        let wkek_handle = ctx.registry.register_secret(wkek_buf);
-
-        // O(1) wrapping: wrap WKEK ONCE per active device of the new member.
         let mut wrapped_envelopes: Vec<WrappedEnvelopeInputDto> =
-            Vec::with_capacity(target_devices.len());
-        for (rec_dev_id, rec_pk) in &target_devices {
+            Vec::with_capacity(verified_devs.len());
+        for dev in &verified_devs {
             let wrapped = wkek_handle.with_lock(|wkek| {
                 wrap_workspace_key_for_server(
                     wkek,
                     core_ws_id.as_str(),
                     target_user_id.as_str(),
-                    rec_dev_id,
+                    &dev.device_id,
                     cipher_suite,
                     wk_version,
-                    rec_pk,
+                    &dev.pubkey,
                     args.require_pq,
                 )
             });
@@ -1057,77 +1716,20 @@ async fn add_member_inner(
         }
         wkek_handle.purge_now();
 
-        let shared_envelopes = match ctx
-            .api
-            .share_resource_envelopes(
-                &session.access_token,
-                session.step_up_token.as_ref(),
-                core_ws_id,
-                &manifest_res_id,
-                &device_id,
-                &wrapped_envelopes,
-            )
-            .await
-        {
-            Ok(resp) => resp.shared_envelopes,
-            Err(CliError::Server {
-                status: 409,
-                ref code,
-                ..
-            }) if code == "ENVELOPE_REVOKED_AT_VERSION" => {
-                return Err(revoked_envelope_readd_error(
-                    core_ws_id,
-                    target_user_id,
-                    wk_version,
-                ));
-            }
-            Err(CliError::Server {
-                status: 409,
-                ref code,
-                ..
-            }) if code == "ENVELOPE_VERSION_CONFLICT" => {
-                // Idempotent fallback when a subset of target devices already holds an active WKEK at wk_version.
-                let mut total = 0u64;
-                for env in &wrapped_envelopes {
-                    match ctx
-                        .api
-                        .share_resource_envelopes(
-                            &session.access_token,
-                            session.step_up_token.as_ref(),
-                            core_ws_id,
-                            &manifest_res_id,
-                            &device_id,
-                            std::slice::from_ref(env),
-                        )
-                        .await
-                    {
-                        Ok(resp) => total = total.saturating_add(resp.shared_envelopes),
-                        Err(CliError::Server {
-                            status: 409,
-                            ref code,
-                            ..
-                        }) if code == "ENVELOPE_VERSION_CONFLICT" => {}
-                        Err(CliError::Server {
-                            status: 409,
-                            ref code,
-                            ..
-                        }) if code == "ENVELOPE_REVOKED_AT_VERSION" => {
-                            return Err(revoked_envelope_readd_error(
-                                core_ws_id,
-                                target_user_id,
-                                wk_version,
-                            ));
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-                total
-            }
-            Err(err) => return Err(err),
-        };
+        let shared_envelopes = share_wkek_envelopes_idempotent(
+            ctx,
+            session,
+            core_ws_id,
+            &manifest_res_id,
+            &device_id,
+            target_user_id,
+            wk_version,
+            &wrapped_envelopes,
+        )
+        .await?;
 
         let wrapped_device_ids: Vec<String> =
-            target_devices.into_iter().map(|(id, _)| id).collect();
+            verified_devs.into_iter().map(|d| d.device_id).collect();
         Ok((wk_version, wrapped_device_ids, shared_envelopes))
     }
     .await;
@@ -1285,37 +1887,169 @@ async fn add_device_inner(
     };
     let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
 
-    let mut candidate_devices: Vec<(String, RecipientDevicePublicKey)> = Vec::new();
-    if target_user_id.as_str() == session.user_id.as_str() {
-        let own_devices = ctx.api.list_all_devices(&session.access_token).await?;
-        for (_, dev_id, pk) in collect_verified_caller_active_devices(
-            &ctx.store,
-            &session.user_id,
-            &device_id,
-            &own_devices.devices,
-            false,
-        )? {
-            candidate_devices.push((dev_id, pk));
+    // Phase 1 (Async, ZERO plaintext WKEK in RAM): verify authority, commitment chain,
+    // Path A active signer, server-independent PQ posture, and download manifest ciphertext.
+    let retrieved = match ephemeral_retrieve_verified(
+        ctx,
+        session,
+        core_ws_id,
+        &manifest_res_id,
+        &device_id,
+        None,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            keypair_handle.purge_now();
+            return Err(err);
+        }
+    };
+    let mounted_opt = open_mounted_storage(ctx, core_ws_id).await.ok();
+    let backend_opt = mounted_opt.as_ref().map(super::MountedCliStorage::as_dyn);
+    let ws_store = WorkspaceStateStore::from_session_store(&ctx.store);
+    let local_ws = ws_store.load_optional_v2(core_ws_id)?;
+    let pin_store = IdentityPinStore::from_session_store(&ctx.store);
+    let initial_identity_pins = pin_store.load_snapshot()?;
+    let now = ctx.now();
+    let prefetched = match prefetch_and_verify_workspace_epoch_metadata(
+        &ctx.api,
+        session,
+        core_ws_id,
+        retrieved,
+        local_ws.as_ref(),
+        initial_identity_pins,
+        backend_opt,
+        EpochVerificationMode::ActiveWrite {
+            require_pq: args.require_pq,
+        },
+        now,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            keypair_handle.purge_now();
+            return Err(err.into_cli_error());
+        }
+    };
+    let wk_version = prefetched.retrieved.current_key_version;
+    let effective_require_pq = args.require_pq
+        || prefetched
+            .head_commitment
+            .as_ref()
+            .is_some_and(|c| c.wrap_posture.is_strict_pq_hybrid());
+    let target_auth_rpk = match prefetched
+        .verified_authority_chain
+        .last()
+        .and_then(|stmt| {
+            stmt.members
+                .iter()
+                .find(|m| m.user_id == target_user_id.as_str())
+        })
+        .map(|member| member.verifying_key().map_err(CliError::from))
+        .transpose()
+    {
+        Ok(rpk) => rpk,
+        Err(err) => {
+            keypair_handle.purge_now();
+            return Err(err);
+        }
+    };
+    if prefetched.signed_mode && target_auth_rpk.is_none() {
+        keypair_handle.purge_now();
+        return Err(CliError::security_code(
+            ERR_WORKSPACE_AUTHORITY_INVALID,
+            format!(
+                "target user `{target_user_id}` is not an active member in verified WorkspaceAuthorityStatement for `{core_ws_id}`"
+            ),
+        ));
+    }
+
+    // Async device-directory fetch & signed-roster verification with ZERO plaintext WKEK in RAM!
+    let mut identity_pins = prefetched.staged_identity_pins.clone();
+    let (verified_candidates, _) = if target_user_id.as_str() == session.user_id.as_str() {
+        let own_devices = match ctx.api.list_all_devices(&session.access_token).await {
+            Ok(d) => d,
+            Err(err) => {
+                keypair_handle.purge_now();
+                return Err(err);
+            }
+        };
+        let own_views: Vec<DirectoryDeviceView<'_>> = own_devices
+            .devices
+            .iter()
+            .map(DirectoryDeviceView::from)
+            .collect();
+        match verify_recipient_devices_against_roster(
+            ctx.api.base_url(),
+            &target_user_id,
+            &own_views,
+            own_devices.root_identity.as_ref(),
+            own_devices.roster_statement.as_ref(),
+            &own_devices.roster_statements,
+            target_auth_rpk.as_ref(),
+            &mut identity_pins,
+            Some((&ctx.store, &device_id)),
+            effective_require_pq,
+            now,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                keypair_handle.purge_now();
+                return Err(err);
+            }
         }
     } else {
-        let user_devices = ctx
+        let user_devices = match ctx
             .api
-            .get_all_user_device_public_keys(
+            .get_all_user_device_public_keys_with_roster(
                 &session.access_token,
                 session.step_up_token.as_ref(),
                 &target_user_id,
-                core_ws_id,
+                Some(core_ws_id),
                 Some(&manifest_res_id),
-                &device_id,
+                Some(&device_id),
+                None,
             )
-            .await?;
-        for dev in &user_devices.devices {
-            if dev.status == "active" {
-                let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
-                candidate_devices.push((dev.device_id.clone(), pk));
+            .await
+        {
+            Ok(d) => d,
+            Err(err) => {
+                keypair_handle.purge_now();
+                return Err(err);
+            }
+        };
+        let views: Vec<DirectoryDeviceView<'_>> = user_devices
+            .devices
+            .iter()
+            .map(DirectoryDeviceView::from)
+            .collect();
+        match verify_recipient_devices_against_roster(
+            ctx.api.base_url(),
+            &target_user_id,
+            &views,
+            user_devices.root_identity.as_ref(),
+            user_devices.roster_statement.as_ref(),
+            &user_devices.roster_statements,
+            target_auth_rpk.as_ref(),
+            &mut identity_pins,
+            None,
+            effective_require_pq,
+            now,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                keypair_handle.purge_now();
+                return Err(err);
             }
         }
-    }
+    };
+
+    let mut candidate_devices: Vec<(String, RecipientDevicePublicKey)> = verified_candidates
+        .into_iter()
+        .map(|d| (d.device_id, d.pubkey))
+        .collect();
 
     if let Some(filter_dev) = explicit_target_dev {
         candidate_devices.retain(|(id, _)| id == filter_dev.as_str());
@@ -1332,44 +2066,64 @@ async fn add_device_inner(
         )));
     }
 
-    let retrieved =
-        ephemeral_retrieve_verified(ctx, session, core_ws_id, &manifest_res_id, &device_id, None)
-            .await?;
-    let wk_version = retrieved.current_key_version;
-    let caller_env =
-        find_active_device_envelope(&retrieved.envelopes, device_id.as_str(), wk_version)?;
-
-    let (wkek_buf, cipher_suite) = keypair_handle.with_lock(|kp| {
-        unwrap_workspace_key_from_server(
-            caller_env,
-            kp,
-            core_ws_id.as_str(),
-            device_id.as_str(),
-            wk_version,
+    // Phase 2 (100% Synchronous, ZERO `.await`): verify HKDF commitment & manifest, wrap WKEK(v)
+    // for all verified recipient devices, and IMMEDIATELY purge WKEK + scrub stack!
+    let (prepared, pin_updates) = {
+        let unlocked = match verify_and_unwrap_prefetched_epoch(
+            prefetched,
+            &device_id,
+            &keypair_handle,
+            &ctx.registry,
             MemoryLockPolicy::BestEffort,
-        )
-    })?;
+        ) {
+            Ok(u) => u,
+            Err(err) => {
+                keypair_handle.purge_now();
+                scrub_stack_frame();
+                return Err(err.into_cli_error());
+            }
+        };
+        if let Some(ref mh) = unlocked.manifest_handle {
+            mh.purge_now();
+        }
+        unlocked.wkek_key_handle.purge_now();
+        let cipher_suite = unlocked.manifest_cipher;
+        let mut envelopes: Vec<(String, WrappedEnvelopeInputDto)> =
+            Vec::with_capacity(candidate_devices.len());
+        for (rec_dev_id, rec_pk) in &candidate_devices {
+            let wrapped = unlocked.wkek_buf_handle.with_lock(|wkek| {
+                wrap_workspace_key_for_server(
+                    wkek,
+                    core_ws_id.as_str(),
+                    target_user_id.as_str(),
+                    rec_dev_id,
+                    cipher_suite,
+                    wk_version,
+                    rec_pk,
+                    effective_require_pq,
+                )
+            });
+            match wrapped {
+                Ok(env) => envelopes.push((rec_dev_id.clone(), env)),
+                Err(err) => {
+                    unlocked.purge_secrets();
+                    keypair_handle.purge_now();
+                    scrub_stack_frame();
+                    return Err(err);
+                }
+            }
+        }
+        let updates = unlocked.pin_updates.clone();
+        unlocked.purge_secrets();
+        scrub_stack_frame();
+        (envelopes, updates)
+    };
 
-    let wkek_handle = ctx.registry.register_secret(wkek_buf);
-
-    let mut prepared: Vec<(String, WrappedEnvelopeInputDto)> =
-        Vec::with_capacity(candidate_devices.len());
-    for (rec_dev_id, rec_pk) in &candidate_devices {
-        let wrapped = wkek_handle.with_lock(|wkek| {
-            wrap_workspace_key_for_server(
-                wkek,
-                core_ws_id.as_str(),
-                target_user_id.as_str(),
-                rec_dev_id,
-                cipher_suite,
-                wk_version,
-                rec_pk,
-                args.require_pq,
-            )
-        })?;
-        prepared.push((rec_dev_id.clone(), wrapped));
+    // Phase 3: Atomically persist verified epoch & recipient roster pins before sharing.
+    persist_verified_epoch_pins(&ctx.store, core_ws_id, &pin_updates, true, now)?;
+    if identity_pins.is_dirty() {
+        pin_store.save_snapshot(&identity_pins)?;
     }
-    wkek_handle.purge_now();
 
     let mut wrapped_device_ids = Vec::new();
     let mut already_wrapped_device_ids = Vec::new();
@@ -1513,6 +2267,7 @@ pub async fn rotate_wkek(
     res
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn collect_rotate_wkek_target_devices(
     ctx: &CommandContext<'_>,
     session: &crate::session::LocalSession,
@@ -1520,44 +2275,78 @@ async fn collect_rotate_wkek_target_devices(
     manifest_res_id: &ResourceId,
     caller_device_id: &DeviceId,
     removed_set: &BTreeSet<String>,
+    verified_authority: Option<&crate::verification_gate::VerifiedWorkspaceAuthorityChain>,
     require_pq: bool,
-) -> Result<Vec<(String, String, RecipientDevicePublicKey)>, CliError> {
-    let roles_resp = ctx
-        .api
-        .list_workspace_roles(
-            &session.access_token,
-            session.step_up_token.as_ref(),
-            core_ws_id,
-            false,
-        )
-        .await?;
-
+) -> Result<(Vec<VerifiedRecipientDevice>, Option<(u64, u64)>), CliError> {
     let mut remaining_member_ids = BTreeSet::new();
-    for assignment in &roles_resp.roles {
-        if assignment.resource_id.is_none()
-            && assignment.revoked_at.is_none()
-            && !removed_set.contains(&assignment.user_id)
-        {
-            remaining_member_ids.insert(assignment.user_id.clone());
+    if let Some(auth) = verified_authority
+        && let Some(latest) = auth.latest()
+    {
+        // Derive remaining members strictly from verified signed WorkspaceAuthorityStatement!
+        for member in &latest.members {
+            if !removed_set.contains(&member.user_id) {
+                remaining_member_ids.insert(member.user_id.clone());
+            }
+        }
+    } else {
+        let roles_resp = ctx
+            .api
+            .list_workspace_roles(
+                &session.access_token,
+                session.step_up_token.as_ref(),
+                core_ws_id,
+                false,
+            )
+            .await?;
+        for assignment in &roles_resp.roles {
+            if assignment.resource_id.is_none()
+                && assignment.revoked_at.is_none()
+                && !removed_set.contains(&assignment.user_id)
+            {
+                remaining_member_ids.insert(assignment.user_id.clone());
+            }
         }
     }
     remaining_member_ids.insert(session.user_id.clone());
 
-    let mut seen_devices = BTreeSet::new();
-    let mut target_devices: Vec<(String, String, RecipientDevicePublicKey)> = Vec::new();
+    let pin_store = IdentityPinStore::from_session_store(&ctx.store);
+    let mut identity_pins = pin_store.load_snapshot()?;
+    let now = ctx.now();
 
-    // Always include all active devices of the authenticated caller, verifying any locally
-    // present device keystore fail-closed and asserting `caller_device_id` is active.
+    let mut seen_devices = BTreeSet::new();
+    let mut target_devices: Vec<VerifiedRecipientDevice> = Vec::new();
+
+    // Always include all active devices of the authenticated caller, verifying signed roster +
+    // local AEAD device keystores fail-closed.
+    let caller_uid = UserId::new(&session.user_id)?;
+    let caller_auth_rpk = verified_authority
+        .map(|a| a.member_root_pk(caller_uid.as_str()))
+        .transpose()?
+        .flatten();
     let own_devices = ctx.api.list_all_devices(&session.access_token).await?;
-    for (uid, dev_id, pk) in collect_verified_caller_active_devices(
-        &ctx.store,
-        &session.user_id,
-        caller_device_id,
-        &own_devices.devices,
+    let own_views: Vec<DirectoryDeviceView<'_>> = own_devices
+        .devices
+        .iter()
+        .map(DirectoryDeviceView::from)
+        .collect();
+    let (verified_own, caller_roster_head) = verify_recipient_devices_against_roster(
+        ctx.api.base_url(),
+        &caller_uid,
+        &own_views,
+        own_devices.root_identity.as_ref(),
+        own_devices.roster_statement.as_ref(),
+        &own_devices.roster_statements,
+        caller_auth_rpk.as_ref(),
+        &mut identity_pins,
+        Some((&ctx.store, caller_device_id)),
         require_pq,
-    )? {
-        seen_devices.insert(dev_id.clone());
-        target_devices.push((uid, dev_id, pk));
+        now,
+    )?;
+    let caller_roster_coords = caller_roster_head.map(|h| (h.root_generation, h.roster_seq));
+    for dev in verified_own {
+        if seen_devices.insert(dev.device_id.clone()) {
+            target_devices.push(dev);
+        }
     }
 
     for member_uid_str in &remaining_member_ids {
@@ -1565,27 +2354,42 @@ async fn collect_rotate_wkek_target_devices(
             continue;
         }
         let member_uid = UserId::new(member_uid_str)?;
+        let member_auth_rpk = verified_authority
+            .map(|a| a.member_root_pk(member_uid.as_str()))
+            .transpose()?
+            .flatten();
         match ctx
             .api
-            .get_all_user_device_public_keys(
+            .get_all_user_device_public_keys_with_roster(
                 &session.access_token,
                 session.step_up_token.as_ref(),
                 &member_uid,
-                core_ws_id,
+                Some(core_ws_id),
                 Some(manifest_res_id),
-                caller_device_id,
+                Some(caller_device_id),
+                None,
             )
             .await
         {
             Ok(resp) => {
-                for dev in &resp.devices {
-                    if dev.status == "active" {
-                        let _ = DeviceId::new(&dev.device_id)?;
-                        if seen_devices.insert(dev.device_id.clone()) {
-                            let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
-                            pk.ensure_pq_if_required(&dev.device_id, require_pq)?;
-                            target_devices.push((dev.user_id.clone(), dev.device_id.clone(), pk));
-                        }
+                let views: Vec<DirectoryDeviceView<'_>> =
+                    resp.devices.iter().map(DirectoryDeviceView::from).collect();
+                let (verified_devs, _) = verify_recipient_devices_against_roster(
+                    ctx.api.base_url(),
+                    &member_uid,
+                    &views,
+                    resp.root_identity.as_ref(),
+                    resp.roster_statement.as_ref(),
+                    &resp.roster_statements,
+                    member_auth_rpk.as_ref(),
+                    &mut identity_pins,
+                    None,
+                    require_pq,
+                    now,
+                )?;
+                for dev in verified_devs {
+                    if seen_devices.insert(dev.device_id.clone()) {
+                        target_devices.push(dev);
                     }
                 }
             }
@@ -1596,13 +2400,17 @@ async fn collect_rotate_wkek_target_devices(
         }
     }
 
+    if identity_pins.is_dirty() {
+        pin_store.save_snapshot(&identity_pins)?;
+    }
+
     if target_devices.is_empty() {
         return Err(CliError::Config(
             "no active enrolled devices available to wrap rotated WKEK".to_owned(),
         ));
     }
 
-    Ok(target_devices)
+    Ok((target_devices, caller_roster_coords))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1627,11 +2435,27 @@ async fn rotate_wkek_inner(
     ensure_step_up(ctx, session, args.totp_stdin).await?;
 
     let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+    let ws_store = WorkspaceStateStore::from_session_store(&ctx.store);
+    let local_ws = ws_store.load_optional_v2(core_ws_id)?;
+    let mut verified_authority = match fetch_and_verify_workspace_authority(
+        &ctx.api,
+        session,
+        core_ws_id,
+        local_ws.as_ref(),
+    )
+    .await
+    {
+        Ok(auth) => auth,
+        Err(err) => {
+            keypair_handle.purge_now();
+            return Err(err.into_cli_error());
+        }
+    };
+    let mut signed_authority_active = !verified_authority.statements.is_empty();
+    let auth_opt = signed_authority_active.then_some(&verified_authority);
 
-    // Step 1 (Pre-flight): When revoking workspace members (`--remove-member`), validate
-    // remaining workspace members' active device keys (and local keystore pins + `--require-pq`)
-    // BEFORE calling `revoke_workspace_role` so a `--require-pq` or key-verification failure
-    // NEVER leaves members partially revoked.
+    // Step 1 (Pre-flight): Validate remaining members' active device keys (including signed
+    // rosters & `--require-pq`) BEFORE mutating any workspace role/authority!
     if !removed_user_ids.is_empty()
         && let Err(err) = collect_rotate_wkek_target_devices(
             ctx,
@@ -1640,6 +2464,7 @@ async fn rotate_wkek_inner(
             &manifest_res_id,
             &device_id,
             removed_set,
+            auth_opt,
             args.require_pq,
         )
         .await
@@ -1648,21 +2473,9 @@ async fn rotate_wkek_inner(
         return Err(err);
     }
 
-    // Step 2: Revoke each removed member's workspace role & WKEK envelopes.
-    for removed_uid in removed_user_ids {
-        let _ = ctx
-            .api
-            .revoke_workspace_role(
-                &session.access_token,
-                session.step_up_token.as_ref(),
-                core_ws_id,
-                removed_uid,
-                None,
-            )
-            .await?;
-    }
-
-    // Step 3: Retrieve current manifest envelope & unwrap old WKEK.
+    // Step 2: Retrieve current manifest envelope & mount blind storage BEFORE mutating authority
+    // or unwrapping WKEK so Path B stale revoked-signer confirmation / `key_chain` checks fail
+    // closed BEFORE any authority mutation or `POST /v1/keys/rotate`!
     let retrieved = ephemeral_retrieve_verified(
         ctx,
         session,
@@ -1683,67 +2496,200 @@ async fn rotate_wkek_inner(
     let new_wk_version = previous_wk_version.checked_add(1).ok_or_else(|| {
         CliError::InvalidInput("workspace wk_version overflow during WKEK rotation".to_owned())
     })?;
+    let old_blob_id_str = retrieved.current_blob_id.clone();
 
-    // Step 3b (M-3): Refresh remaining active workspace members' active devices (strictly
-    // excluding removed members, with local keystore pinning and `--require-pq` re-verified)
-    // STRICTLY BEFORE unwrapping `old_wkek`, downloading/decrypting the manifest, or generating
-    // `new_wkek` so ZERO network `.await` points occur while plaintext WKEK material is live.
-    let target_devices = collect_rotate_wkek_target_devices(
+    let mounted = open_mounted_storage(ctx, core_ws_id).await?;
+    let backend = mounted.as_dyn();
+    let storage_ws_id = core_ws_id.to_storage_id()?;
+    let old_manifest_blob_id = BlobId::new(&old_blob_id_str)?;
+    let old_manifest_addr = BlobAddress::new(storage_ws_id.clone(), old_manifest_blob_id);
+
+    // Phase 1 (Async, ZERO WKEK in RAM): verify authority + commitment chain + historical signer
+    // + download encrypted manifest blob!
+    let pin_store = IdentityPinStore::from_session_store(&ctx.store);
+    let identity_pins = pin_store.load_snapshot()?;
+    let now = ctx.now();
+    let prefetched = match prefetch_and_verify_workspace_epoch_metadata(
+        &ctx.api,
+        session,
+        core_ws_id,
+        retrieved,
+        local_ws.as_ref(),
+        identity_pins,
+        Some(backend),
+        EpochVerificationMode::RotateWkekRecovery {
+            confirm_revoked_signer: args.confirm_revoked_signer,
+        },
+        now,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            keypair_handle.purge_now();
+            return Err(err.into_cli_error());
+        }
+    };
+    verified_authority =
+        match reconcile_verified_authority_with_prefetched(&verified_authority, &prefetched) {
+            Ok(auth) => auth,
+            Err(err) => {
+                keypair_handle.purge_now();
+                return Err(err);
+            }
+        };
+    signed_authority_active = !verified_authority.statements.is_empty();
+
+    // Pre-flight Phase 2 verification STRICTLY BEFORE Step 3 (`read_root_passphrase` /
+    // `append_workspace_authority` / `revoke_workspace_role`) whenever removing members OR when
+    // an unconfirmed stale revoked signer is present: rejects forged WKEK, broken manifest,
+    // fabricated `key_chain` (even with `--confirm-revoked-signer`), or unconfirmed stale signer
+    // with ZERO `POST .../authority` and ZERO `POST /v1/keys/rotate`, then immediately purges all
+    // plaintext WKEK/manifest handles before any `.await` or `RSK_u` unlock!
+    if !removed_user_ids.is_empty()
+        || (prefetched.stale_revoked_signer_warning.is_some() && !args.confirm_revoked_signer)
+    {
+        let preflight = match verify_and_unwrap_prefetched_epoch(
+            prefetched.clone(),
+            &device_id,
+            &keypair_handle,
+            &ctx.registry,
+            MemoryLockPolicy::BestEffort,
+        ) {
+            Ok(u) => u,
+            Err(err) => {
+                keypair_handle.purge_now();
+                scrub_stack_frame();
+                return Err(err.into_cli_error());
+            }
+        };
+        preflight.purge_secrets();
+        scrub_stack_frame();
+    }
+
+    let prev_commitment_strict_pq = prefetched
+        .head_commitment
+        .as_ref()
+        .is_some_and(|c| c.wrap_posture.is_strict_pq_hybrid());
+    let effective_require_pq = args.require_pq || prev_commitment_strict_pq;
+    let prev_commitment_hash_for_next = prefetched.head_commitment_hash.unwrap_or([0u8; 32]);
+    let genesis_wk_version_opt = prefetched.genesis_wk_version;
+    let old_manifest_version = prefetched
+        .manifest_version_token
+        .clone()
+        .ok_or_else(|| CliError::Config("manifest blob version token missing".to_owned()))?;
+
+    // Step 3: Revoke each removed member (via signed `POST /v1/workspaces/{ws}/authority` when
+    // signed authority is active, else legacy `revoke_workspace_role`).
+    if !removed_user_ids.is_empty() {
+        if signed_authority_active {
+            let latest_auth = verified_authority.latest().ok_or_else(|| {
+                CliError::Config("verified authority chain unexpectedly empty".to_owned())
+            })?;
+            let latest_auth_hash = verified_authority.latest_hash().ok_or_else(|| {
+                CliError::Config("verified authority hash unexpectedly empty".to_owned())
+            })?;
+            let next_members: Vec<WorkspaceAuthorityMember> = latest_auth
+                .members
+                .iter()
+                .filter(|m| !removed_set.contains(&m.user_id))
+                .cloned()
+                .collect();
+            let caller_uid = UserId::new(&session.user_id)?;
+            let root_ks =
+                EncryptedAccountRootKeystore::load(&ctx.store.root_keystore_path(&caller_uid))?;
+            let mut root_passphrase = read_root_passphrase(ctx, args.root_passphrase_stdin)?;
+            let unsigned_auth = UnsignedWorkspaceAuthorityStatement {
+                workspace_id: core_ws_id.as_str().to_owned(),
+                authority_seq: latest_auth.authority_seq + 1,
+                genesis_wk_version: latest_auth.genesis_wk_version,
+                prev_hash: latest_auth_hash,
+                signer_user_id: caller_uid.as_str().to_owned(),
+                issued_at: ctx.now().timestamp(),
+                members: next_members,
+            };
+            let sign_res = root_ks.with_unlocked_signing_key(
+                &root_passphrase,
+                MemoryLockPolicy::BestEffort,
+                &ctx.registry,
+                |rsk| Ok(sign_workspace_authority_statement(unsigned_auth, rsk)?),
+            );
+            root_passphrase.purge();
+            scrub_stack_frame();
+            let next_auth_stmt = sign_res?;
+            let next_auth_hash = hash_workspace_authority_statement(&next_auth_stmt)?;
+            let auth_input = WorkspaceAuthorityStatementInputDto::from_statement(&next_auth_stmt);
+            let _ = ctx
+                .api
+                .append_workspace_authority(
+                    &session.access_token,
+                    session.step_up_token.as_ref(),
+                    core_ws_id,
+                    &auth_input,
+                )
+                .await?;
+            verified_authority.statements.push(next_auth_stmt);
+            verified_authority.hashes.push(next_auth_hash);
+        } else {
+            for removed_uid in removed_user_ids {
+                let _ = ctx
+                    .api
+                    .revoke_workspace_role(
+                        &session.access_token,
+                        session.step_up_token.as_ref(),
+                        core_ws_id,
+                        removed_uid,
+                        None,
+                    )
+                    .await?;
+            }
+        }
+    }
+
+    // Step 4: Refresh remaining active workspace members' verified devices strictly BEFORE
+    // entering the synchronous zero-.await WKEK unwrap/rotation critical section!
+    let refreshed_auth_opt = signed_authority_active.then_some(&verified_authority);
+    let (target_devices, caller_roster_coords) = collect_rotate_wkek_target_devices(
         ctx,
         session,
         core_ws_id,
         &manifest_res_id,
         &device_id,
         removed_set,
-        args.require_pq,
+        refreshed_auth_opt,
+        effective_require_pq,
     )
     .await?;
 
-    // Step 4: Mount blind storage & download current encrypted WorkspaceManifest blob BEFORE
-    // unwrapping `old_wkek` or generating `new_wkek`.
-    let mounted = open_mounted_storage(ctx, core_ws_id).await?;
-    let backend = mounted.as_dyn();
-    let storage_ws_id = core_ws_id.to_storage_id()?;
-    let old_manifest_blob_id = BlobId::new(&retrieved.current_blob_id)?;
-    let old_manifest_addr = BlobAddress::new(storage_ws_id.clone(), old_manifest_blob_id);
+    // Step 5 (Synchronous zero-.await crypto critical section — M-3):
+    // Phase 2 gate verify & unwrap old_wkek + manifest + key_chain proof -> generate new_wkek ->
+    // wrap chain link -> seal manifest -> wrap new_wkek for every verified device ->
+    // compute & sign WkekEpochCommitment[new_wk_version] -> purge ALL plaintext WKEK material!
+    let unlocked = match verify_and_unwrap_prefetched_epoch(
+        prefetched,
+        &device_id,
+        &keypair_handle,
+        &ctx.registry,
+        MemoryLockPolicy::BestEffort,
+    ) {
+        Ok(u) => u,
+        Err(err) => {
+            keypair_handle.purge_now();
+            return Err(err.into_cli_error());
+        }
+    };
 
-    let (old_manifest_bytes, old_manifest_meta) = backend
-        .get_blob(&old_manifest_addr)
-        .await?
-        .into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES)
-        .await?;
-
-    // Step 5 (Synchronous zero-await crypto critical section — M-3):
-    // Unwrap old_wkek -> decrypt manifest -> generate new_wkek -> wrap chain link -> seal
-    // manifest -> wrap new_wkek for every preflighted device -> purge all plaintext WKEK material.
-    let caller_env = find_active_device_envelope(
-        &retrieved.envelopes,
-        device_id.as_str(),
-        previous_wk_version,
-    )?;
-    let (old_wkek_buf, existing_manifest_cipher) = keypair_handle.with_lock(|kp| {
-        unwrap_workspace_key_from_server(
-            caller_env,
-            kp,
-            core_ws_id.as_str(),
-            device_id.as_str(),
-            previous_wk_version,
-            MemoryLockPolicy::BestEffort,
-        )
-    })?;
-
+    let existing_manifest_cipher = unlocked.manifest_cipher;
     let new_manifest_cipher: CipherSuite = args.cipher.map_or(existing_manifest_cipher, Into::into);
-
-    let old_wkek_key = PayloadKey::from_secret_buffer(old_wkek_buf.try_clone()?)?;
-    let old_wkek_buf_handle = ctx.registry.register_secret(old_wkek_buf);
-    let old_wkek_key_handle = ctx.registry.register_secret(old_wkek_key);
-
-    let old_encrypted_manifest = EncryptedWorkspaceManifest::from_bytes(&old_manifest_bytes)?;
-    let manifest = old_wkek_key_handle.with_lock(|key| {
-        old_encrypted_manifest.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
-    })?;
-    old_wkek_key_handle.purge_now();
-    let manifest_handle = ctx.registry.register_secret(manifest);
+    let old_wkek_buf_handle = unlocked.wkek_buf_handle;
+    unlocked.wkek_key_handle.purge_now();
+    let Some(manifest_handle) = unlocked.manifest_handle else {
+        old_wkek_buf_handle.purge_now();
+        keypair_handle.purge_now();
+        return Err(CliError::Config(
+            "verified workspace manifest handle missing during rotate-wkek".to_owned(),
+        ));
+    };
 
     let new_wkek_buf = generate_symmetric_key(MemoryLockPolicy::BestEffort)?;
     let new_wkek_key = PayloadKey::from_secret_buffer(new_wkek_buf.try_clone()?)?;
@@ -1764,7 +2710,6 @@ async fn rotate_wkek_inner(
     })?;
     old_wkek_buf_handle.purge_now();
 
-    let now = ctx.now();
     let (new_manifest_revision, new_manifest_wire) = manifest_handle.with_lock(|m| {
         m.record_wkek_link(chain_link)?;
         let effective_ts = now.max(m.created_at);
@@ -1786,28 +2731,125 @@ async fn rotate_wkek_inner(
     new_wkek_key_handle.purge_now();
 
     let mut new_envelopes = Vec::with_capacity(target_devices.len());
-    for (rec_user_id, rec_dev_id, rec_pk) in &target_devices {
+    for dev in &target_devices {
         let wrapped = new_wkek_buf_handle.with_lock(|new_wkek| {
             wrap_workspace_key_for_server(
                 new_wkek,
                 core_ws_id.as_str(),
-                rec_user_id,
-                rec_dev_id,
+                &dev.user_id,
+                &dev.device_id,
                 new_manifest_cipher,
                 new_wk_version,
-                rec_pk,
-                args.require_pq,
+                &dev.pubkey,
+                effective_require_pq,
             )
         });
         match wrapped {
             Ok(env) => new_envelopes.push(env),
             Err(err) => {
                 new_wkek_buf_handle.purge_now();
+                keypair_handle.purge_now();
+                scrub_stack_frame();
                 return Err(err);
             }
         }
     }
+
+    // Sign WkekEpochCommitment[new_wk_version] inside the zero-.await critical section!
+    let signed_new_commitment: Option<(veil_crypto::WkekEpochCommitment, [u8; 32])> =
+        if signed_authority_active && genesis_wk_version_opt.is_some_and(|g| new_wk_version >= g) {
+            let comm_res: Result<(veil_crypto::WkekEpochCommitment, [u8; 32]), CliError> = (|| {
+                let latest_auth = verified_authority.latest().ok_or_else(|| {
+                    CliError::Config("verified authority chain missing latest statement".to_owned())
+                })?;
+                let latest_auth_hash = verified_authority.latest_hash().ok_or_else(|| {
+                    CliError::Config("verified authority hash missing".to_owned())
+                })?;
+                let (signer_root_gen, signer_roster_seq) =
+                    caller_roster_coords.ok_or_else(|| {
+                        CliError::Config(
+                        "caller signed device roster required to sign rotated WkekEpochCommitment"
+                            .to_owned(),
+                    )
+                    })?;
+                let wrap_posture = if effective_require_pq {
+                    WkekWrapPosture::StrictPqHybrid
+                } else {
+                    WkekWrapPosture::MixedClassical
+                };
+                let recipient_devices = build_sorted_wkek_recipient_devices(&target_devices)?;
+                validate_recipient_devices_for_posture(wrap_posture, &recipient_devices)?;
+                let recipient_devices_hash = compute_recipient_devices_hash(&recipient_devices)?;
+                let wkek_key_commitment = new_wkek_buf_handle.with_lock(|new_wkek| {
+                    compute_wkek_key_commitment(
+                        new_wkek,
+                        core_ws_id.as_str(),
+                        new_wk_version,
+                        &prev_commitment_hash_for_next,
+                        latest_auth.authority_seq,
+                        &latest_auth_hash,
+                        wrap_posture,
+                        new_manifest_cipher,
+                        &recipient_devices_hash,
+                    )
+                })?;
+                let unsigned_comm = UnsignedWkekEpochCommitment {
+                    workspace_id: core_ws_id.as_str().to_owned(),
+                    wk_version: new_wk_version,
+                    prev_commitment_hash: prev_commitment_hash_for_next,
+                    authority_seq: latest_auth.authority_seq,
+                    authority_statement_hash: latest_auth_hash,
+                    wrap_posture,
+                    payload_cipher_suite: new_manifest_cipher,
+                    recipient_devices_hash,
+                    wkek_key_commitment,
+                    issued_at: now.timestamp(),
+                    signer_user_id: session.user_id.clone(),
+                    signer_root_generation: signer_root_gen,
+                    signer_roster_seq,
+                    signer_device_id: Some(device_id.as_str().to_owned()),
+                };
+                let signed =
+                    keypair_handle.with_lock(|kp| kp.sign_wkek_epoch_commitment(unsigned_comm))?;
+                let hash = hash_wkek_epoch_commitment(&signed)?;
+                Ok((signed, hash))
+            })(
+            );
+            match comm_res {
+                Ok(pair) => Some(pair),
+                Err(err) => {
+                    new_wkek_buf_handle.purge_now();
+                    keypair_handle.purge_now();
+                    scrub_stack_frame();
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
+    // MANDATORY: purge ALL plaintext WKEK handles + scrub stack BEFORE any `.await`!
     new_wkek_buf_handle.purge_now();
+    scrub_stack_frame();
+
+    // Emit explicit sanitized warning banner to stderr strictly AFTER Step 5 verified
+    // `key_chain` continuity and purged all plaintext WKEK handles.
+    if let Some(ref warn) = unlocked.stale_revoked_signer_warning
+        && args.confirm_revoked_signer
+    {
+        let _ = writeln!(
+            ctx.stderr,
+            "warning: recovering stale WKEK epoch v{} in workspace `{}` signed by now-revoked device `{}` of `{}` (key_chain continuity verified before rotating)",
+            warn.wk_version,
+            sanitize_terminal_text(&warn.workspace_id),
+            sanitize_terminal_text(&warn.signer_device_id),
+            sanitize_terminal_text(&warn.signer_user_id),
+        );
+        let _ = ctx.stderr.flush();
+    }
+
+    // Persist verified signer identity & authority pins before commit (keeping WKEK pin untouched until commit!).
+    persist_verified_epoch_pins(&ctx.store, core_ws_id, &unlocked.pin_updates, false, now)?;
 
     // Step 6: Write updated manifest blob under a fresh opaque blob ID (`IfNotExists`).
     let new_manifest_blob_name = OpaqueBlobName::random();
@@ -1822,24 +2864,24 @@ async fn rotate_wkek_inner(
         )
         .await?;
 
-    // Re-verify `old_manifest_addr`'s VersionToken right before calling `POST /v1/keys/rotate`
-    // so any concurrent manifest update landing mid-rotation fails closed instead of silently
-    // clobbering newly added/updated workspace entries.
+    // Re-verify `old_manifest_addr`'s VersionToken right before calling `POST /v1/keys/rotate`.
     verify_blob_version_unchanged_before_rotate(
         backend,
         &storage_ws_id,
-        &retrieved.current_blob_id,
-        &old_manifest_meta.version,
+        &old_blob_id_str,
+        &old_manifest_version,
         &new_manifest_addr,
         &new_manifest_meta.version,
     )
     .await?;
 
-    // Step 7: Commit atomically via `POST /v1/keys/rotate` on `res_workspace_manifest`;
-    // delete new uncommitted manifest blob ONLY on definitive server rejection!
+    // Step 7: Commit atomically via `POST /v1/keys/rotate` with inline `wkek_commitment`.
+    let commitment_input_opt = signed_new_commitment
+        .as_ref()
+        .map(|(c, _)| WkekEpochCommitmentInputDto::from_commitment(c));
     let rotate_resp = match ctx
         .api
-        .rotate_keys_checked_with_options(
+        .rotate_keys_checked_with_commitment(
             &session.access_token,
             session.step_up_token.as_ref(),
             core_ws_id,
@@ -1849,7 +2891,8 @@ async fn rotate_wkek_inner(
             Some(previous_wk_version),
             &device_id,
             &new_envelopes,
-            args.require_pq,
+            effective_require_pq,
+            commitment_input_opt.as_ref(),
         )
         .await
     {
@@ -1871,32 +2914,31 @@ async fn rotate_wkek_inner(
     };
     keypair_handle.purge_now();
 
-    // Step 8: Update local WorkspaceStateStore and delete superseded manifest blob only AFTER commit.
-    let ws_store = WorkspaceStateStore::from_session_store(&ctx.store);
-    let updated_state = match ws_store.load_optional(core_ws_id)? {
-        Some(mut st) => {
-            st.manifest_blob_id = Some(new_manifest_blob_name.as_str().to_owned());
-            st
-        }
-        None => LocalWorkspaceState {
-            version: WORKSPACE_STATE_VERSION,
-            workspace_id: core_ws_id.as_str().to_owned(),
-            manifest_resource_id: WORKSPACE_MANIFEST_RESOURCE_ID.to_owned(),
-            manifest_blob_id: Some(new_manifest_blob_name.as_str().to_owned()),
-            mounted_at: now,
-            pending_wkek_envelopes: Vec::new(),
+    // Step 8: Update local WorkspaceStateStore v2 pins ONLY AFTER server commit succeeds!
+    let _ = ws_store.update_security_pin(
+        core_ws_id,
+        Some(new_manifest_blob_name.as_str()),
+        now,
+        |pin| {
+            if signed_authority_active {
+                update_authority_pin_fields(pin, &verified_authority);
+            }
+            if let Some((ref comm, ref comm_hash)) = signed_new_commitment {
+                update_wkek_pin_fields(pin, comm, comm_hash);
+            }
+            Ok(())
         },
-    };
-    let _ = ws_store.save(core_ws_id, &updated_state);
+    );
+
     let superseded_manifest_conflict = match backend
-        .delete_blob(&old_manifest_addr, Some(&old_manifest_meta.version))
+        .delete_blob(&old_manifest_addr, Some(&old_manifest_version))
         .await
     {
         Ok(()) | Err(veil_storage::StorageError::NotFound { .. }) => false,
         Err(veil_storage::StorageError::Conflict { .. }) => {
             tracing::error!(
                 workspace_id = %core_ws_id,
-                opaque_blob_id = %retrieved.current_blob_id,
+                opaque_blob_id = %old_blob_id_str,
                 new_manifest_blob_id = %rotate_resp.current_blob_id,
                 "superseded manifest blob changed concurrently after WKEK rotation commit; retaining old blob (decryptable via key_chain) for reconciliation"
             );
@@ -1905,7 +2947,7 @@ async fn rotate_wkek_inner(
         Err(_) => {
             tracing::warn!(
                 workspace_id = %core_ws_id,
-                opaque_blob_id = %retrieved.current_blob_id,
+                opaque_blob_id = %old_blob_id_str,
                 "best-effort cleanup of superseded manifest blob failed after WKEK rotation commit"
             );
             false
@@ -1917,7 +2959,7 @@ async fn rotate_wkek_inner(
         previous_wk_version,
         new_wk_version: rotate_resp.current_key_version,
         wkek_epoch_status: WKEK_EPOCH_STATUS_ACTIVE.to_owned(),
-        previous_manifest_blob_id: retrieved.current_blob_id,
+        previous_manifest_blob_id: old_blob_id_str,
         new_manifest_blob_id: rotate_resp.current_blob_id,
         manifest_revision: new_manifest_revision,
         removed_members: removed_user_ids
@@ -2033,74 +3075,76 @@ async fn rotate_all_inner(
         ));
     }
 
-    let current_wk_version = manifest_retrieved.current_key_version;
-    let manifest_env = find_active_device_envelope(
-        &manifest_retrieved.envelopes,
-        device_id.as_str(),
-        current_wk_version,
-    )?;
-    if args.require_pq {
-        if !envelope_is_pq_hybrid(manifest_env)? {
+    let active_recipient_user_ids = manifest_retrieved.active_recipient_user_ids.clone();
+    let all_active_envelopes_pq_hybrid = manifest_retrieved.all_active_envelopes_pq_hybrid;
+
+    let mounted = open_mounted_storage(ctx, core_ws_id).await?;
+    let backend = mounted.as_dyn();
+    let storage_ws_id = core_ws_id.to_storage_id()?;
+
+    let unlocked = match verify_and_unlock_workspace_epoch(
+        &ctx.api,
+        &ctx.store,
+        session,
+        core_ws_id,
+        &device_id,
+        manifest_retrieved,
+        &keypair_handle,
+        &ctx.registry,
+        Some(backend),
+        EpochVerificationMode::ActiveWrite {
+            require_pq: args.require_pq,
+        },
+        true,
+        ctx.now(),
+        MemoryLockPolicy::BestEffort,
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(err) => {
             keypair_handle.purge_now();
-            return Err(CliError::CapabilityDenied(format!(
-                "workspace `{core_ws_id}` active WKEK envelope uses classical `{}` which is rejected under `--require-pq`; run `veil workspace rotate-wkek --workspace-id {core_ws_id} --require-pq` first",
-                manifest_env.wrap_algorithm
-            )));
+            return Err(err.into_cli_error());
         }
+    };
+
+    // Legacy unsigned workspace fallback for `--require-pq` member fleet check.
+    if !unlocked.signed_mode && args.require_pq {
         if let Err(err) = ensure_workspace_members_pq_only(
             ctx,
             session,
             core_ws_id,
             &device_id,
-            &manifest_retrieved.active_recipient_user_ids,
-            manifest_retrieved.all_active_envelopes_pq_hybrid,
+            &active_recipient_user_ids,
+            all_active_envelopes_pq_hybrid,
         )
         .await
         {
+            unlocked.purge_secrets();
             keypair_handle.purge_now();
             return Err(err);
         }
     }
-    let (wkek_buf, manifest_cipher) = keypair_handle.with_lock(|kp| {
-        unwrap_workspace_key_from_server(
-            manifest_env,
-            kp,
-            core_ws_id.as_str(),
-            device_id.as_str(),
-            current_wk_version,
-            MemoryLockPolicy::BestEffort,
-        )
-    })?;
 
-    let wkek_key = PayloadKey::from_secret_buffer(wkek_buf.try_clone()?)?;
-    let wkek_handle = ctx.registry.register_secret(wkek_key);
-    let wkek_buf_handle = ctx.registry.register_secret(wkek_buf);
-
-    let mounted = open_mounted_storage(ctx, core_ws_id).await?;
-    let backend = mounted.as_dyn();
-    let storage_ws_id = core_ws_id.to_storage_id()?;
-    let manifest_blob_id = BlobId::new(&manifest_retrieved.current_blob_id)?;
+    let current_wk_version = unlocked.wk_version;
+    let manifest_blob_id = BlobId::new(&unlocked.manifest_blob_id)?;
     let manifest_addr = BlobAddress::new(storage_ws_id.clone(), manifest_blob_id);
 
     let mctx = UnlockedManifestContext {
-        wkek_handle,
-        wkek_buf_handle,
+        wkek_handle: unlocked.wkek_key_handle,
+        wkek_buf_handle: unlocked.wkek_buf_handle,
         wk_version: current_wk_version,
         manifest_addr,
-        manifest_cipher,
+        manifest_cipher: unlocked.manifest_cipher,
     };
 
-    // Snapshot candidate (virtual_path, resource_id) entries and immediately purge decrypted manifest.
-    let (manifest_bytes, _) = backend
-        .get_blob(&mctx.manifest_addr)
-        .await?
-        .into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES)
-        .await?;
-    let encrypted_manifest = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
-    let opened_manifest = mctx.wkek_handle.with_lock(|key| {
-        encrypted_manifest.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
+    // Snapshot candidate (virtual_path, resource_id) entries from the verified decrypted manifest
+    // and immediately purge the decrypted manifest handle.
+    let manifest_handle = unlocked.manifest_handle.ok_or_else(|| {
+        mctx.purge_now();
+        keypair_handle.purge_now();
+        CliError::Config("verified workspace manifest handle unavailable for rotate-all".to_owned())
     })?;
-    let manifest_handle = ctx.registry.register_secret(opened_manifest);
     let (mut last_manifest_revision, candidates) = manifest_handle.with_lock(|m| {
         let mut items = Vec::with_capacity(m.entries.len());
         for vpath in m.entries.keys() {
@@ -2436,6 +3480,238 @@ async fn rotate_all_inner(
     Ok(output)
 }
 
+fn build_sorted_wkek_recipient_devices(
+    devices: &[VerifiedRecipientDevice],
+) -> Result<Vec<WkekRecipientDevice>, CliError> {
+    let mut out = Vec::with_capacity(devices.len());
+    for dev in devices {
+        let dpk = dev.device_signing_pk.ok_or_else(|| {
+            CliError::Config(format!(
+                "recipient device `{}`/`{}` lacks Ed25519 DPK_d required for WkekEpochCommitment",
+                dev.user_id, dev.device_id
+            ))
+        })?;
+        let (kem_algorithm, public_key_x25519, public_key_mlkem768) = match &dev.pubkey {
+            RecipientDevicePublicKey::Classical(x) => {
+                (RosterKemAlgorithm::X25519, *x.as_bytes(), Vec::new())
+            }
+            RecipientDevicePublicKey::Hybrid(h) => (
+                RosterKemAlgorithm::X25519MlKem768,
+                *h.x25519.as_bytes(),
+                h.ml_kem_768.as_bytes().to_vec(),
+            ),
+        };
+        out.push(WkekRecipientDevice {
+            user_id: dev.user_id.clone(),
+            device_id: dev.device_id.clone(),
+            kem_algorithm,
+            public_key_x25519,
+            public_key_mlkem768,
+            device_signing_pk: dpk,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.user_id
+            .as_bytes()
+            .cmp(b.user_id.as_bytes())
+            .then_with(|| a.device_id.as_bytes().cmp(b.device_id.as_bytes()))
+    });
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_member_root_pk_for_add_member(
+    ctx: &CommandContext<'_>,
+    session: &crate::session::LocalSession,
+    core_ws_id: &WorkspaceId,
+    target_user_id: &UserId,
+    explicit_member_root_pk_b64: Option<&str>,
+    verified_authority: &crate::verification_gate::VerifiedWorkspaceAuthorityChain,
+    identity_pins: &crate::identity_pins::IdentityPinsSnapshot,
+    caller_device_id: &DeviceId,
+) -> Result<Ed25519VerifyingKey, CliError> {
+    if let Some(raw_b64) = explicit_member_root_pk_b64 {
+        let decoded = BASE64_STANDARD.decode(raw_b64.trim()).map_err(|_| {
+            CliError::InvalidInput("--member-root-pk is not valid standard Base64".to_owned())
+        })?;
+        let vk = Ed25519VerifyingKey::try_from_slice(&decoded)?;
+        if let Some(pin) = identity_pins.get_pin(ctx.api.base_url(), target_user_id)? {
+            let pinned_vk = pin.verifying_key()?;
+            if !constant_time_eq_digest(vk.as_bytes(), pinned_vk.as_bytes()) {
+                return Err(CliError::security_code(
+                    ERR_IDENTITY_KEY_MISMATCH,
+                    format!(
+                        "--member-root-pk for `{target_user_id}` conflicts with locally pinned identity key"
+                    ),
+                ));
+            }
+        }
+        return Ok(vk);
+    }
+
+    if let Some(existing_vk) = verified_authority.member_root_pk(target_user_id.as_str())? {
+        return Ok(existing_vk);
+    }
+
+    if let Some(pin) = identity_pins.get_pin(ctx.api.base_url(), target_user_id)? {
+        return pin.verifying_key();
+    }
+
+    if session.role == "admin" {
+        let resp = ctx
+            .api
+            .get_all_user_device_public_keys_with_roster(
+                &session.access_token,
+                session.step_up_token.as_ref(),
+                target_user_id,
+                Some(core_ws_id),
+                None,
+                Some(caller_device_id),
+                None,
+            )
+            .await?;
+        if let Some(root_summary) = resp.root_identity {
+            let decoded = BASE64_STANDARD
+                .decode(root_summary.root_public_key_b64.trim())
+                .map_err(|_| {
+                    CliError::security_code(
+                        ERR_IDENTITY_KEY_MISMATCH,
+                        "server root_public_key_b64 is invalid Base64",
+                    )
+                })?;
+            let vk = Ed25519VerifyingKey::try_from_slice(&decoded)?;
+            let _ = SigningAlgorithm::from_str_name(&root_summary.signature_algorithm)?;
+            return Ok(vk);
+        }
+    }
+
+    Err(CliError::InvalidInput(format!(
+        "cannot add `{target_user_id}` to signed workspace `{core_ws_id}` without a verified root public key; pin them out-of-band first via `veil identity pin --user-id {target_user_id} --root-fingerprint <HEX> --root-public-key-b64 <B64>` or pass `--member-root-pk <B64>`"
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn share_wkek_envelopes_idempotent(
+    ctx: &CommandContext<'_>,
+    session: &crate::session::LocalSession,
+    core_ws_id: &WorkspaceId,
+    manifest_res_id: &ResourceId,
+    device_id: &DeviceId,
+    target_user_id: &UserId,
+    wk_version: u32,
+    wrapped_envelopes: &[WrappedEnvelopeInputDto],
+) -> Result<u64, CliError> {
+    match ctx
+        .api
+        .share_resource_envelopes(
+            &session.access_token,
+            session.step_up_token.as_ref(),
+            core_ws_id,
+            manifest_res_id,
+            device_id,
+            wrapped_envelopes,
+        )
+        .await
+    {
+        Ok(resp) => Ok(resp.shared_envelopes),
+        Err(CliError::Server {
+            status: 409,
+            ref code,
+            ..
+        }) if code == "ENVELOPE_REVOKED_AT_VERSION" => Err(revoked_envelope_readd_error(
+            core_ws_id,
+            target_user_id,
+            wk_version,
+        )),
+        Err(CliError::Server {
+            status: 409,
+            ref code,
+            ..
+        }) if code == "ENVELOPE_VERSION_CONFLICT" => {
+            let mut total = 0u64;
+            for env in wrapped_envelopes {
+                match ctx
+                    .api
+                    .share_resource_envelopes(
+                        &session.access_token,
+                        session.step_up_token.as_ref(),
+                        core_ws_id,
+                        manifest_res_id,
+                        device_id,
+                        std::slice::from_ref(env),
+                    )
+                    .await
+                {
+                    Ok(resp) => total = total.saturating_add(resp.shared_envelopes),
+                    Err(CliError::Server {
+                        status: 409,
+                        ref code,
+                        ..
+                    }) if code == "ENVELOPE_VERSION_CONFLICT" => {}
+                    Err(CliError::Server {
+                        status: 409,
+                        ref code,
+                        ..
+                    }) if code == "ENVELOPE_REVOKED_AT_VERSION" => {
+                        return Err(revoked_envelope_readd_error(
+                            core_ws_id,
+                            target_user_id,
+                            wk_version,
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(total)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn render_add_member_output(
+    ctx: &mut CommandContext<'_>,
+    output: &WorkspaceAddMemberOutput,
+) -> Result<(), CliError> {
+    tracing::info!(
+        workspace_id = %output.workspace_id,
+        user_id = %output.user_id,
+        wk_version = output.wk_version,
+        shared_envelopes = output.shared_envelopes,
+        "onboarded workspace member with O(1) WKEK wrap"
+    );
+
+    if ctx.json {
+        ctx.write_json(output)?;
+    } else {
+        writeln!(ctx.stdout, "Onboarded workspace member (O(1) WKEK wrap):")?;
+        writeln!(
+            ctx.stdout,
+            "  workspace_id:     {}",
+            sanitize_terminal_text(&output.workspace_id)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  user_id:          {}",
+            sanitize_terminal_text(&output.user_id)
+        )?;
+        if let Some(ref role) = output.assigned_role {
+            writeln!(
+                ctx.stdout,
+                "  assigned_role:    {}",
+                sanitize_terminal_text(role)
+            )?;
+        }
+        writeln!(ctx.stdout, "  wk_version:       {}", output.wk_version)?;
+        writeln!(
+            ctx.stdout,
+            "  shared_envelopes: {}",
+            output.shared_envelopes
+        )?;
+        ctx.stdout.flush()?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2529,6 +3805,12 @@ mod tests {
             all_active_envelopes_pq_hybrid: Some(true),
             access_mode: CapabilityAccessMode::Editable,
             manifest_revision: Some(4),
+            authority_seq: None,
+            authority_statement_hash_hex: None,
+            genesis_wk_version: None,
+            wkek_commitment_verified: None,
+            wkek_commitment_hash_hex: None,
+            wkek_wrap_posture: None,
         };
         let active_text = format_workspace_status_text(&active, true);
         assert!(active_text.contains("wk_version:         2"));

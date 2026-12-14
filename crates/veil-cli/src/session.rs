@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use veil_core::DeviceId;
+use veil_core::{DeviceId, UserId};
 use veil_crypto::Purgeable;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -25,6 +25,9 @@ pub const SESSION_FILENAME: &str = "session.json";
 
 /// Subdirectory storing encrypted local device keystores.
 pub const DEVICES_SUBDIR: &str = "devices";
+
+/// Subdirectory storing encrypted local account root signing keystores (`RSK_u`).
+pub const IDENTITIES_SUBDIR: &str = "identities";
 
 /// Active authenticated CLI session held in memory and persisted with owner-only
 /// permissions (`0o600` on Unix).
@@ -229,6 +232,27 @@ impl SessionStore {
     pub fn device_keystore_path(&self, device_id: &DeviceId) -> PathBuf {
         self.devices_dir()
             .join(format!("{}.keystore.json", device_id.as_str()))
+    }
+
+    /// Returns the path to the encrypted account root keystores directory (`<config-dir>/identities`).
+    #[must_use]
+    pub fn identities_dir(&self) -> PathBuf {
+        self.config_dir.join(IDENTITIES_SUBDIR)
+    }
+
+    /// Returns the encrypted account root keystore path for a validated [`UserId`]:
+    /// `<config-dir>/identities/<user_id>.root.keystore.json`.
+    #[must_use]
+    pub fn root_keystore_path(&self, user_id: &UserId) -> PathBuf {
+        self.identities_dir()
+            .join(format!("{}.root.keystore.json", user_id.as_str()))
+    }
+
+    /// Validates `raw_user_id` as a strict [`UserId`] (rejecting path traversal, separators,
+    /// and control characters) and returns its encrypted account root keystore path.
+    pub fn root_keystore_path_str(&self, raw_user_id: &str) -> Result<PathBuf, CliError> {
+        let user_id = UserId::new(raw_user_id)?;
+        Ok(self.root_keystore_path(&user_id))
     }
 
     /// Ensures the config directory and `devices/` subdirectory exist with
@@ -514,7 +538,7 @@ pub(crate) fn validate_normal_file_name(target: &Path) -> Result<OsString, CliEr
     Ok(name.to_os_string())
 }
 
-fn read_regular_file_nofollow_bounded(
+pub(crate) fn read_regular_file_nofollow_bounded(
     path: &Path,
     max_bytes: usize,
 ) -> Result<Option<Zeroizing<Vec<u8>>>, CliError> {
@@ -570,6 +594,43 @@ fn read_regular_file_nofollow_bounded(
         )));
     }
     Ok(Some(out))
+}
+
+/// Reads a regular file with handle-anchored parent directory no-follow verification and a strict
+/// byte ceiling (`O_NOFOLLOW` / reparse-point rejection on both parent directory and file).
+///
+/// Returns `Ok(None)` when either the parent directory or the target file does not exist.
+pub(crate) fn read_secure_file_nofollow_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Zeroizing<Vec<u8>>>, CliError> {
+    let file_name = validate_normal_file_name(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            CliError::Config(format!(
+                "cannot read secure file `{}` without parent directory",
+                path.display()
+            ))
+        })?;
+
+    let dir_meta = match fs::symlink_metadata(parent) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+        return Err(CliError::Config(format!(
+            "secure parent directory `{}` must be a real non-symlinked directory",
+            parent.display()
+        )));
+    }
+    let dir_handle = open_dir_nofollow(parent)?;
+    let canonical_parent = fs::canonicalize(parent)?;
+    verify_dir_identity(&canonical_parent, &dir_handle, &canonical_parent)?;
+
+    read_regular_file_nofollow_bounded(&canonical_parent.join(file_name), max_bytes)
 }
 
 /// Ensures `dir` exists with owner-only `0o700` permissions on Unix and an
@@ -872,7 +933,7 @@ pub fn secure_remove_file(path: &Path) -> Result<bool, CliError> {
     }
 }
 
-fn normalize_server_url(raw: &str) -> &str {
+pub(crate) fn normalize_server_url(raw: &str) -> &str {
     raw.trim().trim_end_matches('/')
 }
 

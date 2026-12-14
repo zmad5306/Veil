@@ -7,12 +7,44 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
-use veil_cli::CliError;
+use veil_cli::{
+    CliError, ERR_DEVICE_PAIRING_SAS_MISMATCH, ERR_DEVICE_ROSTER_EQUIVOCATION,
+    ERR_DEVICE_ROSTER_ROLLBACK, ERR_DEVICE_ROSTER_UNVERIFIED, ERR_IDENTITY_KEY_MISMATCH,
+    ERR_PQ_HYBRID_KEM_REQUIRED, ERR_SIGNED_AUTHORITY_REQUIRED, ERR_WKEK_COMMITMENT_INVALID,
+    ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED, ERR_WORKSPACE_AUTHORITY_INVALID,
+    StaleRevokedSignerWarning, VerificationGateError,
+};
 use veil_core::CoreError;
 use veil_crypto::CryptoError;
 use veil_lok_worker::LokError;
 use veil_sandbox::SandboxError;
 use veil_storage::StorageError;
+
+/// Canonical ADR-005 Story 3 machine-readable error codes propagated verbatim in
+/// [`IpcErrorDto::code`].
+const STORY3_SECURITY_ERROR_CODES: [&str; 10] = [
+    ERR_WORKSPACE_AUTHORITY_INVALID,
+    ERR_WKEK_COMMITMENT_INVALID,
+    ERR_IDENTITY_KEY_MISMATCH,
+    ERR_DEVICE_ROSTER_UNVERIFIED,
+    ERR_DEVICE_ROSTER_ROLLBACK,
+    ERR_DEVICE_ROSTER_EQUIVOCATION,
+    ERR_SIGNED_AUTHORITY_REQUIRED,
+    ERR_PQ_HYBRID_KEM_REQUIRED,
+    ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED,
+    ERR_DEVICE_PAIRING_SAS_MISMATCH,
+];
+
+/// Extracts a canonical ADR-005 Story 3 security error code prefix (`"{CODE}: {message}"`)
+/// encoded by `veil_cli::CliError::security_code`.
+pub(crate) fn extract_story3_security_code(msg: &str) -> Option<(&'static str, String)> {
+    let (prefix, rest) = msg.split_once(": ")?;
+    let canonical = STORY3_SECURITY_ERROR_CODES
+        .iter()
+        .copied()
+        .find(|code| *code == prefix)?;
+    Some((canonical, rest.to_owned()))
+}
 
 /// Top-level error type for `veil-desktop` runtime and IPC command handlers.
 #[derive(Debug, Error)]
@@ -44,6 +76,27 @@ pub enum DesktopError {
     /// Pinned Ed25519 capability verification or policy enforcement denied access.
     #[error("capability denied: {0}")]
     CapabilityDenied(String),
+
+    /// Client-side ADR-005 Story 3 cryptographic or policy verification failure carrying a
+    /// canonical machine-readable error code verbatim in [`IpcErrorDto::code`].
+    #[error("{code}: {message}")]
+    SecurityVerification {
+        /// Canonical ADR-005 machine-readable error code.
+        code: String,
+        /// Safe, secret-free diagnostic message (zero local filesystem paths or secret material).
+        message: String,
+    },
+
+    /// Path B `rotate_workspace_wkek` operator confirmation gate: stale epoch was signed by a
+    /// now-revoked device (valid historical signature + `key_chain` continuity verified),
+    /// requiring explicit operator confirmation before rotating.
+    #[error("{}: {message}", ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED)]
+    StaleRevokedSignerConfirmationRequired {
+        /// Non-secret structured signer & revocation metadata for the Desktop confirmation modal.
+        warning: Box<StaleRevokedSignerWarning>,
+        /// Safe operator-facing explanation.
+        message: String,
+    },
 
     /// Local encrypted draft was permanently wiped because live server verification
     /// confirmed access was revoked, downgraded to view-only, or the document was deleted.
@@ -133,7 +186,16 @@ impl From<CliError> for DesktopError {
             CliError::Config(msg) => Self::Config(msg),
             CliError::NotAuthenticated(msg) => Self::NotAuthenticated(msg),
             CliError::TotpCodeRequired(msg) => Self::TotpRequired(msg),
-            CliError::CapabilityDenied(msg) => Self::CapabilityDenied(msg),
+            CliError::CapabilityDenied(msg) => {
+                if let Some((code, clean_message)) = extract_story3_security_code(&msg) {
+                    Self::SecurityVerification {
+                        code: code.to_owned(),
+                        message: clean_message,
+                    }
+                } else {
+                    Self::CapabilityDenied(msg)
+                }
+            }
             CliError::Server {
                 status,
                 code,
@@ -151,6 +213,21 @@ impl From<CliError> for DesktopError {
             CliError::Crypto(crypto_err) => Self::Crypto(crypto_err),
             CliError::Storage(storage_err) => Self::Storage(storage_err),
             CliError::Core(core_err) => Self::Core(core_err),
+        }
+    }
+}
+
+impl From<VerificationGateError> for DesktopError {
+    fn from(err: VerificationGateError) -> Self {
+        match err {
+            VerificationGateError::Security { code, message } => Self::SecurityVerification {
+                code: code.to_owned(),
+                message,
+            },
+            VerificationGateError::StaleRevokedSignerConfirmationRequired { warning, message } => {
+                Self::StaleRevokedSignerConfirmationRequired { warning, message }
+            }
+            VerificationGateError::Cli(cli_err) => Self::from(cli_err),
         }
     }
 }
@@ -212,9 +289,33 @@ pub struct IpcErrorDto {
     /// Optional descendant restricted/shared file count when `code == "folder_not_empty"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restricted_file_count: Option<usize>,
+    /// Optional structured stale revoked-signer metadata when
+    /// `code == "WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_revoked_signer_warning: Option<StaleRevokedSignerWarning>,
 }
 
 impl DesktopError {
+    /// Constructs a structured ADR-005 Story 3 security verification error carrying a canonical
+    /// machine-readable error code verbatim in [`IpcErrorDto::code`].
+    #[must_use]
+    pub fn security_verification(code: &'static str, message: impl Into<String>) -> Self {
+        Self::SecurityVerification {
+            code: code.to_owned(),
+            message: message.into(),
+        }
+    }
+
+    /// Returns `true` if this error represents an ADR-005 Story 3 cryptographic or policy
+    /// verification error (which MUST propagate fail-closed rather than degrading gracefully).
+    #[must_use]
+    pub const fn is_security_verification(&self) -> bool {
+        matches!(
+            self,
+            Self::SecurityVerification { .. } | Self::StaleRevokedSignerConfirmationRequired { .. }
+        )
+    }
+
     /// Returns `true` if this error represents an optimistic concurrency storage conflict.
     #[must_use]
     pub const fn is_conflict(&self) -> bool {
@@ -235,10 +336,13 @@ impl DesktopError {
             Self::TotpRequired(_) => "totp_required",
             Self::VaultLocked(_) => "vault_locked",
             Self::CapabilityDenied(_) => "capability_denied",
+            Self::SecurityVerification { code, .. } | Self::Server { code, .. } => code.as_str(),
+            Self::StaleRevokedSignerConfirmationRequired { .. } => {
+                ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED
+            }
             Self::DraftAccessRevoked { .. } => "draft_access_revoked",
             Self::DocumentSessionNotFound(_) => "document_session_not_found",
             Self::SecurityPolicyViolation(_) => "security_policy_violation",
-            Self::Server { code, .. } => code.as_str(),
             Self::Transport(_) => "transport_error",
             Self::Io(_) => "io_error",
             Self::Serialization(_) => "serialization_error",
@@ -272,6 +376,29 @@ impl DesktopError {
                 child_folder_count: None,
                 child_count: None,
                 restricted_file_count: None,
+                stale_revoked_signer_warning: None,
+            },
+            Self::SecurityVerification { code, message } => IpcErrorDto {
+                code: code.clone(),
+                message: message.clone(),
+                status: None,
+                retry_after_seconds: None,
+                child_file_count: None,
+                child_folder_count: None,
+                child_count: None,
+                restricted_file_count: None,
+                stale_revoked_signer_warning: None,
+            },
+            Self::StaleRevokedSignerConfirmationRequired { warning, message } => IpcErrorDto {
+                code: ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED.to_owned(),
+                message: message.clone(),
+                status: None,
+                retry_after_seconds: None,
+                child_file_count: None,
+                child_folder_count: None,
+                child_count: None,
+                restricted_file_count: None,
+                stale_revoked_signer_warning: Some((**warning).clone()),
             },
             Self::FolderNotEmpty {
                 child_file_count,
@@ -287,6 +414,7 @@ impl DesktopError {
                 child_folder_count: Some(*child_folder_count),
                 child_count: Some(child_file_count.saturating_add(*child_folder_count)),
                 restricted_file_count: Some(*restricted_file_count),
+                stale_revoked_signer_warning: None,
             },
             other => IpcErrorDto {
                 code: other.ipc_code().to_owned(),
@@ -297,6 +425,7 @@ impl DesktopError {
                 child_folder_count: None,
                 child_count: None,
                 restricted_file_count: None,
+                stale_revoked_signer_warning: None,
             },
         }
     }
@@ -308,5 +437,76 @@ impl Serialize for DesktopError {
         S: serde::Serializer,
     {
         self.to_ipc_dto().serialize(serializer)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_ten_story3_security_codes_survive_cli_to_ipc_dto_verbatim() {
+        for expected_code in STORY3_SECURITY_ERROR_CODES {
+            let cli_err = CliError::security_code(expected_code, "verification failed");
+            let desktop_err = DesktopError::from(cli_err);
+            assert_eq!(desktop_err.ipc_code(), expected_code);
+            assert!(desktop_err.is_security_verification());
+            let dto = desktop_err.to_ipc_dto();
+            assert_eq!(dto.code, expected_code);
+            assert_eq!(dto.message, "verification failed");
+            assert_eq!(dto.stale_revoked_signer_warning, None);
+            let json = serde_json::to_value(&dto).expect("serialize IpcErrorDto");
+            assert_eq!(json["code"], expected_code);
+            assert!(json.get("stale_revoked_signer_warning").is_none());
+        }
+    }
+
+    #[test]
+    fn verification_gate_stale_revoked_signer_serializes_structured_warning() {
+        let warning = StaleRevokedSignerWarning {
+            workspace_id: "ws_11111111-1111-4111-8111-111111111111".to_owned(),
+            wk_version: 2,
+            signer_user_id: "usr_bob".to_owned(),
+            signer_device_id: "dev_bob_1".to_owned(),
+            signer_root_generation: 1,
+            signer_roster_seq: 3,
+            revoked_at: Some(1_797_123_456),
+        };
+        let gate_err = VerificationGateError::StaleRevokedSignerConfirmationRequired {
+            warning: Box::new(warning.clone()),
+            message: "stale epoch signed by revoked device".to_owned(),
+        };
+        let desktop_err = DesktopError::from(gate_err);
+        assert_eq!(
+            desktop_err.ipc_code(),
+            ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED
+        );
+        let dto = desktop_err.to_ipc_dto();
+        assert_eq!(
+            dto.code,
+            ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED
+        );
+        assert_eq!(dto.stale_revoked_signer_warning, Some(warning));
+        let json = serde_json::to_value(&desktop_err).expect("serialize DesktopError");
+        assert_eq!(
+            json["code"],
+            ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED
+        );
+        assert_eq!(json["stale_revoked_signer_warning"]["wk_version"], 2);
+        assert_eq!(
+            json["stale_revoked_signer_warning"]["signer_device_id"],
+            "dev_bob_1"
+        );
+    }
+
+    #[test]
+    fn plain_capability_denied_preserves_legacy_ipc_code() {
+        let desktop_err = DesktopError::from(CliError::CapabilityDenied(
+            "capability claim expired".to_owned(),
+        ));
+        assert!(matches!(desktop_err, DesktopError::CapabilityDenied(_)));
+        assert_eq!(desktop_err.ipc_code(), "capability_denied");
+        assert!(!desktop_err.is_security_verification());
     }
 }

@@ -122,6 +122,16 @@ impl CipherSuite {
         }
     }
 
+    /// Parses a cipher suite from its canonical algorithm identifier string.
+    #[must_use]
+    pub fn from_str_name(raw: &str) -> Option<Self> {
+        match raw {
+            "aes-256-gcm" => Some(Self::Aes256Gcm),
+            "chacha20-poly1305" => Some(Self::ChaCha20Poly1305),
+            _ => None,
+        }
+    }
+
     /// Returns the required symmetric key length in bytes.
     #[must_use]
     pub const fn key_len(self) -> usize {
@@ -2199,5 +2209,19 @@ mod tests {
             let trunc_len = flip_offset % ciphertext.len();
             prop_assert!(decrypt_bytes(&key, &aad, &ciphertext[..trunc_len]).is_err());
         }
+    }
+
+    #[test]
+    fn cipher_suite_from_str_name_roundtrips_canonical_names() {
+        assert_eq!(
+            CipherSuite::from_str_name(CipherSuite::Aes256Gcm.as_str()),
+            Some(CipherSuite::Aes256Gcm)
+        );
+        assert_eq!(
+            CipherSuite::from_str_name(CipherSuite::ChaCha20Poly1305.as_str()),
+            Some(CipherSuite::ChaCha20Poly1305)
+        );
+        assert_eq!(CipherSuite::from_str_name("AES-256-GCM"), None);
+        assert_eq!(CipherSuite::from_str_name("unknown"), None);
     }
 }

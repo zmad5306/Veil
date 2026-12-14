@@ -321,6 +321,36 @@ pub(crate) async fn verify_http_dpop_proof(
     user_id: &UserId,
     session_bound_device_id: Option<&DeviceId>,
 ) -> Result<VerifiedDevicePop, ServerError> {
+    verify_http_dpop_proof_inner(
+        state,
+        method,
+        uri,
+        headers,
+        raw_access_token_bytes,
+        raw_step_up_bytes,
+        raw_body_bytes,
+        session_id,
+        user_id,
+        session_bound_device_id,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_http_dpop_proof_inner(
+    state: &AppState,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    raw_access_token_bytes: &[u8],
+    raw_step_up_bytes: &[u8],
+    raw_body_bytes: &[u8],
+    session_id: Uuid,
+    user_id: &UserId,
+    session_bound_device_id: Option<&DeviceId>,
+    allow_pending_approval: bool,
+) -> Result<VerifiedDevicePop, ServerError> {
     ensure_unique_auth_and_dpop_headers(headers)?;
 
     let raw_device_id = extract_trimmed_header_str(headers, DEVICE_ID_HEADER)?
@@ -352,8 +382,16 @@ pub(crate) async fn verify_http_dpop_proof(
     let Some(device) = state.key_vault.find_device_key(&device_id).await? else {
         return Err(ServerError::DpopDeviceRevoked);
     };
-    if device.user_id != *user_id || device.status != DeviceKeyStatus::Active {
+    let status_allowed = match device.status {
+        DeviceKeyStatus::Active => true,
+        DeviceKeyStatus::PendingApproval => allow_pending_approval,
+        DeviceKeyStatus::Revoked => false,
+    };
+    if device.user_id != *user_id || !status_allowed {
         return Err(ServerError::DpopDeviceRevoked);
+    }
+    if device.status == DeviceKeyStatus::PendingApproval && session_bound_device_id.is_some() {
+        return Err(ServerError::DpopSessionDeviceMismatch);
     }
 
     let pk_ed25519 = device.public_key_ed25519.ok_or_else(|| {
@@ -394,7 +432,9 @@ pub(crate) async fn verify_http_dpop_proof(
         .check_and_insert_nonce(&device_id, nonce_hash, expires_at, now)
         .await?;
 
-    if session_bound_device_id.is_none() {
+    // ADR-005 §3.3.3: NEVER bind `sessions.device_id` for `pending_approval` prior to
+    // atomic roster activation commit (binding occurs inside Level 5 of the roster commit tx).
+    if session_bound_device_id.is_none() && device.status == DeviceKeyStatus::Active {
         state
             .store
             .bind_session_device(session_id, user_id, &device.device_id)
@@ -640,6 +680,68 @@ pub async fn require_device_pop(
             Ok(next.run(rebuilt).await)
         }
     }
+}
+
+/// Dedicated Axum `DPoP` middleware wired **ONLY** on `POST /v1/identity/roster`
+/// (ADR-005 §3.3.3 / §3.1.5).
+///
+/// Unconditionally requires `X-Veil-Device-Id` + `X-Veil-DPoP` (closing any post-`root/reset`
+/// `0 active devices` ratchet bypass when `VEIL_REQUIRE_DEVICE_POP=false`), verifies
+/// `Ed25519VerifyingKey::verify_strict` strictly BEFORE `DpopNonceStore` insertion, and
+/// permits `DeviceKeyStatus::PendingApproval` WITHOUT binding `sessions.device_id` prior
+/// to atomic commit (where the store strictly enforces recovery-activation conditions (a)/(b)).
+pub async fn require_device_pop_for_identity_roster(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ServerError> {
+    ensure_unique_auth_and_dpop_headers(request.headers())?;
+
+    let mut claims = request
+        .extensions()
+        .get::<SessionClaims>()
+        .cloned()
+        .ok_or(ServerError::SessionInvalid)?;
+
+    let (parts, body) = request.into_parts();
+    let body_bytes = axum::body::to_bytes(body, DEFAULT_DPOP_MAX_BODY_BYTES)
+        .await
+        .map_err(|err| {
+            ServerError::PayloadTooLarge(format!(
+                "request body exceeded maximum allowed size of {DEFAULT_DPOP_MAX_BODY_BYTES} bytes: {err}"
+            ))
+        })?;
+
+    let device_id_name = HeaderName::from_static(DEVICE_ID_HEADER);
+    let dpop_name = HeaderName::from_static(DPOP_HEADER);
+    if !parts.headers.contains_key(&device_id_name) || !parts.headers.contains_key(&dpop_name) {
+        return Err(ServerError::DpopProofMissing);
+    }
+
+    let bearer_bytes = extract_trimmed_bearer_bytes(&parts.headers)?;
+    let step_up_bytes = extract_optional_trimmed_step_up_bytes(&parts.headers)?;
+    let verified = verify_http_dpop_proof_inner(
+        &state,
+        &parts.method,
+        &parts.uri,
+        &parts.headers,
+        bearer_bytes,
+        step_up_bytes,
+        &body_bytes,
+        claims.session_id,
+        &claims.user_id,
+        claims.device_id.as_ref(),
+        true,
+    )
+    .await?;
+
+    if verified.device.status == DeviceKeyStatus::Active {
+        claims.device_id = Some(verified.device.device_id.clone());
+    }
+    let mut rebuilt = Request::from_parts(parts, Body::from(body_bytes));
+    rebuilt.extensions_mut().insert(claims);
+    rebuilt.extensions_mut().insert(verified);
+    Ok(next.run(rebuilt).await)
 }
 
 #[cfg(test)]

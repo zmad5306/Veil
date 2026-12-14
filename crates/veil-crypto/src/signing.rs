@@ -24,7 +24,10 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::envelope::{PACKED_V3_KEYSTORE_PLAINTEXT_LEN, scrub_stack_frame};
+use crate::envelope::{
+    ML_KEM_768_PUBLIC_KEY_LEN, MlKem768PublicKey, PACKED_V3_KEYSTORE_PLAINTEXT_LEN,
+    scrub_stack_frame,
+};
 use crate::error::CryptoError;
 use crate::memory::{MemoryLockPolicy, Purgeable, SecretBuffer};
 
@@ -48,6 +51,171 @@ pub const SIGNING_ALGORITHM_ED25519_MLDSA65: &str = "ed25519-mldsa65";
 
 /// Reserved wire identifier for [`SIGNING_ALGORITHM_ED25519_MLDSA65`].
 pub const SIGNING_ALGORITHM_ED25519_MLDSA65_WIRE_ID: u8 = 2;
+
+/// NIST FIPS 204 ML-DSA-65 public key length in bytes (reserved Phase 2, ADR-005 §2.2, §4.1).
+pub const ML_DSA_65_PUBLIC_KEY_LEN: usize = 1_952;
+
+/// NIST FIPS 204 ML-DSA-65 signature length in bytes (reserved Phase 2, ADR-005 §2.2, §4.1).
+pub const ML_DSA_65_SIGNATURE_LEN: usize = 3_309;
+
+/// Algorithm-agile signing algorithm wire identifier (ADR-005 §2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SigningAlgorithm {
+    /// Phase 1 RFC 8032 Ed25519 (`32B` PK, `64B` signature).
+    #[default]
+    Ed25519 = SIGNING_ALGORITHM_ED25519_WIRE_ID,
+    /// Reserved Phase 2 hybrid Ed25519 + NIST FIPS 204 ML-DSA-65 (`+1,952B` PK, `+3,309B` sig).
+    Ed25519MlDsa65 = SIGNING_ALGORITHM_ED25519_MLDSA65_WIRE_ID,
+}
+
+impl SigningAlgorithm {
+    /// Returns the canonical wire-format algorithm identifier (`1` or `2`).
+    #[must_use]
+    pub const fn wire_id(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns the canonical ASCII algorithm name (`"ed25519"` or `"ed25519-mldsa65"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ed25519 => SIGNING_ALGORITHM_ED25519,
+            Self::Ed25519MlDsa65 => SIGNING_ALGORITHM_ED25519_MLDSA65,
+        }
+    }
+
+    /// Parses a [`SigningAlgorithm`] from its canonical wire identifier.
+    pub fn from_wire_id(id: u8) -> Result<Self, CryptoError> {
+        match id {
+            SIGNING_ALGORITHM_ED25519_WIRE_ID => Ok(Self::Ed25519),
+            SIGNING_ALGORITHM_ED25519_MLDSA65_WIRE_ID => Ok(Self::Ed25519MlDsa65),
+            other => Err(CryptoError::UnsupportedFormat(format!(
+                "unsupported signing algorithm wire id {other}"
+            ))),
+        }
+    }
+
+    /// Parses a [`SigningAlgorithm`] from its canonical ASCII algorithm name.
+    pub fn from_str_name(name: &str) -> Result<Self, CryptoError> {
+        match name {
+            SIGNING_ALGORITHM_ED25519 => Ok(Self::Ed25519),
+            SIGNING_ALGORITHM_ED25519_MLDSA65 => Ok(Self::Ed25519MlDsa65),
+            other => Err(CryptoError::UnsupportedFormat(format!(
+                "unsupported signing algorithm `{other}`"
+            ))),
+        }
+    }
+
+    /// Enforces Phase 1 support fail-closed (rejects reserved Phase 2 `ed25519-mldsa65`).
+    pub fn ensure_phase1_supported(self) -> Result<(), CryptoError> {
+        match self {
+            Self::Ed25519 => Ok(()),
+            Self::Ed25519MlDsa65 => Err(CryptoError::UnsupportedFormat(
+                "signing algorithm `ed25519-mldsa65` (wire id 2) is reserved for Phase 2"
+                    .to_owned(),
+            )),
+        }
+    }
+}
+
+impl fmt::Display for SigningAlgorithm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Device KEM algorithm wire identifier used in signed rosters, WKEK recipient rosters,
+/// and Epic `#124` pairing digests (ADR-005 §3.1.3, §3.1.5, §3.2.2, §3.3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum RosterKemAlgorithm {
+    /// Classical X25519 (`32B` X25519 PK, `0B` ML-KEM-768 PK).
+    X25519 = 1,
+    /// Post-Quantum Hybrid `X25519 + ML-KEM-768` (`32B` X25519 PK + `1,184B` ML-KEM-768 PK).
+    X25519MlKem768 = 2,
+}
+
+impl RosterKemAlgorithm {
+    /// Returns the canonical wire-format algorithm identifier (`1` or `2`).
+    #[must_use]
+    pub const fn wire_id(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns the canonical ASCII algorithm name (`"x25519"` or `"x25519-mlkem768"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X25519 => "x25519",
+            Self::X25519MlKem768 => "x25519-mlkem768",
+        }
+    }
+
+    /// Parses a [`RosterKemAlgorithm`] from its canonical wire identifier.
+    pub fn from_wire_id(id: u8) -> Result<Self, CryptoError> {
+        match id {
+            1 => Ok(Self::X25519),
+            2 => Ok(Self::X25519MlKem768),
+            other => Err(CryptoError::UnsupportedFormat(format!(
+                "unsupported roster KEM algorithm wire id {other}"
+            ))),
+        }
+    }
+
+    /// Parses a [`RosterKemAlgorithm`] from its canonical ASCII algorithm name.
+    pub fn from_str_name(name: &str) -> Result<Self, CryptoError> {
+        match name {
+            "x25519" => Ok(Self::X25519),
+            "x25519-mlkem768" => Ok(Self::X25519MlKem768),
+            other => Err(CryptoError::UnsupportedFormat(format!(
+                "unsupported roster KEM algorithm `{other}`"
+            ))),
+        }
+    }
+
+    /// Returns `true` iff this KEM algorithm provides Post-Quantum Hybrid (`X25519 + ML-KEM-768`) protection.
+    #[must_use]
+    pub const fn is_post_quantum_hybrid(self) -> bool {
+        matches!(self, Self::X25519MlKem768)
+    }
+}
+
+impl fmt::Display for RosterKemAlgorithm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Validates that `pk_mlkem768` matches `kem_alg` fail-closed:
+/// - `X25519`: MUST be empty (`0` bytes).
+/// - `X25519MlKem768`: MUST be exact `1,184` bytes passing FIPS 203 §7.2 canonical validation.
+pub(crate) fn validate_kem_mlkem_key(
+    kem_alg: RosterKemAlgorithm,
+    pk_mlkem768: &[u8],
+) -> Result<(), CryptoError> {
+    match kem_alg {
+        RosterKemAlgorithm::X25519 => {
+            if !pk_mlkem768.is_empty() {
+                return Err(CryptoError::InvalidPublicKey(format!(
+                    "classical X25519 device must have 0-byte ML-KEM-768 public key, got {} bytes",
+                    pk_mlkem768.len()
+                )));
+            }
+            Ok(())
+        }
+        RosterKemAlgorithm::X25519MlKem768 => {
+            if pk_mlkem768.len() != ML_KEM_768_PUBLIC_KEY_LEN {
+                return Err(CryptoError::InvalidPublicKey(format!(
+                    "hybrid X25519+ML-KEM-768 device requires {ML_KEM_768_PUBLIC_KEY_LEN}-byte ML-KEM-768 public key, got {} bytes",
+                    pk_mlkem768.len()
+                )));
+            }
+            let _ = MlKem768PublicKey::try_from_slice(pk_mlkem768)?;
+            Ok(())
+        }
+    }
+}
 
 /// Verbatim domain separator for per-request HTTP `DPoP` transcripts (ADR-005 §2.3, §3.3.1).
 pub const HTTP_DPOP_SIGNING_DOMAIN: &[u8] = b"veil-v1-http-dpop\n";
@@ -318,6 +486,37 @@ impl Ed25519SigningKey {
     pub fn sign(&self, message: &[u8]) -> Result<Ed25519Signature, CryptoError> {
         let seed_arr = self.seed.try_as_array::<ED25519_SEED_LEN>()?;
         ed25519_sign_with_seed(seed_arr, message)
+    }
+
+    /// Executes `f` with scoped read-only access to the underlying 32-byte RFC 8032 seed
+    /// inside its swap-pinned [`SecretBuffer`], returning [`CryptoError::SecretPurged`]
+    /// without invoking `f` if purged and scrubbing the transient stack frame before returning.
+    pub fn with_seed_lock<T, F>(&self, f: F) -> Result<T, CryptoError>
+    where
+        F: FnOnce(&[u8; ED25519_SEED_LEN]) -> Result<T, CryptoError>,
+    {
+        self.seed.with_lock(|slice| {
+            let arr: &[u8; ED25519_SEED_LEN] =
+                slice
+                    .try_into()
+                    .map_err(|_| CryptoError::InvalidKeyLength {
+                        expected: ED25519_SEED_LEN,
+                        actual: slice.len(),
+                    })?;
+            f(arr)
+        })
+    }
+
+    /// Returns a read-only reference to the underlying 32-byte swap-pinned [`SecretBuffer`].
+    #[must_use]
+    pub const fn seed_buffer(&self) -> &SecretBuffer {
+        &self.seed
+    }
+
+    /// Returns the page-rounded physical allocation size in bytes (`0` when purged).
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        self.seed.allocated_bytes()
     }
 
     /// Returns `true` if the backing seed page is pinned in physical RAM.
@@ -786,5 +985,85 @@ mod tests {
             matches!(err, CryptoError::InvalidSignature(ref msg) if msg.contains("non-canonical")),
             "expected non-canonical R rejection, got {err:?}"
         );
+    }
+
+    #[test]
+    fn signing_and_roster_kem_algorithm_wire_conversions_and_seed_helpers() {
+        assert_eq!(SigningAlgorithm::Ed25519.wire_id(), 1);
+        assert_eq!(SigningAlgorithm::Ed25519.as_str(), "ed25519");
+        assert_eq!(
+            SigningAlgorithm::from_wire_id(1).unwrap(),
+            SigningAlgorithm::Ed25519
+        );
+        assert_eq!(
+            SigningAlgorithm::from_str_name("ed25519").unwrap(),
+            SigningAlgorithm::Ed25519
+        );
+        assert!(SigningAlgorithm::Ed25519.ensure_phase1_supported().is_ok());
+
+        assert_eq!(SigningAlgorithm::Ed25519MlDsa65.wire_id(), 2);
+        assert_eq!(SigningAlgorithm::Ed25519MlDsa65.as_str(), "ed25519-mldsa65");
+        assert_eq!(
+            SigningAlgorithm::from_wire_id(2).unwrap(),
+            SigningAlgorithm::Ed25519MlDsa65
+        );
+        assert_eq!(
+            SigningAlgorithm::from_str_name("ed25519-mldsa65").unwrap(),
+            SigningAlgorithm::Ed25519MlDsa65
+        );
+        assert!(matches!(
+            SigningAlgorithm::Ed25519MlDsa65.ensure_phase1_supported(),
+            Err(CryptoError::UnsupportedFormat(_))
+        ));
+        assert!(SigningAlgorithm::from_wire_id(0).is_err());
+        assert!(SigningAlgorithm::from_wire_id(3).is_err());
+        assert!(SigningAlgorithm::from_str_name("rsa").is_err());
+
+        assert_eq!(RosterKemAlgorithm::X25519.wire_id(), 1);
+        assert_eq!(RosterKemAlgorithm::X25519.as_str(), "x25519");
+        assert!(!RosterKemAlgorithm::X25519.is_post_quantum_hybrid());
+        assert_eq!(RosterKemAlgorithm::X25519MlKem768.wire_id(), 2);
+        assert_eq!(
+            RosterKemAlgorithm::X25519MlKem768.as_str(),
+            "x25519-mlkem768"
+        );
+        assert!(RosterKemAlgorithm::X25519MlKem768.is_post_quantum_hybrid());
+        assert_eq!(
+            RosterKemAlgorithm::from_wire_id(1).unwrap(),
+            RosterKemAlgorithm::X25519
+        );
+        assert_eq!(
+            RosterKemAlgorithm::from_wire_id(2).unwrap(),
+            RosterKemAlgorithm::X25519MlKem768
+        );
+        assert_eq!(
+            RosterKemAlgorithm::from_str_name("x25519").unwrap(),
+            RosterKemAlgorithm::X25519
+        );
+        assert_eq!(
+            RosterKemAlgorithm::from_str_name("x25519-mlkem768").unwrap(),
+            RosterKemAlgorithm::X25519MlKem768
+        );
+        assert!(RosterKemAlgorithm::from_wire_id(99).is_err());
+        assert!(RosterKemAlgorithm::from_str_name("kyber").is_err());
+
+        let policy = MemoryLockPolicy::BestEffort;
+        let single_page = SecretBuffer::zeroed(1, policy).unwrap().allocated_bytes();
+        let mut rsk = Ed25519SigningKey::generate(policy).unwrap();
+        assert_eq!(rsk.allocated_bytes(), single_page);
+        assert_eq!(rsk.seed_buffer().len(), ED25519_SEED_LEN);
+
+        let locked_vk = rsk.with_seed_lock(ed25519_verifying_key_from_seed).unwrap();
+        assert_eq!(locked_vk, rsk.verifying_key().unwrap());
+
+        rsk.purge();
+        assert_eq!(rsk.allocated_bytes(), 0);
+        let mut called = false;
+        let err = rsk.with_seed_lock(|_| {
+            called = true;
+            Ok(())
+        });
+        assert_eq!(err, Err(CryptoError::SecretPurged));
+        assert!(!called);
     }
 }

@@ -12,16 +12,31 @@ use veil_core::dpop::{
     DPOP_NONCE_LEN, build_device_self_pop_transcript, device_self_pop_kem_alg_id,
 };
 use veil_core::{DeviceId, DeviceKeyAlgorithm, UserId, WorkspaceId};
-use veil_crypto::sha256_digest;
-
-use crate::client::{DeviceKeyDto, DeviceRevokeDto, DeviceSelfPopProof};
-use crate::commands::{
-    CommandContext, is_safe_copy_paste_workspace_id, sanitize_terminal_text,
-    unlock_device_keypair_if_v3,
+use veil_crypto::{
+    Ed25519VerifyingKey, MemoryLockPolicy, RosterDeviceStatus, RosterKemAlgorithm,
+    UnsignedDeviceRosterStatement, compute_device_pairing_digest, constant_time_eq_digest,
+    format_device_pairing_sas_from_digest, hash_device_roster_statement, scrub_stack_frame,
+    sha256_digest, sign_device_roster_statement, verify_device_pairing_digest,
+    verify_device_pairing_sas,
 };
-use crate::error::CliError;
+
+use crate::client::{
+    DeviceKeyDto, DeviceRevokeDto, DeviceRosterStatementInputDto, DeviceSelfPopProof,
+};
+use crate::commands::identity::roster_entry_from_device_dto;
+use crate::commands::{
+    CommandContext, ensure_step_up, is_safe_copy_paste_workspace_id, load_device_keystore,
+    read_root_passphrase, resolve_device_id, sanitize_terminal_text, unlock_device_keypair,
+    unlock_device_keypair_if_v3, verify_hex_fingerprint_32,
+};
+use crate::error::{
+    CliError, ERR_DEVICE_PAIRING_SAS_MISMATCH, ERR_DEVICE_ROSTER_UNVERIFIED,
+    ERR_IDENTITY_KEY_MISMATCH,
+};
+use crate::identity_pins::IdentityPinStore;
 use crate::keystore::EncryptedDeviceKeystore;
-use crate::{DeviceEnrollArgs, DeviceRevokeArgs};
+use crate::root_keystore::EncryptedAccountRootKeystore;
+use crate::{DeviceEnrollArgs, DevicePairApproveArgs, DevicePairInitArgs, DeviceRevokeArgs};
 
 /// Non-secret summary emitted after successful `veil device enroll`.
 #[derive(Debug, Clone, Serialize)]
@@ -265,7 +280,9 @@ pub async fn enroll(
         return Err(err);
     }
 
-    session.active_device_id = Some(enrolled.device_id.clone());
+    if enrolled.status == "active" || session.active_device_id.is_none() {
+        session.active_device_id = Some(enrolled.device_id.clone());
+    }
     let save_session_res = ctx.store.save(&session);
     session.purge();
     save_session_res?;
@@ -659,6 +676,464 @@ fn render_device_revoke_output(
         ctx.stdout.flush()?;
     }
     Ok(())
+}
+
+/// Non-secret summary emitted by `veil device pair-init`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DevicePairInitOutput {
+    /// Target opaque device identifier awaiting approval (or already active).
+    pub device_id: String,
+    /// Owning user identifier.
+    pub user_id: String,
+    /// Device lifecycle status (`"pending_approval"` or `"active"`).
+    pub status: String,
+    /// Asymmetric KEM algorithm (`"x25519-mlkem768"`).
+    pub algorithm: String,
+    /// 64-char lowercase hex Epic `#124` pairing digest (QR payload).
+    pub pairing_digest_hex: String,
+    /// ADR-005 §3.1.5 8×4 Base32 human-verifiable pairing SAS.
+    pub pairing_sas: String,
+    /// Path to the owner-only (`0o600`) encrypted local device keystore.
+    pub keystore_path: String,
+    /// `true` when this invocation freshly enrolled the device; `false` if already enrolled locally.
+    pub enrolled_now: bool,
+}
+
+/// Non-secret summary emitted by `veil device pair-approve`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DevicePairApproveOutput {
+    /// Owning user identifier.
+    pub user_id: String,
+    /// Newly approved device identifier transitioned to `Active`.
+    pub approved_device_id: String,
+    /// Account root generation.
+    pub root_generation: u64,
+    /// Newly persisted monotonic `roster_seq`.
+    pub roster_seq: u64,
+    /// 64-char lowercase hex hash of the persisted roster statement.
+    pub roster_hash_hex: String,
+    /// Devices activated by the server on this roster append.
+    pub activated_device_ids: Vec<String>,
+    /// Verified 8×4 Base32 pairing SAS that matched out-of-band.
+    pub pairing_sas: String,
+}
+
+/// Executes `veil device pair-init --device-id <ID>` (Epic `#124` / ADR-005 §3.1.5):
+/// enrolls a fresh v3 PQ-hybrid + Ed25519 device if not already locally enrolled (inserting as
+/// `pending_approval` once `account_root_identities` exists), computes the `#124` pairing digest
+/// and 8×4 SAS strictly from the local keystore's public keys, and displays them for out-of-band
+/// verification on an existing approved device.
+#[allow(clippy::too_many_lines)]
+pub async fn pair_init(
+    ctx: &mut CommandContext<'_>,
+    args: &DevicePairInitArgs,
+) -> Result<DevicePairInitOutput, CliError> {
+    let device_id = DeviceId::new(&args.device_id)?;
+    let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
+    let user_id = UserId::new(&session.user_id)?;
+    let keystore_path = ctx.store.device_keystore_path(&device_id);
+
+    let (keystore, status, enrolled_now) = if keystore_path.exists() {
+        let ks = EncryptedDeviceKeystore::load(&keystore_path)?;
+        if ks.user_id != user_id.as_str() || ks.device_id != device_id.as_str() {
+            session.purge();
+            return Err(CliError::Config(
+                "local device keystore account/device binding does not match active session"
+                    .to_owned(),
+            ));
+        }
+        if !ks.has_signing_key() {
+            session.purge();
+            return Err(CliError::InvalidInput(format!(
+                "device `{device_id}` uses a legacy keystore without an Ed25519 DPoP signing key and cannot participate in #124 pairing"
+            )));
+        }
+        let server_status = match ctx.api.list_all_devices(&session.access_token).await {
+            Ok(list) => list
+                .devices
+                .into_iter()
+                .find(|d| d.device_id == device_id.as_str())
+                .map_or_else(|| "pending_approval".to_owned(), |d| d.status),
+            Err(_) => "pending_approval".to_owned(),
+        };
+        session.purge();
+        (ks, server_status, false)
+    } else {
+        session.purge();
+        let enroll_args = DeviceEnrollArgs {
+            device_id: args.device_id.clone(),
+            label: args.label.clone(),
+            classical_only: false,
+            passphrase_stdin: args.passphrase_stdin,
+            totp_stdin: args.totp_stdin,
+        };
+        // Suppress stdout during internal enrollment so `pair-init` emits one clean payload.
+        let mut sink = std::io::sink();
+        let enrolled_output = {
+            let mut inner_ctx = CommandContext {
+                api: ctx.api.clone(),
+                store: ctx.store.clone(),
+                sync_root: ctx.sync_root.clone(),
+                storage: ctx.storage.clone(),
+                pinned_capability_key_fingerprint: ctx.pinned_capability_key_fingerprint.clone(),
+                json: false,
+                kdf_params: ctx.kdf_params,
+                registry: ctx.registry.clone(),
+                clock: ctx.clock.clone(),
+                input: ctx.input,
+                stdout: &mut sink,
+                stderr: ctx.stderr,
+            };
+            enroll(&mut inner_ctx, &enroll_args).await?
+        };
+        let ks = EncryptedDeviceKeystore::load(&keystore_path)?;
+        (ks, enrolled_output.status, true)
+    };
+
+    let (pairing_digest_hex, pairing_sas) = compute_pairing_from_keystore(&keystore)?;
+    let output = DevicePairInitOutput {
+        device_id: keystore.device_id,
+        user_id: keystore.user_id,
+        status,
+        algorithm: keystore.algorithm,
+        pairing_digest_hex,
+        pairing_sas,
+        keystore_path: keystore_path.display().to_string(),
+        enrolled_now,
+    };
+
+    if ctx.json {
+        ctx.write_json(&output)?;
+    } else {
+        writeln!(ctx.stdout, "Device pairing initialized:")?;
+        writeln!(
+            ctx.stdout,
+            "  device_id:      {}",
+            sanitize_terminal_text(&output.device_id)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  status:         {}",
+            sanitize_terminal_text(&output.status)
+        )?;
+        writeln!(ctx.stdout, "  pairing_sas:    {}", output.pairing_sas)?;
+        writeln!(
+            ctx.stdout,
+            "  pairing_digest: {}",
+            output.pairing_digest_hex
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  keystore:       {}",
+            sanitize_terminal_text(&output.keystore_path)
+        )?;
+        ctx.stdout.flush()?;
+    }
+
+    Ok(output)
+}
+
+fn compute_pairing_from_keystore(
+    ks: &EncryptedDeviceKeystore,
+) -> Result<(String, String), CliError> {
+    let kem_alg = RosterKemAlgorithm::from_str_name(&ks.algorithm)?;
+    let x_bytes: [u8; 32] = BASE64_STANDARD
+        .decode(ks.public_key_b64.trim())
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| {
+            CliError::Config("device keystore X25519 public key malformed".to_owned())
+        })?;
+    let mlkem_bytes = match ks.public_key_mlkem768_b64.as_deref() {
+        Some(b64) => BASE64_STANDARD
+            .decode(b64.trim())
+            .map_err(|_| CliError::Config("device keystore ML-KEM-768 key malformed".to_owned()))?,
+        None => Vec::new(),
+    };
+    let dpk_b64 = ks.public_key_signing_b64.as_deref().ok_or_else(|| {
+        CliError::Config("device keystore missing Ed25519 DPoP verifying key".to_owned())
+    })?;
+    let dpk_bytes: [u8; 32] = BASE64_STANDARD
+        .decode(dpk_b64.trim())
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| CliError::Config("device keystore Ed25519 DPoP key malformed".to_owned()))?;
+    let dpk = Ed25519VerifyingKey::try_from_bytes(dpk_bytes)?;
+    let digest = compute_device_pairing_digest(
+        &ks.user_id,
+        &ks.device_id,
+        kem_alg,
+        &x_bytes,
+        &mlkem_bytes,
+        &dpk,
+    )?;
+    let sas = format_device_pairing_sas_from_digest(&digest);
+    Ok((hex::encode(digest), sas))
+}
+
+/// Executes `veil device pair-approve --device-id <ID> (--sas <CODE> | --pairing-digest <HEX>)`
+/// (Epic `#124` / ADR-005 §3.1.5):
+/// verifies the pending device's server-reported keys against the out-of-band SAS/digest in
+/// constant time BEFORE prompting for or unlocking `RSK_u`, then ephemerally signs
+/// `DeviceRosterStatement[gen, seq + 1]` (zero `.await` while `RSK_u` is live), submits via
+/// `POST /v1/identity/roster`, and updates `IdentityPinStore`.
+pub async fn pair_approve(
+    ctx: &mut CommandContext<'_>,
+    args: &DevicePairApproveArgs,
+) -> Result<DevicePairApproveOutput, CliError> {
+    let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
+    let res = pair_approve_inner(ctx, &mut session, args).await;
+    session.purge();
+    ctx.api.clear_dpop_signer();
+    let _ = ctx.registry.on_file_close();
+    res
+}
+
+#[allow(clippy::too_many_lines)]
+async fn pair_approve_inner(
+    ctx: &mut CommandContext<'_>,
+    session: &mut crate::session::LocalSession,
+    args: &DevicePairApproveArgs,
+) -> Result<DevicePairApproveOutput, CliError> {
+    if args.sas.is_none() && args.pairing_digest.is_none() {
+        return Err(CliError::InvalidInput(
+            "either --sas <CODE> or --pairing-digest <HEX> is required for `veil device pair-approve`"
+                .to_owned(),
+        ));
+    }
+
+    let target_dev_id = DeviceId::new(&args.device_id)?;
+    let user_id = UserId::new(&session.user_id)?;
+    let root_ks_path = ctx.store.root_keystore_path(&user_id);
+    let root_ks = EncryptedAccountRootKeystore::load(&root_ks_path)?;
+    let local_rpk = root_ks.root_verifying_key()?;
+
+    let caller_dev_id = resolve_device_id(session, args.caller_device_id.as_deref())?;
+    let caller_ks = load_device_keystore(ctx, session, &caller_dev_id)?;
+    if !caller_ks.has_signing_key() {
+        return Err(CliError::InvalidInput(format!(
+            "caller device `{caller_dev_id}` must be a v3 keystore with an Ed25519 DPoP signing key"
+        )));
+    }
+
+    // Prompt order: 1) TOTP -> 2) Caller device passphrase -> (verify SAS FIRST!) -> 3) Root passphrase.
+    ensure_step_up(ctx, session, args.totp_stdin).await?;
+    let dpop_handle = unlock_device_keypair(ctx, session, &caller_dev_id, args.passphrase_stdin)?;
+
+    let device_list = match ctx.api.list_all_devices(&session.access_token).await {
+        Ok(list) => list,
+        Err(err) => {
+            dpop_handle.purge_now();
+            return Err(err);
+        }
+    };
+
+    let pin_store = IdentityPinStore::from_session_store(&ctx.store);
+    let now = ctx.now();
+    let verified = match pin_store.verify_server_roster_response(
+        ctx.api.base_url(),
+        &user_id,
+        device_list.root_identity.as_ref(),
+        device_list.roster_statement.as_ref(),
+        &device_list.roster_statements,
+        Some(&local_rpk),
+        now,
+    ) {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            dpop_handle.purge_now();
+            return Err(CliError::security_code(
+                ERR_DEVICE_ROSTER_UNVERIFIED,
+                "account has no registered root identity or signed device roster on the server",
+            ));
+        }
+        Err(err) => {
+            dpop_handle.purge_now();
+            return Err(err);
+        }
+    };
+
+    // Locate pending target device and compute its #124 pairing digest from server-reported keys.
+    let Some(target_dev) = device_list
+        .devices
+        .iter()
+        .find(|d| d.device_id == target_dev_id.as_str())
+    else {
+        dpop_handle.purge_now();
+        return Err(CliError::InvalidInput(format!(
+            "device `{target_dev_id}` not found on server"
+        )));
+    };
+    if target_dev.status != "pending_approval" {
+        dpop_handle.purge_now();
+        return Err(CliError::InvalidInput(format!(
+            "device `{target_dev_id}` has status `{}` (expected `pending_approval`)",
+            target_dev.status
+        )));
+    }
+
+    let new_entry = match roster_entry_from_device_dto(target_dev, RosterDeviceStatus::Active, None)
+    {
+        Ok(e) => e,
+        Err(err) => {
+            dpop_handle.purge_now();
+            return Err(err);
+        }
+    };
+    let dpk = new_entry.device_verifying_key()?;
+    let actual_digest = compute_device_pairing_digest(
+        user_id.as_str(),
+        &new_entry.device_id,
+        new_entry.kem_algorithm,
+        &new_entry.public_key_x25519,
+        &new_entry.public_key_mlkem,
+        &dpk,
+    )?;
+    let verified_sas = format_device_pairing_sas_from_digest(&actual_digest);
+
+    // MANDATORY SECURITY INVARIANT: Verify --sas / --pairing-digest in constant time BEFORE
+    // prompting for root passphrase or unlocking RSK_u!
+    if let Some(ref expected_sas) = args.sas
+        && !verify_device_pairing_sas(expected_sas, &actual_digest)
+    {
+        dpop_handle.purge_now();
+        return Err(CliError::security_code(
+            ERR_DEVICE_PAIRING_SAS_MISMATCH,
+            format!(
+                "pairing SAS mismatch for device `{target_dev_id}` (possible MITM key substitution; refusing to approve)"
+            ),
+        ));
+    }
+    if let Some(ref expected_digest_hex) = args.pairing_digest {
+        let expected_digest = verify_hex_fingerprint_32(expected_digest_hex, "--pairing-digest")?;
+        if !verify_device_pairing_digest(&expected_digest, &actual_digest) {
+            dpop_handle.purge_now();
+            return Err(CliError::security_code(
+                ERR_DEVICE_PAIRING_SAS_MISMATCH,
+                format!(
+                    "pairing digest mismatch for device `{target_dev_id}` (possible MITM key substitution; refusing to approve)"
+                ),
+            ));
+        }
+    }
+
+    // Check server's root_identity matches local root keystore RPK_u.
+    if let Some(ref srv_root) = device_list.root_identity {
+        let srv_rpk_bytes = BASE64_STANDARD
+            .decode(srv_root.root_public_key_b64.trim())
+            .map_err(|_| {
+                CliError::security_code(
+                    ERR_IDENTITY_KEY_MISMATCH,
+                    "server root_public_key_b64 is invalid Base64",
+                )
+            })?;
+        let srv_rpk = Ed25519VerifyingKey::try_from_slice(&srv_rpk_bytes)?;
+        if !constant_time_eq_digest(srv_rpk.as_bytes(), local_rpk.as_bytes()) {
+            dpop_handle.purge_now();
+            return Err(CliError::security_code(
+                ERR_IDENTITY_KEY_MISMATCH,
+                "server root public key conflicts with local root keystore",
+            ));
+        }
+    }
+
+    // Only now prompt for root passphrase and ephemerally sign DeviceRosterStatement[gen, seq+1].
+    let mut root_passphrase = match read_root_passphrase(ctx, args.root_passphrase_stdin) {
+        Ok(pw) => pw,
+        Err(err) => {
+            dpop_handle.purge_now();
+            return Err(err);
+        }
+    };
+
+    let prev = &verified.head;
+    let prev_hash = hash_device_roster_statement(prev)?;
+    let mut next_entries = prev.entries.clone();
+    if next_entries
+        .iter()
+        .any(|e| e.device_id == new_entry.device_id)
+    {
+        root_passphrase.purge();
+        dpop_handle.purge_now();
+        return Err(CliError::InvalidInput(format!(
+            "device `{target_dev_id}` already appears in the signed device roster"
+        )));
+    }
+    next_entries.push(new_entry);
+    next_entries.sort_by(|a, b| a.device_id.as_bytes().cmp(b.device_id.as_bytes()));
+
+    let unsigned = UnsignedDeviceRosterStatement {
+        user_id: user_id.as_str().to_owned(),
+        root_generation: prev.root_generation,
+        roster_seq: prev.roster_seq + 1,
+        prev_hash,
+        issued_at: now.timestamp(),
+        entries: next_entries,
+    };
+
+    // Synchronous zero-.await signing section: RSK_u purged & stack scrubbed BEFORE `.await`!
+    let sign_res = root_ks.with_unlocked_signing_key(
+        &root_passphrase,
+        MemoryLockPolicy::BestEffort,
+        &ctx.registry,
+        |rsk| Ok(sign_device_roster_statement(unsigned, rsk)?),
+    );
+    root_passphrase.purge();
+    scrub_stack_frame();
+
+    let next_stmt = match sign_res {
+        Ok(s) => s,
+        Err(err) => {
+            dpop_handle.purge_now();
+            return Err(err);
+        }
+    };
+
+    let input_dto = DeviceRosterStatementInputDto::from_statement(&next_stmt);
+    let append_res = ctx
+        .api
+        .append_device_roster(
+            &session.access_token,
+            session.step_up_token.as_ref(),
+            &input_dto,
+        )
+        .await;
+    dpop_handle.purge_now();
+    let resp = append_res?;
+
+    let _ = pin_store.verify_and_update_roster_chain(
+        ctx.api.base_url(),
+        &user_id,
+        &[next_stmt],
+        Some(&local_rpk),
+        now,
+    )?;
+
+    let output = DevicePairApproveOutput {
+        user_id: user_id.as_str().to_owned(),
+        approved_device_id: target_dev_id.as_str().to_owned(),
+        root_generation: resp.root_identity.root_generation,
+        roster_seq: resp.roster_statement.roster_seq,
+        roster_hash_hex: resp.roster_statement.statement_hash_hex,
+        activated_device_ids: resp.activated_device_ids,
+        pairing_sas: verified_sas,
+    };
+
+    if ctx.json {
+        ctx.write_json(&output)?;
+    } else {
+        writeln!(ctx.stdout, "Approved paired device:")?;
+        writeln!(
+            ctx.stdout,
+            "  approved_device_id: {}",
+            sanitize_terminal_text(&output.approved_device_id)
+        )?;
+        writeln!(ctx.stdout, "  roster_seq:         {}", output.roster_seq)?;
+        writeln!(ctx.stdout, "  pairing_sas:        {}", output.pairing_sas)?;
+        ctx.stdout.flush()?;
+    }
+
+    Ok(output)
 }
 
 #[cfg(test)]

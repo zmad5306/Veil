@@ -31,7 +31,10 @@ use serde_json::json;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 use veil_core::crypto::{
-    ED25519_SIGNATURE_LEN, Ed25519Signature, Ed25519VerifyingKey, sha256_digest,
+    ED25519_SIGNATURE_LEN, Ed25519Signature, Ed25519VerifyingKey, SigningAlgorithm,
+    encode_device_roster_transcript, encode_wkek_epoch_commitment_transcript,
+    encode_workspace_authority_transcript, hash_device_roster_statement,
+    hash_wkek_epoch_commitment, hash_workspace_authority_statement, sha256_digest,
 };
 use veil_core::dpop::{
     DEVICE_SELF_POP_KEM_ALG_X25519, DEVICE_SELF_POP_KEM_ALG_X25519_MLKEM768, DPOP_NONCE_LEN,
@@ -57,7 +60,7 @@ use crate::dpop::{
     DEFAULT_DPOP_MAX_BODY_BYTES, DEVICE_ID_HEADER, DPOP_HEADER, DpopNonceStore,
     InMemoryDpopNonceStore, VerifiedDevicePop, ensure_unique_auth_and_dpop_headers,
     extract_optional_trimmed_step_up_bytes, extract_trimmed_bearer_bytes, require_device_pop,
-    verify_http_dpop_proof,
+    require_device_pop_for_identity_roster, verify_http_dpop_proof,
 };
 use crate::error::ServerError;
 use crate::health::HealthStatus;
@@ -77,6 +80,16 @@ use crate::policy::{
     WorkspaceRoleAssignment, evaluate_editor_team_pool_rotation_policy, evaluate_policy,
 };
 use crate::secret::{SecretString, constant_time_str_eq, generate_opaque_token};
+use crate::signed_rosters::{
+    AccountRootIdentitySummaryDto, AppendDeviceRosterRequest, AppendWorkspaceAuthorityRequest,
+    DeviceRosterStatementDto, DeviceRosterStatementInput, PendingApprovalRecoveryContext,
+    RegisterAccountRootRequest, ResetAccountRootRequest, WkekCommitmentSubmission,
+    WkekEpochCommitmentDto, WkekEpochCommitmentInput, WorkspaceAuthorityStatementDto,
+    WorkspaceAuthorityStatementInput, ct_eq_slice, map_authority_crypto_err, map_roster_crypto_err,
+    map_wkek_crypto_err, parse_device_roster_statement_input,
+    parse_phase1_signing_algorithm_and_pq_pk, parse_wkek_epoch_commitment_input,
+    parse_workspace_authority_statement_input,
+};
 use crate::store::{
     AtomicRoleAssignmentRequest, AtomicRoleRevocationRequest, AuditStore, Clock,
     DEFAULT_DEVICE_LIST_LIMIT, IdentityStore, InMemoryAuditStore, InMemoryKeyVaultStore,
@@ -111,7 +124,17 @@ pub const API_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/auth/totp/confirm"),
     ("POST", "/v1/auth/totp/verify"),
     ("GET", "/v1/devices"),
-    // Step-up-protected user key & device operations
+    ("GET", "/v1/workspaces/{workspace_id}/authority"),
+    ("GET", "/v1/workspaces/{workspace_id}/wkek-commitment"),
+    (
+        "GET",
+        "/v1/workspaces/{workspace_id}/historical-signers/{user_id}/roster",
+    ),
+    // Step-up-protected user key, device & signed-roster operations
+    ("POST", "/v1/identity/root"),
+    ("POST", "/v1/identity/roster"),
+    ("POST", "/v1/workspaces/{workspace_id}/authority"),
+    ("POST", "/v1/workspaces/{workspace_id}/wkek-commitment"),
     ("POST", "/v1/devices/enroll"),
     ("POST", "/v1/devices/{device_id}/revoke"),
     ("GET", "/v1/users/{user_id}/devices/public-keys"),
@@ -131,7 +154,8 @@ pub const API_ROUTES: &[(&str, &str)] = &[
         "POST",
         "/v1/workspaces/{workspace_id}/resources/{resource_id}/revoke",
     ),
-    // Admin account lifecycle & audit
+    // Admin account lifecycle, break-glass root reset & audit
+    ("POST", "/v1/identity/root/reset"),
     ("POST", "/v1/admin/accounts"),
     ("GET", "/v1/admin/accounts/{user_id}"),
     ("POST", "/v1/admin/accounts/{user_id}/suspend"),
@@ -492,6 +516,12 @@ impl AppState {
             if let Some(mem_policy) = policy_store.as_in_memory_policy_store() {
                 mem_policy.link_key_vault(mem_key_vault);
             }
+        }
+        if let (Some(mem_policy), Some(mem_identity)) = (
+            policy_store.as_in_memory_policy_store(),
+            store.as_in_memory_identity_store(),
+        ) {
+            mem_policy.link_identity(mem_identity);
         }
         let auth = Arc::new(AuthService::new(
             Arc::clone(&config),
@@ -860,6 +890,8 @@ struct DeviceListQuery {
     limit: Option<u32>,
     #[serde(default)]
     offset: Option<u64>,
+    #[serde(default)]
+    since_roster_seq: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -869,6 +901,12 @@ struct DeviceListResponse {
     next_offset: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_identity: Option<AccountRootIdentitySummaryDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    roster_statement: Option<DeviceRosterStatementDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    roster_statements: Vec<DeviceRosterStatementDto>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1106,6 +1144,8 @@ struct CreateResourceEnvelopesRequest {
     envelopes: Vec<WrappedEnvelopeInput>,
     #[serde(default)]
     workspace_wrapped_dek: Option<WorkspaceWrappedDekInput>,
+    #[serde(default)]
+    wkek_commitment: Option<WkekEpochCommitmentInput>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1122,6 +1162,8 @@ struct CreateResourceEnvelopesResponse {
     workspace_wrapped_dek_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wk_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wkek_commitment: Option<WkekEpochCommitmentDto>,
     created_at: DateTime<Utc>,
 }
 
@@ -1224,6 +1266,8 @@ struct KeyRotateRequest {
     workspace_wrapped_dek: Option<WorkspaceWrappedDekInput>,
     #[serde(default)]
     require_pq: bool,
+    #[serde(default)]
+    wkek_commitment: Option<WkekEpochCommitmentInput>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1240,6 +1284,8 @@ struct KeyRotateResponse {
     workspace_wrapped_dek_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wk_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wkek_commitment: Option<WkekEpochCommitmentDto>,
     updated_at: DateTime<Utc>,
 }
 
@@ -1276,6 +1322,8 @@ struct UserDeviceKeysQuery {
     limit: Option<u32>,
     #[serde(default)]
     offset: Option<u64>,
+    #[serde(default)]
+    since_roster_seq: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1319,6 +1367,12 @@ struct UserDevicePublicKeysResponse {
     next_offset: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_identity: Option<AccountRootIdentitySummaryDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    roster_statement: Option<DeviceRosterStatementDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    roster_statements: Vec<DeviceRosterStatementDto>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1543,6 +1597,107 @@ struct KeyEnvelopeAccessResponse {
     active_recipient_user_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     all_active_envelopes_pq_hybrid: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wkek_commitment: Option<WkekEpochCommitmentDto>,
+}
+
+fn default_ed25519_sig_alg() -> String {
+    SigningAlgorithm::Ed25519.as_str().to_owned()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterIdentityRootRequest {
+    #[serde(default = "default_ed25519_sig_alg")]
+    signature_algorithm: String,
+    root_public_key_b64: String,
+    #[serde(default)]
+    pq_signing_pk_b64: Option<String>,
+    genesis_statement: DeviceRosterStatementInput,
+}
+
+#[derive(Debug, Serialize)]
+struct RegisterIdentityRootResponse {
+    root_identity: AccountRootIdentitySummaryDto,
+    roster_statement: DeviceRosterStatementDto,
+}
+
+#[derive(Debug, Serialize)]
+struct AppendDeviceRosterResponse {
+    root_identity: AccountRootIdentitySummaryDto,
+    roster_statement: DeviceRosterStatementDto,
+    activated_device_ids: Vec<String>,
+    revoked_device_ids: Vec<String>,
+    revoked_sessions: u64,
+    revoked_envelopes: u64,
+    affected_stale_workspace_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_bound_device_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResetIdentityRootRequest {
+    user_id: String,
+    #[serde(default = "default_ed25519_sig_alg")]
+    signature_algorithm: String,
+    new_root_public_key_b64: String,
+    #[serde(default)]
+    new_pq_signing_pk_b64: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ResetIdentityRootResponse {
+    root_identity: AccountRootIdentitySummaryDto,
+    revoked_devices: u64,
+    revoked_sessions: u64,
+    revoked_envelopes: u64,
+    affected_stale_workspace_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceAuthorityQuery {
+    #[serde(default)]
+    since_authority_seq: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceAuthorityChainResponse {
+    workspace_id: String,
+    latest_authority_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    genesis_wk_version: Option<u32>,
+    statements: Vec<WorkspaceAuthorityStatementDto>,
+}
+
+#[derive(Debug, Serialize)]
+struct AppendWorkspaceAuthorityResponse {
+    statement: WorkspaceAuthorityStatementDto,
+    removed_user_ids: Vec<String>,
+    revoked_envelopes: u64,
+    wkek_marked_stale: bool,
+    affected_stale_workspace_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WkekCommitmentQuery {
+    #[serde(default)]
+    wk_version: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoricalSignerRosterQuery {
+    #[serde(default)]
+    root_generation: Option<u64>,
+    #[serde(default)]
+    since_roster_seq: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct HistoricalSignerRosterResponse {
+    workspace_id: String,
+    user_id: String,
+    statements: Vec<DeviceRosterStatementDto>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1581,6 +1736,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/auth/totp/confirm", post(totp_confirm_handler))
         .route("/v1/auth/totp/verify", post(totp_verify_handler))
         .route("/v1/devices", get(list_devices_handler))
+        .route(
+            "/v1/workspaces/{workspace_id}/authority",
+            get(get_workspace_authority_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/wkek-commitment",
+            get(get_wkek_commitment_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/historical-signers/{user_id}/roster",
+            get(get_historical_signer_roster_handler),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_session,
@@ -1650,6 +1817,10 @@ fn admin_routes(state: &AppState) -> Router<AppState> {
             put(admin_update_device_hardware_posture_handler),
         )
         .route("/v1/admin/audit-log", get(admin_list_audit_log_handler))
+        .route(
+            "/v1/identity/root/reset",
+            post(admin_reset_identity_root_handler),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_device_pop,
@@ -1671,6 +1842,15 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
     // and per-request Ed25519 DPoP (Stories #16, #19, #21, #22, #182): key envelope
     // lifecycle, ephemeral key exchange, key rotation, sharing, revocation, and device revocation.
     let sensitive_user_routes = Router::new()
+        .route("/v1/identity/root", post(register_identity_root_handler))
+        .route(
+            "/v1/workspaces/{workspace_id}/authority",
+            post(append_workspace_authority_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/wkek-commitment",
+            post(publish_wkek_commitment_handler),
+        )
         .route(
             "/v1/workspaces/{workspace_id}/resources/{resource_id}/envelopes",
             post(create_resource_envelopes_handler),
@@ -1707,6 +1887,23 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_device_pop,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_totp_step_up,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_session,
+        ));
+
+    // Dedicated ADR-005 §3.3.3 scoped `pending_approval` DPoP middleware wired ONLY
+    // on `POST /v1/identity/roster` for `#124` recovery-activation.
+    let identity_roster_routes = Router::new()
+        .route("/v1/identity/roster", post(append_device_roster_handler))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_device_pop_for_identity_roster,
         ))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1788,6 +1985,7 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
 
     Router::new()
         .merge(sensitive_user_routes)
+        .merge(identity_roster_routes)
         .merge(enroll_device_routes)
         .merge(sensitive_workspace_role_routes)
         .merge(sensitive_policy_routes)
@@ -2751,9 +2949,9 @@ async fn enroll_device_handler(
             ));
         }
         // ADR-005 §3.3.3 & §4.2 Phase 2 one-way downgrade ratchet:
-        // Never permit legacy (non-Ed25519) device enrollment when strict DPoP is enabled
-        // or once the account has ratcheted to 100% active v3 devices.
-        if state.config.require_device_pop {
+        // Never permit legacy (non-Ed25519) device enrollment when strict DPoP or strict
+        // signed rosters are enabled, or once the account has ratcheted to 100% active v3 devices.
+        if state.config.require_device_pop || state.config.require_signed_rosters {
             return Err(ServerError::DpopProofMissing);
         }
         let summary = state
@@ -2789,10 +2987,13 @@ async fn enroll_device_handler(
 
     let persisted = state.key_vault.register_device_key(record).await?;
 
-    // Bind an unbound session to the newly enrolled v3 Ed25519 device (ADR-005 §3.3.3).
-    // If the session is already bound to another device (enrolling a second device from an
-    // existing bound session), keep the existing session binding intact.
-    if persisted.public_key_ed25519.is_some() && claims.device_id.is_none() {
+    // Bind an unbound session to the newly enrolled v3 Ed25519 device (ADR-005 §3.3.3)
+    // STRICTLY when the persisted device status is `Active` (NEVER bind a `PendingApproval`
+    // device prior to `RSK_u`-signed roster activation).
+    if persisted.status == DeviceKeyStatus::Active
+        && persisted.public_key_ed25519.is_some()
+        && claims.device_id.is_none()
+    {
         state
             .store
             .bind_session_device(claims.session_id, &claims.user_id, &persisted.device_id)
@@ -2801,6 +3002,7 @@ async fn enroll_device_handler(
 
     let mut audit_meta = json!({
         "algorithm": persisted.algorithm.as_db_str(),
+        "status": persisted.status.as_db_str(),
         "trust_posture": persisted.trust_posture.as_db_str(),
         "hardware_isolation_posture": persisted.hardware_isolation_posture.as_db_str(),
         "public_key_sha256": persisted.fingerprint_hex(),
@@ -2842,6 +3044,45 @@ async fn enroll_device_handler(
     Ok(Json(DeviceKeyResponse::from(&persisted)))
 }
 
+async fn load_user_root_and_roster_metadata(
+    state: &AppState,
+    user_id: &UserId,
+    since_roster_seq: Option<u64>,
+) -> Result<
+    (
+        Option<AccountRootIdentitySummaryDto>,
+        Option<DeviceRosterStatementDto>,
+        Vec<DeviceRosterStatementDto>,
+    ),
+    ServerError,
+> {
+    let Some(root) = state.key_vault.find_account_root_identity(user_id).await? else {
+        return Ok((None, None, Vec::new()));
+    };
+    let root_dto = AccountRootIdentitySummaryDto::from(&root);
+    let records = state
+        .key_vault
+        .list_device_roster_statements(user_id, Some(root.root_generation), since_roster_seq)
+        .await?;
+    let mut statement_dtos = Vec::with_capacity(records.len());
+    for rec in &records {
+        statement_dtos.push(DeviceRosterStatementDto::from_record(rec)?);
+    }
+    let latest_dto = if since_roster_seq.is_none() {
+        statement_dtos.last().cloned()
+    } else {
+        let all_for_gen = state
+            .key_vault
+            .list_device_roster_statements(user_id, Some(root.root_generation), None)
+            .await?;
+        all_for_gen
+            .last()
+            .map(DeviceRosterStatementDto::from_record)
+            .transpose()?
+    };
+    Ok((Some(root_dto), latest_dto, statement_dtos))
+}
+
 async fn list_devices_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
@@ -2852,10 +3093,15 @@ async fn list_devices_handler(
         .key_vault
         .list_user_devices_paginated(&claims.user_id, false, limit, offset)
         .await?;
+    let (root_identity, roster_statement, roster_statements) =
+        load_user_root_and_roster_metadata(&state, &claims.user_id, query.since_roster_seq).await?;
     Ok(Json(DeviceListResponse {
         devices: page.devices.iter().map(DeviceKeyResponse::from).collect(),
         next_offset: page.next_offset,
         truncated: page.has_more.then_some(true),
+        root_identity,
+        roster_statement,
+        roster_statements,
     }))
 }
 
@@ -3142,6 +3388,21 @@ async fn assign_workspace_role_handler(
         });
     }
 
+    // ADR-005 §3.2.1: Lock out unsigned workspace-level role grants once the workspace has
+    // a signed authority chain OR when global `VEIL_REQUIRE_SIGNED_ROSTERS=true`.
+    if resource_id.is_none()
+        && (state.config.require_signed_rosters
+            || state
+                .policy_store
+                .has_workspace_authority(&workspace_id)
+                .await?)
+    {
+        return Err(ServerError::Conflict {
+            code: "SIGNED_AUTHORITY_REQUIRED",
+            message: "workspace-level membership mutations require a signed WorkspaceAuthorityStatement via POST /v1/workspaces/{workspace_id}/authority".to_owned(),
+        });
+    }
+
     if privilege == WorkspaceRoleManagerPrivilege::WorkspaceAdmin
         && payload.role == WorkspaceRole::Owner
     {
@@ -3373,6 +3634,21 @@ async fn execute_role_revocation(
         });
     }
 
+    // ADR-005 §3.2.1: Lock out unsigned workspace-level role revocations once the workspace has
+    // a signed authority chain OR when global `VEIL_REQUIRE_SIGNED_ROSTERS=true`.
+    if resource_id.is_none()
+        && (state.config.require_signed_rosters
+            || state
+                .policy_store
+                .has_workspace_authority(&workspace_id)
+                .await?)
+    {
+        return Err(ServerError::Conflict {
+            code: "SIGNED_AUTHORITY_REQUIRED",
+            message: "workspace-level membership revocations require a signed WorkspaceAuthorityStatement via POST /v1/workspaces/{workspace_id}/authority".to_owned(),
+        });
+    }
+
     // Enforce scoped `KeyRevoke` authorization BEFORE mutating roles so role and envelope
     // revocation never diverge when an ABAC policy denies key revocation.
     if privilege != WorkspaceRoleManagerPrivilege::GlobalAdmin {
@@ -3466,9 +3742,9 @@ async fn execute_role_revocation(
         }
     }
 
-    let revoked = state
+    let outcome = state
         .policy_store
-        .revoke_role_assignment_atomic(AtomicRoleRevocationRequest {
+        .revoke_role_assignment_atomic_with_envelope_count(AtomicRoleRevocationRequest {
             actor_user_id: actor.user_id.clone(),
             actor_is_global_admin: privilege == WorkspaceRoleManagerPrivilege::GlobalAdmin,
             workspace_id: workspace_id.clone(),
@@ -3478,11 +3754,13 @@ async fn execute_role_revocation(
             now,
         })
         .await?;
+    let revoked = outcome.revoked;
 
-    // Condition envelope revocation strictly on an actual role mutation (`revoked == true`)
-    // so no-op role revocations never revoke unrelated wrapped envelopes.
+    // Condition additional envelope revocation strictly on an actual role mutation (`revoked == true`)
+    // so no-op role revocations never revoke unrelated wrapped envelopes. Active manifest envelopes
+    // for workspace-level revocations were already revoked atomically inside the L1->L2->L5 tx.
     let revoked_envelopes = if revoked {
-        if workspace_only {
+        let extra = if workspace_only {
             revoke_manifest_envelopes_for_user(state, &target_user_id, &workspace_id, now).await?
         } else {
             state
@@ -3494,7 +3772,8 @@ async fn execute_role_revocation(
                     now,
                 )
                 .await?
-        }
+        };
+        outcome.revoked_manifest_envelopes.saturating_add(extra)
     } else {
         0
     };
@@ -4505,6 +4784,18 @@ async fn execute_envelope_retrieval(
         state.config.capability_claim_ttl_secs,
     )?;
 
+    let wkek_commitment = if is_manifest {
+        state
+            .key_vault
+            .find_wkek_epoch_commitment(&params.workspace_id, Some(resource.current_key_version))
+            .await?
+            .as_ref()
+            .map(WkekEpochCommitmentDto::from_record)
+            .transpose()?
+    } else {
+        None
+    };
+
     Ok(Json(KeyEnvelopeAccessResponse {
         workspace_id: params.workspace_id.as_str().to_owned(),
         resource_id: params.resource_id.as_str().to_owned(),
@@ -4523,6 +4814,7 @@ async fn execute_envelope_retrieval(
         capability_claim,
         active_recipient_user_ids,
         all_active_envelopes_pq_hybrid,
+        wkek_commitment,
     }))
 }
 
@@ -4979,6 +5271,13 @@ async fn create_resource_envelopes_handler(
     };
 
     if let Some(raw_wrapped_dek) = payload.workspace_wrapped_dek {
+        if payload.wkek_commitment.is_some() {
+            return Err(ServerError::BadRequest {
+                code: "WKEK_COMMITMENT_INVALID",
+                message: "wkek_commitment is only permitted on workspace manifest creation"
+                    .to_owned(),
+            });
+        }
         let parsed_dek =
             parse_workspace_wrapped_dek_input(&workspace_id, &resource_id, raw_wrapped_dek, now)?;
         if parsed_dek.key_version != payload.key_version {
@@ -4987,6 +5286,21 @@ async fn create_resource_envelopes_handler(
                 message: format!(
                     "workspace_wrapped_dek key_version {} must match resource key_version {}",
                     parsed_dek.key_version, payload.key_version
+                ),
+            });
+        }
+        if state.config.require_signed_rosters
+            && state
+                .key_vault
+                .find_wkek_epoch_commitment(&workspace_id, Some(parsed_dek.wk_version))
+                .await?
+                .is_none()
+        {
+            return Err(ServerError::Conflict {
+                code: "WKEK_COMMITMENT_REQUIRED",
+                message: format!(
+                    "VEIL_REQUIRE_SIGNED_ROSTERS=true requires a signed WkekEpochCommitment for workspace `{workspace_id}` wk_version {}",
+                    parsed_dek.wk_version
                 ),
             });
         }
@@ -5038,14 +5352,28 @@ async fn create_resource_envelopes_handler(
                 workspace_wrapped: true,
                 workspace_wrapped_dek_id: Some(persisted_dek.wrapped_dek_id),
                 wk_version: Some(persisted_dek.wk_version),
+                wkek_commitment: None,
                 created_at: created_resource.created_at,
             }),
         ));
     }
 
+    let commitment_submission = payload
+        .wkek_commitment
+        .map(|raw| {
+            build_wkek_commitment_submission(
+                raw,
+                &claims.user_id,
+                pop_ref.map(|p| &p.device.device_id),
+                state.config.require_pq_hybrid_kem,
+                now,
+            )
+        })
+        .transpose()?;
+
     // For manifest targets, active account status and active workspace-level membership are
-    // validated atomically inside `create_resource_with_envelopes` under the ADR-005 §3.4.1
-    // Level 1 -> Level 2 -> Level 3b -> Level 4 -> Level 5 lock hierarchy (H-2).
+    // validated atomically inside `create_resource_with_envelopes_and_commitment` under the
+    // ADR-005 §3.4.1 Level 1 -> Level 2 -> Level 3b -> Level 4 -> Level 5 lock hierarchy (H-2).
     let envelopes = parse_and_verify_envelope_batch(
         &state,
         &workspace_id,
@@ -5057,12 +5385,35 @@ async fn create_resource_envelopes_handler(
         now,
     )
     .await?;
-    let (created_resource, persisted_envelopes) = state
+    let (created_resource, persisted_envelopes, persisted_commitment) = state
         .key_vault
-        .create_resource_with_envelopes(resource, envelopes)
+        .create_resource_with_envelopes_and_commitment(
+            resource,
+            envelopes,
+            commitment_submission,
+            state.config.require_signed_rosters,
+        )
         .await?;
     let envelope_ids: Vec<Uuid> = persisted_envelopes.iter().map(|e| e.envelope_id).collect();
     let stored_envelopes = u64::try_from(envelope_ids.len()).unwrap_or(u64::MAX);
+    let commitment_dto = persisted_commitment
+        .as_ref()
+        .map(WkekEpochCommitmentDto::from_record)
+        .transpose()?;
+
+    let mut audit_meta = json!({
+        "key_mode": "device_envelopes",
+        "key_version": created_resource.current_key_version,
+        "stored_envelopes": stored_envelopes,
+        "matched_rule_ids": matched_rule_ids,
+        "client_ip": client_ip.map(|ip| ip.to_string()),
+    });
+    if let (Some(comm), Some(obj)) = (commitment_dto.as_ref(), audit_meta.as_object_mut()) {
+        obj.insert(
+            "wkek_commitment_hash_hex".to_owned(),
+            serde_json::Value::String(comm.commitment_hash_hex.clone()),
+        );
+    }
 
     state
         .audit_store
@@ -5073,13 +5424,7 @@ async fn create_resource_envelopes_handler(
                 "key_wrap_create",
                 "allow",
                 "CREATED",
-                json!({
-                    "key_mode": "device_envelopes",
-                    "key_version": created_resource.current_key_version,
-                    "stored_envelopes": stored_envelopes,
-                    "matched_rule_ids": matched_rule_ids,
-                    "client_ip": client_ip.map(|ip| ip.to_string()),
-                }),
+                audit_meta,
             )
             .with_device(Some(caller_device.device_id))
             .with_workspace(Some(workspace_id))
@@ -5100,6 +5445,7 @@ async fn create_resource_envelopes_handler(
             workspace_wrapped: false,
             workspace_wrapped_dek_id: None,
             wk_version: None,
+            wkek_commitment: commitment_dto,
             created_at: created_resource.created_at,
         }),
     ))
@@ -5405,7 +5751,16 @@ async fn rotate_keys_handler(
     }
 
     let strict_pq = state.config.require_pq_hybrid_kem || payload.require_pq;
-    let (result, key_mode) = if let Some(raw_wrapped_dek) = payload.workspace_wrapped_dek {
+    let (result, persisted_commitment, key_mode) = if let Some(raw_wrapped_dek) =
+        payload.workspace_wrapped_dek
+    {
+        if payload.wkek_commitment.is_some() {
+            return Err(ServerError::BadRequest {
+                code: "WKEK_COMMITMENT_INVALID",
+                message: "wkek_commitment is only permitted on workspace manifest rotations"
+                    .to_owned(),
+            });
+        }
         let parsed_dek =
             parse_workspace_wrapped_dek_input(&workspace_id, &resource_id, raw_wrapped_dek, now)?;
         if parsed_dek.key_version != payload.new_key_version {
@@ -5414,6 +5769,21 @@ async fn rotate_keys_handler(
                 message: format!(
                     "workspace_wrapped_dek key_version {} must match new_key_version {}",
                     parsed_dek.key_version, payload.new_key_version
+                ),
+            });
+        }
+        if state.config.require_signed_rosters
+            && state
+                .key_vault
+                .find_wkek_epoch_commitment(&workspace_id, Some(parsed_dek.wk_version))
+                .await?
+                .is_none()
+        {
+            return Err(ServerError::Conflict {
+                code: "WKEK_COMMITMENT_REQUIRED",
+                message: format!(
+                    "VEIL_REQUIRE_SIGNED_ROSTERS=true requires a signed WkekEpochCommitment for workspace `{workspace_id}` wk_version {}",
+                    parsed_dek.wk_version
                 ),
             });
         }
@@ -5453,13 +5823,26 @@ async fn rotate_keys_handler(
             }
             Err(err) => return Err(err),
         };
-        (rotated, "workspace_wrapped_dek")
+        (rotated, None, "workspace_wrapped_dek")
     } else {
+        let commitment_submission = payload
+            .wkek_commitment
+            .map(|raw| {
+                build_wkek_commitment_submission(
+                    raw,
+                    &claims.user_id,
+                    pop_ref.map(|p| &p.device.device_id),
+                    strict_pq,
+                    now,
+                )
+            })
+            .transpose()?;
+
         // For manifest rotations, membership, active account status, strict-PQ classical blockers
         // (`409 CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION`), hybrid-wrap enforcement
         // (`400 PQ_HYBRID_KEM_REQUIRED`), and 100% roster completeness
-        // (`409 ROTATION_ROSTER_INCOMPLETE`) are validated atomically inside `rotate_resource_keys`
-        // under the Level 1 -> Level 2 -> Level 3b -> Level 4 -> Level 5 lock hierarchy.
+        // (`409 ROTATION_ROSTER_INCOMPLETE`) are validated atomically inside
+        // `rotate_resource_keys_with_commitment` under L1 -> L2 -> L3b -> L4 -> L5.
         let envelopes = parse_and_verify_envelope_batch(
             &state,
             &workspace_id,
@@ -5472,9 +5855,9 @@ async fn rotate_keys_handler(
         )
         .await?;
 
-        let rotated = state
+        let (rotated, persisted_comm) = state
             .key_vault
-            .rotate_resource_keys(
+            .rotate_resource_keys_with_commitment(
                 &workspace_id,
                 &resource_id,
                 new_blob_id,
@@ -5482,10 +5865,12 @@ async fn rotate_keys_handler(
                 payload.expected_current_key_version,
                 envelopes,
                 strict_pq,
+                commitment_submission,
+                state.config.require_signed_rosters,
                 now,
             )
             .await?;
-        (rotated, "device_envelopes")
+        (rotated, persisted_comm, "device_envelopes")
     };
 
     let workspace_wrapped_dek_id = result
@@ -5500,6 +5885,29 @@ async fn rotate_keys_handler(
         } else {
             None
         };
+    let commitment_dto = persisted_commitment
+        .as_ref()
+        .map(WkekEpochCommitmentDto::from_record)
+        .transpose()?;
+
+    let mut audit_meta = json!({
+        "key_mode": key_mode,
+        "new_key_version": result.resource.current_key_version,
+        "wk_version": wk_version,
+        "workspace_wrapped_dek_id": workspace_wrapped_dek_id,
+        "revoked_previous_envelopes": result.revoked_previous_envelopes,
+        "revoked_previous_workspace_wrapped_deks": result.revoked_previous_workspace_wrapped_deks,
+        "stored_new_envelopes": result.stored_new_envelopes,
+        "require_pq": strict_pq,
+        "matched_rule_ids": matched_rule_ids,
+        "client_ip": client_ip.map(|ip| ip.to_string()),
+    });
+    if let (Some(comm), Some(obj)) = (commitment_dto.as_ref(), audit_meta.as_object_mut()) {
+        obj.insert(
+            "wkek_commitment_hash_hex".to_owned(),
+            serde_json::Value::String(comm.commitment_hash_hex.clone()),
+        );
+    }
 
     state
         .audit_store
@@ -5510,18 +5918,7 @@ async fn rotate_keys_handler(
                 "key_rotate",
                 "allow",
                 "ROTATED",
-                json!({
-                    "key_mode": key_mode,
-                    "new_key_version": result.resource.current_key_version,
-                    "wk_version": wk_version,
-                    "workspace_wrapped_dek_id": workspace_wrapped_dek_id,
-                    "revoked_previous_envelopes": result.revoked_previous_envelopes,
-                    "revoked_previous_workspace_wrapped_deks": result.revoked_previous_workspace_wrapped_deks,
-                    "stored_new_envelopes": result.stored_new_envelopes,
-                    "require_pq": strict_pq,
-                    "matched_rule_ids": matched_rule_ids,
-                    "client_ip": client_ip.map(|ip| ip.to_string()),
-                }),
+                audit_meta,
             )
             .with_device(Some(caller_device.device_id))
             .with_workspace(Some(workspace_id))
@@ -5539,6 +5936,7 @@ async fn rotate_keys_handler(
         revoked_previous_workspace_wrapped_deks,
         workspace_wrapped_dek_id,
         wk_version,
+        wkek_commitment: commitment_dto,
         updated_at: result.resource.updated_at,
     }))
 }
@@ -5812,6 +6210,9 @@ async fn get_user_device_public_keys_handler(
             devices: Vec::new(),
             next_offset: None,
             truncated: None,
+            root_identity: None,
+            roster_statement: None,
+            roster_statements: Vec::new(),
         }));
     }
 
@@ -5824,12 +6225,606 @@ async fn get_user_device_public_keys_handler(
         .iter()
         .map(UserDevicePublicKeyItem::from)
         .collect();
+    let (root_identity, roster_statement, roster_statements) =
+        load_user_root_and_roster_metadata(&state, &target_user_id, query.since_roster_seq).await?;
 
     Ok(Json(UserDevicePublicKeysResponse {
         user_id: target_user_id.as_str().to_owned(),
         devices: active_devices,
         next_offset: page.next_offset,
         truncated: page.has_more.then_some(true),
+        root_identity,
+        roster_statement,
+        roster_statements,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// ADR-005 Story 3 (GitHub Issue #184) Signed Identity, Roster, Authority &
+// WKEK Epoch Commitment Handlers
+// ---------------------------------------------------------------------------
+
+fn build_wkek_commitment_submission(
+    input: WkekEpochCommitmentInput,
+    caller_user_id: &UserId,
+    caller_device_id: Option<&DeviceId>,
+    require_strict_pq: bool,
+    now: DateTime<Utc>,
+) -> Result<WkekCommitmentSubmission, ServerError> {
+    let commitment = parse_wkek_epoch_commitment_input(input)?;
+    let canonical_payload =
+        encode_wkek_epoch_commitment_transcript(&commitment).map_err(map_wkek_crypto_err)?;
+    let commitment_hash = hash_wkek_epoch_commitment(&commitment).map_err(map_wkek_crypto_err)?;
+    Ok(WkekCommitmentSubmission {
+        caller_user_id: caller_user_id.clone(),
+        caller_device_id: caller_device_id.cloned(),
+        commitment,
+        canonical_payload,
+        commitment_hash,
+        require_strict_pq,
+        now,
+    })
+}
+
+async fn register_identity_root_handler(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
+    Json(payload): Json<RegisterIdentityRootRequest>,
+) -> Result<impl IntoResponse, ServerError> {
+    let pop = verified_pop.ok_or(ServerError::DpopProofMissing)?.0;
+    let now = state.clock.now();
+
+    let (signature_algorithm, pq_signing_pk) = parse_phase1_signing_algorithm_and_pq_pk(
+        &payload.signature_algorithm,
+        payload.pq_signing_pk_b64.as_deref(),
+    )?;
+    let root_signing_pk_ed25519 = decode_and_validate_ed25519_b64(&payload.root_public_key_b64)?;
+    let genesis_statement = parse_device_roster_statement_input(payload.genesis_statement)?;
+
+    if genesis_statement.user_id != claims.user_id.as_str() {
+        return Err(ServerError::Forbidden(
+            "genesis device roster statement user_id must match authenticated caller".to_owned(),
+        ));
+    }
+    if genesis_statement.root_generation != 1 || genesis_statement.roster_seq != 1 {
+        return Err(ServerError::BadRequest {
+            code: "DEVICE_ROSTER_INVALID",
+            message:
+                "genesis device roster statement must have root_generation = 1 and roster_seq = 1"
+                    .to_owned(),
+        });
+    }
+    if !ct_eq_slice(&genesis_statement.root_pk, &root_signing_pk_ed25519) {
+        return Err(ServerError::BadRequest {
+            code: "DEVICE_ROSTER_INVALID",
+            message: "genesis_statement.root_pk_b64 must match root_public_key_b64".to_owned(),
+        });
+    }
+
+    let canonical_payload =
+        encode_device_roster_transcript(&genesis_statement).map_err(map_roster_crypto_err)?;
+    let statement_hash =
+        hash_device_roster_statement(&genesis_statement).map_err(map_roster_crypto_err)?;
+
+    let res = state
+        .key_vault
+        .register_account_root_identity(RegisterAccountRootRequest {
+            user_id: claims.user_id.clone(),
+            signature_algorithm,
+            root_signing_pk_ed25519,
+            pq_signing_pk,
+            genesis_statement,
+            canonical_payload,
+            statement_hash,
+            now,
+        })
+        .await?;
+
+    let root_dto = AccountRootIdentitySummaryDto::from(&res.root_identity);
+    let stmt_dto = DeviceRosterStatementDto::from_record(&res.genesis_statement)?;
+
+    state
+        .audit_store
+        .append_audit_event(
+            NewAuditEvent::new(
+                now,
+                claims.user_id,
+                "identity_root_register",
+                "allow",
+                "REGISTERED",
+                json!({
+                    "root_generation": res.root_identity.root_generation,
+                    "roster_seq": res.genesis_statement.roster_seq,
+                    "statement_hash_hex": stmt_dto.statement_hash_hex,
+                }),
+            )
+            .with_device(Some(pop.device.device_id)),
+        )
+        .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(RegisterIdentityRootResponse {
+            root_identity: root_dto,
+            roster_statement: stmt_dto,
+        }),
+    ))
+}
+
+async fn append_device_roster_handler(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Extension(verified_pop): Extension<VerifiedDevicePop>,
+    Json(payload): Json<DeviceRosterStatementInput>,
+) -> Result<impl IntoResponse, ServerError> {
+    let now = state.clock.now();
+    let statement = parse_device_roster_statement_input(payload)?;
+    if statement.user_id != claims.user_id.as_str() {
+        return Err(ServerError::Forbidden(
+            "device roster statement user_id must match authenticated caller".to_owned(),
+        ));
+    }
+
+    let canonical_payload =
+        encode_device_roster_transcript(&statement).map_err(map_roster_crypto_err)?;
+    let statement_hash = hash_device_roster_statement(&statement).map_err(map_roster_crypto_err)?;
+
+    let pending_recovery = if verified_pop.device.status == DeviceKeyStatus::PendingApproval {
+        Some(PendingApprovalRecoveryContext {
+            caller_device_id: verified_pop.device.device_id.clone(),
+            session_id: claims.session_id,
+        })
+    } else {
+        None
+    };
+
+    let res = state
+        .key_vault
+        .append_device_roster_statement(AppendDeviceRosterRequest {
+            user_id: claims.user_id.clone(),
+            caller_device_id: verified_pop.device.device_id.clone(),
+            pending_recovery,
+            statement,
+            canonical_payload,
+            statement_hash,
+            now,
+        })
+        .await?;
+
+    let root_dto = AccountRootIdentitySummaryDto::from(&res.root_identity);
+    let stmt_dto = DeviceRosterStatementDto::from_record(&res.statement)?;
+    let activated_device_ids: Vec<String> = res
+        .activated_device_ids
+        .iter()
+        .map(|d| d.as_str().to_owned())
+        .collect();
+    let revoked_device_ids: Vec<String> = res
+        .revoked_device_ids
+        .iter()
+        .map(|d| d.as_str().to_owned())
+        .collect();
+    let affected_stale_workspace_ids: Vec<String> = res
+        .affected_stale_workspace_ids
+        .iter()
+        .map(|ws| ws.as_str().to_owned())
+        .collect();
+    let session_bound_device_id = res
+        .session_bound_device_id
+        .as_ref()
+        .map(|d| d.as_str().to_owned());
+
+    state
+        .audit_store
+        .append_audit_event(
+            NewAuditEvent::new(
+                now,
+                claims.user_id,
+                "identity_roster_append",
+                "allow",
+                "APPENDED",
+                json!({
+                    "root_generation": res.statement.root_generation,
+                    "roster_seq": res.statement.roster_seq,
+                    "statement_hash_hex": stmt_dto.statement_hash_hex,
+                    "activated_device_ids": activated_device_ids,
+                    "revoked_device_ids": revoked_device_ids,
+                    "revoked_sessions": res.revoked_sessions,
+                    "revoked_envelopes": res.revoked_envelopes,
+                    "affected_stale_workspace_ids": affected_stale_workspace_ids,
+                }),
+            )
+            .with_device(Some(verified_pop.device.device_id)),
+        )
+        .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(AppendDeviceRosterResponse {
+            root_identity: root_dto,
+            roster_statement: stmt_dto,
+            activated_device_ids,
+            revoked_device_ids,
+            revoked_sessions: res.revoked_sessions,
+            revoked_envelopes: res.revoked_envelopes,
+            affected_stale_workspace_ids,
+            session_bound_device_id,
+        }),
+    ))
+}
+
+async fn admin_reset_identity_root_handler(
+    State(state): State<AppState>,
+    Extension(actor): Extension<SessionClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
+    Json(payload): Json<ResetIdentityRootRequest>,
+) -> Result<Json<ResetIdentityRootResponse>, ServerError> {
+    let now = state.clock.now();
+    let target_user_id = UserId::new(payload.user_id)?;
+    let (signature_algorithm, new_pq_signing_pk) = parse_phase1_signing_algorithm_and_pq_pk(
+        &payload.signature_algorithm,
+        payload.new_pq_signing_pk_b64.as_deref(),
+    )?;
+    let new_root_signing_pk_ed25519 =
+        decode_and_validate_ed25519_b64(&payload.new_root_public_key_b64)?;
+
+    let res = state
+        .key_vault
+        .reset_account_root_identity(ResetAccountRootRequest {
+            user_id: target_user_id.clone(),
+            signature_algorithm,
+            new_root_signing_pk_ed25519,
+            new_pq_signing_pk,
+            now,
+        })
+        .await?;
+
+    let root_dto = AccountRootIdentitySummaryDto::from(&res.root_identity);
+    let affected_stale_workspace_ids: Vec<String> = res
+        .affected_stale_workspace_ids
+        .iter()
+        .map(|ws| ws.as_str().to_owned())
+        .collect();
+
+    state
+        .audit_store
+        .append_audit_event(
+            NewAuditEvent::new(
+                now,
+                actor.user_id,
+                "identity_root_reset",
+                "allow",
+                "RESET",
+                json!({
+                    "target_user_id": target_user_id.as_str(),
+                    "new_root_generation": res.root_identity.root_generation,
+                    "revoked_devices": res.revoked_devices,
+                    "revoked_sessions": res.revoked_sessions,
+                    "revoked_envelopes": res.revoked_envelopes,
+                    "affected_stale_workspace_ids": affected_stale_workspace_ids,
+                }),
+            )
+            .with_device(verified_pop.map(|Extension(pop)| pop.device.device_id)),
+        )
+        .await?;
+
+    Ok(Json(ResetIdentityRootResponse {
+        root_identity: root_dto,
+        revoked_devices: res.revoked_devices,
+        revoked_sessions: res.revoked_sessions,
+        revoked_envelopes: res.revoked_envelopes,
+        affected_stale_workspace_ids,
+    }))
+}
+
+async fn get_workspace_authority_handler(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(raw_workspace_id): Path<String>,
+    Query(query): Query<WorkspaceAuthorityQuery>,
+) -> Result<Json<WorkspaceAuthorityChainResponse>, ServerError> {
+    let workspace_id = WorkspaceId::new(raw_workspace_id)?;
+    if claims.role != AccountRole::Admin
+        && !user_has_active_workspace_role(&state, &workspace_id, &claims.user_id).await?
+    {
+        return Err(ServerError::Forbidden(
+            "active workspace membership or global admin role is required to inspect workspace authority"
+                .to_owned(),
+        ));
+    }
+
+    let since = query.since_authority_seq.unwrap_or(0);
+    let _ = crate::signed_rosters::u64_to_pg_i64(since, "since_authority_seq")?;
+    let all_records = state
+        .policy_store
+        .list_workspace_authority_statements(&workspace_id, None)
+        .await?;
+    let latest_authority_seq = all_records.last().map_or(0, |r| r.authority_seq);
+    let genesis_wk_version = all_records.first().map(|r| r.genesis_wk_version);
+
+    let mut statements = Vec::new();
+    for rec in &all_records {
+        if rec.authority_seq > since {
+            statements.push(WorkspaceAuthorityStatementDto::from_record(rec)?);
+        }
+    }
+
+    Ok(Json(WorkspaceAuthorityChainResponse {
+        workspace_id: workspace_id.as_str().to_owned(),
+        latest_authority_seq,
+        genesis_wk_version,
+        statements,
+    }))
+}
+
+async fn append_workspace_authority_handler(
+    State(state): State<AppState>,
+    Extension(actor): Extension<SessionClaims>,
+    Extension(step_up): Extension<StepUpClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
+    observed_ip: ObservedClientIp,
+    Path(raw_workspace_id): Path<String>,
+    Json(payload): Json<WorkspaceAuthorityStatementInput>,
+) -> Result<impl IntoResponse, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
+    let pop_device = verified_pop.as_ref().map(|Extension(pop)| &pop.device);
+    let workspace_id = WorkspaceId::new(raw_workspace_id)?;
+    let now = state.clock.now();
+
+    let statement = parse_workspace_authority_statement_input(payload)?;
+    if statement.workspace_id != workspace_id.as_str() {
+        return Err(ServerError::BadRequest {
+            code: "WORKSPACE_AUTHORITY_INVALID",
+            message: "statement workspace_id must match path workspace_id".to_owned(),
+        });
+    }
+    if statement.signer_user_id != actor.user_id.as_str() {
+        return Err(ServerError::Forbidden(
+            "statement signer_user_id must match authenticated caller".to_owned(),
+        ));
+    }
+
+    // If active workspace-level roles already exist, enforce `PolicyAction::WorkspaceManage`
+    // (including ABAC deny/allow rules and device posture) BEFORE mutating authority.
+    let existing_active_ws_roles = state
+        .policy_store
+        .list_role_assignments(&workspace_id, false)
+        .await?
+        .into_iter()
+        .any(|r| r.resource_id.is_none() && r.revoked_at.is_none());
+    if existing_active_ws_roles {
+        let _ = enforce_policy_allow(
+            &state,
+            &actor,
+            &step_up,
+            client_ip,
+            pop_device,
+            PolicyAction::WorkspaceManage,
+            &PolicyScope::Workspace {
+                workspace_id: workspace_id.clone(),
+            },
+            Vec::new(),
+            now,
+        )
+        .await?;
+    }
+
+    let canonical_payload =
+        encode_workspace_authority_transcript(&statement).map_err(map_authority_crypto_err)?;
+    let statement_hash =
+        hash_workspace_authority_statement(&statement).map_err(map_authority_crypto_err)?;
+
+    let res = state
+        .policy_store
+        .append_workspace_authority_statement(AppendWorkspaceAuthorityRequest {
+            workspace_id: workspace_id.clone(),
+            caller_user_id: actor.user_id.clone(),
+            statement,
+            canonical_payload,
+            statement_hash,
+            now,
+        })
+        .await?;
+
+    let stmt_dto = WorkspaceAuthorityStatementDto::from_record(&res.statement)?;
+    let removed_user_ids: Vec<String> = res
+        .removed_user_ids
+        .iter()
+        .map(|u| u.as_str().to_owned())
+        .collect();
+    let affected_stale_workspace_ids: Vec<String> = res
+        .affected_stale_workspace_ids
+        .iter()
+        .map(|ws| ws.as_str().to_owned())
+        .collect();
+
+    state
+        .audit_store
+        .append_audit_event(
+            NewAuditEvent::new(
+                now,
+                actor.user_id,
+                "workspace_authority_append",
+                "allow",
+                "APPENDED",
+                json!({
+                    "authority_seq": res.statement.authority_seq,
+                    "genesis_wk_version": res.statement.genesis_wk_version,
+                    "authority_statement_hash_hex": stmt_dto.authority_statement_hash_hex,
+                    "removed_user_ids": removed_user_ids,
+                    "revoked_envelopes": res.revoked_envelopes,
+                    "wkek_marked_stale": res.wkek_marked_stale,
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
+            )
+            .with_device(pop_device.map(|d| d.device_id.clone()))
+            .with_workspace(Some(workspace_id)),
+        )
+        .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(AppendWorkspaceAuthorityResponse {
+            statement: stmt_dto,
+            removed_user_ids,
+            revoked_envelopes: res.revoked_envelopes,
+            wkek_marked_stale: res.wkek_marked_stale,
+            affected_stale_workspace_ids,
+        }),
+    ))
+}
+
+async fn get_wkek_commitment_handler(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(raw_workspace_id): Path<String>,
+    Query(query): Query<WkekCommitmentQuery>,
+) -> Result<Json<WkekEpochCommitmentDto>, ServerError> {
+    let workspace_id = WorkspaceId::new(raw_workspace_id)?;
+    if query.wk_version == Some(0) {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_KEY_VERSION",
+            message: "wk_version must be >= 1".to_owned(),
+        });
+    }
+    if !user_has_active_workspace_role(&state, &workspace_id, &claims.user_id).await? {
+        return Err(ServerError::Forbidden(
+            "active workspace membership is required to inspect WKEK epoch commitments".to_owned(),
+        ));
+    }
+
+    let record = state
+        .key_vault
+        .find_wkek_epoch_commitment(&workspace_id, query.wk_version)
+        .await?
+        .ok_or_else(|| ServerError::NotFound("WKEK epoch commitment not found".to_owned()))?;
+
+    Ok(Json(WkekEpochCommitmentDto::from_record(&record)?))
+}
+
+async fn publish_wkek_commitment_handler(
+    State(state): State<AppState>,
+    Extension(actor): Extension<SessionClaims>,
+    Extension(step_up): Extension<StepUpClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
+    observed_ip: ObservedClientIp,
+    Path(raw_workspace_id): Path<String>,
+    Json(payload): Json<WkekEpochCommitmentInput>,
+) -> Result<impl IntoResponse, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
+    let pop_device = verified_pop.as_ref().map(|Extension(pop)| &pop.device);
+    let workspace_id = WorkspaceId::new(raw_workspace_id)?;
+    let now = state.clock.now();
+
+    let _ = enforce_policy_allow(
+        &state,
+        &actor,
+        &step_up,
+        client_ip,
+        pop_device,
+        PolicyAction::KeyRotate,
+        &PolicyScope::Workspace {
+            workspace_id: workspace_id.clone(),
+        },
+        Vec::new(),
+        now,
+    )
+    .await?;
+
+    let submission = build_wkek_commitment_submission(
+        payload,
+        &actor.user_id,
+        pop_device.map(|d| &d.device_id),
+        state.config.require_pq_hybrid_kem,
+        now,
+    )?;
+
+    let persisted = state
+        .key_vault
+        .store_wkek_epoch_commitment(&workspace_id, submission)
+        .await?;
+    let dto = WkekEpochCommitmentDto::from_record(&persisted)?;
+
+    state
+        .audit_store
+        .append_audit_event(
+            NewAuditEvent::new(
+                now,
+                actor.user_id,
+                "wkek_commitment_publish",
+                "allow",
+                "PUBLISHED",
+                json!({
+                    "wk_version": persisted.wk_version,
+                    "authority_seq": persisted.authority_seq,
+                    "wrap_posture": persisted.wrap_posture.as_str(),
+                    "commitment_hash_hex": dto.commitment_hash_hex,
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
+            )
+            .with_device(pop_device.map(|d| d.device_id.clone()))
+            .with_workspace(Some(workspace_id)),
+        )
+        .await?;
+
+    Ok((StatusCode::CREATED, Json(dto)))
+}
+
+async fn get_historical_signer_roster_handler(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path((raw_workspace_id, raw_user_id)): Path<(String, String)>,
+    Query(query): Query<HistoricalSignerRosterQuery>,
+) -> Result<Json<HistoricalSignerRosterResponse>, ServerError> {
+    let workspace_id = WorkspaceId::new(raw_workspace_id)?;
+    let target_user_id = UserId::new(raw_user_id)?;
+
+    if query.root_generation == Some(0) {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_QUERY",
+            message: "root_generation must be >= 1".to_owned(),
+        });
+    }
+    if query.since_roster_seq.is_some() && query.root_generation.is_none() {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_QUERY",
+            message: "since_roster_seq requires root_generation query parameter".to_owned(),
+        });
+    }
+
+    // ADR-005 §3.2.3 Anti-Oracle Gate: return a uniform `403 FORBIDDEN` (never 404)
+    // whenever caller is not an active workspace member OR target user never appeared in
+    // `WorkspaceAuthorityStatement[1..N]` for `workspace_id`.
+    let caller_is_member =
+        user_has_active_workspace_role(&state, &workspace_id, &claims.user_id).await?;
+    if !caller_is_member {
+        return Err(ServerError::Forbidden("access denied".to_owned()));
+    }
+    let target_in_history = state
+        .policy_store
+        .user_appeared_in_workspace_authority_history(&workspace_id, &target_user_id)
+        .await?;
+    if !target_in_history {
+        return Err(ServerError::Forbidden("access denied".to_owned()));
+    }
+
+    let records = state
+        .key_vault
+        .list_device_roster_statements(
+            &target_user_id,
+            query.root_generation,
+            query.since_roster_seq,
+        )
+        .await?;
+    let mut statements = Vec::with_capacity(records.len());
+    for rec in &records {
+        statements.push(DeviceRosterStatementDto::from_record(rec)?);
+    }
+
+    Ok(Json(HistoricalSignerRosterResponse {
+        workspace_id: workspace_id.as_str().to_owned(),
+        user_id: target_user_id.as_str().to_owned(),
+        statements,
     }))
 }
 

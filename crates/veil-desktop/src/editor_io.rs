@@ -54,9 +54,11 @@ use veil_cli::envelope_codec::{
     wrap_dek_with_workspace_key_for_server, wrap_file_dek_for_server,
 };
 use veil_cli::{
-    CapabilityAccessMode, CliError, KeyEnvelopeAccessResponseDto, LocalSession, SecretText,
-    UnlockedDeviceKeypair, WrappedKeyEnvelopeDto, collect_verified_caller_active_devices,
-    ephemeral_retrieve_verified,
+    CapabilityAccessMode, CliError, DirectoryDeviceView, EpochVerificationMode,
+    KeyEnvelopeAccessResponseDto, LocalSession, MAX_DEVICE_KEY_PAGES, SecretText,
+    UnlockedDeviceKeypair, VerificationGateError, VerifiedWorkspaceAuthorityChain,
+    WrappedKeyEnvelopeDto, collect_verified_caller_active_devices, ephemeral_retrieve_verified,
+    fetch_and_verify_workspace_authority, verify_recipient_devices_against_roster,
 };
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
@@ -1730,8 +1732,8 @@ impl EditorIoService {
 
         // Step 3: Live Editable capability verification against veil-server (offline-verifying
         // the pinned Ed25519 signature) so revoked or downgraded ViewOnly principals fail closed.
-        let retrieved = {
-            let session_snapshot = save_ctx.session_handle.with_lock(|s| s.clone());
+        let retrieve_res = {
+            let mut session_snapshot = save_ctx.session_handle.with_lock(|s| s.clone());
             let res = ephemeral_retrieve_verified(
                 &dpop_api,
                 state.session_store(),
@@ -1744,11 +1746,12 @@ impl EditorIoService {
                 state.now(),
             )
             .await;
-            drop(session_snapshot);
-            res?
+            session_snapshot.purge();
+            res
         };
 
         state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)?;
+        let retrieved = retrieve_res?;
 
         if retrieved.capability_claim.claims.access_mode != CapabilityAccessMode::Editable {
             resolved_keypair.release_if_ephemeral();
@@ -1772,23 +1775,22 @@ impl EditorIoService {
         }
 
         let current_key_version = retrieved.current_key_version;
-        let backend = state.resolve_mounted_storage_backend(&core_ws_id).await?;
+        let backend_res = state.resolve_mounted_storage_backend(&core_ws_id).await;
         state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)?;
+        let backend = backend_res?;
         if resolved_keypair.handle().is_purged() {
             return Err(DesktopError::SessionLocked(
                 "desktop session locked while saving document".to_owned(),
             ));
         }
 
-        // Dual-mode DEK unwrap (supporting both team-pool `workspace_wrapped_dek` with current
-        // or historical WKEK chain resolution AND restricted per-device X25519 `FileKeyEnvelope`).
-        let unwrapped = {
-            let session_snapshot = save_ctx.session_handle.with_lock(|s| s.clone());
-            let res = unwrap_document_dek_dual_mode(
+        // Dual-mode DEK unwrap with §3.2.3 Path A ActiveWrite verification gate,
+        // `spawn_blocking` pin I/O, and zero plaintext WKEK across any `.await`.
+        let desktop_unwrapped =
+            match Box::pin(crate::verification_adapter::unwrap_document_dek_desktop(
+                state,
                 &dpop_api,
-                state.session_store(),
-                &session_snapshot,
-                state.pinned_capability_key_fingerprint(),
+                &save_ctx.session_handle,
                 backend.as_ref(),
                 &op_registry,
                 &core_ws_id,
@@ -1796,23 +1798,29 @@ impl EditorIoService {
                 &device_id,
                 &retrieved,
                 resolved_keypair.handle(),
-                None,
-                state.now(),
-                MemoryLockPolicy::BestEffort,
-            )
-            .await;
-            drop(session_snapshot);
-            match res {
+                EpochVerificationMode::ActiveWrite { require_pq: false },
+                state.keystore_memory_lock_policy(),
+                || {
+                    state.verify_save_session_continuity(
+                        expected_session_id,
+                        doc_id,
+                        initial_switch_epoch,
+                    )
+                },
+            ))
+            .await
+            {
                 Ok(unwrapped) => unwrapped,
                 Err(_err) if resolved_keypair.handle().is_purged() => {
                     return Err(DesktopError::SessionLocked(
                         "desktop session locked while saving document".to_owned(),
                     ));
                 }
-                Err(err) => return Err(err.into()),
-            }
-        };
+                Err(err) => return Err(err),
+            };
         state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)?;
+        let deferred_pin_updates = desktop_unwrapped.deferred_pin_updates;
+        let unwrapped = desktop_unwrapped.unwrapped;
 
         let existing_cipher = unwrapped.cipher_suite;
         let is_workspace_wrapped = unwrapped.mode.is_workspace_wrapped();
@@ -1881,9 +1889,10 @@ impl EditorIoService {
             // -------------------------------------------------------------------
             // Branch A: Crash-Safe Key Rotation Save + POST /v1/keys/rotate + Rollback
             // -------------------------------------------------------------------
+            // Branch A never reuses the old DEK; purge immediately before any storage/network `.await`.
+            current_dek_handle.purge_now();
             if is_workspace_wrapped && !request.additional_recipient_users.is_empty() {
                 resolved_keypair.release_if_ephemeral();
-                current_dek_handle.purge_now();
                 return Err(DesktopError::InvalidInput(
                     "additional_recipient_users is only valid for restricted per-device documents; team-pool documents inherit workspace membership via WKEK"
                         .to_owned(),
@@ -1911,7 +1920,6 @@ impl EditorIoService {
                 .map(|m| m.version.clone());
             if current_remote_version.as_ref() != Some(&save_ctx.expected_blob_version) {
                 resolved_keypair.release_if_ephemeral();
-                current_dek_handle.purge_now();
                 return Err(DesktopError::Storage(StorageError::Conflict {
                     workspace_id: storage_ws_id.as_str().to_owned(),
                     blob_id: old_blob_name.as_str().to_owned(),
@@ -1921,13 +1929,12 @@ impl EditorIoService {
             }
 
             if resolved_keypair.handle().is_purged() {
-                current_dek_handle.purge_now();
                 return Err(DesktopError::SessionLocked(
                     "desktop session locked while rotating document key".to_owned(),
                 ));
             }
-            // Unlock workspace manifest (required for team-pool WKEK->DEK rotation; optional for legacy).
-            let manifest_ctx = unlock_manifest_for_rotation(
+            // Unlock & verify workspace manifest via Path A ActiveWrite gate.
+            let manifest_ctx = Box::pin(unlock_manifest_for_rotation(
                 state,
                 &op_registry,
                 &save_ctx.session_handle,
@@ -1935,9 +1942,16 @@ impl EditorIoService {
                 &storage_ws_id,
                 &device_id,
                 resolved_keypair.handle(),
-            )
+                Some(backend.as_ref()),
+                || {
+                    state.verify_save_session_continuity(
+                        expected_session_id,
+                        doc_id,
+                        initial_switch_epoch,
+                    )
+                },
+            ))
             .await?;
-            current_dek_handle.purge_now();
 
             state.verify_save_session_continuity(
                 expected_session_id,
@@ -1969,6 +1983,8 @@ impl EditorIoService {
                     &op_registry,
                     &crypto_ws_id,
                     mctx,
+                    resolved_keypair.handle(),
+                    state.keystore_memory_lock_policy(),
                     &old_blob_name,
                     resource_id.as_str(),
                     Some(doc_virtual_path.as_str()),
@@ -2023,6 +2039,8 @@ impl EditorIoService {
                             &op_registry,
                             &crypto_ws_id,
                             mctx,
+                            resolved_keypair.handle(),
+                            state.keystore_memory_lock_policy(),
                             resource_id.as_str(),
                         )
                         .await?;
@@ -2036,7 +2054,12 @@ impl EditorIoService {
                         BTreeSet::new()
                     };
 
-                collect_target_device_pubkeys(
+                let effective_require_pq =
+                    manifest_ctx.as_ref().is_some_and(|m| m.strict_pq_posture);
+                let verified_authority = manifest_ctx
+                    .as_ref()
+                    .and_then(|m| m.verified_authority.as_ref());
+                Box::pin(collect_target_device_pubkeys(
                     state,
                     &dpop_api,
                     &save_ctx.session_handle,
@@ -2048,7 +2071,9 @@ impl EditorIoService {
                     &device_id,
                     &request.additional_recipient_users,
                     &tracked_collaborators,
-                )
+                    verified_authority,
+                    effective_require_pq,
+                ))
                 .await?
             };
 
@@ -2097,22 +2122,30 @@ impl EditorIoService {
                                 .to_owned(),
                         )
                     })?;
-                    let wwd = new_dek_buf_handle.with_lock(|dek| {
-                        mctx.wkek_buf_handle.with_lock(|wkek| {
-                            wrap_dek_with_workspace_key_for_server(
-                                dek,
-                                wkek,
-                                core_ws_id.as_str(),
-                                resource_id.as_str(),
-                                mctx.manifest_cipher,
-                                new_cipher,
-                                mctx.wk_version,
-                                new_key_version,
-                            )
-                        })
-                    })?;
+                    let wwd = mctx.with_ephemeral_wkek_buf(
+                        resolved_keypair.handle(),
+                        &op_registry,
+                        state.keystore_memory_lock_policy(),
+                        |wkek| {
+                            new_dek_buf_handle.with_lock(|dek| {
+                                wrap_dek_with_workspace_key_for_server(
+                                    dek,
+                                    wkek,
+                                    core_ws_id.as_str(),
+                                    resource_id.as_str(),
+                                    mctx.manifest_cipher,
+                                    new_cipher,
+                                    mctx.wk_version,
+                                    new_key_version,
+                                )
+                                .map_err(DesktopError::from)
+                            })
+                        },
+                    )?;
                     (Vec::new(), Some(wwd), Some(mctx.wk_version))
                 } else {
+                    let effective_require_pq =
+                        manifest_ctx.as_ref().is_some_and(|m| m.strict_pq_posture);
                     let mut envelopes = Vec::with_capacity(target_recipients.len());
                     for (recipient_user, recipient_dev, recipient_pk) in &target_recipients {
                         let wrapped = new_dek_buf_handle.with_lock(|dek| {
@@ -2125,7 +2158,7 @@ impl EditorIoService {
                                 new_cipher,
                                 new_key_version,
                                 recipient_pk,
-                                false,
+                                effective_require_pq,
                             )
                         })?;
                         envelopes.push(wrapped);
@@ -2243,6 +2276,8 @@ impl EditorIoService {
                     &op_registry,
                     &crypto_ws_id,
                     mctx,
+                    resolved_keypair.handle(),
+                    state.keystore_memory_lock_policy(),
                     &old_blob_name,
                     resource_id.as_str(),
                     Some(pre_rotate_hint.as_str()),
@@ -2310,11 +2345,10 @@ impl EditorIoService {
                 drop(session_snapshot);
                 res
             };
-            resolved_keypair.release_if_ephemeral();
-
             let rotate_resp = match rotate_res {
                 Ok(resp) => resp,
                 Err(err) => {
+                    resolved_keypair.release_if_ephemeral();
                     rollback_uncommitted_blob(
                         backend.as_ref(),
                         &new_blob_addr,
@@ -2341,6 +2375,8 @@ impl EditorIoService {
                     &op_registry,
                     &crypto_ws_id,
                     &mctx,
+                    resolved_keypair.handle(),
+                    state.keystore_memory_lock_policy(),
                     save_ts,
                     |manifest| {
                         let live_path = resolve_live_manifest_path_in_manifest(
@@ -2366,6 +2402,7 @@ impl EditorIoService {
                     },
                 )
                 .await;
+                resolved_keypair.release_if_ephemeral();
                 mctx.purge_now();
                 match rev_res {
                     Ok(rev) => {
@@ -2440,6 +2477,7 @@ impl EditorIoService {
                     }
                 }
             } else {
+                resolved_keypair.release_if_ephemeral();
                 None
             };
 
@@ -2494,6 +2532,30 @@ impl EditorIoService {
                 })
             })?;
             current_dek_handle.purge_now();
+            scrub_stack_frame();
+
+            if let Some((pin_updates, pin_now)) = deferred_pin_updates {
+                state.verify_save_session_continuity(
+                    expected_session_id,
+                    doc_id,
+                    initial_switch_epoch,
+                )?;
+                let persist_res =
+                    crate::verification_adapter::persist_verified_epoch_pins_blocking(
+                        state.session_store(),
+                        &core_ws_id,
+                        pin_updates,
+                        true,
+                        pin_now,
+                    )
+                    .await;
+                state.verify_save_session_continuity(
+                    expected_session_id,
+                    doc_id,
+                    initial_switch_epoch,
+                )?;
+                persist_res?;
+            }
 
             let ct_len = u64::try_from(sealed_ciphertext.len()).unwrap_or(u64::MAX);
 
@@ -2712,26 +2774,86 @@ impl Drop for EditorIoService {
 // Manifest & Collaborator Helpers for Crash-Safe Key Rotation
 // ---------------------------------------------------------------------------
 
+/// Strictly non-secret verified workspace manifest context.
+///
+/// Holds ZERO plaintext `WKEK` bytes across `.await` points. Instead retains the already-verified
+/// wrapped manifest envelope (`manifest_envelope`) and unwraps `WKEK` ephemerally inside
+/// synchronous crypto-only closures (`with_ephemeral_wkek_buf` / `with_ephemeral_wkek_key`),
+/// purging `WKEK` and scrubbing the stack frame before returning.
 pub(crate) struct UnlockedManifestContext {
-    pub(crate) wkek_handle: SharedSecretHandle<PayloadKey>,
-    pub(crate) wkek_buf_handle: SharedSecretHandle<SecretBuffer>,
+    pub(crate) core_ws_id: WorkspaceId,
+    pub(crate) device_id: DeviceId,
+    pub(crate) manifest_envelope: WrappedKeyEnvelopeDto,
     pub(crate) wk_version: u32,
     pub(crate) manifest_addr: BlobAddress,
     pub(crate) manifest_cipher: CipherSuite,
+    pub(crate) strict_pq_posture: bool,
+    pub(crate) verified_authority: Option<VerifiedWorkspaceAuthorityChain>,
 }
 
 impl UnlockedManifestContext {
+    /// Scrubs the active stack frame (no long-lived plaintext WKEK is stored in this context).
+    #[allow(clippy::unused_self)]
     pub(crate) fn purge_now(&self) {
-        self.wkek_handle.purge_now();
-        self.wkek_buf_handle.purge_now();
+        scrub_stack_frame();
     }
 
-    pub(crate) fn pre_unlocked_wkek(&self) -> PreUnlockedWorkspaceKey {
-        PreUnlockedWorkspaceKey {
-            wkek_handle: self.wkek_buf_handle.clone(),
-            wk_version: self.wk_version,
-            manifest_blob_id: self.manifest_addr.blob_id.as_str().to_owned(),
-        }
+    /// Ephemerally unwraps the verified `WKEK` into a swap-pinned [`SecretBuffer`], runs
+    /// synchronous closure `f(&wkek_buf)`, and UNCONDITIONALLY purges `WKEK` + scrubs stack
+    /// frame before returning. ZERO `.await` points occur while plaintext `WKEK` is live in RAM.
+    pub(crate) fn with_ephemeral_wkek_buf<T, F>(
+        &self,
+        keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
+        op_registry: &PurgeRegistry,
+        lock_policy: MemoryLockPolicy,
+        f: F,
+    ) -> Result<T, DesktopError>
+    where
+        F: FnOnce(&SecretBuffer) -> Result<T, DesktopError>,
+    {
+        let (wkek_buf, _) = keypair_handle.with_lock(|kp| {
+            if kp.is_purged() {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked while unwrapping workspace key".to_owned(),
+                ));
+            }
+            unwrap_workspace_key_from_server(
+                &self.manifest_envelope,
+                kp,
+                self.core_ws_id.as_str(),
+                self.device_id.as_str(),
+                self.wk_version,
+                lock_policy,
+            )
+            .map_err(DesktopError::from)
+        })?;
+        let wkek_buf_handle = op_registry.register_secret(wkek_buf);
+        let res = wkek_buf_handle.with_lock(|buf| f(buf));
+        wkek_buf_handle.purge_now();
+        scrub_stack_frame();
+        res
+    }
+
+    /// Ephemerally unwraps the verified `WKEK` as an AEAD [`PayloadKey`], runs synchronous
+    /// closure `f(&wkek_key)`, and UNCONDITIONALLY purges `WKEK` + scrubs stack frame before
+    /// returning. ZERO `.await` points occur while plaintext `WKEK` is live in RAM.
+    pub(crate) fn with_ephemeral_wkek_key<T, F>(
+        &self,
+        keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
+        op_registry: &PurgeRegistry,
+        lock_policy: MemoryLockPolicy,
+        f: F,
+    ) -> Result<T, DesktopError>
+    where
+        F: FnOnce(&PayloadKey) -> Result<T, DesktopError>,
+    {
+        self.with_ephemeral_wkek_buf(keypair_handle, op_registry, lock_policy, |wkek_buf| {
+            let wkek_key = PayloadKey::from_secret_buffer(wkek_buf.try_clone()?)?;
+            let wkek_key_handle = op_registry.register_secret(wkek_key);
+            let res = wkek_key_handle.with_lock(|key| f(key));
+            wkek_key_handle.purge_now();
+            res
+        })
     }
 }
 
@@ -2771,7 +2893,8 @@ pub(crate) fn set_manifest_shares(
     }
 }
 
-async fn unlock_manifest_for_rotation(
+#[allow(clippy::too_many_arguments)]
+async fn unlock_manifest_for_rotation<C>(
     state: &DesktopAppState,
     op_registry: &PurgeRegistry,
     session_handle: &SharedSecretHandle<LocalSession>,
@@ -2779,7 +2902,12 @@ async fn unlock_manifest_for_rotation(
     storage_ws_id: &veil_storage::WorkspaceId,
     device_id: &DeviceId,
     keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
-) -> Result<Option<UnlockedManifestContext>, DesktopError> {
+    backend: Option<&dyn StorageBackend>,
+    check_continuity: C,
+) -> Result<Option<UnlockedManifestContext>, DesktopError>
+where
+    C: FnMut() -> Result<(), DesktopError>,
+{
     unlock_manifest_with_mode(
         state,
         op_registry,
@@ -2788,13 +2916,16 @@ async fn unlock_manifest_for_rotation(
         storage_ws_id,
         device_id,
         keypair_handle,
+        backend,
         None,
+        EpochVerificationMode::ActiveWrite { require_pq: false },
+        check_continuity,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn unlock_manifest_with_mode(
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) async fn unlock_manifest_with_mode<C>(
     state: &DesktopAppState,
     op_registry: &PurgeRegistry,
     session_handle: &SharedSecretHandle<LocalSession>,
@@ -2802,12 +2933,19 @@ pub(crate) async fn unlock_manifest_with_mode(
     storage_ws_id: &veil_storage::WorkspaceId,
     device_id: &DeviceId,
     keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
+    backend: Option<&dyn StorageBackend>,
     requested_mode: Option<CapabilityAccessMode>,
-) -> Result<Option<UnlockedManifestContext>, DesktopError> {
+    epoch_mode: EpochVerificationMode,
+    mut check_continuity: C,
+) -> Result<Option<UnlockedManifestContext>, DesktopError>
+where
+    C: FnMut() -> Result<(), DesktopError>,
+{
     let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
     let dpop_api = state.api_client_for_keypair(device_id, keypair_handle);
+    check_continuity()?;
     let retrieve_res = {
-        let session_snapshot = session_handle.with_lock(|s| s.clone());
+        let mut session_snapshot = session_handle.with_lock(|s| s.clone());
         let res = ephemeral_retrieve_verified(
             &dpop_api,
             state.session_store(),
@@ -2820,65 +2958,94 @@ pub(crate) async fn unlock_manifest_with_mode(
             state.now(),
         )
         .await;
-        drop(session_snapshot);
+        session_snapshot.purge();
         res
     };
+    check_continuity()?;
 
-    match retrieve_res {
-        Ok(resp) => {
-            if requested_mode == Some(CapabilityAccessMode::Editable)
-                && resp.capability_claim.claims.access_mode != CapabilityAccessMode::Editable
-            {
-                return Err(DesktopError::CapabilityDenied(
-                    "workspace manifest capability is view-only; editable capability required"
-                        .to_owned(),
-                ));
-            }
-            let manifest_env = find_active_device_envelope(
-                &resp.envelopes,
-                device_id.as_str(),
-                resp.current_key_version,
-            )?;
-            let (wkek_buf, manifest_cipher) = keypair_handle.with_lock(|kp| {
-                if kp.is_purged() {
-                    return Err(DesktopError::SessionLocked(
-                        "desktop session locked while unlocking workspace manifest".to_owned(),
-                    ));
-                }
-                unwrap_workspace_key_from_server(
-                    manifest_env,
-                    kp,
-                    core_ws_id.as_str(),
-                    device_id.as_str(),
-                    resp.current_key_version,
-                    MemoryLockPolicy::BestEffort,
-                )
-                .map_err(DesktopError::from)
-            })?;
-            let wkek_key = PayloadKey::from_secret_buffer(wkek_buf.try_clone()?)?;
-            let wkek_handle = op_registry.register_secret(wkek_key);
-            let wkek_buf_handle = op_registry.register_secret(wkek_buf);
-            let manifest_blob_id = BlobId::new(&resp.current_blob_id)?;
-            Ok(Some(UnlockedManifestContext {
-                wkek_handle,
-                wkek_buf_handle,
-                wk_version: resp.current_key_version,
-                manifest_addr: BlobAddress::new(storage_ws_id.clone(), manifest_blob_id),
-                manifest_cipher,
-            }))
-        }
-        Err(veil_cli::CliError::Server { status: 404, .. }) => Ok(None),
+    let resp = match retrieve_res {
+        Ok(resp) => resp,
+        Err(veil_cli::CliError::Server { status: 404, .. }) => return Ok(None),
         Err(veil_cli::CliError::Server {
             status: 403,
             message,
             ..
         }) if requested_mode == Some(CapabilityAccessMode::Editable) => {
-            Err(DesktopError::CapabilityDenied(format!(
+            return Err(DesktopError::CapabilityDenied(format!(
                 "editable workspace capability denied by server: {message}"
-            )))
+            )));
         }
-        Err(err) => Err(err.into()),
+        Err(err) => return Err(crate::state::map_dpop_missing_to_vault_locked(err)),
+    };
+
+    if requested_mode == Some(CapabilityAccessMode::Editable)
+        && resp.capability_claim.claims.access_mode != CapabilityAccessMode::Editable
+    {
+        return Err(DesktopError::CapabilityDenied(
+            "workspace manifest capability is view-only; editable capability required".to_owned(),
+        ));
     }
+
+    let manifest_env = find_active_device_envelope(
+        &resp.envelopes,
+        device_id.as_str(),
+        resp.current_key_version,
+    )?
+    .clone();
+    let wk_version = resp.current_key_version;
+    let manifest_blob_id = BlobId::new(&resp.current_blob_id)?;
+
+    // Run full 3-phase §3.2.3 verification gate (Phase 0 spawn_blocking -> Phase 1 async ->
+    // Phase 2 sync unwrap + HKDF (+ optional manifest decrypt when caller passed `Some(backend)`)
+    // + UNCONDITIONAL purge -> Phase 3 spawn_blocking).
+    let (manifest_cipher, strict_pq_posture, verified_authority) =
+        crate::verification_adapter::run_verified_epoch_extract(
+            state,
+            &dpop_api,
+            session_handle,
+            core_ws_id,
+            device_id,
+            resp,
+            keypair_handle,
+            op_registry,
+            backend,
+            epoch_mode,
+            true,
+            check_continuity,
+            |unlocked| {
+                let strict_pq = unlocked
+                    .head_commitment
+                    .as_ref()
+                    .is_some_and(|c| c.wrap_posture.is_strict_pq_hybrid());
+                let authority =
+                    if unlocked.signed_mode && !unlocked.verified_authority_chain.is_empty() {
+                        Some(VerifiedWorkspaceAuthorityChain {
+                            statements: unlocked.verified_authority_chain.clone(),
+                            hashes: unlocked.verified_authority_hashes.clone(),
+                            genesis_wk_version: unlocked
+                                .verified_authority_chain
+                                .first()
+                                .map(|s| s.genesis_wk_version),
+                        })
+                    } else {
+                        None
+                    };
+                Ok((unlocked.manifest_cipher, strict_pq, authority))
+            },
+        )
+        .await?;
+
+    // Return strictly non-secret verified context (ZERO plaintext WKEK held across `.await`).
+    Ok(Some(UnlockedManifestContext {
+        core_ws_id: core_ws_id.clone(),
+        device_id: device_id.clone(),
+        manifest_envelope: manifest_env,
+        wk_version,
+        manifest_addr: BlobAddress::new(storage_ws_id.clone(), manifest_blob_id),
+        manifest_cipher,
+        strict_pq_posture,
+        verified_authority,
+    }))
 }
 
 pub(crate) async fn read_tracked_collaborators(
@@ -2886,6 +3053,8 @@ pub(crate) async fn read_tracked_collaborators(
     registry: &PurgeRegistry,
     crypto_ws_id: &veil_crypto::WorkspaceId,
     mctx: &UnlockedManifestContext,
+    keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
+    lock_policy: MemoryLockPolicy,
     resource_id: &str,
 ) -> Result<BTreeSet<String>, DesktopError> {
     let (manifest_bytes, _) = backend
@@ -2894,12 +3063,15 @@ pub(crate) async fn read_tracked_collaborators(
         .into_bytes_bounded(crate::state::MAX_MANIFEST_BLOB_BYTES)
         .await?;
     let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
-    let manifest = mctx
-        .wkek_handle
-        .with_lock(|key| encrypted.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT))?;
-    let manifest_handle = registry.register_secret(manifest);
-    let shares = manifest_handle.with_lock(|m| parse_manifest_shares(m, resource_id));
-    manifest_handle.purge_now();
+    let shares =
+        mctx.with_ephemeral_wkek_key(keypair_handle, registry, lock_policy, |wkek_key| {
+            let manifest =
+                encrypted.open(crypto_ws_id, wkek_key, WORKSPACE_MANIFEST_AAD_CONTEXT)?;
+            let manifest_handle = registry.register_secret(manifest);
+            let shares = manifest_handle.with_lock(|m| parse_manifest_shares(m, resource_id));
+            manifest_handle.purge_now();
+            Ok(shares)
+        })?;
     Ok(shares)
 }
 
@@ -2969,11 +3141,14 @@ fn resolve_live_manifest_path_in_manifest(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_live_manifest_path(
     backend: &dyn StorageBackend,
     registry: &PurgeRegistry,
     crypto_ws_id: &veil_crypto::WorkspaceId,
     mctx: &UnlockedManifestContext,
+    keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
+    lock_policy: MemoryLockPolicy,
     expected_blob_name: &OpaqueBlobName,
     resource_id: &str,
     hint_path: Option<&str>,
@@ -2984,15 +3159,15 @@ async fn read_live_manifest_path(
         .into_bytes_bounded(crate::state::MAX_MANIFEST_BLOB_BYTES)
         .await?;
     let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
-    let manifest = mctx
-        .wkek_handle
-        .with_lock(|key| encrypted.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT))?;
-    let manifest_handle = registry.register_secret(manifest);
-    let resolved = manifest_handle.with_lock(|m| {
-        resolve_live_manifest_path_in_manifest(m, expected_blob_name, resource_id, hint_path)
-    });
-    manifest_handle.purge_now();
-    resolved
+    mctx.with_ephemeral_wkek_key(keypair_handle, registry, lock_policy, |wkek_key| {
+        let manifest = encrypted.open(crypto_ws_id, wkek_key, WORKSPACE_MANIFEST_AAD_CONTEXT)?;
+        let manifest_handle = registry.register_secret(manifest);
+        let resolved = manifest_handle.with_lock(|m| {
+            resolve_live_manifest_path_in_manifest(m, expected_blob_name, resource_id, hint_path)
+        });
+        manifest_handle.purge_now();
+        resolved
+    })
 }
 
 /// Best-effort reconciliation of a document's authoritative `(virtual_path, original_filename)`
@@ -3012,8 +3187,8 @@ pub(crate) async fn resolve_authoritative_manifest_path_for_open(
     op_registry: &PurgeRegistry,
     session_handle: &SharedSecretHandle<LocalSession>,
     core_ws_id: &WorkspaceId,
-    storage_ws_id: &veil_storage::WorkspaceId,
-    crypto_ws_id: &veil_crypto::WorkspaceId,
+    _storage_ws_id: &veil_storage::WorkspaceId,
+    _crypto_ws_id: &veil_crypto::WorkspaceId,
     device_id: &DeviceId,
     keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
     backend: &dyn StorageBackend,
@@ -3021,49 +3196,102 @@ pub(crate) async fn resolve_authoritative_manifest_path_for_open(
     resource_id: &str,
     fallback_virtual_path: &str,
 ) -> Result<Option<(String, String)>, DesktopError> {
-    let mctx = match unlock_manifest_with_mode(
-        state,
-        op_registry,
-        session_handle,
-        core_ws_id,
-        storage_ws_id,
-        device_id,
-        keypair_handle,
-        None,
-    )
-    .await
-    {
-        Ok(Some(mctx)) => mctx,
-        Err(DesktopError::SessionLocked(msg)) => return Err(DesktopError::SessionLocked(msg)),
-        Ok(None) | Err(_) => return Ok(None),
+    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+    let dpop_api = state.api_client_for_keypair(device_id, keypair_handle);
+    let retrieve_res = {
+        let mut session_snapshot = session_handle.with_lock(|s| s.clone());
+        let res = ephemeral_retrieve_verified(
+            &dpop_api,
+            state.session_store(),
+            &session_snapshot,
+            state.pinned_capability_key_fingerprint(),
+            core_ws_id,
+            &manifest_res_id,
+            device_id,
+            None,
+            state.now(),
+        )
+        .await;
+        session_snapshot.purge();
+        res
     };
 
-    let resolved = read_live_manifest_path(
-        backend,
+    let retrieved = match retrieve_res {
+        Ok(resp) => resp,
+        Err(CliError::Server {
+            status: 403 | 404, ..
+        }) => return Ok(None),
+        Err(err) => {
+            let derr = DesktopError::from(err);
+            if matches!(derr, DesktopError::SessionLocked(_)) || derr.is_security_verification() {
+                return Err(derr);
+            }
+            return Ok(None);
+        }
+    };
+
+    let extract_res = crate::verification_adapter::run_verified_epoch_extract(
+        state,
+        &dpop_api,
+        session_handle,
+        core_ws_id,
+        device_id,
+        retrieved,
+        keypair_handle,
         op_registry,
-        crypto_ws_id,
-        &mctx,
-        blob_name,
-        resource_id,
-        Some(fallback_virtual_path),
+        Some(backend),
+        EpochVerificationMode::ReadOnlyUnwrap,
+        true,
+        || {
+            if keypair_handle.is_purged() {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked while reconciling manifest path".to_owned(),
+                ));
+            }
+            Ok(())
+        },
+        |unlocked| {
+            let Some(ref mh) = unlocked.manifest_handle else {
+                return Ok(None);
+            };
+            let resolved = mh.with_lock(|m| {
+                resolve_live_manifest_path_in_manifest(
+                    m,
+                    blob_name,
+                    resource_id,
+                    Some(fallback_virtual_path),
+                )
+            });
+            match resolved {
+                Ok(live_path) => {
+                    let live_filename = leaf_filename_from_virtual_path(&live_path).to_owned();
+                    Ok(Some((live_path, live_filename)))
+                }
+                Err(_) => Ok(None),
+            }
+        },
     )
     .await;
-    mctx.purge_now();
 
-    match resolved {
-        Ok(live_path) => {
-            let live_filename = leaf_filename_from_virtual_path(&live_path).to_owned();
-            Ok(Some((live_path, live_filename)))
+    match extract_res {
+        Ok(pair) => Ok(pair),
+        Err(err)
+            if matches!(err, DesktopError::SessionLocked(_)) || err.is_security_verification() =>
+        {
+            Err(err)
         }
         Err(_) => Ok(None),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn update_workspace_manifest_with_retry<F>(
     backend: &dyn StorageBackend,
     registry: &PurgeRegistry,
     crypto_ws_id: &veil_crypto::WorkspaceId,
     mctx: &UnlockedManifestContext,
+    keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
+    lock_policy: MemoryLockPolicy,
     now: DateTime<Utc>,
     mut mutate: F,
 ) -> Result<u64, DesktopError>
@@ -3077,30 +3305,29 @@ where
             .into_bytes_bounded(crate::state::MAX_MANIFEST_BLOB_BYTES)
             .await?;
         let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
-        let manifest = mctx
-            .wkek_handle
-            .with_lock(|key| encrypted.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT))?;
-        let manifest_handle = registry.register_secret(manifest);
-
-        let seal_res = manifest_handle.with_lock(|m| {
-            mutate(m)?;
-            let effective_ts = now.max(m.created_at);
-            m.bump_revision(effective_ts)?;
-            let rev = m.revision;
-            let wire = mctx.wkek_handle.with_lock(|key| {
-                let enc = EncryptedWorkspaceManifest::seal(
-                    crypto_ws_id,
-                    m,
-                    mctx.manifest_cipher,
-                    key,
-                    WORKSPACE_MANIFEST_AAD_CONTEXT,
-                )?;
-                enc.to_bytes()
+        let (new_rev, updated_wire) =
+            mctx.with_ephemeral_wkek_key(keypair_handle, registry, lock_policy, |wkek_key| {
+                let manifest =
+                    encrypted.open(crypto_ws_id, wkek_key, WORKSPACE_MANIFEST_AAD_CONTEXT)?;
+                let manifest_handle = registry.register_secret(manifest);
+                let seal_res = manifest_handle.with_lock(|m| {
+                    mutate(m)?;
+                    let effective_ts = now.max(m.created_at);
+                    m.bump_revision(effective_ts)?;
+                    let rev = m.revision;
+                    let enc = EncryptedWorkspaceManifest::seal(
+                        crypto_ws_id,
+                        m,
+                        mctx.manifest_cipher,
+                        wkek_key,
+                        WORKSPACE_MANIFEST_AAD_CONTEXT,
+                    )?;
+                    let wire = enc.to_bytes()?;
+                    Ok::<(u64, Vec<u8>), DesktopError>((rev, wire))
+                });
+                manifest_handle.purge_now();
+                seal_res
             })?;
-            Ok::<(u64, Vec<u8>), DesktopError>((rev, wire))
-        });
-        manifest_handle.purge_now();
-        let (new_rev, updated_wire) = seal_res?;
 
         match backend
             .put_blob_atomic(
@@ -3152,6 +3379,8 @@ async fn collect_target_device_pubkeys(
     caller_device_id: &DeviceId,
     explicit_recipient_users: &[String],
     tracked_collaborators: &BTreeSet<String>,
+    verified_authority: Option<&VerifiedWorkspaceAuthorityChain>,
+    require_pq: bool,
 ) -> Result<
     (
         Vec<(String, String, RecipientDevicePublicKey)>,
@@ -3168,6 +3397,8 @@ async fn collect_target_device_pubkeys(
         caller_device_id,
         explicit_recipient_users,
         tracked_collaborators,
+        verified_authority,
+        require_pq,
         || state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch),
     )
     .await
@@ -3183,6 +3414,8 @@ pub(crate) async fn collect_target_device_pubkeys_with_guard<F>(
     caller_device_id: &DeviceId,
     explicit_recipient_users: &[String],
     tracked_collaborators: &BTreeSet<String>,
+    verified_authority: Option<&VerifiedWorkspaceAuthorityChain>,
+    require_pq: bool,
     mut verify_continuity: F,
 ) -> Result<
     (
@@ -3199,25 +3432,158 @@ where
     let mut surviving_collaborators = BTreeSet::new();
 
     let caller_user_id = session_handle.with_lock(|s| s.user_id.clone());
+    let caller_uid = UserId::new(&caller_user_id)?;
+    let now = state.now();
 
+    // Load local pins via `spawn_blocking` (and fetch authority if caller didn't supply one).
     verify_continuity()?;
-    let own_devices = {
-        let session_snapshot = session_handle.with_lock(|s| s.clone());
-        let res = api.list_devices(&session_snapshot.access_token).await;
-        drop(session_snapshot);
-        res?
+    let (owned_authority, mut identity_pins) = if verified_authority.is_some() {
+        let pins_res =
+            crate::verification_adapter::load_identity_pins_blocking(state.session_store()).await;
+        verify_continuity()?;
+        (None, pins_res?)
+    } else {
+        let load_res = crate::verification_adapter::load_workspace_and_identity_pins_blocking(
+            state.session_store(),
+            core_ws_id,
+        )
+        .await;
+        verify_continuity()?;
+        let (local_ws, pins) = load_res?;
+        let local_has_any_signed_pin = local_ws
+            .as_ref()
+            .is_some_and(|w| w.security_pin.has_any_signed_pin());
+        let auth_res = {
+            let mut session_snapshot = session_handle.with_lock(|s| s.clone());
+            let res = fetch_and_verify_workspace_authority(
+                api,
+                &session_snapshot,
+                core_ws_id,
+                local_ws.as_ref(),
+            )
+            .await;
+            session_snapshot.purge();
+            res
+        };
+        verify_continuity()?;
+        let auth = match auth_res {
+            Ok(chain) => Some(chain),
+            Err(VerificationGateError::Cli(CliError::Server { status: 403, .. }))
+                if !local_has_any_signed_pin =>
+            {
+                None
+            }
+            Err(err) => return Err(DesktopError::from(err)),
+        };
+        (auth, pins)
     };
-    let verified_own = veil_cli::collect_verified_caller_active_devices(
-        state.session_store(),
-        &caller_user_id,
-        caller_device_id,
-        &own_devices.devices,
-        false,
-    )?;
+    let effective_authority = verified_authority.or(owned_authority.as_ref());
+
+    // Paginate caller's own enrolled devices + signed roster.
+    let caller_auth_rpk = effective_authority
+        .and_then(|a| a.member_root_pk(caller_uid.as_str()).transpose())
+        .transpose()?;
+    let own_since_seq = identity_pins
+        .get_pin(api.base_url(), &caller_uid)
+        .map_err(|err| {
+            crate::verification_adapter::sanitize_local_store_error(err, "identity pin store")
+        })?
+        .and_then(|p| (p.last_verified_roster_seq > 0).then_some(p.last_verified_roster_seq));
+    let mut aggregated_own_devices = Vec::new();
+    let mut own_root_identity = None;
+    let mut own_roster_statement = None;
+    let mut own_roster_statements = Vec::new();
+    let mut own_offset = 0u64;
+    for page_idx in 0..MAX_DEVICE_KEY_PAGES {
+        verify_continuity()?;
+        let page_offset = (page_idx > 0).then_some(own_offset);
+        let page_since = (page_idx == 0).then_some(own_since_seq).flatten();
+        let page_res = {
+            let mut session_snapshot = session_handle.with_lock(|s| s.clone());
+            let res = api
+                .list_devices_page_since(
+                    &session_snapshot.access_token,
+                    None,
+                    page_offset,
+                    page_since,
+                )
+                .await;
+            session_snapshot.purge();
+            res
+        };
+        verify_continuity()?;
+        let page = page_res.map_err(crate::state::map_dpop_missing_to_vault_locked)?;
+        if page_idx == 0 {
+            own_root_identity = page.root_identity;
+            own_roster_statement = page.roster_statement;
+            own_roster_statements = page.roster_statements;
+        }
+        aggregated_own_devices.extend(page.devices);
+        match crate::workspace_keys::next_pagination_offset(
+            page.truncated,
+            page.next_offset,
+            own_offset,
+            page_idx,
+            MAX_DEVICE_KEY_PAGES,
+            &caller_user_id,
+        )? {
+            Some(next) => own_offset = next,
+            None => break,
+        }
+    }
+
+    // Verify caller's devices against signed roster + local keystore inside `spawn_blocking`.
+    verify_continuity()?;
+    let (verified_own, updated_pins) = {
+        let store_for_task = state.session_store().clone();
+        let server_url = api.base_url().to_owned();
+        let uid_for_task = caller_uid.clone();
+        let dev_for_task = caller_device_id.clone();
+        let mut pins_for_task = identity_pins;
+        let verify_res = tokio::task::spawn_blocking(move || {
+            let views: Vec<DirectoryDeviceView<'_>> = aggregated_own_devices
+                .iter()
+                .map(DirectoryDeviceView::from)
+                .collect();
+            let (devices, _) = verify_recipient_devices_against_roster(
+                &server_url,
+                &uid_for_task,
+                &views,
+                own_root_identity.as_ref(),
+                own_roster_statement.as_ref(),
+                &own_roster_statements,
+                caller_auth_rpk.as_ref(),
+                &mut pins_for_task,
+                Some((&store_for_task, &dev_for_task)),
+                false,
+                now,
+            )
+            .map_err(crate::workspace_keys::sanitize_caller_device_verification_error)?;
+            if require_pq && devices.iter().any(|d| !d.pubkey.is_hybrid()) {
+                return Err(DesktopError::security_verification(
+                    veil_cli::ERR_PQ_HYBRID_KEM_REQUIRED,
+                    format!(
+                        "workspace requires post-quantum hybrid device keys; caller `{uid_for_task}` has an active legacy device"
+                    ),
+                ));
+            }
+            Ok::<_, DesktopError>((devices, pins_for_task))
+        })
+        .await;
+        verify_continuity()?;
+        verify_res.map_err(|_| {
+            DesktopError::SecurityPolicyViolation(
+                "failed to verify caller device keystore against server key directory".to_owned(),
+            )
+        })??
+    };
+    identity_pins = updated_pins;
+
     let own_added = verified_own.len();
-    for (uid, dev_id, pk) in verified_own {
-        seen_devices.insert(dev_id.clone());
-        recipients.push((uid, dev_id, pk));
+    for dev in verified_own {
+        if seen_devices.insert(dev.device_id.clone()) {
+            recipients.push((dev.user_id, dev.device_id, dev.pubkey));
+        }
     }
     // Always preserve the caller in `shares:<resource_id>` so alternating rotations
     // by peers never drop the previous collaborator.
@@ -3234,26 +3600,96 @@ where
     for raw_user_id in &explicit_set {
         verify_continuity()?;
         let user_id = UserId::new(raw_user_id)?;
-        let resp = {
-            let session_snapshot = session_handle.with_lock(|s| s.clone());
-            let res = api
-                .get_user_device_public_keys(
-                    &session_snapshot.access_token,
-                    session_snapshot.step_up_token.as_ref(),
-                    &user_id,
-                    core_ws_id,
-                    resource_id,
-                    caller_device_id,
-                )
-                .await;
-            drop(session_snapshot);
-            res?
-        };
+        let member_auth_rpk = effective_authority
+            .and_then(|a| a.member_root_pk(user_id.as_str()).transpose())
+            .transpose()?;
+        let member_since_seq = identity_pins
+            .get_pin(api.base_url(), &user_id)
+            .map_err(|err| {
+                crate::verification_adapter::sanitize_local_store_error(err, "identity pin store")
+            })?
+            .and_then(|p| (p.last_verified_roster_seq > 0).then_some(p.last_verified_roster_seq));
+
+        let mut aggregated = Vec::new();
+        let mut root_id = None;
+        let mut roster_stmt = None;
+        let mut roster_stmts = Vec::new();
+        let mut offset = 0u64;
+        for page_idx in 0..MAX_DEVICE_KEY_PAGES {
+            verify_continuity()?;
+            let page_offset = (page_idx > 0).then_some(offset);
+            let page_since = (page_idx == 0).then_some(member_since_seq).flatten();
+            let page_res = {
+                let mut session_snapshot = session_handle.with_lock(|s| s.clone());
+                let res = api
+                    .get_user_device_public_keys_with_roster_page(
+                        &session_snapshot.access_token,
+                        session_snapshot.step_up_token.as_ref(),
+                        &user_id,
+                        Some(core_ws_id),
+                        resource_id,
+                        Some(caller_device_id),
+                        None,
+                        page_offset,
+                        page_since,
+                    )
+                    .await;
+                session_snapshot.purge();
+                res
+            };
+            verify_continuity()?;
+            let page = page_res.map_err(crate::state::map_dpop_missing_to_vault_locked)?;
+            if page.user_id != user_id.as_str() {
+                return Err(DesktopError::SecurityPolicyViolation(format!(
+                    "device key directory returned keys for unexpected user `{}` (expected `{user_id}`)",
+                    page.user_id
+                )));
+            }
+            if page_idx == 0 {
+                root_id = page.root_identity;
+                roster_stmt = page.roster_statement;
+                roster_stmts = page.roster_statements;
+            }
+            aggregated.extend(page.devices);
+            match crate::workspace_keys::next_pagination_offset(
+                page.truncated,
+                page.next_offset,
+                offset,
+                page_idx,
+                MAX_DEVICE_KEY_PAGES,
+                user_id.as_str(),
+            )? {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        let views: Vec<DirectoryDeviceView<'_>> =
+            aggregated.iter().map(DirectoryDeviceView::from).collect();
+        let (verified, _) = verify_recipient_devices_against_roster(
+            api.base_url(),
+            &user_id,
+            &views,
+            root_id.as_ref(),
+            roster_stmt.as_ref(),
+            &roster_stmts,
+            member_auth_rpk.as_ref(),
+            &mut identity_pins,
+            None,
+            false,
+            now,
+        )?;
+        if require_pq && verified.iter().any(|d| !d.pubkey.is_hybrid()) {
+            return Err(DesktopError::security_verification(
+                veil_cli::ERR_PQ_HYBRID_KEM_REQUIRED,
+                format!(
+                    "workspace requires post-quantum hybrid device keys; recipient `{user_id}` has an active legacy device"
+                ),
+            ));
+        }
         let mut added = 0usize;
-        for dev in &resp.devices {
-            if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-                let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
-                recipients.push((dev.user_id.clone(), dev.device_id.clone(), pk));
+        for dev in verified {
+            if seen_devices.insert(dev.device_id.clone()) {
+                recipients.push((dev.user_id, dev.device_id, dev.pubkey));
                 added += 1;
             }
         }
@@ -3272,41 +3708,125 @@ where
         let Ok(user_id) = UserId::new(raw_user_id) else {
             continue;
         };
-        verify_continuity()?;
-        let lookup_res = {
-            let session_snapshot = session_handle.with_lock(|s| s.clone());
-            let res = api
-                .get_user_device_public_keys(
-                    &session_snapshot.access_token,
-                    session_snapshot.step_up_token.as_ref(),
-                    &user_id,
-                    core_ws_id,
-                    resource_id,
-                    caller_device_id,
-                )
-                .await;
-            drop(session_snapshot);
-            res
-        };
-        match lookup_res {
-            Ok(resp) => {
-                let mut added = 0usize;
-                for dev in &resp.devices {
-                    if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-                        let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
-                        recipients.push((dev.user_id.clone(), dev.device_id.clone(), pk));
-                        added += 1;
-                    }
+        let member_auth_rpk = effective_authority
+            .and_then(|a| a.member_root_pk(user_id.as_str()).transpose())
+            .transpose()?;
+        let member_since_seq = identity_pins
+            .get_pin(api.base_url(), &user_id)
+            .map_err(|err| {
+                crate::verification_adapter::sanitize_local_store_error(err, "identity pin store")
+            })?
+            .and_then(|p| (p.last_verified_roster_seq > 0).then_some(p.last_verified_roster_seq));
+
+        let mut aggregated = Vec::new();
+        let mut root_id = None;
+        let mut roster_stmt = None;
+        let mut roster_stmts = Vec::new();
+        let mut offset = 0u64;
+        let mut collaborator_missing = false;
+
+        for page_idx in 0..MAX_DEVICE_KEY_PAGES {
+            verify_continuity()?;
+            let page_offset = (page_idx > 0).then_some(offset);
+            let page_since = (page_idx == 0).then_some(member_since_seq).flatten();
+            let lookup_res = {
+                let mut session_snapshot = session_handle.with_lock(|s| s.clone());
+                let res = api
+                    .get_user_device_public_keys_with_roster_page(
+                        &session_snapshot.access_token,
+                        session_snapshot.step_up_token.as_ref(),
+                        &user_id,
+                        Some(core_ws_id),
+                        resource_id,
+                        Some(caller_device_id),
+                        None,
+                        page_offset,
+                        page_since,
+                    )
+                    .await;
+                session_snapshot.purge();
+                res
+            };
+            verify_continuity()?;
+            let page = match lookup_res {
+                Ok(p) => p,
+                Err(CliError::Server { status: 404, .. }) => {
+                    collaborator_missing = true;
+                    break;
                 }
-                if added > 0 {
-                    surviving_collaborators.insert(user_id.as_str().to_owned());
-                }
+                Err(err) => return Err(crate::state::map_dpop_missing_to_vault_locked(err)),
+            };
+            if page.user_id != user_id.as_str() {
+                return Err(DesktopError::SecurityPolicyViolation(format!(
+                    "device key directory returned keys for unexpected user `{}` (expected `{user_id}`)",
+                    page.user_id
+                )));
             }
-            Err(veil_cli::CliError::Server { status: 404, .. }) => {
-                // Collaborator removed or no longer in workspace; prune cleanly.
+            if page_idx == 0 {
+                root_id = page.root_identity;
+                roster_stmt = page.roster_statement;
+                roster_stmts = page.roster_statements;
             }
-            Err(err) => return Err(err.into()),
+            aggregated.extend(page.devices);
+            match crate::workspace_keys::next_pagination_offset(
+                page.truncated,
+                page.next_offset,
+                offset,
+                page_idx,
+                MAX_DEVICE_KEY_PAGES,
+                user_id.as_str(),
+            )? {
+                Some(next) => offset = next,
+                None => break,
+            }
         }
+        if collaborator_missing {
+            continue;
+        }
+        let views: Vec<DirectoryDeviceView<'_>> =
+            aggregated.iter().map(DirectoryDeviceView::from).collect();
+        let (verified, _) = verify_recipient_devices_against_roster(
+            api.base_url(),
+            &user_id,
+            &views,
+            root_id.as_ref(),
+            roster_stmt.as_ref(),
+            &roster_stmts,
+            member_auth_rpk.as_ref(),
+            &mut identity_pins,
+            None,
+            false,
+            now,
+        )?;
+        if require_pq && verified.iter().any(|d| !d.pubkey.is_hybrid()) {
+            return Err(DesktopError::security_verification(
+                veil_cli::ERR_PQ_HYBRID_KEM_REQUIRED,
+                format!(
+                    "workspace requires post-quantum hybrid device keys; collaborator `{user_id}` has an active legacy device"
+                ),
+            ));
+        }
+        let mut added = 0usize;
+        for dev in verified {
+            if seen_devices.insert(dev.device_id.clone()) {
+                recipients.push((dev.user_id, dev.device_id, dev.pubkey));
+                added += 1;
+            }
+        }
+        if added > 0 {
+            surviving_collaborators.insert(user_id.as_str().to_owned());
+        }
+    }
+
+    if identity_pins.is_dirty() {
+        verify_continuity()?;
+        let save_res = crate::verification_adapter::save_identity_pins_blocking(
+            state.session_store(),
+            identity_pins,
+        )
+        .await;
+        verify_continuity()?;
+        save_res?;
     }
 
     if recipients.is_empty() {

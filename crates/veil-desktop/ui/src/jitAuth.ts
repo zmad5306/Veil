@@ -344,13 +344,17 @@ export interface JitAuthCoordinatorDeps {
 }
 
 interface ActiveJitPromptState {
-  kind: "totp" | "vault";
+  kind: "totp" | "vault" | "root_passphrase";
   actionContext: string;
   deviceId?: string;
   busy: boolean;
   error: string | null;
   waiters: Array<{
     resolve: (session: SessionStateDto) => void;
+    reject: (err: unknown) => void;
+  }>;
+  stringWaiters?: Array<{
+    resolve: (value: string) => void;
     reject: (err: unknown) => void;
   }>;
   otpHandle: SixDigitOtpHandle | null;
@@ -395,7 +399,7 @@ export class JitAuthCoordinator {
     return Boolean(this.activePrompt?.busy);
   }
 
-  public getActivePromptKind(): "totp" | "vault" | null {
+  public getActivePromptKind(): "totp" | "vault" | "root_passphrase" | null {
     return this.activePrompt?.kind ?? null;
   }
 
@@ -457,8 +461,42 @@ export class JitAuthCoordinator {
     for (const waiter of prompt.waiters) {
       waiter.reject(cancelErr);
     }
+    if (prompt.stringWaiters) {
+      for (const waiter of prompt.stringWaiters) {
+        waiter.reject(cancelErr);
+      }
+    }
     this.deps.onStateChanged();
     return true;
+  }
+
+  /**
+   * Collects an ephemeral account identity passphrase via a dedicated single-factor
+   * modal. Scrubs the password input synchronously BEFORE resolving and never retains
+   * the entered passphrase on coordinator state.
+   */
+  public requestRootPassphrase(actionContext: string): Promise<string> {
+    const current = this.deps.getSession();
+    if (!current || current.status !== "authenticated") {
+      return Promise.reject(new JitAuthCancelledError("session_ended"));
+    }
+    if (this.activePrompt) {
+      this.cancelActivePrompt("superseded");
+    }
+    this.promptGeneration += 1;
+    return new Promise<string>((resolve, reject) => {
+      this.activePrompt = {
+        kind: "root_passphrase",
+        actionContext,
+        busy: false,
+        error: null,
+        waiters: [],
+        stringWaiters: [{ resolve, reject }],
+        otpHandle: null,
+        passphraseInput: null,
+      };
+      this.deps.onStateChanged();
+    });
   }
 
   /**
@@ -634,6 +672,7 @@ export class JitAuthCoordinator {
       this.deps.setSession(updated);
       this.scrubActiveInputs();
       const waiters = prompt.waiters;
+      this.promptGeneration += 1;
       this.activePrompt = null;
       this.deps.onStateChanged();
       this.deps.onToast?.("Verified for 5 minutes", "success");
@@ -689,6 +728,7 @@ export class JitAuthCoordinator {
       this.deps.setSession(updated);
       this.scrubActiveInputs();
       const waiters = prompt.waiters;
+      this.promptGeneration += 1;
       this.activePrompt = null;
       this.deps.onStateChanged();
       this.deps.onToast?.("Vault unlocked", "success");
@@ -723,9 +763,13 @@ export class JitAuthCoordinator {
     if (!prompt) {
       return null;
     }
+    const renderedGeneration = this.promptGeneration;
 
     const backdrop = el("div", "hub-modal-backdrop jit-modal-backdrop");
     backdrop.addEventListener("click", (event) => {
+      if (this.promptGeneration !== renderedGeneration) {
+        return;
+      }
       if (event.target === backdrop && !prompt.busy) {
         this.cancelActivePrompt("backdrop");
       }
@@ -745,7 +789,11 @@ export class JitAuthCoordinator {
       ),
     );
     const titleText =
-      prompt.kind === "totp" ? "Verify it’s you" : "Unlock Veil";
+      prompt.kind === "totp"
+        ? "Verify it’s you"
+        : prompt.kind === "root_passphrase"
+          ? "Confirm Account Identity"
+          : "Unlock Veil";
     const titleEl = el("h2", "hub-modal-title", titleText);
     titleEl.id = "veil-jit-modal-title";
     dialog.setAttribute("aria-labelledby", titleEl.id);
@@ -758,6 +806,9 @@ export class JitAuthCoordinator {
     closeBtn.setAttribute("aria-label", `Cancel ${titleText}`);
     closeBtn.appendChild(createNavIcon("close", "hub-btn-icon"));
     closeBtn.addEventListener("click", () => {
+      if (this.promptGeneration !== renderedGeneration) {
+        return;
+      }
       this.cancelActivePrompt("close_button");
     });
     header.appendChild(closeBtn);
@@ -778,7 +829,15 @@ export class JitAuthCoordinator {
       const form = el("form", "form-stack jit-modal-form");
       const otp = createSixDigitOtpInput({
         disabled: prompt.busy,
-        onComplete: (code) => this.submitTotp(code),
+        onComplete: (code) => {
+          if (
+            this.promptGeneration !== renderedGeneration ||
+            this.activePrompt !== prompt
+          ) {
+            return;
+          }
+          return this.submitTotp(code);
+        },
       });
       prompt.otpHandle = otp;
       form.appendChild(otp.element);
@@ -805,6 +864,13 @@ export class JitAuthCoordinator {
       cancelBtn.disabled = prompt.busy;
       cancelBtn.setAttribute("data-jit-cancel", "true");
       cancelBtn.addEventListener("click", () => {
+        if (
+          this.promptGeneration !== renderedGeneration ||
+          this.activePrompt !== prompt
+        ) {
+          otp.clear();
+          return;
+        }
         this.cancelActivePrompt("cancel_button");
       });
 
@@ -823,6 +889,13 @@ export class JitAuthCoordinator {
 
       form.addEventListener("submit", (event) => {
         event.preventDefault();
+        if (
+          this.promptGeneration !== renderedGeneration ||
+          this.activePrompt !== prompt
+        ) {
+          otp.clear();
+          return;
+        }
         if (prompt.busy || otp.isSubmitting()) {
           return;
         }
@@ -834,6 +907,97 @@ export class JitAuthCoordinator {
       queueMicrotask(() => {
         if (this.activePrompt === prompt && !prompt.busy) {
           otp.focusFirst();
+        }
+      });
+    } else if (prompt.kind === "root_passphrase") {
+      // Path C: Ephemeral Account Identity Passphrase ONLY (strict single-factor).
+      prompt.otpHandle = null;
+      body.appendChild(
+        el(
+          "p",
+          "jit-modal-subtitle",
+          `Enter your account identity passphrase to ${prompt.actionContext}.`,
+        ),
+      );
+
+      const form = el("form", "form-stack jit-modal-form");
+      const field = el("label", "field");
+      field.appendChild(el("span", "field-label", "Account identity passphrase"));
+      const passInput = el("input", "field-input");
+      passInput.type = "password";
+      passInput.name = "account_root_passphrase";
+      passInput.placeholder = "Enter your account identity passphrase";
+      passInput.autocomplete = "off";
+      passInput.disabled = prompt.busy;
+      passInput.setAttribute("aria-label", "Account identity passphrase");
+      passInput.setAttribute("data-jit-root-passphrase", "true");
+      prompt.passphraseInput = passInput;
+      field.appendChild(passInput);
+      form.appendChild(field);
+
+      if (prompt.error) {
+        const errEl = el("div", "jit-inline-error", prompt.error);
+        errEl.setAttribute("role", "alert");
+        errEl.setAttribute("data-jit-error", "true");
+        form.appendChild(errEl);
+      }
+
+      const gen = this.promptGeneration;
+      const actions = el("div", "jit-modal-actions");
+      const cancelBtn = el("button", "btn btn-secondary", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.disabled = prompt.busy;
+      cancelBtn.setAttribute("data-jit-cancel", "true");
+      cancelBtn.addEventListener("click", () => {
+        passInput.value = "";
+        if (gen !== this.promptGeneration || this.activePrompt !== prompt) {
+          return;
+        }
+        this.cancelActivePrompt("cancel_button");
+      });
+
+      const confirmBtn = el("button", "btn btn-primary", "Confirm");
+      confirmBtn.type = "submit";
+      confirmBtn.disabled = prompt.busy;
+      confirmBtn.setAttribute("data-jit-submit", "true");
+
+      actions.appendChild(cancelBtn);
+      actions.appendChild(confirmBtn);
+      form.appendChild(actions);
+
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        if (
+          gen !== this.promptGeneration ||
+          this.activePrompt !== prompt ||
+          prompt.busy
+        ) {
+          passInput.value = "";
+          return;
+        }
+        const pass = passInput.value;
+        passInput.value = "";
+        if (!pass) {
+          prompt.error = "Enter your account identity passphrase to continue.";
+          this.deps.onStateChanged();
+          return;
+        }
+        const waiters = prompt.stringWaiters ? [...prompt.stringWaiters] : [];
+        prompt.stringWaiters = [];
+        prompt.passphraseInput = null;
+        this.promptGeneration += 1;
+        this.activePrompt = null;
+        this.deps.onStateChanged();
+        for (const w of waiters) {
+          w.resolve(pass);
+        }
+      });
+
+      body.appendChild(form);
+
+      queueMicrotask(() => {
+        if (this.activePrompt === prompt && !prompt.busy) {
+          passInput.focus();
         }
       });
     } else {
@@ -875,6 +1039,12 @@ export class JitAuthCoordinator {
       cancelBtn.setAttribute("data-jit-cancel", "true");
       cancelBtn.addEventListener("click", () => {
         passInput.value = "";
+        if (
+          this.promptGeneration !== renderedGeneration ||
+          this.activePrompt !== prompt
+        ) {
+          return;
+        }
         this.cancelActivePrompt("cancel_button");
       });
 
@@ -893,6 +1063,14 @@ export class JitAuthCoordinator {
 
       form.addEventListener("submit", (event) => {
         event.preventDefault();
+        if (
+          this.promptGeneration !== renderedGeneration ||
+          this.activePrompt !== prompt ||
+          prompt.busy
+        ) {
+          passInput.value = "";
+          return;
+        }
         const pass = passInput.value;
         passInput.value = "";
         void this.submitVaultUnlock(pass);
@@ -1539,7 +1717,7 @@ export function resolveAuthWizardView(
  */
 export function shouldRenderWorkspaceShell(
   session: SessionStateDto | null,
-  activePromptKind: "totp" | "vault" | null,
+  activePromptKind: "totp" | "vault" | "root_passphrase" | null,
 ): boolean {
   if (resolveAuthWizardView(session) === null) {
     return true;

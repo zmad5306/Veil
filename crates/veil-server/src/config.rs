@@ -249,6 +249,11 @@ pub struct ServerConfig {
     /// manifest `/share` writes while the workspace manifest's `wkek_epoch_status` is
     /// `'stale'`, while preserving authorized read access so admins can run `rotate-wkek`.
     pub enforce_stale_wkek_on_revocation: bool,
+    /// When `true` (`VEIL_REQUIRE_SIGNED_ROSTERS`, default `false`), locks out legacy
+    /// unsigned workspace-level role mutations (`409 SIGNED_AUTHORITY_REQUIRED`), requires
+    /// signed `WkekEpochCommitment` records on workspace manifest create/rotate and team-pool
+    /// writes (`409 WKEK_COMMITMENT_REQUIRED`), and rejects non-Ed25519 device enrollments.
+    pub require_signed_rosters: bool,
     /// Memory-hard `Argon2id` parameters for password hashing.
     pub argon2: Argon2Config,
     /// Maximum concurrent `Argon2id` hash/verify operations (`VEIL_ARGON2_MAX_CONCURRENCY`).
@@ -418,6 +423,10 @@ impl ServerConfig {
             lookup("VEIL_ENFORCE_STALE_WKEK_ON_REVOCATION").as_deref(),
             true,
         )?;
+        let require_signed_rosters = parse_bool_flag(
+            "VEIL_REQUIRE_SIGNED_ROSTERS",
+            lookup("VEIL_REQUIRE_SIGNED_ROSTERS").as_deref(),
+        )?;
 
         let argon2_max_concurrency = parse_positive_usize(
             "VEIL_ARGON2_MAX_CONCURRENCY",
@@ -514,6 +523,7 @@ impl ServerConfig {
             require_device_pop,
             dpop_max_skew_secs,
             enforce_stale_wkek_on_revocation,
+            require_signed_rosters,
             argon2: Argon2Config::default(),
             argon2_max_concurrency,
             argon2_max_queue_waiters,
@@ -770,6 +780,7 @@ impl fmt::Debug for ServerConfig {
                 "enforce_stale_wkek_on_revocation",
                 &self.enforce_stale_wkek_on_revocation,
             )
+            .field("require_signed_rosters", &self.require_signed_rosters)
             .field("argon2", &self.argon2)
             .field("argon2_max_concurrency", &self.argon2_max_concurrency)
             .field("argon2_max_queue_waiters", &self.argon2_max_queue_waiters)

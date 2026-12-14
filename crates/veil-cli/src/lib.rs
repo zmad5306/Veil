@@ -14,9 +14,12 @@ pub mod client;
 pub mod commands;
 pub mod envelope_codec;
 pub mod error;
+pub mod identity_pins;
 pub mod keystore;
+pub mod root_keystore;
 pub mod secret;
 pub mod session;
+pub mod verification_gate;
 pub mod workspace_state;
 
 use core::fmt;
@@ -45,17 +48,23 @@ pub use crate::capability::{
     is_editable_probe_fallback_code,
 };
 pub use crate::client::{
-    AccountSummaryDto, CreateExchangeSessionResponseDto, CreateResourceEnvelopesResponseDto,
-    DEVICE_ID_HEADER, DPOP_HEADER, DeviceKeyDto, DeviceListDto, DeviceRevokeDto,
-    DeviceSelfPopProof, IssuedSessionDto, KeyEnvelopeAccessResponseDto, KeyRotateResponseDto,
-    MAX_DEVICE_KEY_PAGES, RoleRevokeResponseDto, STEP_UP_HEADER, SessionProfileDto,
-    ShareResourceEnvelopesResponseDto, StepUpAssertionDto, TotpEnrollmentDto,
+    AccountRootIdentitySummaryDto, AccountSummaryDto, AppendDeviceRosterResponseDto,
+    AppendWorkspaceAuthorityResponseDto, CreateExchangeSessionResponseDto,
+    CreateResourceEnvelopesResponseDto, DEVICE_ID_HEADER, DPOP_HEADER, DeviceKeyDto, DeviceListDto,
+    DeviceRevokeDto, DeviceRosterEntryDto, DeviceRosterStatementDto, DeviceRosterStatementInputDto,
+    DeviceSelfPopProof, HistoricalSignerRosterResponseDto, IssuedSessionDto,
+    KeyEnvelopeAccessResponseDto, KeyRotateResponseDto, MAX_DEVICE_KEY_PAGES,
+    RegisterIdentityRootResponseDto, ResetIdentityRootResponseDto, RoleRevokeResponseDto,
+    STEP_UP_HEADER, SessionProfileDto, ShareResourceEnvelopesResponseDto,
+    SignedUserDevicePublicKeysResponseDto, StepUpAssertionDto, TotpEnrollmentDto,
     UserDevicePublicKeyDto, UserDevicePublicKeysResponseDto, VeilApiClient,
     WKEK_EPOCH_STATUS_ACTIVE, WKEK_EPOCH_STATUS_STALE, WKEK_STALE_REASON_ACCOUNT_REVOKED,
     WKEK_STALE_REASON_DEVICE_REVOKED, WKEK_STALE_REASON_ENVELOPE_REVOKED,
-    WKEK_STALE_REASON_MEMBER_ROLE_REVOKED, WorkspaceRoleAssignmentDto, WorkspaceRolesListDto,
-    WorkspaceWrappedDekDto, WorkspaceWrappedDekInputDto, WrappedEnvelopeInputDto,
-    WrappedKeyEnvelopeDto,
+    WKEK_STALE_REASON_MEMBER_ROLE_REVOKED, WkekEpochCommitmentDto, WkekEpochCommitmentInputDto,
+    WorkspaceAuthorityChainResponseDto, WorkspaceAuthorityMemberDto,
+    WorkspaceAuthorityStatementDto, WorkspaceAuthorityStatementInputDto,
+    WorkspaceRoleAssignmentDto, WorkspaceRolesListDto, WorkspaceWrappedDekDto,
+    WorkspaceWrappedDekInputDto, WrappedEnvelopeInputDto, WrappedKeyEnvelopeDto,
 };
 pub use crate::commands::{CliClock, CommandContext};
 pub use crate::envelope_codec::{
@@ -66,19 +75,49 @@ pub use crate::envelope_codec::{
     unwrap_document_dek_dual_mode, verify_server_device_against_local_keystore,
     wrap_algorithm_for_recipient, wrap_dek_with_workspace_key_for_server,
 };
-pub use crate::error::CliError;
+pub use crate::error::{
+    CliError, ERR_DEVICE_PAIRING_SAS_MISMATCH, ERR_DEVICE_ROSTER_EQUIVOCATION,
+    ERR_DEVICE_ROSTER_ROLLBACK, ERR_DEVICE_ROSTER_UNVERIFIED, ERR_IDENTITY_KEY_MISMATCH,
+    ERR_PQ_HYBRID_KEM_REQUIRED, ERR_SIGNED_AUTHORITY_REQUIRED, ERR_WKEK_COMMITMENT_INVALID,
+    ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED, ERR_WORKSPACE_AUTHORITY_INVALID,
+};
+pub use crate::identity_pins::{
+    DirectoryDeviceView, IDENTITY_PINS_FILENAME, IDENTITY_PINS_SCHEMA_VERSION, IdentityPin,
+    IdentityPinStore, IdentityPinsSnapshot, IdentityTrustLevel, VerifiedRosterOutcome,
+    verify_directory_devices_against_roster,
+};
 pub use crate::keystore::{
     CRYPTO_POSTURE_CLASSICAL_X25519, CRYPTO_POSTURE_PQ_HYBRID_X25519_MLKEM768,
     EncryptedDeviceKeystore, HybridSignedDeviceKeypair, KEYSTORE_FORMAT_VERSION,
     KEYSTORE_FORMAT_VERSION_V1, KEYSTORE_FORMAT_VERSION_V2, KEYSTORE_FORMAT_VERSION_V3,
     KEYSTORE_SALT_LEN, KeystoreKdfMetadata, UnlockedDeviceKeypair,
 };
+pub use crate::root_keystore::{
+    EncryptedAccountRootKeystore, ROOT_KEYSTORE_FORMAT_VERSION, ROOT_KEYSTORE_SALT_LEN,
+    RootKeystore,
+};
 pub use crate::secret::{ScriptedSecretInput, SecretInput, SecretText, StdioSecretInput};
 pub use crate::session::{
-    DEVICES_SUBDIR, LocalSession, SESSION_FILENAME, SESSION_SCHEMA_VERSION, SessionStore,
+    DEVICES_SUBDIR, IDENTITIES_SUBDIR, LocalSession, SESSION_FILENAME, SESSION_SCHEMA_VERSION,
+    SessionStore,
+};
+pub use crate::verification_gate::{
+    CODE_DEVICE_ROSTER_EQUIVOCATION, CODE_DEVICE_ROSTER_ROLLBACK, CODE_DEVICE_ROSTER_UNVERIFIED,
+    CODE_IDENTITY_KEY_MISMATCH, CODE_PQ_HYBRID_KEM_REQUIRED, CODE_SIGNED_AUTHORITY_REQUIRED,
+    CODE_WKEK_COMMITMENT_INVALID, CODE_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED,
+    CODE_WORKSPACE_AUTHORITY_INVALID, EpochVerificationMode, MAX_WKEK_COMMITMENT_CHAIN_HOPS,
+    PrefetchedWorkspaceEpoch, StaleRevokedSignerWarning, VerificationGateError,
+    VerifiedEpochPinUpdates, VerifiedRecipientDevice, VerifiedUnlockedWorkspaceEpoch,
+    VerifiedWorkspaceAuthorityChain, fetch_and_verify_workspace_authority,
+    persist_verified_epoch_pins, prefetch_and_verify_workspace_epoch_metadata,
+    recipient_pubkey_from_roster_entry, reconcile_verified_authority_with_prefetched,
+    update_authority_pin_fields, update_wkek_pin_fields, verify_and_unlock_workspace_epoch,
+    verify_and_unwrap_prefetched_epoch, verify_recipient_devices_against_roster,
 };
 pub use crate::workspace_state::{
-    LocalWorkspaceState, WORKSPACE_STATE_VERSION, WORKSPACES_SUBDIR, WorkspaceStateStore,
+    LocalWorkspaceState, LocalWorkspaceStateV2, WORKSPACE_STATE_VERSION,
+    WORKSPACE_STATE_VERSION_V1, WORKSPACE_STATE_VERSION_V2, WORKSPACES_SUBDIR,
+    WorkspaceSecurityPinV2, WorkspaceStateStore,
 };
 
 /// CLI selector for the active blind storage backend (`--storage-backend` / `VEIL_STORAGE_BACKEND`).
@@ -277,7 +316,10 @@ pub enum Commands {
     /// Manage RFC 6238 TOTP MFA enrollment and step-up verification.
     Totp(TotpArgs),
 
-    /// Manage client X25519 device keypairs and public-key registrations.
+    /// Manage per-account root signing identity (`RSK_u`/`RPK_u`), pins, and offline Recovery Key.
+    Identity(IdentityArgs),
+
+    /// Manage client X25519/PQ device keypairs, pairing, and public-key registrations.
     Device(DeviceArgs),
 
     /// Create or mount workspace-partitioned opaque storage folders.
@@ -418,6 +460,116 @@ impl Drop for TotpCodeArgs {
     }
 }
 
+/// Arguments for `veil identity`.
+#[derive(Debug, Args)]
+pub struct IdentityArgs {
+    /// Account root identity subcommand to execute.
+    #[command(subcommand)]
+    pub command: IdentityCommand,
+}
+
+/// Subcommands under `veil identity`.
+#[derive(Debug, Subcommand)]
+pub enum IdentityCommand {
+    /// Initialize account root signing keypair (`RSK_u`/`RPK_u`), genesis device roster, and one-time offline Recovery Key.
+    Init(IdentityInitArgs),
+
+    /// Display the authenticated account's verified root identity, SHA-256 fingerprint, SAS, and signed device roster.
+    Show(IdentityShowArgs),
+
+    /// Explicitly pin a peer's (or own) root public key after out-of-band fingerprint verification.
+    Pin(IdentityPinArgs),
+
+    /// Recover `RSK_u` from an offline Bech32m Recovery Key (`veilrec1...`), optionally activating a new device.
+    Recover(IdentityRecoverArgs),
+}
+
+/// Arguments for `veil identity init`.
+#[derive(Debug, Args)]
+pub struct IdentityInitArgs {
+    /// Override the active local v3 device identifier used to authenticate `POST /v1/identity/root`.
+    #[arg(long)]
+    pub device_id: Option<String>,
+
+    /// Read the local device keystore passphrase from stdin instead of a hidden interactive prompt.
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
+    /// Read the new account root keystore passphrase from stdin instead of a hidden interactive prompt.
+    #[arg(long, default_value_t = false)]
+    pub root_passphrase_stdin: bool,
+
+    /// Read a fresh TOTP code from stdin to obtain a step-up assertion before registering root identity.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
+/// Arguments for `veil identity show`.
+#[derive(Debug, Args)]
+pub struct IdentityShowArgs {}
+
+/// Arguments for `veil identity pin`.
+#[derive(Debug, Args)]
+pub struct IdentityPinArgs {
+    /// Target user identifier to pin.
+    #[arg(long)]
+    pub user_id: String,
+
+    /// Expected 64-character hex SHA-256 fingerprint of the target user's `RPK_u` verified out-of-band.
+    #[arg(long)]
+    pub root_fingerprint: String,
+
+    /// Optional workspace scope for online cross-user directory lookup.
+    #[arg(long)]
+    pub workspace_id: Option<String>,
+
+    /// Optional Base64-encoded 32-byte `RPK_u` for offline out-of-band pre-invite pinning.
+    #[arg(long)]
+    pub root_public_key_b64: Option<String>,
+
+    /// Override the active local device identifier for online cross-user lookup.
+    #[arg(long)]
+    pub device_id: Option<String>,
+
+    /// Read the local device keystore passphrase from stdin (when online cross-user lookup requires `DPoP`).
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
+    /// Read a fresh TOTP code from stdin when online cross-user lookup requires step-up.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
+/// Arguments for `veil identity recover`.
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct IdentityRecoverArgs {
+    /// Optional newly enrolled `pending_approval` device identifier to activate during recovery
+    /// (atomically revoking all lost active devices on single-device-loss recovery).
+    #[arg(long)]
+    pub activate_device: Option<String>,
+
+    /// Overwrite an existing local encrypted root keystore if present.
+    #[arg(long, default_value_t = false)]
+    pub force: bool,
+
+    /// Read the offline Bech32m Recovery Key (`veilrec1...`) from stdin instead of a hidden prompt.
+    #[arg(long, default_value_t = false)]
+    pub recovery_key_stdin: bool,
+
+    /// Read the local device keystore passphrase from stdin (required when `--activate-device` is set).
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
+    /// Read the new account root keystore passphrase from stdin instead of a hidden interactive prompt.
+    #[arg(long, default_value_t = false)]
+    pub root_passphrase_stdin: bool,
+
+    /// Read a fresh TOTP code from stdin when `--activate-device` requires step-up.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
 /// Arguments for `veil device`.
 #[derive(Debug, Args)]
 pub struct DeviceArgs {
@@ -429,8 +581,14 @@ pub struct DeviceArgs {
 /// Subcommands under `veil device`.
 #[derive(Debug, Subcommand)]
 pub enum DeviceCommand {
-    /// Generate an X25519 keypair, enroll ONLY the public key, and seal the private key locally.
+    /// Generate an X25519/PQ keypair, enroll ONLY the public key, and seal the private key locally.
     Enroll(DeviceEnrollArgs),
+
+    /// Initialize Epic `#124` out-of-band device pairing (enroll `pending_approval` if needed and display SAS/digest).
+    PairInit(DevicePairInitArgs),
+
+    /// Approve a `pending_approval` device after verifying its `#124` SAS/digest and signing the next `DeviceRosterStatement`.
+    PairApprove(DevicePairApproveArgs),
 
     /// List device public keys registered for the active account.
     List,
@@ -461,6 +619,58 @@ pub struct DeviceEnrollArgs {
     pub passphrase_stdin: bool,
 
     /// Read a fresh TOTP code from stdin to obtain a step-up assertion before enrolling.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
+/// Arguments for `veil device pair-init`.
+#[derive(Debug, Args)]
+pub struct DevicePairInitArgs {
+    /// Opaque device identifier to enroll/pair.
+    #[arg(long)]
+    pub device_id: String,
+
+    /// Optional human-readable non-secret label for this device.
+    #[arg(long)]
+    pub label: Option<String>,
+
+    /// Read the local keystore encryption passphrase from stdin instead of a hidden interactive prompt.
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
+    /// Read a fresh TOTP code from stdin to obtain a step-up assertion before enrolling.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
+/// Arguments for `veil device pair-approve`.
+#[derive(Debug, Args)]
+pub struct DevicePairApproveArgs {
+    /// Pending device identifier to approve into the signed device roster.
+    #[arg(long)]
+    pub device_id: String,
+
+    /// 8×4 Base32 Epic `#124` pairing SAS verified out-of-band on the new device.
+    #[arg(long)]
+    pub sas: Option<String>,
+
+    /// 64-character hex Epic `#124` pairing digest (QR payload) verified out-of-band.
+    #[arg(long)]
+    pub pairing_digest: Option<String>,
+
+    /// Override the active local caller device identifier used to sign the `DPoP` request proof.
+    #[arg(long)]
+    pub caller_device_id: Option<String>,
+
+    /// Read the local caller device keystore passphrase from stdin instead of a hidden prompt.
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
+    /// Read the local account root keystore passphrase from stdin instead of a hidden prompt.
+    #[arg(long, default_value_t = false)]
+    pub root_passphrase_stdin: bool,
+
+    /// Read a fresh TOTP code from stdin to obtain a step-up assertion before approving.
     #[arg(long, default_value_t = false)]
     pub totp_stdin: bool,
 }
@@ -524,6 +734,7 @@ pub enum WorkspaceCommand {
 
 /// Arguments for `veil workspace create`.
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct WorkspaceCreateArgs {
     /// Client-side plaintext display name stored strictly inside the encrypted `WorkspaceManifest`.
     #[arg(long)]
@@ -549,6 +760,10 @@ pub struct WorkspaceCreateArgs {
     /// Read the local device keystore passphrase from stdin (required for v3 `DPoP` keystores).
     #[arg(long, alias = "password-stdin", default_value_t = false)]
     pub passphrase_stdin: bool,
+
+    /// Read the local account root keystore passphrase from stdin when signing genesis workspace authority.
+    #[arg(long, default_value_t = false)]
+    pub root_passphrase_stdin: bool,
 
     /// Read a fresh TOTP code from stdin to obtain a step-up assertion.
     #[arg(long, default_value_t = false)]
@@ -597,6 +812,7 @@ pub struct WorkspaceStatusArgs {
 
 /// Arguments for `veil workspace add-member`.
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct WorkspaceAddMemberArgs {
     /// Opaque workspace identifier (`ws_<uuid-v4>` or `ws_<64-hex>`).
     #[arg(long)]
@@ -619,9 +835,18 @@ pub struct WorkspaceAddMemberArgs {
     #[arg(long)]
     pub device_id: Option<String>,
 
+    /// Optional Base64-encoded 32-byte Ed25519 root public key (`RPK_u`) of the new member
+    /// for signed workspace authority onboarding (when not already pinned in `IdentityPinStore`).
+    #[arg(long)]
+    pub member_root_pk: Option<String>,
+
     /// Read the local keystore encryption passphrase from stdin instead of a hidden interactive prompt.
     #[arg(long, alias = "password-stdin", default_value_t = false)]
     pub passphrase_stdin: bool,
+
+    /// Read the local account root keystore passphrase from stdin when signing updated workspace authority.
+    #[arg(long, default_value_t = false)]
+    pub root_passphrase_stdin: bool,
 
     /// Read a fresh TOTP code from stdin to obtain a step-up assertion.
     #[arg(long, default_value_t = false)]
@@ -663,6 +888,7 @@ pub struct WorkspaceAddDeviceArgs {
 
 /// Arguments for `veil workspace rotate-wkek` (alias `remove-member`).
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct WorkspaceRotateWkekArgs {
     /// Opaque workspace identifier (`ws_<uuid-v4>` or `ws_<64-hex>`).
     #[arg(long)]
@@ -681,6 +907,11 @@ pub struct WorkspaceRotateWkekArgs {
     #[arg(long, default_value_t = false)]
     pub require_pq: bool,
 
+    /// Explicitly confirm rotation of a stale WKEK epoch signed by a device that has since been
+    /// revoked (ADR-005 §3.2.3 Path B; `key_chain` continuity is ALWAYS verified regardless).
+    #[arg(long, default_value_t = false)]
+    pub confirm_revoked_signer: bool,
+
     /// Override the active local device identifier.
     #[arg(long)]
     pub device_id: Option<String>,
@@ -688,6 +919,10 @@ pub struct WorkspaceRotateWkekArgs {
     /// Read the local keystore encryption passphrase from stdin instead of a hidden interactive prompt.
     #[arg(long, alias = "password-stdin", default_value_t = false)]
     pub passphrase_stdin: bool,
+
+    /// Read the local account root keystore passphrase from stdin when signing member-removal authority.
+    #[arg(long, default_value_t = false)]
+    pub root_passphrase_stdin: bool,
 
     /// Read a fresh TOTP code from stdin to obtain a step-up assertion.
     #[arg(long, default_value_t = false)]
@@ -1823,54 +2058,78 @@ where
                 let _ = commands::totp::verify(&mut ctx, code_args).await?;
             }
         },
+        Commands::Identity(id_args) => match &id_args.command {
+            IdentityCommand::Init(init_args) => {
+                let _ = Box::pin(commands::identity::init(&mut ctx, init_args)).await?;
+            }
+            IdentityCommand::Show(show_args) => {
+                let _ = Box::pin(commands::identity::show(&mut ctx, show_args)).await?;
+            }
+            IdentityCommand::Pin(pin_args) => {
+                let _ = Box::pin(commands::identity::pin(&mut ctx, pin_args)).await?;
+            }
+            IdentityCommand::Recover(recover_args) => {
+                let _ = Box::pin(commands::identity::recover(&mut ctx, recover_args)).await?;
+            }
+        },
         Commands::Device(dev_args) => match &dev_args.command {
             DeviceCommand::Enroll(enroll_args) => {
-                let _ = commands::device::enroll(&mut ctx, enroll_args).await?;
+                let _ = Box::pin(commands::device::enroll(&mut ctx, enroll_args)).await?;
+            }
+            DeviceCommand::PairInit(pair_init_args) => {
+                let _ = Box::pin(commands::device::pair_init(&mut ctx, pair_init_args)).await?;
+            }
+            DeviceCommand::PairApprove(pair_approve_args) => {
+                let _ =
+                    Box::pin(commands::device::pair_approve(&mut ctx, pair_approve_args)).await?;
             }
             DeviceCommand::List => {
-                let _ = commands::device::list(&mut ctx).await?;
+                let _ = Box::pin(commands::device::list(&mut ctx)).await?;
             }
             DeviceCommand::Revoke(revoke_args) => {
-                let _ = commands::device::revoke(&mut ctx, revoke_args).await?;
+                let _ = Box::pin(commands::device::revoke(&mut ctx, revoke_args)).await?;
             }
         },
         Commands::Workspace(ws_args) => match &ws_args.command {
             WorkspaceCommand::Create(create_args) => {
-                let _ = commands::workspace::create(&mut ctx, create_args).await?;
+                let _ = Box::pin(commands::workspace::create(&mut ctx, create_args)).await?;
             }
             WorkspaceCommand::Mount(mount_args) => {
-                let _ = commands::workspace::mount(&mut ctx, mount_args).await?;
+                let _ = Box::pin(commands::workspace::mount(&mut ctx, mount_args)).await?;
             }
             WorkspaceCommand::Status(status_args) => {
-                let _ = commands::workspace::status(&mut ctx, status_args).await?;
+                let _ = Box::pin(commands::workspace::status(&mut ctx, status_args)).await?;
             }
             WorkspaceCommand::AddMember(add_member_args) => {
-                let _ = commands::workspace::add_member(&mut ctx, add_member_args).await?;
+                let _ =
+                    Box::pin(commands::workspace::add_member(&mut ctx, add_member_args)).await?;
             }
             WorkspaceCommand::AddDevice(add_device_args) => {
-                let _ = commands::workspace::add_device(&mut ctx, add_device_args).await?;
+                let _ =
+                    Box::pin(commands::workspace::add_device(&mut ctx, add_device_args)).await?;
             }
             WorkspaceCommand::RotateWkek(rotate_args) => {
-                let _ = commands::workspace::rotate_wkek(&mut ctx, rotate_args).await?;
+                let _ = Box::pin(commands::workspace::rotate_wkek(&mut ctx, rotate_args)).await?;
             }
             WorkspaceCommand::RotateAll(rotate_all_args) => {
-                let _ = commands::workspace::rotate_all(&mut ctx, rotate_all_args).await?;
+                let _ =
+                    Box::pin(commands::workspace::rotate_all(&mut ctx, rotate_all_args)).await?;
             }
         },
         Commands::Encrypt(args) => {
-            let _ = commands::documents::encrypt(&mut ctx, args).await?;
+            let _ = Box::pin(commands::documents::encrypt(&mut ctx, args)).await?;
         }
         Commands::List(args) => {
-            let _ = commands::documents::list(&mut ctx, args).await?;
+            let _ = Box::pin(commands::documents::list(&mut ctx, args)).await?;
         }
         Commands::Open(args) => {
-            let _ = commands::documents::open(&mut ctx, args).await?;
+            let _ = Box::pin(commands::documents::open(&mut ctx, args)).await?;
         }
         Commands::Update(args) => {
-            let _ = commands::documents::update(&mut ctx, args).await?;
+            let _ = Box::pin(commands::documents::update(&mut ctx, args)).await?;
         }
         Commands::Share(args) => {
-            let _ = commands::documents::share(&mut ctx, args).await?;
+            let _ = Box::pin(commands::documents::share(&mut ctx, args)).await?;
         }
         Commands::Status => {}
     }
@@ -1883,6 +2142,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn clap_rejects_password_and_passphrase_argv_flags() {
         // Security invariant: passwords and passphrases must NEVER be accepted via argv.
         assert!(
@@ -1912,6 +2172,37 @@ mod tests {
                 "--device-id",
                 "dev_01",
                 "--passphrase",
+                "leak"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["veil", "identity", "init", "--root-passphrase", "leak"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "veil",
+                "identity",
+                "recover",
+                "--recovery-key",
+                "veilrec1leak"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["veil", "identity", "recover", "--root-passphrase", "leak"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "veil",
+                "device",
+                "pair-approve",
+                "--device-id",
+                "dev_02",
+                "--sas",
+                "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH",
+                "--root-passphrase",
                 "leak"
             ])
             .is_err()

@@ -199,6 +199,38 @@ pub fn scrub_stack_frame() {
     std::hint::black_box(&scratch);
 }
 
+/// Runs HKDF-SHA256 extract + expand directly into `output`, zeroizing the intermediate PRK
+/// and scrubbing the active stack frame immediately before returning.
+pub(crate) fn hkdf_sha256_into(
+    ikm: &[u8],
+    salt: Option<&[u8]>,
+    info: &[u8],
+    output: &mut [u8],
+) -> Result<(), CryptoError> {
+    if ikm.is_empty() {
+        return Err(CryptoError::KeyDerivationFailed(
+            "input key material must not be empty".to_owned(),
+        ));
+    }
+    if output.is_empty() || output.len() > MAX_HKDF_OUTPUT_LEN {
+        return Err(CryptoError::KeyDerivationFailed(format!(
+            "HKDF output length {} is out of range 1..={MAX_HKDF_OUTPUT_LEN}",
+            output.len()
+        )));
+    }
+
+    let expand_res = {
+        let (mut prk, hkdf) = Hkdf::<Sha256>::extract(salt, ikm);
+        let res = hkdf.expand(info, output);
+        prk.as_mut_slice().zeroize();
+        res
+    };
+    scrub_stack_frame();
+    expand_res.map_err(|_| {
+        CryptoError::KeyDerivationFailed("HKDF-SHA256 expand rejected output length".to_owned())
+    })
+}
+
 /// Derives a domain-separated subkey of `output_len` bytes from `input_key_material`
 /// using HKDF-SHA256 directly into a swap-pinned [`SecretBuffer`].
 pub fn derive_subkey(
@@ -208,30 +240,22 @@ pub fn derive_subkey(
     output_len: usize,
     policy: MemoryLockPolicy,
 ) -> Result<SecretBuffer, CryptoError> {
-    let ikm_slice = input_key_material.try_as_slice()?;
-    if ikm_slice.is_empty() {
-        return Err(CryptoError::KeyDerivationFailed(
-            "input key material must not be empty".to_owned(),
-        ));
-    }
-    if output_len == 0 || output_len > MAX_HKDF_OUTPUT_LEN {
-        return Err(CryptoError::KeyDerivationFailed(format!(
-            "HKDF output length {output_len} is out of range 1..={MAX_HKDF_OUTPUT_LEN}"
-        )));
-    }
+    input_key_material.with_lock(|ikm_slice| {
+        if ikm_slice.is_empty() {
+            return Err(CryptoError::KeyDerivationFailed(
+                "input key material must not be empty".to_owned(),
+            ));
+        }
+        if output_len == 0 || output_len > MAX_HKDF_OUTPUT_LEN {
+            return Err(CryptoError::KeyDerivationFailed(format!(
+                "HKDF output length {output_len} is out of range 1..={MAX_HKDF_OUTPUT_LEN}"
+            )));
+        }
 
-    let mut derived = SecretBuffer::zeroed(output_len, policy)?;
-    let expand_res = {
-        let (mut prk, hkdf) = Hkdf::<Sha256>::extract(salt, ikm_slice);
-        let res = hkdf.expand(info, derived.as_mut_slice());
-        prk.as_mut_slice().zeroize();
-        res
-    };
-    scrub_stack_frame();
-    expand_res.map_err(|_| {
-        CryptoError::KeyDerivationFailed("HKDF-SHA256 expand rejected output length".to_owned())
-    })?;
-    Ok(derived)
+        let mut derived = SecretBuffer::zeroed(output_len, policy)?;
+        hkdf_sha256_into(ikm_slice, salt, info, derived.as_mut_slice())?;
+        Ok(derived)
+    })
 }
 
 /// Generates a fresh 256-bit (`KEY_LEN`) cryptographically random symmetric key
@@ -1221,8 +1245,8 @@ impl fmt::Display for KeyWrapAlgorithm {
     }
 }
 
-/// Domain scope bound into the authenticated key envelope header so workspace-level
-/// envelopes and file-level envelopes cannot be substituted for one another.
+/// Domain scope bound into the authenticated key envelope header so workspace-level,
+/// file-level, and identity-root envelopes cannot be substituted for one another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum EnvelopeScope {
@@ -1231,6 +1255,9 @@ pub enum EnvelopeScope {
     /// Wraps a per-document / per-file data-encryption key (DEK).
     #[default]
     File = 2,
+    /// Wraps an account root signing key (`RSK_u`) for explicit Primary Admin Device transfer
+    /// (ADR-005 §2.2, §3.1.5).
+    IdentityRoot = 3,
 }
 
 impl EnvelopeScope {
@@ -1246,6 +1273,7 @@ impl EnvelopeScope {
         match id {
             1 => Some(Self::Workspace),
             2 => Some(Self::File),
+            3 => Some(Self::IdentityRoot),
             _ => None,
         }
     }
@@ -1256,6 +1284,7 @@ impl EnvelopeScope {
         match self {
             Self::Workspace => "workspace",
             Self::File => "file",
+            Self::IdentityRoot => "identity_root",
         }
     }
 }
@@ -1271,7 +1300,7 @@ impl fmt::Display for EnvelopeScope {
 pub struct WrapOptions<'a> {
     /// Asymmetric key-wrapping suite.
     pub algorithm: KeyWrapAlgorithm,
-    /// Target key hierarchy scope (`Workspace` or `File`).
+    /// Target key hierarchy scope (`Workspace`, `File`, or `IdentityRoot`).
     pub scope: EnvelopeScope,
     /// Monotonic key version (`>= 1`) bound into AEAD AAD to prevent version rollback.
     pub key_version: u32,
@@ -1329,7 +1358,7 @@ pub struct WrappedKeyEnvelope {
     pub envelope_version: u16,
     /// Key-wrapping algorithm used to seal the symmetric key.
     pub algorithm: KeyWrapAlgorithm,
-    /// Key hierarchy scope (`Workspace` or `File`), cryptographically bound via AAD.
+    /// Key hierarchy scope (`Workspace`, `File`, or `IdentityRoot`), cryptographically bound via AAD.
     pub scope: EnvelopeScope,
     /// Monotonic key version (`>= 1`) for rollback detection and key rotation.
     pub key_version: u32,
@@ -3350,8 +3379,8 @@ fn validate_expected_id(
     Ok(())
 }
 
-fn append_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
-    let len_u64 = bytes.len() as u64;
+pub(crate) fn append_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let len_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     buf.extend_from_slice(&len_u64.to_be_bytes());
     buf.extend_from_slice(bytes);
 }
@@ -5348,5 +5377,76 @@ mod tests {
             crate::signing::ed25519_sign_with_packed_v3(&packed, b"after-purge"),
             Err(CryptoError::SecretPurged)
         );
+    }
+
+    #[test]
+    fn envelope_scope_identity_root_roundtrip_and_cross_scope_isolation() {
+        assert_eq!(EnvelopeScope::IdentityRoot.id(), 3);
+        assert_eq!(EnvelopeScope::from_id(3), Some(EnvelopeScope::IdentityRoot));
+        assert_eq!(EnvelopeScope::from_id(4), None);
+        assert_eq!(EnvelopeScope::IdentityRoot.as_str(), "identity_root");
+        assert_eq!(EnvelopeScope::IdentityRoot.to_string(), "identity_root");
+
+        let policy = MemoryLockPolicy::BestEffort;
+        let recipient = HybridClientKeyPair::generate(policy).unwrap();
+        let rsk = crate::signing::Ed25519SigningKey::generate(policy).unwrap();
+        let aad = b"veil:rsk-transfer:usr_alice:dev_admin_2";
+
+        let opts = WrapOptions {
+            algorithm: KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+            scope: EnvelopeScope::IdentityRoot,
+            key_version: 1,
+            aad,
+            lock_policy: Some(policy),
+        };
+        let wrapped =
+            wrap_key_hybrid_with_options(rsk.seed_buffer(), recipient.public_key(), opts).unwrap();
+        assert_eq!(wrapped.scope, EnvelopeScope::IdentityRoot);
+
+        let recovered_seed =
+            unwrap_key_hybrid_with_policy(&wrapped, &recipient, aad, policy).unwrap();
+        let recovered_rsk =
+            crate::signing::Ed25519SigningKey::from_secret_buffer(recovered_seed).unwrap();
+        assert_eq!(
+            recovered_rsk.verifying_key().unwrap(),
+            rsk.verifying_key().unwrap()
+        );
+
+        // Mutating scope to Workspace or File MUST fail AEAD authentication.
+        for forged_scope in [EnvelopeScope::Workspace, EnvelopeScope::File] {
+            let mut tampered = wrapped.clone();
+            tampered.scope = forged_scope;
+            assert_eq!(
+                unwrap_key_hybrid_with_policy(&tampered, &recipient, aad, policy),
+                Err(CryptoError::AuthenticationFailed)
+            );
+        }
+
+        // Passing IdentityRoot envelope into WorkspaceKeyEnvelope or FileKeyEnvelope MUST fail closed.
+        let fake_ws_env = WorkspaceKeyEnvelope {
+            format_version: KEY_ENVELOPE_VERSION,
+            workspace_id: "ws_1".to_owned(),
+            recipient_device_id: "dev_1".to_owned(),
+            workspace_key_version: 1,
+            wrapped_key: wrapped.clone(),
+        };
+        assert!(matches!(
+            fake_ws_env.unwrap_hybrid(&recipient, "ws_1", "dev_1", policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+
+        let fake_file_env = FileKeyEnvelope {
+            format_version: KEY_ENVELOPE_VERSION,
+            workspace_id: "ws_1".to_owned(),
+            resource_id: "res_1".to_owned(),
+            recipient_device_id: "dev_1".to_owned(),
+            payload_cipher_suite: CipherSuite::Aes256Gcm,
+            file_key_version: 1,
+            wrapped_key: wrapped,
+        };
+        assert!(matches!(
+            fake_file_env.unwrap_hybrid(&recipient, "ws_1", "res_1", "dev_1", policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
     }
 }
