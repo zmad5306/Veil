@@ -14,10 +14,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
   formatIpcError,
+  isDpopDeviceRevokedError,
+  isSessionEndedError,
+  isStorageConflictError,
   isWorkspaceKeysStaleError,
-  type IpcErrorDto,
   type OpenDocumentSessionDto,
 } from "./ipc.ts";
+import {
+  renderStorageConflictBar,
+  STORAGE_CONFLICT_BANNER_MESSAGE,
+} from "./conflictResolution.ts";
 import {
   formatDraftAutosaveStatusLabel,
   type DraftAutosaveStatusSnapshot,
@@ -155,6 +161,14 @@ export interface EditorSaveControlsCallbacks {
   onRequestCloseTab?: (documentSessionId: string) => void | Promise<void>;
   canRefreshWorkspaceKeys?: () => boolean;
   onRefreshWorkspaceKeys?: () => void;
+  onConflictStateChanged?: (
+    documentSessionId: string,
+    inConflict: boolean,
+  ) => void;
+  onConflictSaveAsCopy?: (documentSessionId: string) => void | Promise<void>;
+  onConflictReloadLatest?: (documentSessionId: string) => void | Promise<void>;
+  onConflictRequestOverwrite?: (documentSessionId: string) => void;
+  onSessionEnded?: (err: unknown) => void;
   runWithJitAuth?: <T>(
     options: JitAuthActionOptions,
     actionFn: () => Promise<T>,
@@ -170,6 +184,10 @@ interface SaveControlsState {
   draftStatus: DraftAutosaveStatusSnapshot | null;
   notice: string | null;
   conflict: string | null;
+  conflictReloadConfirmOpen: boolean;
+  conflictActionBusy: boolean;
+  conflictError: string | null;
+  conflictErrorRequiresKeyRefresh: boolean;
   error: string | null;
   errorRequiresKeyRefresh: boolean;
 }
@@ -183,6 +201,10 @@ export class EditorSaveControlsController {
     draftStatus: null,
     notice: null,
     conflict: null,
+    conflictReloadConfirmOpen: false,
+    conflictActionBusy: false,
+    conflictError: null,
+    conflictErrorRequiresKeyRefresh: false,
     error: null,
     errorRequiresKeyRefresh: false,
   };
@@ -201,6 +223,10 @@ export class EditorSaveControlsController {
     this.state.draftStatus = null;
     this.state.notice = null;
     this.state.conflict = null;
+    this.state.conflictReloadConfirmOpen = false;
+    this.state.conflictActionBusy = false;
+    this.state.conflictError = null;
+    this.state.conflictErrorRequiresKeyRefresh = false;
     this.state.error = null;
     this.state.errorRequiresKeyRefresh = false;
   }
@@ -229,6 +255,10 @@ export class EditorSaveControlsController {
       this.state.draftStatus = null;
       this.state.notice = null;
       this.state.conflict = null;
+      this.state.conflictReloadConfirmOpen = false;
+      this.state.conflictActionBusy = false;
+      this.state.conflictError = null;
+      this.state.conflictErrorRequiresKeyRefresh = false;
       this.state.error = null;
       this.state.errorRequiresKeyRefresh = false;
     }
@@ -249,11 +279,106 @@ export class EditorSaveControlsController {
    * Clears a stale workspace-key save error banner once the workspace keys have been refreshed (M-7).
    */
   clearStaleKeyError(onRender?: () => void): void {
-    if (!this.state.errorRequiresKeyRefresh) {
+    const hadSaveErr = this.state.errorRequiresKeyRefresh;
+    const hadConflictErr = this.state.conflictErrorRequiresKeyRefresh;
+    if (!hadSaveErr && !hadConflictErr) {
       return;
     }
+    if (hadSaveErr) {
+      this.state.error = null;
+      this.state.errorRequiresKeyRefresh = false;
+    }
+    if (hadConflictErr) {
+      this.state.conflictError = null;
+      this.state.conflictErrorRequiresKeyRefresh = false;
+    }
+    onRender?.();
+  }
+
+  /**
+   * Returns `true` when an unresolved storage conflict banner is active.
+   */
+  hasConflict(): boolean {
+    return this.state.conflict !== null;
+  }
+
+  /**
+   * Sets or updates the active conflict state (e.g., when a third concurrent save
+   * races an overwrite attempt) and resets transient reload confirmation state.
+   */
+  setConflictState(
+    message: string = STORAGE_CONFLICT_BANNER_MESSAGE,
+    onRender?: () => void,
+  ): void {
+    this.state.conflict = message;
+    this.state.conflictReloadConfirmOpen = false;
+    this.state.conflictError = null;
+    this.state.conflictErrorRequiresKeyRefresh = false;
     this.state.error = null;
     this.state.errorRequiresKeyRefresh = false;
+    this.state.notice = null;
+    onRender?.();
+  }
+
+  /**
+   * Marks conflict resolution actions (Save as Copy / Reload Latest / Overwrite)
+   * as in-flight so all Save & Conflict controls disable cleanly.
+   */
+  setConflictActionBusy(busy: boolean, onRender?: () => void): void {
+    this.state.conflictActionBusy = busy;
+    onRender?.();
+  }
+
+  /**
+   * Displays an inline error inside the active conflict banner (including optional
+   * stale workspace keys CTA when `requiresKeyRefresh` is true).
+   */
+  setConflictError(
+    message: string | null,
+    requiresKeyRefresh = false,
+    onRender?: () => void,
+  ): void {
+    this.state.conflictError = message;
+    this.state.conflictErrorRequiresKeyRefresh = Boolean(
+      message && requiresKeyRefresh,
+    );
+    onRender?.();
+  }
+
+  /**
+   * Clears the conflict banner cleanly once resolved (Save as Copy, Reload Latest, or Overwrite).
+   */
+  clearConflict(notice?: string | null, onRender?: () => void): void {
+    this.state.conflict = null;
+    this.state.conflictReloadConfirmOpen = false;
+    this.state.conflictActionBusy = false;
+    this.state.conflictError = null;
+    this.state.conflictErrorRequiresKeyRefresh = false;
+    if (notice !== undefined) {
+      this.state.notice = notice;
+    }
+    onRender?.();
+  }
+
+  /**
+   * Updates save controls state cleanly after an explicit conflict overwrite commits.
+   */
+  applyOverwriteSuccess(
+    response: EditorSaveDocumentResponseDto,
+    onRender?: () => void,
+  ): void {
+    this.state.lastSave = response;
+    this.state.draftStatus = null;
+    this.state.error = null;
+    this.state.errorRequiresKeyRefresh = false;
+    this.state.conflict = null;
+    this.state.conflictReloadConfirmOpen = false;
+    this.state.conflictActionBusy = false;
+    this.state.conflictError = null;
+    this.state.conflictErrorRequiresKeyRefresh = false;
+    this.state.notice = response.rotated
+      ? `Overwrote document and rotated encryption key (v${response.document_version}).`
+      : `Overwrote document (v${response.document_version}).`;
     onRender?.();
   }
 
@@ -265,10 +390,10 @@ export class EditorSaveControlsController {
   }
 
   /**
-   * Returns `true` when an atomic save or close IPC call is currently in flight.
+   * Returns `true` when an atomic save, close, or conflict-resolution IPC call is currently in flight.
    */
   isBusy(): boolean {
-    return this.state.busy;
+    return this.state.busy || this.state.conflictActionBusy;
   }
 
   /**
@@ -282,7 +407,7 @@ export class EditorSaveControlsController {
     rotateKey: boolean,
     callbacks: EditorSaveControlsCallbacks,
   ): Promise<EditorSaveDocumentResponseDto | null> {
-    if (this.state.busy) {
+    if (this.isBusy()) {
       return null;
     }
     this.syncDocument(documentSessionId);
@@ -290,6 +415,9 @@ export class EditorSaveControlsController {
       this.state.error = "Vault passphrase must not be empty.";
       this.state.errorRequiresKeyRefresh = false;
       this.state.conflict = null;
+      this.state.conflictReloadConfirmOpen = false;
+      this.state.conflictError = null;
+      this.state.conflictErrorRequiresKeyRefresh = false;
       this.state.notice = null;
       callbacks.onRender();
       return null;
@@ -300,10 +428,18 @@ export class EditorSaveControlsController {
       ...callbacks.ipc,
     };
     const generation = this.generation;
+    const previousConflict = this.state.conflict;
+    const previousConflictError = this.state.conflictError;
+    const previousConflictErrorRequiresKeyRefresh =
+      this.state.conflictErrorRequiresKeyRefresh;
+    const wasInConflict = previousConflict !== null;
     this.state.busy = true;
     this.state.error = null;
     this.state.errorRequiresKeyRefresh = false;
     this.state.conflict = null;
+    this.state.conflictReloadConfirmOpen = false;
+    this.state.conflictError = null;
+    this.state.conflictErrorRequiresKeyRefresh = false;
     this.state.notice = rotateKey
       ? "Encrypting and rotating document key…"
       : "Encrypting and saving…";
@@ -346,9 +482,15 @@ export class EditorSaveControlsController {
       this.state.error = null;
       this.state.errorRequiresKeyRefresh = false;
       this.state.conflict = null;
+      this.state.conflictReloadConfirmOpen = false;
+      this.state.conflictError = null;
+      this.state.conflictErrorRequiresKeyRefresh = false;
       this.state.notice = response.rotated
         ? `Saved and rotated encryption key (v${response.document_version}).`
         : `Saved (v${response.document_version}).`;
+      if (wasInConflict) {
+        callbacks.onConflictStateChanged?.(documentSessionId, false);
+      }
       callbacks.onSaved?.(response);
       return response;
     } catch (err) {
@@ -360,19 +502,46 @@ export class EditorSaveControlsController {
       }
       this.state.notice = null;
       if (isJitAuthCancelledError(err)) {
-        this.state.conflict = null;
+        this.state.conflict = previousConflict;
+        this.state.conflictReloadConfirmOpen = false;
+        this.state.conflictError = previousConflict
+          ? previousConflictError
+          : null;
+        this.state.conflictErrorRequiresKeyRefresh = previousConflict
+          ? previousConflictErrorRequiresKeyRefresh
+          : false;
         this.state.error = null;
         this.state.errorRequiresKeyRefresh = false;
         return null;
       }
+      if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
+        this.state.conflict = null;
+        this.state.conflictReloadConfirmOpen = false;
+        this.state.conflictError = null;
+        this.state.conflictErrorRequiresKeyRefresh = false;
+        this.state.error = formatIpcError(err);
+        this.state.errorRequiresKeyRefresh = false;
+        callbacks.onSessionEnded?.(err);
+        return null;
+      }
       if (isStorageConflictError(err)) {
-        this.state.conflict = `Sync conflict: this document was updated elsewhere (${formatIpcError(err)}). Your local changes have been preserved.`;
+        this.state.conflict = STORAGE_CONFLICT_BANNER_MESSAGE;
+        this.state.conflictReloadConfirmOpen = false;
+        this.state.conflictError = null;
+        this.state.conflictErrorRequiresKeyRefresh = false;
         this.state.error = null;
         this.state.errorRequiresKeyRefresh = false;
+        callbacks.onConflictStateChanged?.(documentSessionId, true);
       } else {
         this.state.conflict = null;
+        this.state.conflictReloadConfirmOpen = false;
+        this.state.conflictError = null;
+        this.state.conflictErrorRequiresKeyRefresh = false;
         this.state.error = formatIpcError(err);
         this.state.errorRequiresKeyRefresh = isWorkspaceKeysStaleError(err);
+        if (wasInConflict) {
+          callbacks.onConflictStateChanged?.(documentSessionId, false);
+        }
       }
       return null;
     } finally {
@@ -393,7 +562,7 @@ export class EditorSaveControlsController {
     documentSessionId: string,
     callbacks: EditorSaveControlsCallbacks,
   ): Promise<EditorIoCloseResponseDto | null> {
-    if (this.state.busy) {
+    if (this.isBusy()) {
       return null;
     }
     const ipc: EditorSaveControlsIpcDeps = {
@@ -448,7 +617,7 @@ export class EditorSaveControlsController {
   ): HTMLElement {
     this.syncDocument(buffer.document_session_id);
 
-    const disabled = parentDisabled || this.state.busy;
+    const disabled = parentDisabled || this.isBusy();
     const wrapper = createEl("div", "editor-save-controls");
     wrapper.setAttribute("data-editor-save-controls", "true");
 
@@ -584,13 +753,66 @@ export class EditorSaveControlsController {
     }
 
     if (this.state.conflict) {
-      const conflict = createEl(
-        "div",
-        "editor-save-banner editor-save-banner-conflict",
-        this.state.conflict,
-      );
-      conflict.setAttribute("data-editor-save-conflict", "true");
-      wrapper.appendChild(conflict);
+      const docId = buffer.document_session_id;
+      const conflictBar = renderStorageConflictBar({
+        busy: disabled,
+        reloadConfirmOpen: this.state.conflictReloadConfirmOpen,
+        message: this.state.conflict,
+        actionError: this.state.conflictError,
+        actionErrorRequiresKeyRefresh: this.state.conflictErrorRequiresKeyRefresh,
+        canRefreshWorkspaceKeys:
+          effectiveCallbacks.canRefreshWorkspaceKeys?.() === true,
+        onSaveAsCopy: () => {
+          if (this.isBusy()) {
+            return;
+          }
+          if (this.state.conflictReloadConfirmOpen) {
+            this.state.conflictReloadConfirmOpen = false;
+            effectiveCallbacks.onRender();
+          }
+          void effectiveCallbacks.onConflictSaveAsCopy?.(docId);
+        },
+        onToggleReloadConfirm: (open) => {
+          if (this.isBusy()) {
+            return;
+          }
+          this.state.conflictReloadConfirmOpen = open;
+          if (open) {
+            this.state.conflictError = null;
+            this.state.conflictErrorRequiresKeyRefresh = false;
+          }
+          effectiveCallbacks.onRender();
+        },
+        onConfirmReloadLatest: () => {
+          if (this.isBusy()) {
+            return;
+          }
+          if (this.state.conflictReloadConfirmOpen) {
+            this.state.conflictReloadConfirmOpen = false;
+            effectiveCallbacks.onRender();
+          }
+          void effectiveCallbacks.onConflictReloadLatest?.(docId);
+        },
+        onRequestOverwrite: () => {
+          if (this.isBusy()) {
+            return;
+          }
+          if (this.state.conflictReloadConfirmOpen) {
+            this.state.conflictReloadConfirmOpen = false;
+            effectiveCallbacks.onRender();
+          }
+          effectiveCallbacks.onConflictRequestOverwrite?.(docId);
+        },
+        onRefreshWorkspaceKeys: effectiveCallbacks.onRefreshWorkspaceKeys
+          ? () => {
+              if (this.isBusy()) {
+                return;
+              }
+              effectiveCallbacks.onRefreshWorkspaceKeys?.();
+            }
+          : undefined,
+      });
+      wrapper.appendChild(conflictBar);
     }
 
     if (this.state.error) {
@@ -620,6 +842,9 @@ export class EditorSaveControlsController {
           "refresh-workspace-keys",
         );
         refreshKeysBtn.addEventListener("click", () => {
+          if (this.isBusy()) {
+            return;
+          }
           effectiveCallbacks.onRefreshWorkspaceKeys?.();
         });
         errEl.appendChild(refreshKeysBtn);
@@ -656,13 +881,7 @@ function createEl<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
-export function isStorageConflictError(err: unknown): boolean {
-  if (typeof err === "object" && err !== null && "code" in err) {
-    const dto = err as Partial<IpcErrorDto>;
-    return dto.code === "storage_conflict";
-  }
-  return false;
-}
+export { isStorageConflictError } from "./ipc.ts";
 
 /**
  * Immediately wipes all save/rotation status and conflict banners

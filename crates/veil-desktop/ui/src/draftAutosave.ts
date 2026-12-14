@@ -73,6 +73,7 @@ interface TrackedAutosaveEntry {
   maxTimer: ReturnType<typeof setTimeout> | null;
   inFlight: boolean;
   pendingRetryAfterInFlight: boolean;
+  conflictPaused: boolean;
   generation: number;
   status: DraftAutosaveStatus;
   updatedAt?: string;
@@ -183,6 +184,7 @@ export class DraftAutosaveManager {
       maxTimer: null,
       inFlight: false,
       pendingRetryAfterInFlight: false,
+      conflictPaused: false,
       generation: 0,
       status: "idle",
       updatedAt: undefined,
@@ -198,6 +200,7 @@ export class DraftAutosaveManager {
     entry.generation += 1;
     this.clearEntryTimers(entry);
     entry.pendingRetryAfterInFlight = false;
+    entry.conflictPaused = false;
     this.entries.delete(documentSessionId);
     this.deps.onStatusChanged(documentSessionId, {
       status: "idle",
@@ -216,12 +219,45 @@ export class DraftAutosaveManager {
       prev.generation += 1;
       this.clearEntryTimers(prev);
       prev.pendingRetryAfterInFlight = false;
+      prev.conflictPaused = false;
       this.entries.delete(oldDocumentSessionId);
     }
     this.registerDocument(newCtx, {
       initialHasLocalDraft:
         options?.preserveHasLocalDraft === false ? false : hadDraft,
     });
+  }
+
+  /**
+   * Pauses or resumes draft autosave for a document while conflict resolution is
+   * active or in-flight. Leaves `hasLocalDraft` intact for crash recovery while
+   * paused, and quietly re-arms when unpaused if the document is still dirty.
+   */
+  public setConflictPaused(documentSessionId: string, paused: boolean): void {
+    const entry = this.entries.get(documentSessionId);
+    if (!entry) {
+      return;
+    }
+    if (paused) {
+      entry.conflictPaused = true;
+      entry.generation += 1;
+      this.clearEntryTimers(entry);
+      entry.pendingRetryAfterInFlight = false;
+      if (entry.status === "saving") {
+        entry.status = entry.hasLocalDraft ? "saved" : "idle";
+        this.emitStatus(documentSessionId, entry);
+      }
+      return;
+    }
+    const wasPaused = entry.conflictPaused;
+    entry.conflictPaused = false;
+    if (wasPaused && entry.ctx.isDirty()) {
+      this.notifyContentEdited(documentSessionId);
+    }
+  }
+
+  public isConflictPaused(documentSessionId: string): boolean {
+    return this.entries.get(documentSessionId)?.conflictPaused ?? false;
   }
 
   public setHasLocalDraft(
@@ -233,6 +269,11 @@ export class DraftAutosaveManager {
       return;
     }
     entry.hasLocalDraft = hasLocalDraft;
+    if (!hasLocalDraft && entry.status === "saved") {
+      entry.status = "idle";
+      entry.updatedAt = undefined;
+      this.emitStatus(documentSessionId, entry);
+    }
   }
 
   public hasLocalDraft(documentSessionId: string): boolean {
@@ -273,6 +314,9 @@ export class DraftAutosaveManager {
   public notifyContentEdited(documentSessionId: string): void {
     const entry = this.entries.get(documentSessionId);
     if (!entry) {
+      return;
+    }
+    if (entry.conflictPaused) {
       return;
     }
     if (!entry.ctx.isEditable() || !this.deps.isTabOpen(documentSessionId)) {
@@ -347,6 +391,7 @@ export class DraftAutosaveManager {
     entry.generation += 1;
     this.clearEntryTimers(entry);
     entry.pendingRetryAfterInFlight = false;
+    entry.conflictPaused = false;
     entry.status = "idle";
     entry.updatedAt = undefined;
     if (options?.clearLocalDraftFlag) {
@@ -366,6 +411,7 @@ export class DraftAutosaveManager {
       entry.generation += 1;
       this.clearEntryTimers(entry);
       entry.pendingRetryAfterInFlight = false;
+      entry.conflictPaused = false;
       entry.status = "idle";
       entry.updatedAt = undefined;
       entry.hasLocalDraft = false;
@@ -385,6 +431,10 @@ export class DraftAutosaveManager {
       return false;
     }
     this.clearEntryTimers(entry);
+
+    if (entry.conflictPaused) {
+      return false;
+    }
 
     if (entry.inFlight) {
       entry.pendingRetryAfterInFlight = true;
@@ -519,7 +569,8 @@ export class DraftAutosaveManager {
   ): boolean {
     if (
       globalGen !== this.teardownGeneration ||
-      this.entries.get(documentSessionId) !== entry
+      this.entries.get(documentSessionId) !== entry ||
+      entry.conflictPaused
     ) {
       return false;
     }

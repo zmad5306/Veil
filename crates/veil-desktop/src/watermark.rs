@@ -983,6 +983,440 @@ impl WatermarkState {
             true,
         )))
     }
+
+    /// Pre-verifies `#44` watermark attestation for an incoming capability claim (for example
+    /// during `reload_document_session` or `force_overwrite_document_session`) STRICTLY BEFORE
+    /// mutating `ActiveDocumentSession` or `verified_documents` (`H-3` / `M-3`).
+    ///
+    /// If `/v1/auth/me` fails transiently or rejects an escalated mandatory watermark, this
+    /// returns `Err` cleanly pre-commit so the user's open dirty session and worker remain intact.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn prepare_document_watermark_spec_for_claim(
+        &self,
+        state: &DesktopAppState,
+        document_session_id: Uuid,
+        candidate: &CandidateWatermarkClaim,
+        force_refresh: bool,
+    ) -> Result<PreparedDocumentWatermark, DesktopError> {
+        let start_epoch = self.purge_epoch.load(Ordering::SeqCst);
+        let (expected_session_id, mut candidate_doc) =
+            state.document_session_summary(document_session_id)?;
+        let (expected_user_id, expected_username) =
+            state.authenticated_session_identity(expected_session_id)?;
+
+        if let Some(reason) = self.fail_closed_reason(document_session_id) {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "watermark fail-closed tripped for document: {reason}"
+            )));
+        }
+
+        candidate_doc.claim_id = candidate.claim_id;
+        candidate_doc.access_mode = candidate.access_mode;
+        candidate_doc.watermark_required = candidate.watermark_required;
+        candidate_doc
+            .watermark_label
+            .clone_from(&candidate.watermark_label);
+        candidate_doc.claim_expires_at = candidate.claim_expires_at;
+
+        if !force_refresh {
+            let now = state.now();
+            let cached_snap = {
+                let guard = lock_unpoisoned(&self.inner);
+                if let Some(reason) = guard.fail_closed_documents.get(&document_session_id) {
+                    return Err(DesktopError::SecurityPolicyViolation(format!(
+                        "watermark fail-closed tripped for document: {reason}"
+                    )));
+                }
+                match guard.cache.as_ref() {
+                    Some(cached)
+                        if cached.session_id == expected_session_id
+                            && cached.anchored_at.elapsed() < self.cache_ttl
+                            && cached.user_id == expected_user_id
+                            && cached.username == expected_username =>
+                    {
+                        let elapsed = cached.anchored_at.elapsed();
+                        chrono::Duration::from_std(elapsed).ok().and_then(|delta| {
+                            let adjusted_utc = cached.server_time_utc + delta;
+                            if adjusted_utc >= cached.session_expires_at
+                                || now >= cached.session_expires_at
+                                || adjusted_utc >= candidate.claim_expires_at
+                                || now >= candidate.claim_expires_at
+                            {
+                                None
+                            } else {
+                                Some((
+                                    cached.user_id.clone(),
+                                    cached.username.clone(),
+                                    cached.observed_client_ip.clone(),
+                                    cached.server_time_utc,
+                                    cached.session_expires_at,
+                                    cached.anchored_at,
+                                    adjusted_utc,
+                                ))
+                            }
+                        })
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((
+                user_id,
+                username,
+                observed_client_ip,
+                server_time_utc,
+                session_expires_at,
+                anchored_at,
+                adjusted_utc,
+            )) = cached_snap
+            {
+                let _ = self.verify_post_cache_document_session(
+                    state,
+                    document_session_id,
+                    expected_session_id,
+                    start_epoch,
+                    "session changed or purged while preparing cached watermark attestation",
+                )?;
+                ensure_claim_not_expired(&candidate_doc, adjusted_utc)?;
+                ensure_claim_not_expired(&candidate_doc, now)?;
+                let client_ip = observed_client_ip
+                    .clone()
+                    .unwrap_or_else(|| UNAVAILABLE_CLIENT_IP_LABEL.to_owned());
+                let spec = assemble_spec(
+                    &candidate_doc,
+                    expected_session_id,
+                    user_id.clone(),
+                    username.clone(),
+                    client_ip,
+                    observed_client_ip.clone(),
+                    adjusted_utc,
+                    true,
+                );
+                return Ok(PreparedDocumentWatermark {
+                    document_session_id,
+                    expected_session_id,
+                    expected_claim_id: candidate.claim_id,
+                    start_epoch,
+                    spec,
+                    attestation: Some(PreparedWatermarkAttestation {
+                        cache: CachedWatermarkContext {
+                            session_id: expected_session_id,
+                            user_id: user_id.clone(),
+                            username: username.clone(),
+                            observed_client_ip,
+                            server_time_utc,
+                            session_expires_at,
+                            anchored_at,
+                        },
+                        verified: VerifiedDocumentWatermark {
+                            session_id: expected_session_id,
+                            claim_id: candidate.claim_id,
+                            user_id,
+                            username,
+                            server_time_utc,
+                            session_expires_at,
+                            claim_expires_at: candidate.claim_expires_at,
+                            anchored_at,
+                            purge_epoch: start_epoch,
+                            server_verified: true,
+                        },
+                    }),
+                });
+            }
+        }
+
+        match state.fetch_server_session_profile().await {
+            Ok((fetched_session_id, profile)) => {
+                if fetched_session_id != expected_session_id {
+                    self.purge();
+                    return Err(DesktopError::SessionLocked(
+                        "session changed while verifying watermark profile".to_owned(),
+                    ));
+                }
+                if profile.user_id.trim().is_empty() || profile.username.trim().is_empty() {
+                    self.purge();
+                    return Err(DesktopError::SecurityPolicyViolation(
+                        "server session profile returned empty user identity".to_owned(),
+                    ));
+                }
+                let _ = self.verify_post_cache_document_session(
+                    state,
+                    document_session_id,
+                    expected_session_id,
+                    start_epoch,
+                    "session changed while building watermark specification",
+                )?;
+                let observed_client_ip =
+                    normalize_observed_ip(profile.observed_client_ip.as_deref());
+                let client_ip = observed_client_ip
+                    .clone()
+                    .unwrap_or_else(|| UNAVAILABLE_CLIENT_IP_LABEL.to_owned());
+                let anchored_at = Instant::now();
+
+                let Some(server_time_utc) = profile.server_time_utc else {
+                    if candidate.watermark_required {
+                        self.purge();
+                        return Err(DesktopError::SecurityPolicyViolation(
+                            "server did not provide authoritative server_time_utc for required watermark"
+                                .to_owned(),
+                        ));
+                    }
+                    if let Some(reason) = self.fail_closed_reason(document_session_id) {
+                        return Err(DesktopError::SecurityPolicyViolation(format!(
+                            "watermark fail-closed tripped for document: {reason}"
+                        )));
+                    }
+                    if self.purge_epoch.load(Ordering::SeqCst) != start_epoch {
+                        self.purge();
+                        return Err(DesktopError::SessionLocked(
+                            "session purged while building watermark specification".to_owned(),
+                        ));
+                    }
+                    let fallback_utc = state.now();
+                    ensure_claim_not_expired(&candidate_doc, fallback_utc)?;
+                    let spec = assemble_spec(
+                        &candidate_doc,
+                        expected_session_id,
+                        profile.user_id,
+                        profile.username,
+                        client_ip,
+                        observed_client_ip,
+                        fallback_utc,
+                        false,
+                    );
+                    return Ok(PreparedDocumentWatermark {
+                        document_session_id,
+                        expected_session_id,
+                        expected_claim_id: candidate.claim_id,
+                        start_epoch,
+                        spec,
+                        attestation: None,
+                    });
+                };
+
+                if server_time_utc >= profile.expires_at {
+                    self.purge();
+                    return Err(DesktopError::NotAuthenticated(
+                        "authenticated server session has expired".to_owned(),
+                    ));
+                }
+                ensure_claim_not_expired(&candidate_doc, server_time_utc)?;
+
+                let spec = assemble_spec(
+                    &candidate_doc,
+                    expected_session_id,
+                    profile.user_id.clone(),
+                    profile.username.clone(),
+                    client_ip,
+                    observed_client_ip.clone(),
+                    server_time_utc,
+                    true,
+                );
+                Ok(PreparedDocumentWatermark {
+                    document_session_id,
+                    expected_session_id,
+                    expected_claim_id: candidate.claim_id,
+                    start_epoch,
+                    spec,
+                    attestation: Some(PreparedWatermarkAttestation {
+                        cache: CachedWatermarkContext {
+                            session_id: expected_session_id,
+                            user_id: profile.user_id.clone(),
+                            username: profile.username.clone(),
+                            observed_client_ip,
+                            server_time_utc,
+                            session_expires_at: profile.expires_at,
+                            anchored_at,
+                        },
+                        verified: VerifiedDocumentWatermark {
+                            session_id: expected_session_id,
+                            claim_id: candidate.claim_id,
+                            user_id: profile.user_id,
+                            username: profile.username,
+                            server_time_utc,
+                            session_expires_at: profile.expires_at,
+                            claim_expires_at: candidate.claim_expires_at,
+                            anchored_at,
+                            purge_epoch: start_epoch,
+                            server_verified: true,
+                        },
+                    }),
+                })
+            }
+            Err(err) => {
+                if matches!(
+                    err,
+                    DesktopError::Server {
+                        status: 401 | 403,
+                        ..
+                    } | DesktopError::NotAuthenticated(_)
+                        | DesktopError::SessionLocked(_)
+                        | DesktopError::TotpRequired(_)
+                        | DesktopError::SecurityPolicyViolation(_)
+                        | DesktopError::CapabilityDenied(_)
+                ) {
+                    self.purge();
+                    return Err(err);
+                }
+                if self.purge_epoch.load(Ordering::SeqCst) != start_epoch
+                    || state
+                        .authenticated_session_identity(expected_session_id)
+                        .is_err()
+                {
+                    self.purge();
+                    return Err(DesktopError::SessionLocked(
+                        "session changed or purged during watermark check".to_owned(),
+                    ));
+                }
+                if candidate.watermark_required
+                    || matches!(err, DesktopError::DocumentSessionNotFound(_))
+                {
+                    return Err(err);
+                }
+                if !matches!(
+                    err,
+                    DesktopError::Transport(_)
+                        | DesktopError::Server {
+                            status: 500..=599,
+                            ..
+                        }
+                ) {
+                    return Err(err);
+                }
+                let _ = self.verify_post_cache_document_session(
+                    state,
+                    document_session_id,
+                    expected_session_id,
+                    start_epoch,
+                    "session changed or purged during watermark check",
+                )?;
+                let (user_id, username) =
+                    match state.authenticated_session_identity(expected_session_id) {
+                        Ok(identity) => identity,
+                        Err(auth_err) => {
+                            self.purge();
+                            return Err(auth_err);
+                        }
+                    };
+                let fallback_utc = state.now();
+                ensure_claim_not_expired(&candidate_doc, fallback_utc)?;
+                if let Some(reason) = self.fail_closed_reason(document_session_id) {
+                    return Err(DesktopError::SecurityPolicyViolation(format!(
+                        "watermark fail-closed tripped for document: {reason}"
+                    )));
+                }
+                let spec = assemble_spec(
+                    &candidate_doc,
+                    expected_session_id,
+                    user_id,
+                    username,
+                    UNAVAILABLE_CLIENT_IP_LABEL.to_owned(),
+                    None,
+                    fallback_utc,
+                    false,
+                );
+                Ok(PreparedDocumentWatermark {
+                    document_session_id,
+                    expected_session_id,
+                    expected_claim_id: candidate.claim_id,
+                    start_epoch,
+                    spec,
+                    attestation: None,
+                })
+            }
+        }
+    }
+
+    /// Synchronously commits a pre-verified [`PreparedDocumentWatermark`] into `WatermarkState`
+    /// immediately after `ActiveDocumentSession` has committed the matching `claim_id`.
+    pub(crate) fn commit_prepared_document_watermark(
+        &self,
+        state: &DesktopAppState,
+        prepared: PreparedDocumentWatermark,
+    ) -> Result<WatermarkSpecDto, DesktopError> {
+        let verified_doc = self.verify_post_cache_document_session(
+            state,
+            prepared.document_session_id,
+            prepared.expected_session_id,
+            prepared.start_epoch,
+            "session purged or changed while committing prepared watermark attestation",
+        )?;
+        if verified_doc.claim_id != prepared.expected_claim_id {
+            return Err(DesktopError::SecurityPolicyViolation(
+                "document capability claim changed before watermark attestation committed"
+                    .to_owned(),
+            ));
+        }
+
+        if let Some(attestation) = prepared.attestation {
+            {
+                let mut guard = lock_unpoisoned(&self.inner);
+                if let Some(reason) = guard
+                    .fail_closed_documents
+                    .get(&prepared.document_session_id)
+                {
+                    return Err(DesktopError::SecurityPolicyViolation(format!(
+                        "watermark fail-closed tripped for document: {reason}"
+                    )));
+                }
+                if self.purge_epoch.load(Ordering::SeqCst) != prepared.start_epoch {
+                    let _ = guard.cache.take();
+                    guard.verified_documents.clear();
+                    return Err(DesktopError::SessionLocked(
+                        "session purged while committing prepared watermark attestation".to_owned(),
+                    ));
+                }
+                guard.cache = Some(attestation.cache);
+                guard
+                    .verified_documents
+                    .insert(prepared.document_session_id, attestation.verified);
+            }
+            if let Err(err) = self.verify_post_cache_document_session(
+                state,
+                prepared.document_session_id,
+                prepared.expected_session_id,
+                prepared.start_epoch,
+                "session purged or changed while finalizing watermark specification",
+            ) {
+                let _ = lock_unpoisoned(&self.inner)
+                    .verified_documents
+                    .remove(&prepared.document_session_id);
+                return Err(err);
+            }
+        } else if let Some(reason) = self.fail_closed_reason(prepared.document_session_id) {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "watermark fail-closed tripped for document: {reason}"
+            )));
+        }
+
+        Ok(prepared.spec)
+    }
+}
+
+/// Incoming capability-claim parameters used to pre-verify `#44` watermark attestation
+/// strictly before committing an in-place reload or force-overwrite into `ActiveDocumentSession`.
+#[derive(Debug, Clone)]
+pub(crate) struct CandidateWatermarkClaim {
+    pub(crate) claim_id: Uuid,
+    pub(crate) access_mode: CapabilityAccessMode,
+    pub(crate) watermark_required: bool,
+    pub(crate) watermark_label: Option<String>,
+    pub(crate) claim_expires_at: DateTime<Utc>,
+}
+
+struct PreparedWatermarkAttestation {
+    cache: CachedWatermarkContext,
+    verified: VerifiedDocumentWatermark,
+}
+
+/// Pre-verified `#44` watermark specification and attestation awaiting synchronous commit after
+/// `ActiveDocumentSession` commits the matching `claim_id`.
+pub(crate) struct PreparedDocumentWatermark {
+    document_session_id: Uuid,
+    expected_session_id: Uuid,
+    expected_claim_id: Uuid,
+    start_epoch: u64,
+    spec: WatermarkSpecDto,
+    attestation: Option<PreparedWatermarkAttestation>,
 }
 
 /// Latches a document session into fail-closed watermark state in Rust after a runtime

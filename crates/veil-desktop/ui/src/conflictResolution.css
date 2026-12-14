@@ -1,0 +1,144 @@
+/* Shared Conflict Resolution Action Bar & Overwrite Confirmation Modal (Story #193)
+ * Imported centrally in main.ts (`style-src 'self'`).
+ * Strictly semantic var(--...) tokens from styles.css — ZERO bare hex/rgb/rgba literals.
+ */
+
+.conflict-resolution-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.conflict-resolution-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.conflict-resolution-message {
+  margin: 0;
+  font-weight: 500;
+  color: var(--warn-text);
+  flex: 1 1 240px;
+}
+
+.conflict-resolution-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.conflict-reload-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.conflict-reload-confirm-text {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 500;
+  flex: 1 1 220px;
+}
+
+.conflict-reload-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.conflict-resolution-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  font-size: 0.78rem;
+}
+
+.conflict-resolution-error-text {
+  flex: 1 1 200px;
+}
+
+.overwrite-conflict-modal {
+  max-width: 480px;
+}
+
+.overwrite-conflict-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.overwrite-conflict-modal-lead {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--text);
+}
+
+.overwrite-conflict-warning {
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  font-size: 0.82rem;
+  font-weight: 500;
+}
+
+.overwrite-conflict-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  font-size: 0.8rem;
+}
+
+.overwrite-conflict-error-text {
+  flex: 1 1 200px;
+}
+
+.overwrite-conflict-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+@media print {
+  .conflict-resolution-bar,
+  .conflict-resolution-top,
+  .conflict-resolution-actions,
+  .conflict-reload-confirm,
+  .conflict-resolution-error,
+  .overwrite-conflict-modal-backdrop,
+  .overwrite-conflict-modal {
+    display: none !important;
+    visibility: hidden !important;
+  }
+}

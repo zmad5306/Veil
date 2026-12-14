@@ -428,6 +428,12 @@ pub fn join_folder_and_filename(
             "document virtual path depth must be <= {MAX_TREE_DEPTH}"
         )));
     }
+    if virtual_path.len() > veil_crypto::MAX_VIRTUAL_PATH_BYTES {
+        return Err(DesktopError::InvalidInput(format!(
+            "document virtual path exceeds maximum allowed length of {} bytes",
+            veil_crypto::MAX_VIRTUAL_PATH_BYTES
+        )));
+    }
     Ok((normalized_folder, validated_filename, virtual_path))
 }
 
@@ -615,18 +621,18 @@ pub(crate) fn manifest_has_file_prefix_collision(
 }
 
 /// Returns `true` ONLY when `veil-server` returned a confirmed HTTP 4xx rejection
-/// (excluding HTTP `408 Request Timeout`), meaning the server did not commit the
-/// resource/envelopes and deleting the staged `.vblob` cannot orphan committed server
-/// metadata.
+/// (excluding HTTP `408 Request Timeout` and HTTP `429 Too Many Requests`), meaning the server
+/// did not commit the resource/envelopes and deleting the staged `.vblob` cannot orphan committed
+/// server metadata.
 ///
-/// Transport errors, timeouts (including HTTP `408`), I/O errors, serialization errors,
-/// and HTTP 5xx responses are treated as ambiguous outcomes — the staged `.vblob` MUST
-/// be preserved.
+/// Transport errors, timeouts (including HTTP `408`), rate-limit responses (HTTP `429`), I/O
+/// errors, serialization errors, and HTTP 5xx responses are treated as ambiguous outcomes — the
+/// staged `.vblob` MUST be preserved.
 #[must_use]
 pub(crate) const fn is_confirmed_server_rejection(err: &CliError) -> bool {
     matches!(
         err,
-        CliError::Server { status, .. } if *status >= 400 && *status < 500 && *status != 408
+        CliError::Server { status, .. } if *status >= 400 && *status < 500 && !matches!(*status, 408 | 429)
     )
 }
 
@@ -2746,5 +2752,54 @@ mod tests {
         assert!(wkek_probe.is_purged());
 
         server_handle.abort();
+    }
+
+    #[test]
+    fn confirmed_server_rejection_excludes_408_and_429_rate_limit() {
+        assert!(!is_confirmed_server_rejection(&CliError::Server {
+            status: 429,
+            code: "RATE_LIMITED".to_owned(),
+            message: "too many requests".to_owned(),
+            retry_after_seconds: Some(5),
+        }));
+        assert!(!is_confirmed_server_rejection(&CliError::Server {
+            status: 408,
+            code: "REQUEST_TIMEOUT".to_owned(),
+            message: "request timed out".to_owned(),
+            retry_after_seconds: None,
+        }));
+        assert!(!is_confirmed_server_rejection(&CliError::Server {
+            status: 503,
+            code: "SERVICE_UNAVAILABLE".to_owned(),
+            message: "upstream unavailable".to_owned(),
+            retry_after_seconds: None,
+        }));
+        assert!(is_confirmed_server_rejection(&CliError::Server {
+            status: 409,
+            code: "WKEK_EPOCH_STALE".to_owned(),
+            message: "stale workspace key".to_owned(),
+            retry_after_seconds: None,
+        }));
+        assert!(is_confirmed_server_rejection(&CliError::Server {
+            status: 403,
+            code: "CAPABILITY_DENIED".to_owned(),
+            message: "forbidden".to_owned(),
+            retry_after_seconds: None,
+        }));
+    }
+
+    #[test]
+    fn join_folder_and_filename_enforces_max_virtual_path_bytes() {
+        let segment = "a".repeat(180);
+        let deep_folder = format!("/{}", vec![segment.as_str(); 22].join("/"));
+        assert!(deep_folder.len() < veil_crypto::MAX_VIRTUAL_PATH_BYTES);
+        let leaf = format!("{}.txt", "b".repeat(160));
+        assert!(deep_folder.len() + 1 + leaf.len() > veil_crypto::MAX_VIRTUAL_PATH_BYTES);
+
+        let err = join_folder_and_filename(&deep_folder, &leaf).unwrap_err();
+        assert!(
+            matches!(err, DesktopError::InvalidInput(_)),
+            "expected InvalidInput for path exceeding MAX_VIRTUAL_PATH_BYTES, got {err:?}"
+        );
     }
 }

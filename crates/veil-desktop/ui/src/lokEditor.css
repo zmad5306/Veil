@@ -473,6 +473,7 @@
 /* Mandatory DLP Print Suppression */
 @media print {
   .lok-card,
+  .lok-conflict-banner,
   .lok-stale-key-banner,
   .lok-stage-frame,
   .lok-stage-content,

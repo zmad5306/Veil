@@ -80,7 +80,11 @@ pub use crate::editor_io::{
     ChannelPurgeObserver, DEFAULT_ANONYMOUS_PIPE_TIMEOUT, EditorIoChannelMetricsDto,
     EditorIoCloseRequest, EditorIoCloseResponseDto, EditorIoOpenRequest, EditorIoOpenResponseDto,
     EditorIoService, EditorSaveDocumentRequest, EditorSaveDocumentResponseDto, EditorSavePolicy,
-    MemoryTransportKind, parse_optional_cipher_suite, stream_bytes_via_memory_pipe,
+    ForceOverwriteDocumentSessionRequest, ForceOverwriteDocumentSessionResponseDto,
+    MemoryTransportKind, ReloadDocumentSessionRequest, ReloadDocumentSessionResponseDto,
+    SaveDocumentAsCopyRequest, SaveDocumentAsCopyResponseDto,
+    force_overwrite_document_session_inner, parse_optional_cipher_suite,
+    reload_document_session_inner, save_document_as_copy_inner, stream_bytes_via_memory_pipe,
     stream_through_anonymous_stdio_pipe, stream_through_anonymous_stdio_pipe_with_executor,
     stream_through_anonymous_stdio_pipe_with_posture,
     stream_through_anonymous_stdio_pipe_with_timeout,
@@ -369,6 +373,10 @@ pub fn build_app_with_display_protection(
             draft_ipc::list_recoverable_drafts,
             draft_ipc::restore_document_draft,
             draft_ipc::discard_document_draft,
+            // Actionable conflict resolution (#193)
+            ipc::save_document_as_copy,
+            ipc::reload_document_session,
+            ipc::force_overwrite_document_session,
         ])
         .on_window_event(move |window, event| match event {
             WindowEvent::Focused(true)

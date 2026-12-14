@@ -21,10 +21,18 @@
 
 import {
   formatIpcError,
+  isDpopDeviceRevokedError,
+  isSessionEndedError,
+  isStorageConflictError,
   isWorkspaceKeysStaleError,
   WORKSPACE_KEYS_STALE_ERROR_MESSAGE,
   type OpenDocumentSessionDto,
 } from "./ipc.ts";
+import {
+  RELOAD_MOUNT_FAILED_RECOVERY_MESSAGE,
+  renderStorageConflictBar,
+  STORAGE_CONFLICT_BANNER_MESSAGE,
+} from "./conflictResolution.ts";
 import { validateWatermarkSpecForOpen } from "./desktopSecurityGuards.ts";
 import {
   clearCanvas2d,
@@ -110,6 +118,14 @@ export interface LokEditorControllerOptions {
   onWorkspaceKeysStaleError?: (workspaceId: string) => void;
   canRefreshWorkspaceKeys?: () => boolean;
   onRefreshWorkspaceKeys?: (workspaceId: string) => void;
+  onConflictStateChanged?: (
+    documentSessionId: string,
+    inConflict: boolean,
+  ) => void;
+  onConflictSaveAsCopy?: (documentSessionId: string) => void | Promise<void>;
+  onConflictReloadLatest?: (documentSessionId: string) => void | Promise<void>;
+  onConflictRequestOverwrite?: (documentSessionId: string) => void;
+  onSessionEnded?: (err: unknown) => void;
   onDocumentClosed?: (documentSessionId: string) => void;
   onDocumentSaved?: (response: EditorSaveDocumentResponseDto) => void;
   onViewportOpen?: (documentSessionId: string) => void;
@@ -217,6 +233,13 @@ export class LokEditorController {
   private isDirty = false;
   private saveBusy = false;
   private openingBusy = false;
+  private sessionMountFailed = false;
+  private conflictActive = false;
+  private conflictMessage: string | null = null;
+  private conflictReloadConfirmOpen = false;
+  private conflictActionBusy = false;
+  private conflictError: string | null = null;
+  private conflictErrorRequiresKeyRefresh = false;
   private loadSequence = 0;
   private renderGeneration = 0;
   private previewGeneration = 0;
@@ -372,11 +395,7 @@ export class LokEditorController {
     saveRow.appendChild(this.saveRotateBtn);
     saveRow.appendChild(this.saveStatusEl);
     saveRow.appendChild(this.draftStatusPillEl);
-    this.conflictBannerEl = el(
-      "div",
-      "banner banner-error lok-conflict-banner lok-hidden",
-      "",
-    );
+    this.conflictBannerEl = el("div", "lok-conflict-banner lok-hidden");
     this.staleKeyBannerEl = el(
       "div",
       "banner banner-warning lok-stale-key-banner lok-hidden",
@@ -554,6 +573,7 @@ export class LokEditorController {
   isBusy(): boolean {
     return (
       this.saveBusy ||
+      this.conflictActionBusy ||
       this.openingBusy ||
       this.loadingDocumentSessionId !== null
     );
@@ -627,6 +647,10 @@ export class LokEditorController {
 
   isTamperLocked(): boolean {
     return this.watermarkTamperLocked;
+  }
+
+  isSessionMountFailed(): boolean {
+    return this.sessionMountFailed;
   }
 
   /**
@@ -804,6 +828,7 @@ export class LokEditorController {
     options?: {
       closeDocumentSessionOnFailure?: boolean;
       initialDirty?: boolean;
+      preserveConflictOnNonWatermarkFailure?: boolean;
     },
   ): Promise<boolean> {
     const doc = opened.document;
@@ -811,6 +836,14 @@ export class LokEditorController {
     const closeDocSessionOnFailure = Boolean(
       options?.closeDocumentSessionOnFailure,
     );
+    const preserveConflictOnNonWatermarkFailure = Boolean(
+      options?.preserveConflictOnNonWatermarkFailure,
+    );
+    const prevConflictActive = this.conflictActive;
+    const prevConflictActionBusy = this.conflictActionBusy;
+    const prevConflictError = this.conflictError;
+    const prevConflictErrorRequiresKeyRefresh =
+      this.conflictErrorRequiresKeyRefresh;
 
     // Enforce display-protection and mandatory `#44` watermark readiness BEFORE mutating
     // `activeDocument`, unhiding the card, writing `original_filename`, or rendering sheet/slide
@@ -833,6 +866,7 @@ export class LokEditorController {
 
     const seq = ++this.loadSequence;
     this.openingBusy = true;
+    let openSucceeded = false;
     try {
       this.renderGeneration += 1;
       this.previewGeneration += 1;
@@ -853,6 +887,13 @@ export class LokEditorController {
       this.watermarkTamperLocked = false;
       this.isDirty = Boolean(options?.initialDirty);
       this.saveBusy = false;
+      this.sessionMountFailed = false;
+      this.conflictActive = false;
+      this.conflictMessage = null;
+      this.conflictReloadConfirmOpen = false;
+      this.conflictActionBusy = false;
+      this.conflictError = null;
+      this.conflictErrorRequiresKeyRefresh = false;
       this.zoom = 1.0;
       this.scrollXCss = 0;
       this.scrollYCss = 0;
@@ -868,6 +909,7 @@ export class LokEditorController {
       setHidden(this.saveControlsEl, false);
       setHidden(this.ribbon.ribbonEl, false);
       setHidden(this.stageFrameEl, false);
+      this.conflictBannerEl.replaceChildren();
       setHidden(this.conflictBannerEl, true);
       this.staleKeyBannerEl.replaceChildren();
       setHidden(this.staleKeyBannerEl, true);
@@ -885,7 +927,7 @@ export class LokEditorController {
       }
       this.saveStatusEl.textContent = "";
       this.setDraftStatus(null);
-      this.setSaveControlsDisabled(false);
+      this.setSaveControlsDisabled(true);
 
       this.ribbon.configureDocument(
         opened.metadata.doc_type,
@@ -926,8 +968,40 @@ export class LokEditorController {
         await this.attachLokEventListeners(seq);
       } catch (err) {
         if (seq === this.loadSequence) {
-          this.purgeLocalOnly("listener_attach_failed");
-          this.opts.onError?.(formatIpcError(err));
+          if (
+            preserveConflictOnNonWatermarkFailure &&
+            prevConflictActive &&
+            this.isWatermarkGatePassing()
+          ) {
+            this.renderGeneration += 1;
+            this.previewGeneration += 1;
+            this.partRequestSeq += 1;
+            this.detachEventListeners();
+            this.detachPrintAndUnloadGuards();
+            this.scrubVisualBuffersAndStopTimers(
+              "reload_listener_attach_failed",
+            );
+            this.ribbon.scrubAllInputs();
+            this.ribbon.setDisabled(true);
+            setHidden(this.stageFrameEl, true);
+            this.isDirty = false;
+            this.updateDirtyBadge();
+            this.setDraftStatus(null);
+            this.opts.onDirtyChanged?.(docId, false);
+            this.sessionMountFailed = true;
+            this.conflictActive = true;
+            this.conflictMessage = RELOAD_MOUNT_FAILED_RECOVERY_MESSAGE;
+            this.conflictReloadConfirmOpen = false;
+            this.conflictActionBusy = prevConflictActionBusy;
+            this.conflictError = prevConflictError;
+            this.conflictErrorRequiresKeyRefresh =
+              prevConflictErrorRequiresKeyRefresh;
+            this.setSaveControlsDisabled(true);
+            this.renderConflictBanner();
+          } else {
+            this.purgeLocalOnly("listener_attach_failed");
+            this.opts.onError?.(formatIpcError(err));
+          }
         }
         await this.closeOrphanedRustWorkerBestEffort(
           docId,
@@ -990,10 +1064,22 @@ export class LokEditorController {
         return false;
       }
       this.focusCanvas();
+      openSucceeded = true;
       return true;
     } finally {
       if (seq === this.loadSequence) {
         this.openingBusy = false;
+        if (
+          openSucceeded &&
+          !this.watermarkTamperLocked &&
+          !this.sessionMountFailed &&
+          !this.isBusy()
+        ) {
+          this.setSaveControlsDisabled(false);
+        }
+        if (!openSucceeded && this.conflictActive) {
+          this.renderConflictBanner();
+        }
       }
     }
   }
@@ -1021,7 +1107,7 @@ export class LokEditorController {
     this.dirtyBadgeEl.classList.remove("lok-dirty-pill-unsaved");
     this.saveStatusEl.textContent = "";
     this.setDraftStatus(null);
-    this.conflictBannerEl.textContent = "";
+    this.conflictBannerEl.replaceChildren();
     setHidden(this.conflictBannerEl, true);
     this.staleKeyBannerEl.replaceChildren();
     setHidden(this.staleKeyBannerEl, true);
@@ -1039,6 +1125,13 @@ export class LokEditorController {
     this.isDirty = false;
     this.saveBusy = false;
     this.openingBusy = false;
+    this.sessionMountFailed = false;
+    this.conflictActive = false;
+    this.conflictMessage = null;
+    this.conflictReloadConfirmOpen = false;
+    this.conflictActionBusy = false;
+    this.conflictError = null;
+    this.conflictErrorRequiresKeyRefresh = false;
     this.cursorRectTwips = null;
     this.selectionRectsTwips = [];
     this.isComposing = false;
@@ -1565,7 +1658,12 @@ export class LokEditorController {
   }
 
   public triggerSave(rotateKey = false): boolean {
-    if (this.saveBusy || !this.activeDocument || !this.isWatermarkGatePassing()) {
+    if (
+      this.isBusy() ||
+      this.sessionMountFailed ||
+      !this.activeDocument ||
+      !this.isWatermarkGatePassing()
+    ) {
       return false;
     }
     void this.handleSave(rotateKey);
@@ -1573,7 +1671,12 @@ export class LokEditorController {
   }
 
   public async saveDocumentAsync(rotateKey = false): Promise<boolean> {
-    if (this.saveBusy || !this.activeDocument || !this.isWatermarkGatePassing()) {
+    if (
+      this.isBusy() ||
+      this.sessionMountFailed ||
+      !this.activeDocument ||
+      !this.isWatermarkGatePassing()
+    ) {
       return false;
     }
     return this.handleSave(rotateKey);
@@ -1582,9 +1685,174 @@ export class LokEditorController {
   public clearStaleKeyError(): void {
     this.staleKeyBannerEl.replaceChildren();
     setHidden(this.staleKeyBannerEl, true);
+    if (this.conflictErrorRequiresKeyRefresh) {
+      this.conflictError = null;
+      this.conflictErrorRequiresKeyRefresh = false;
+      this.renderConflictBanner();
+    }
     if (this.saveStatusEl.textContent === "Save failed") {
       this.saveStatusEl.textContent = "";
     }
+  }
+
+  public hasConflict(): boolean {
+    return this.conflictActive;
+  }
+
+  public setConflictState(
+    message: string = STORAGE_CONFLICT_BANNER_MESSAGE,
+  ): void {
+    this.conflictActive = true;
+    this.conflictMessage = message;
+    this.conflictReloadConfirmOpen = false;
+    this.conflictError = null;
+    this.conflictErrorRequiresKeyRefresh = false;
+    this.renderConflictBanner();
+  }
+
+  public setConflictActionBusy(busy: boolean): void {
+    this.conflictActionBusy = busy;
+    if (!this.watermarkTamperLocked) {
+      this.setSaveControlsDisabled(this.isBusy() || this.sessionMountFailed);
+    }
+    this.renderConflictBanner();
+  }
+
+  public setConflictError(
+    message: string | null,
+    requiresKeyRefresh = false,
+  ): void {
+    this.conflictError = message;
+    this.conflictErrorRequiresKeyRefresh = Boolean(
+      message && requiresKeyRefresh,
+    );
+    this.renderConflictBanner();
+  }
+
+  public clearConflict(statusText?: string | null): void {
+    this.conflictActive = false;
+    this.conflictMessage = null;
+    this.conflictReloadConfirmOpen = false;
+    this.conflictActionBusy = false;
+    this.conflictError = null;
+    this.conflictErrorRequiresKeyRefresh = false;
+    this.conflictBannerEl.replaceChildren();
+    setHidden(this.conflictBannerEl, true);
+    if (!this.watermarkTamperLocked) {
+      this.setSaveControlsDisabled(this.isBusy() || this.sessionMountFailed);
+    }
+    if (statusText !== undefined) {
+      this.saveStatusEl.textContent = statusText ?? "";
+    }
+  }
+
+  public async applyReloadedDocument(
+    opened: LokOpenDocumentResponseDto,
+    expectedSessionId?: string,
+  ): Promise<boolean> {
+    const ok = await this.openOpenedDocument(opened, expectedSessionId, {
+      closeDocumentSessionOnFailure: false,
+      initialDirty: false,
+      preserveConflictOnNonWatermarkFailure: true,
+    });
+    if (ok) {
+      this.saveStatusEl.textContent = "Reloaded latest version";
+      this.opts.onDirtyChanged?.(opened.document.document_session_id, false);
+    }
+    return ok;
+  }
+
+  public applyOverwriteSuccess(res: EditorSaveDocumentResponseDto): void {
+    this.isDirty = false;
+    this.updateDirtyBadge();
+    this.setDraftStatus(null);
+    this.staleKeyBannerEl.replaceChildren();
+    setHidden(this.staleKeyBannerEl, true);
+    this.clearConflict(
+      res.rotated
+        ? `Overwrote & rotated key (v${res.document_version})`
+        : `Overwrote (v${res.document_version})`,
+    );
+    this.opts.onDirtyChanged?.(res.document_session_id, false);
+  }
+
+  private renderConflictBanner(): void {
+    this.conflictBannerEl.replaceChildren();
+    if (!this.conflictActive || !this.activeDocument) {
+      setHidden(this.conflictBannerEl, true);
+      return;
+    }
+    const docId = this.activeDocument.document_session_id;
+    const workspaceId = this.activeDocument.workspace_id;
+    const disabled =
+      this.saveBusy ||
+      this.conflictActionBusy ||
+      this.openingBusy ||
+      this.watermarkTamperLocked;
+    const bar = renderStorageConflictBar({
+      busy: disabled,
+      reloadConfirmOpen: this.conflictReloadConfirmOpen,
+      reloadOnly: this.sessionMountFailed,
+      message:
+        this.conflictMessage ??
+        (this.sessionMountFailed
+          ? RELOAD_MOUNT_FAILED_RECOVERY_MESSAGE
+          : STORAGE_CONFLICT_BANNER_MESSAGE),
+      actionError: this.conflictError,
+      actionErrorRequiresKeyRefresh: this.conflictErrorRequiresKeyRefresh,
+      canRefreshWorkspaceKeys: this.opts.canRefreshWorkspaceKeys?.() === true,
+      onSaveAsCopy: () => {
+        if (this.isBusy() || this.sessionMountFailed) {
+          return;
+        }
+        if (this.conflictReloadConfirmOpen) {
+          this.conflictReloadConfirmOpen = false;
+          this.renderConflictBanner();
+        }
+        void this.opts.onConflictSaveAsCopy?.(docId);
+      },
+      onToggleReloadConfirm: (open) => {
+        if (this.isBusy()) {
+          return;
+        }
+        this.conflictReloadConfirmOpen = open;
+        if (open) {
+          this.conflictError = null;
+          this.conflictErrorRequiresKeyRefresh = false;
+        }
+        this.renderConflictBanner();
+      },
+      onConfirmReloadLatest: () => {
+        if (this.isBusy()) {
+          return;
+        }
+        if (this.conflictReloadConfirmOpen) {
+          this.conflictReloadConfirmOpen = false;
+          this.renderConflictBanner();
+        }
+        void this.opts.onConflictReloadLatest?.(docId);
+      },
+      onRequestOverwrite: () => {
+        if (this.isBusy() || this.sessionMountFailed) {
+          return;
+        }
+        if (this.conflictReloadConfirmOpen) {
+          this.conflictReloadConfirmOpen = false;
+          this.renderConflictBanner();
+        }
+        this.opts.onConflictRequestOverwrite?.(docId);
+      },
+      onRefreshWorkspaceKeys: this.opts.onRefreshWorkspaceKeys
+        ? () => {
+            if (this.isBusy()) {
+              return;
+            }
+            this.opts.onRefreshWorkspaceKeys?.(workspaceId);
+          }
+        : undefined,
+    });
+    this.conflictBannerEl.appendChild(bar);
+    setHidden(this.conflictBannerEl, false);
   }
 
   private showInlineStaleKeyBanner(workspaceId: string): void {
@@ -1612,15 +1880,31 @@ export class LokEditorController {
   }
 
   private async handleSave(rotateKey: boolean): Promise<boolean> {
-    if (this.saveBusy || !this.activeDocument || !this.isWatermarkGatePassing()) {
+    if (
+      this.isBusy() ||
+      this.sessionMountFailed ||
+      !this.activeDocument ||
+      !this.isWatermarkGatePassing()
+    ) {
       return false;
     }
 
     const seq = this.loadSequence;
     const docId = this.activeDocument.document_session_id;
     const filename = this.activeDocument.original_filename;
+    const wasInConflict = this.conflictActive;
+    const previousConflictMessage = this.conflictMessage;
+    const previousConflictError = this.conflictError;
+    const previousConflictErrorRequiresKeyRefresh =
+      this.conflictErrorRequiresKeyRefresh;
     this.saveBusy = true;
     this.setSaveControlsDisabled(true);
+    this.conflictActive = false;
+    this.conflictMessage = null;
+    this.conflictReloadConfirmOpen = false;
+    this.conflictError = null;
+    this.conflictErrorRequiresKeyRefresh = false;
+    this.conflictBannerEl.replaceChildren();
     setHidden(this.conflictBannerEl, true);
     this.staleKeyBannerEl.replaceChildren();
     setHidden(this.staleKeyBannerEl, true);
@@ -1660,6 +1944,9 @@ export class LokEditorController {
       this.isDirty = false;
       this.updateDirtyBadge();
       this.setDraftStatus(null);
+      if (wasInConflict) {
+        this.opts.onConflictStateChanged?.(docId, false);
+      }
       this.opts.onDirtyChanged?.(docId, false);
       this.saveStatusEl.textContent = resp.rotated
         ? `Saved & key rotated (v${resp.document_version})`
@@ -1675,17 +1962,42 @@ export class LokEditorController {
       }
       if (isJitAuthCancelledError(err)) {
         this.saveStatusEl.textContent = "";
+        if (wasInConflict) {
+          this.conflictActive = true;
+          this.conflictMessage =
+            previousConflictMessage ?? STORAGE_CONFLICT_BANNER_MESSAGE;
+          this.conflictReloadConfirmOpen = false;
+          this.conflictError = previousConflictError;
+          this.conflictErrorRequiresKeyRefresh =
+            previousConflictErrorRequiresKeyRefresh;
+        }
+        return false;
+      }
+      if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
+        this.saveStatusEl.textContent = "Save failed";
+        this.opts.onSessionEnded?.(err);
         return false;
       }
       const msg = formatIpcError(err);
       this.saveStatusEl.textContent = "Save failed";
       if (isWorkspaceKeysStaleError(err)) {
+        if (wasInConflict) {
+          this.opts.onConflictStateChanged?.(docId, false);
+        }
         this.showInlineStaleKeyBanner(this.activeDocument.workspace_id);
         this.opts.onWorkspaceKeysStaleError?.(this.activeDocument.workspace_id);
-      } else if (msg.toLowerCase().includes("conflict")) {
-        this.conflictBannerEl.textContent = `Sync conflict: ${msg}`;
-        setHidden(this.conflictBannerEl, false);
+      } else if (isStorageConflictError(err)) {
+        this.conflictActive = true;
+        this.conflictMessage = STORAGE_CONFLICT_BANNER_MESSAGE;
+        this.conflictReloadConfirmOpen = false;
+        this.conflictError = null;
+        this.conflictErrorRequiresKeyRefresh = false;
+        this.renderConflictBanner();
+        this.opts.onConflictStateChanged?.(docId, true);
       } else {
+        if (wasInConflict) {
+          this.opts.onConflictStateChanged?.(docId, false);
+        }
         this.opts.onError?.(msg);
       }
       return false;
@@ -1695,8 +2007,15 @@ export class LokEditorController {
         this.activeDocument?.document_session_id === docId
       ) {
         this.saveBusy = false;
-        if (!this.watermarkTamperLocked) {
+        if (
+          !this.watermarkTamperLocked &&
+          !this.sessionMountFailed &&
+          !this.isBusy()
+        ) {
           this.setSaveControlsDisabled(false);
+        }
+        if (this.conflictActive) {
+          this.renderConflictBanner();
         }
       }
     }

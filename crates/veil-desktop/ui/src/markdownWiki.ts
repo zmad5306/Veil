@@ -37,6 +37,7 @@ import {
   type EditorIoCloseResponseDto,
   type EditorIoOpenRequest,
   type EditorIoOpenResponseDto,
+  type EditorSaveControlsCallbacks,
   type EditorSaveDocumentRequest,
   type EditorSaveDocumentResponseDto,
 } from "./editorSaveControls.ts";
@@ -213,6 +214,14 @@ export interface MarkdownWikiCallbacks {
   canRefreshWorkspaceKeys?: () => boolean;
   onRefreshWorkspaceKeys?: () => void;
   onWorkspaceKeysStaleError?: (workspaceId: string) => void;
+  onConflictStateChanged?: (
+    documentSessionId: string,
+    inConflict: boolean,
+  ) => void;
+  onConflictSaveAsCopy?: (documentSessionId: string) => void | Promise<void>;
+  onConflictReloadLatest?: (documentSessionId: string) => void | Promise<void>;
+  onConflictRequestOverwrite?: (documentSessionId: string) => void;
+  onSessionEnded?: (err: unknown) => void;
   ipc?: Partial<MarkdownWikiIpcDeps>;
 }
 
@@ -310,6 +319,7 @@ export class MarkdownWikiController {
   private parsedDoc: ParsedMarkdownDocument | null = null;
   private isDirty = false;
   private pendingEditFlush = false;
+  private inFlightEditFlushPromise: Promise<void> | null = null;
   private editDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private loadSequence = 0;
   private editSequence = 0;
@@ -515,6 +525,7 @@ export class MarkdownWikiController {
     }
     this.clearDebounceTimer();
     this.editSequence += 1;
+    this.inFlightEditFlushPromise = null;
     const nextBuffer: EditorBufferDto = {
       ...buffer,
       dirty: true,
@@ -549,8 +560,127 @@ export class MarkdownWikiController {
     return true;
   }
 
+  public hasConflict(): boolean {
+    return this.saveControls.hasConflict();
+  }
+
+  public setConflictState(message?: string): void {
+    this.saveControls.setConflictState(message, () => {
+      if (this.mode === "editable" && this.activeBuffer) {
+        this.renderSaveControls();
+      }
+    });
+  }
+
+  public setConflictActionBusy(busy: boolean): void {
+    this.saveControls.setConflictActionBusy(busy, () => {
+      if (this.mode === "editable" && this.activeBuffer) {
+        this.renderSaveControls();
+      }
+    });
+  }
+
+  public setConflictError(
+    message: string | null,
+    requiresKeyRefresh = false,
+  ): void {
+    this.saveControls.setConflictError(message, requiresKeyRefresh, () => {
+      if (this.mode === "editable" && this.activeBuffer) {
+        this.renderSaveControls();
+      }
+    });
+  }
+
+  public clearConflict(notice?: string | null): void {
+    this.saveControls.clearConflict(notice, () => {
+      if (this.mode === "editable" && this.activeBuffer) {
+        this.renderSaveControls();
+      }
+    });
+  }
+
+  public applyReloadedBuffer(
+    buffer: EditorBufferDto,
+    options?: { watermarkSpec?: WatermarkSpecDto; expectedSessionId?: string },
+  ): boolean {
+    if (this.watermarkFailClosedReason !== null) {
+      return false;
+    }
+    this.clearDebounceTimer();
+    this.editSequence += 1;
+    this.inFlightEditFlushPromise = null;
+    const nextBuffer: EditorBufferDto = {
+      ...buffer,
+      dirty: false,
+    };
+    this.mode = "editable";
+    this.activeDocSessionId = nextBuffer.document_session_id;
+    this.activeBuffer = nextBuffer;
+    this.activeVirtualPath = nextBuffer.virtual_path;
+    if (options?.expectedSessionId !== undefined) {
+      this.expectedSessionId = options.expectedSessionId;
+    }
+    if (options?.watermarkSpec) {
+      this.activeWatermarkSpec = options.watermarkSpec;
+      this.watermarkBadgeEl.textContent = "Watermark verified";
+      this.watermarkBadgeEl.className = "pill pill-ok wiki-watermark-pill";
+    }
+    const nextText =
+      nextBuffer.content.format === "markdown" ||
+      nextBuffer.content.format === "txt"
+        ? nextBuffer.content.text
+        : "";
+    this.draftText = nextText;
+    this.isDirty = false;
+    this.pendingEditFlush = false;
+    this.editorTextareaEl.disabled = false;
+    this.editorTextareaEl.value = nextText;
+    this.staleKeyBannerEl.replaceChildren();
+    this.staleKeyBannerEl.classList.add("wiki-hidden");
+    this.saveControls.syncDocument(nextBuffer.document_session_id);
+    this.saveControls.clearConflict("Reloaded latest saved version.");
+    this.saveControls.clearStaleKeyError();
+    this.saveControls.setDraftStatus(null);
+    this.parseAndCacheCurrentPage();
+    this.renderAllPanes();
+    this.callbacks.onViewportOpen?.(nextBuffer.document_session_id);
+    this.callbacks.onDirtyChanged?.(nextBuffer.document_session_id, false);
+    return true;
+  }
+
+  public applyOverwriteSuccess(res: EditorSaveDocumentResponseDto): void {
+    this.clearDebounceTimer();
+    this.editSequence += 1;
+    this.inFlightEditFlushPromise = null;
+    this.isDirty = false;
+    this.pendingEditFlush = false;
+    if (
+      this.activeBuffer &&
+      this.activeBuffer.document_session_id === res.document_session_id
+    ) {
+      this.activeBuffer = {
+        ...this.activeBuffer,
+        dirty: false,
+        plaintext_bytes: res.plaintext_bytes,
+        plaintext_sha256: res.plaintext_sha256,
+        modified_at: res.modified_at,
+      };
+    }
+    this.staleKeyBannerEl.replaceChildren();
+    this.staleKeyBannerEl.classList.add("wiki-hidden");
+    this.saveControls.applyOverwriteSuccess(res);
+    this.callbacks.onDirtyChanged?.(res.document_session_id, false);
+    if (this.mode === "editable" && this.activeBuffer) {
+      this.renderSaveControls();
+    }
+  }
+
   public getDraftText(): string {
     return this.draftText;
+  }
+
+  public getActiveBufferFormat(): EditorBufferDto["content"]["format"] | null {
+    return this.activeBuffer?.content.format ?? null;
   }
 
   public getFailClosedReason(): string | null {
@@ -685,6 +815,7 @@ export class MarkdownWikiController {
     this.clearDebounceTimer();
     this.loadSequence += 1;
     this.editSequence += 1;
+    this.inFlightEditFlushPromise = null;
 
     this.mode = "editable";
     this.loadingMode = null;
@@ -890,32 +1021,82 @@ export class MarkdownWikiController {
 
   public async flushPendingEdit(): Promise<void> {
     this.clearDebounceTimer();
-    if (
-      this.mode !== "editable" ||
-      !this.activeDocSessionId ||
-      !this.pendingEditFlush
-    ) {
+    const targetDocId = this.activeDocSessionId;
+    const startLoadSeq = this.loadSequence;
+    if (this.mode !== "editable" || !targetDocId) {
       return;
     }
-    const docId = this.activeDocSessionId;
-    const textSnapshot = this.draftText;
-    const seq = ++this.editSequence;
-    this.pendingEditFlush = false;
-    try {
-      const updated = await this.ipc.editorApplyEdit({
-        document_session_id: docId,
-        operation: { op: "replace_text", text: textSnapshot },
-      });
-      if (seq === this.editSequence && this.activeDocSessionId === docId) {
-        this.activeBuffer = updated;
-        this.isDirty = updated.dirty;
-        this.renderSaveControls();
+
+    while (true) {
+      this.clearDebounceTimer();
+      if (
+        this.mode !== "editable" ||
+        this.activeDocSessionId !== targetDocId ||
+        this.loadSequence !== startLoadSeq
+      ) {
+        return;
       }
-    } catch (err) {
-      if (seq === this.editSequence && this.activeDocSessionId === docId) {
-        this.pendingEditFlush = true;
+
+      if (this.inFlightEditFlushPromise) {
+        const prior = this.inFlightEditFlushPromise;
+        try {
+          await prior;
+        } catch (err) {
+          if (
+            this.mode !== "editable" ||
+            this.activeDocSessionId !== targetDocId ||
+            this.loadSequence !== startLoadSeq ||
+            !this.pendingEditFlush
+          ) {
+            return;
+          }
+          throw err;
+        }
+        continue;
       }
-      throw err;
+
+      if (!this.pendingEditFlush) {
+        return;
+      }
+
+      const textSnapshot = this.draftText;
+      const seq = ++this.editSequence;
+      this.pendingEditFlush = false;
+      const flushPromise = (async () => {
+        try {
+          const updated = await this.ipc.editorApplyEdit({
+            document_session_id: targetDocId,
+            operation: { op: "replace_text", text: textSnapshot },
+          });
+          if (
+            seq === this.editSequence &&
+            this.activeDocSessionId === targetDocId &&
+            this.loadSequence === startLoadSeq &&
+            !this.pendingEditFlush
+          ) {
+            this.activeBuffer = updated;
+            this.isDirty = updated.dirty;
+            this.renderSaveControls();
+          }
+        } catch (err) {
+          if (
+            seq === this.editSequence &&
+            this.activeDocSessionId === targetDocId &&
+            this.loadSequence === startLoadSeq
+          ) {
+            this.pendingEditFlush = true;
+          }
+          throw err;
+        }
+      })();
+      this.inFlightEditFlushPromise = flushPromise;
+      try {
+        await flushPromise;
+      } finally {
+        if (this.inFlightEditFlushPromise === flushPromise) {
+          this.inFlightEditFlushPromise = null;
+        }
+      }
     }
   }
 
@@ -988,6 +1169,7 @@ export class MarkdownWikiController {
     this.mode = null;
     this.isDirty = false;
     this.pendingEditFlush = false;
+    this.inFlightEditFlushPromise = null;
     this.pendingPrompt = null;
     this.linkPickerOpen = false;
     this.linkPickerFilter = "";
@@ -1319,6 +1501,74 @@ export class MarkdownWikiController {
     return count;
   }
 
+  private buildSaveControlsCallbacks(
+    showCloseButton?: boolean,
+  ): EditorSaveControlsCallbacks {
+    let saveEditSeq: number | null = null;
+    return {
+      expectedSessionId: this.expectedSessionId,
+      documentLabel: this.resolveCurrentPageTitle(),
+      ...(showCloseButton !== undefined ? { showCloseButton } : {}),
+      onRender: () => {
+        this.renderSaveControls();
+      },
+      runWithJitAuth: this.callbacks.runWithJitAuth,
+      onSaved: (res) => {
+        const hasPendingConcurrentEdit =
+          this.pendingEditFlush ||
+          this.inFlightEditFlushPromise !== null ||
+          (saveEditSeq !== null && this.editSequence !== saveEditSeq);
+        saveEditSeq = null;
+        if (!hasPendingConcurrentEdit) {
+          this.isDirty = false;
+          this.pendingEditFlush = false;
+        }
+        if (this.activeBuffer) {
+          this.activeBuffer = {
+            ...this.activeBuffer,
+            dirty: hasPendingConcurrentEdit,
+            plaintext_bytes: res.plaintext_bytes,
+            plaintext_sha256: res.plaintext_sha256,
+            modified_at: res.modified_at,
+          };
+        }
+        if (!hasPendingConcurrentEdit) {
+          this.callbacks.onDirtyChanged?.(res.document_session_id, false);
+        }
+        this.callbacks.onDocumentSaved?.(res);
+        this.renderSaveControls();
+      },
+      onBeforeClose: () => {
+        this.purgeLocalOnly("editor_save_bar_close", false);
+      },
+      onClosed: (closedDocId) => {
+        this.callbacks.onDocumentClosed?.(closedDocId);
+      },
+      onRequestCloseTab: this.callbacks.onRequestCloseTab,
+      canRefreshWorkspaceKeys: this.callbacks.canRefreshWorkspaceKeys,
+      onRefreshWorkspaceKeys: this.callbacks.onRefreshWorkspaceKeys,
+      onConflictStateChanged: this.callbacks.onConflictStateChanged,
+      onConflictSaveAsCopy: this.callbacks.onConflictSaveAsCopy,
+      onConflictReloadLatest: this.callbacks.onConflictReloadLatest,
+      onConflictRequestOverwrite: this.callbacks.onConflictRequestOverwrite,
+      onSessionEnded: this.callbacks.onSessionEnded,
+      ipc: {
+        editorIoSaveDocument: async (req) => {
+          saveEditSeq = null;
+          await this.flushPendingEdit();
+          saveEditSeq = this.editSequence;
+          try {
+            return await this.ipc.editorIoSaveDocument(req);
+          } catch (err) {
+            saveEditSeq = null;
+            throw err;
+          }
+        },
+        editorIoCloseDocument: (req) => this.ipc.editorIoCloseDocument(req),
+      },
+    };
+  }
+
   public async saveDocumentAsync(rotateKey = false): Promise<boolean> {
     if (
       this.mode !== "editable" ||
@@ -1334,45 +1584,7 @@ export class MarkdownWikiController {
       docId,
       undefined,
       rotateKey,
-      {
-        expectedSessionId: this.expectedSessionId,
-        documentLabel: this.resolveCurrentPageTitle(),
-        onRender: () => {
-          this.renderSaveControls();
-        },
-        runWithJitAuth: this.callbacks.runWithJitAuth,
-        onSaved: (res) => {
-          this.isDirty = false;
-          this.pendingEditFlush = false;
-          if (this.activeBuffer) {
-            this.activeBuffer = {
-              ...this.activeBuffer,
-              dirty: false,
-              plaintext_bytes: res.plaintext_bytes,
-              plaintext_sha256: res.plaintext_sha256,
-              modified_at: res.modified_at,
-            };
-          }
-          this.callbacks.onDirtyChanged?.(res.document_session_id, false);
-          this.callbacks.onDocumentSaved?.(res);
-          this.renderSaveControls();
-        },
-        onBeforeClose: () => {
-          this.purgeLocalOnly("editor_save_bar_close", false);
-        },
-        onClosed: (closedDocId) => {
-          this.callbacks.onDocumentClosed?.(closedDocId);
-        },
-        canRefreshWorkspaceKeys: this.callbacks.canRefreshWorkspaceKeys,
-        onRefreshWorkspaceKeys: this.callbacks.onRefreshWorkspaceKeys,
-        ipc: {
-          editorIoSaveDocument: async (req) => {
-            await this.flushPendingEdit();
-            return this.ipc.editorIoSaveDocument(req);
-          },
-          editorIoCloseDocument: (req) => this.ipc.editorIoCloseDocument(req),
-        },
-      },
+      this.buildSaveControlsCallbacks(),
     );
     return response !== null;
   }
@@ -1400,47 +1612,11 @@ export class MarkdownWikiController {
       ...this.activeBuffer,
       dirty: this.isDirty,
     };
-    const bar = this.saveControls.renderBar(bufferSnapshot, false, {
-      expectedSessionId: this.expectedSessionId,
-      documentLabel: this.resolveCurrentPageTitle(),
-      showCloseButton: false,
-      onRender: () => {
-        this.renderSaveControls();
-      },
-      runWithJitAuth: this.callbacks.runWithJitAuth,
-      onSaved: (res) => {
-        this.isDirty = false;
-        this.pendingEditFlush = false;
-        if (this.activeBuffer) {
-          this.activeBuffer = {
-            ...this.activeBuffer,
-            dirty: false,
-            plaintext_bytes: res.plaintext_bytes,
-            plaintext_sha256: res.plaintext_sha256,
-            modified_at: res.modified_at,
-          };
-        }
-        this.callbacks.onDirtyChanged?.(res.document_session_id, false);
-        this.callbacks.onDocumentSaved?.(res);
-        this.renderSaveControls();
-      },
-      onBeforeClose: () => {
-        this.purgeLocalOnly("editor_save_bar_close", false);
-      },
-      onClosed: (docId) => {
-        this.callbacks.onDocumentClosed?.(docId);
-      },
-      onRequestCloseTab: this.callbacks.onRequestCloseTab,
-      canRefreshWorkspaceKeys: this.callbacks.canRefreshWorkspaceKeys,
-      onRefreshWorkspaceKeys: this.callbacks.onRefreshWorkspaceKeys,
-      ipc: {
-        editorIoSaveDocument: async (req) => {
-          await this.flushPendingEdit();
-          return this.ipc.editorIoSaveDocument(req);
-        },
-        editorIoCloseDocument: (req) => this.ipc.editorIoCloseDocument(req),
-      },
-    });
+    const bar = this.saveControls.renderBar(
+      bufferSnapshot,
+      false,
+      this.buildSaveControlsCallbacks(false),
+    );
     this.saveControlsHostEl.appendChild(bar);
   }
 
@@ -1910,6 +2086,7 @@ export class MarkdownWikiController {
       return;
     }
     this.draftText = nextText;
+    this.editSequence += 1;
     const wasDirty = this.isDirty;
     this.isDirty = true;
     this.pendingEditFlush = true;
@@ -1942,6 +2119,7 @@ export class MarkdownWikiController {
       return;
     }
     this.draftText = updated;
+    this.editSequence += 1;
     this.editorTextareaEl.value = updated;
     const wasDirty = this.isDirty;
     this.isDirty = true;
