@@ -87,6 +87,7 @@ struct ProxyCounters {
     post_manifest_share: Arc<AtomicUsize>,
     post_roster: Arc<AtomicUsize>,
     post_authority: Arc<AtomicUsize>,
+    post_legacy_device_revoke: Arc<AtomicUsize>,
 }
 
 impl ProxyCounters {
@@ -97,6 +98,7 @@ impl ProxyCounters {
         self.post_manifest_share.store(0, Ordering::SeqCst);
         self.post_roster.store(0, Ordering::SeqCst);
         self.post_authority.store(0, Ordering::SeqCst);
+        self.post_legacy_device_revoke.store(0, Ordering::SeqCst);
     }
 
     fn envelopes(&self) -> usize {
@@ -121,6 +123,10 @@ impl ProxyCounters {
 
     fn authority(&self) -> usize {
         self.post_authority.load(Ordering::SeqCst)
+    }
+
+    fn legacy_device_revoke(&self) -> usize {
+        self.post_legacy_device_revoke.load(Ordering::SeqCst)
     }
 }
 
@@ -162,6 +168,11 @@ async fn mitm_proxy_handler(
             state.counters.post_roster.fetch_add(1, Ordering::SeqCst);
         } else if path_only.ends_with("/authority") {
             state.counters.post_authority.fetch_add(1, Ordering::SeqCst);
+        } else if path_only.starts_with("/v1/devices/") && path_only.ends_with("/revoke") {
+            state
+                .counters
+                .post_legacy_device_revoke
+                .fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -5144,4 +5155,129 @@ fn r1_m6_workspace_state_rejects_pin_regression_and_genesis_overwrite() {
     let loaded = ws_store.load_optional_v2(&ws_id).unwrap().unwrap();
     assert_eq!(loaded.security_pin.last_authority_seq, Some(3));
     assert_eq!(loaded.security_pin.highest_wk_version, Some(3));
+}
+
+#[tokio::test]
+async fn r2_h1_device_revoke_rejects_root_stripping_and_pending_spoof_with_zero_legacy_calls() {
+    let h = Story184Harness::start().await;
+    let alice = h.create_actor("alice_r2_h1", "dev_alice_1", true).await;
+
+    // Pair and approve `dev_alice_2` so Alice has 2 active devices in her signed roster.
+    let (_dev2_cfg, sas2, _) = h
+        .pair_init_on_separate_device(&alice, "dev_alice_2", "Dev2Pass-R2-H1!")
+        .await;
+    h.advance_totp_window();
+    let t_app = h.generate_totp_code(&alice.totp_secret);
+    let mut app_in = ScriptedSecretInput::from_stdin_lines([
+        &t_app,
+        &alice.dev_passphrase,
+        &alice.root_passphrase,
+    ]);
+    let _ = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "device",
+                "pair-approve",
+                "--device-id",
+                "dev_alice_2",
+                "--sas",
+                &sas2,
+                "--passphrase-stdin",
+                "--root-passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut app_in,
+        )
+        .await
+        .unwrap();
+
+    // Attack 1: Compromised server strips `root_identity` and roster fields from `GET /v1/devices`.
+    // Must fail closed with `IDENTITY_KEY_MISMATCH` and transmit ZERO legacy `/revoke` calls.
+    h.counters.reset();
+    h.set_mutator(|method, path, mut body| {
+        if method == "GET" && path == "/v1/devices" {
+            body["root_identity"] = Value::Null;
+            body["roster_statement"] = Value::Null;
+            body["roster_statements"] = serde_json::json!([]);
+        }
+        body
+    });
+    h.advance_totp_window();
+    let t_rev1 = h.generate_totp_code(&alice.totp_secret);
+    let mut rev1_in = ScriptedSecretInput::from_stdin_lines([
+        &t_rev1,
+        &alice.dev_passphrase,
+        &alice.root_passphrase,
+    ]);
+    let err1 = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "device",
+                "revoke",
+                "--device-id",
+                "dev_alice_2",
+                "--passphrase-stdin",
+                "--root-passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rev1_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err1.has_error_code(ERR_IDENTITY_KEY_MISMATCH),
+        "expected IDENTITY_KEY_MISMATCH on root_identity stripping, got {err1:?}"
+    );
+    assert_eq!(h.counters.legacy_device_revoke(), 0);
+    assert_eq!(h.counters.roster(), 0);
+
+    // Attack 2: Compromised server spoofs `dev_alice_2` status as `pending_approval` in `devices`.
+    // Must fail closed with `DEVICE_ROSTER_UNVERIFIED` and transmit ZERO legacy `/revoke` calls.
+    h.counters.reset();
+    h.set_mutator(|method, path, mut body| {
+        if method == "GET"
+            && path == "/v1/devices"
+            && let Some(arr) = body["devices"].as_array_mut()
+        {
+            for dev in arr {
+                if dev["device_id"] == "dev_alice_2" {
+                    dev["status"] = serde_json::json!("pending_approval");
+                }
+            }
+        }
+        body
+    });
+    h.advance_totp_window();
+    let t_rev2 = h.generate_totp_code(&alice.totp_secret);
+    let mut rev2_in = ScriptedSecretInput::from_stdin_lines([
+        &t_rev2,
+        &alice.dev_passphrase,
+        &alice.root_passphrase,
+    ]);
+    let err2 = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "device",
+                "revoke",
+                "--device-id",
+                "dev_alice_2",
+                "--passphrase-stdin",
+                "--root-passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rev2_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err2.has_error_code(ERR_DEVICE_ROSTER_UNVERIFIED),
+        "expected DEVICE_ROSTER_UNVERIFIED on pending_approval spoof, got {err2:?}"
+    );
+    assert_eq!(h.counters.legacy_device_revoke(), 0);
+    assert_eq!(h.counters.roster(), 0);
+    h.clear_mutator();
 }

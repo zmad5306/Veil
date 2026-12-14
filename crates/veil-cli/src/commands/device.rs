@@ -589,86 +589,77 @@ pub async fn revoke(
         }
     };
 
-    // Inspect caller's own device directory & signed roster metadata to detect rostered own-account
-    // revocations (B-1) without breaking unbootstrapped accounts or GlobalAdmin foreign revocations.
-    let own_device_list = match ctx.api.list_all_devices(&session.access_token).await {
-        Ok(list) => Some(list),
-        Err(_) if session.role == "admin" => None,
-        Err(err) => {
-            ctx.api.clear_dpop_signer();
-            if let Some(handle) = dpop_handle {
-                handle.purge_now();
-            }
-            session.purge();
-            return Err(err);
-        }
-    };
+    // Inspect and cryptographically verify the caller's own device directory & signed roster
+    // BEFORE choosing between signed `POST /v1/identity/roster` and legacy `POST /v1/devices/{id}/revoke`
+    // (B-1 / R2-H1). Never swallow `list_all_devices` errors or trust unverified server flags, so a
+    // compromised server cannot strip `root_identity` or spoof `pending_approval` to force an
+    // unsigned legacy revoke on a rostered account.
+    let revoke_res: Result<DeviceRevokeDto, CliError> = async {
+        let device_list = ctx.api.list_all_devices(&session.access_token).await?;
+        let now = ctx.now();
+        let pin_store = IdentityPinStore::from_session_store(&ctx.store);
+        let root_ks_path = ctx.store.root_keystore_path(&user_id);
+        let local_root_ks = EncryptedAccountRootKeystore::load_optional(&root_ks_path)?;
+        let local_rpk = local_root_ks
+            .as_ref()
+            .map(EncryptedAccountRootKeystore::root_verifying_key)
+            .transpose()?;
 
-    let own_rostered_target = own_device_list.as_ref().and_then(|list| {
-        list.root_identity.as_ref()?;
-        let target_dev = list
-            .devices
-            .iter()
-            .find(|d| d.device_id == device_id.as_str())?;
-        // Only pending_approval devices (not yet present in the signed roster) use legacy revoke.
-        if target_dev.status == "pending_approval" {
-            return None;
-        }
-        Some(list)
-    });
+        let verified = pin_store.verify_server_roster_response(
+            ctx.api.base_url(),
+            &user_id,
+            device_list.root_identity.as_ref(),
+            device_list.roster_statement.as_ref(),
+            &device_list.roster_statements,
+            local_rpk.as_ref(),
+            now,
+        )?;
 
-    let revoke_res: Result<DeviceRevokeDto, CliError> = if let Some(device_list) =
-        own_rostered_target
-    {
-        if used_v3_dpop {
-            let now = ctx.now();
-            let pin_store = IdentityPinStore::from_session_store(&ctx.store);
-            let signed_submit_res: Result<DeviceRevokeDto, CliError> = async {
-                let root_ks_path = ctx.store.root_keystore_path(&user_id);
-                let root_ks = EncryptedAccountRootKeystore::load(&root_ks_path)?;
-                let local_rpk = root_ks.root_verifying_key()?;
-
-                let verified = pin_store
-                    .verify_server_roster_response(
-                        ctx.api.base_url(),
-                        &user_id,
-                        device_list.root_identity.as_ref(),
-                        device_list.roster_statement.as_ref(),
-                        &device_list.roster_statements,
-                        Some(&local_rpk),
-                        now,
-                    )?
-                    .ok_or_else(|| {
+        if let Some(verified) = verified {
+            if let (Some(srv_root), Some(local_rpk)) =
+                (device_list.root_identity.as_ref(), local_rpk.as_ref())
+            {
+                let srv_rpk_bytes = BASE64_STANDARD
+                    .decode(srv_root.root_public_key_b64.trim())
+                    .map_err(|_| {
                         CliError::security_code(
-                            ERR_DEVICE_ROSTER_UNVERIFIED,
-                            "account has no verified signed device roster on the server",
+                            ERR_IDENTITY_KEY_MISMATCH,
+                            "server root_public_key_b64 is invalid Base64",
                         )
                     })?;
-
-                if let Some(ref srv_root) = device_list.root_identity {
-                    let srv_rpk_bytes = BASE64_STANDARD
-                        .decode(srv_root.root_public_key_b64.trim())
-                        .map_err(|_| {
-                            CliError::security_code(
-                                ERR_IDENTITY_KEY_MISMATCH,
-                                "server root_public_key_b64 is invalid Base64",
-                            )
-                        })?;
-                    let srv_rpk = Ed25519VerifyingKey::try_from_slice(&srv_rpk_bytes)?;
-                    if !constant_time_eq_digest(srv_rpk.as_bytes(), local_rpk.as_bytes()) {
-                        return Err(CliError::security_code(
-                            ERR_IDENTITY_KEY_MISMATCH,
-                            "server root public key conflicts with local root keystore",
-                        ));
-                    }
+                let srv_rpk = Ed25519VerifyingKey::try_from_slice(&srv_rpk_bytes)?;
+                if !constant_time_eq_digest(srv_rpk.as_bytes(), local_rpk.as_bytes()) {
+                    return Err(CliError::security_code(
+                        ERR_IDENTITY_KEY_MISMATCH,
+                        "server root public key conflicts with local root keystore",
+                    ));
                 }
+            }
 
-                let views: Vec<DirectoryDeviceView<'_>> = device_list
-                    .devices
-                    .iter()
-                    .map(DirectoryDeviceView::from)
-                    .collect();
-                verify_directory_devices_against_roster(&user_id, &views, &verified.head)?;
+            let views: Vec<DirectoryDeviceView<'_>> = device_list
+                .devices
+                .iter()
+                .map(DirectoryDeviceView::from)
+                .collect();
+            verify_directory_devices_against_roster(&user_id, &views, &verified.head)?;
+
+            let target_in_signed_roster = verified
+                .head
+                .entries
+                .iter()
+                .any(|entry| entry.device_id == device_id.as_str());
+
+            if target_in_signed_roster {
+                if !used_v3_dpop {
+                    return Err(CliError::InvalidInput(format!(
+                        "revoking device `{device_id}` on a signed-roster account requires a v3 DPoP caller device keystore"
+                    )));
+                }
+                let root_ks = match local_root_ks {
+                    Some(ks) => ks,
+                    None => EncryptedAccountRootKeystore::load(&root_ks_path)?,
+                };
+                let local_rpk = root_ks.root_verifying_key()?;
 
                 let prev = &verified.head;
                 let prev_hash = hash_device_roster_statement(prev)?;
@@ -735,23 +726,21 @@ pub async fn revoke(
                     now,
                 )?;
 
-                Ok(DeviceRevokeDto {
+                return Ok(DeviceRevokeDto {
                     device_id: device_id.as_str().to_owned(),
                     user_id: user_id.as_str().to_owned(),
                     status: "revoked".to_owned(),
                     revoked_at: now,
                     revoked_envelopes: resp.revoked_envelopes,
                     affected_stale_workspace_ids: resp.affected_stale_workspace_ids,
-                })
+                });
             }
-            .await;
-            signed_submit_res
-        } else {
-            Err(CliError::InvalidInput(format!(
-                "revoking device `{device_id}` on a signed-roster account requires a v3 DPoP caller device keystore"
-            )))
         }
-    } else {
+
+        // Legacy `POST /v1/devices/{id}/revoke` is permitted strictly for:
+        // (1) genuinely unbootstrapped accounts (`verified.is_none()` with no local pin/root keystore),
+        // (2) verified `pending_approval` devices not yet present in `verified.head.entries`, or
+        // (3) GlobalAdmin revocations of foreign users' devices absent from the admin's own roster.
         ctx.api
             .revoke_device(
                 &session.access_token,
@@ -759,7 +748,8 @@ pub async fn revoke(
                 &device_id,
             )
             .await
-    };
+    }
+    .await;
 
     ctx.api.clear_dpop_signer();
     if let Some(handle) = dpop_handle {
@@ -775,10 +765,10 @@ pub async fn revoke(
     };
 
     let is_active_device = session.active_device_id.as_deref() == Some(device_id.as_str());
-    let cleared_local_session = is_active_device && used_v3_dpop;
+    let cleared_local_session = (is_active_device || caller_device_id == device_id) && used_v3_dpop;
     if cleared_local_session {
-        // M-5: The server atomically revoked all sessions bound to this v3/DPoP device; remove
-        // the local session file (matching `veil auth logout`) instead of saving revoked tokens.
+        // M-5 / R2-L1: The server atomically revoked all sessions bound to this v3/DPoP device;
+        // remove the local session file (matching `veil auth logout`) instead of saving revoked tokens.
         let _ = ctx.store.clear();
     } else if is_active_device {
         session.active_device_id = None;
