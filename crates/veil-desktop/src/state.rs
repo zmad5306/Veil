@@ -1409,6 +1409,27 @@ pub(crate) struct SavedDocumentCommit {
     pub(crate) claim_expires_at: DateTime<Utc>,
 }
 
+/// Updated metadata, capability claim, and swap-pinned plaintext committed back into
+/// [`ActiveDocumentSession`] after an in-place live document reload (`reload_document_session`).
+pub(crate) struct ReloadedDocumentCommit {
+    pub(crate) opaque_blob_id: String,
+    pub(crate) blob_version: VersionToken,
+    pub(crate) key_version: u32,
+    pub(crate) cipher_suite: String,
+    pub(crate) claim_id: Uuid,
+    pub(crate) server_key_id: String,
+    pub(crate) access_mode: CapabilityAccessMode,
+    pub(crate) watermark_required: bool,
+    pub(crate) watermark_label: Option<String>,
+    pub(crate) is_workspace_wrapped: bool,
+    pub(crate) wrapped_wk_version: Option<u32>,
+    pub(crate) metadata: DocumentMetadata,
+    pub(crate) plaintext: ZeroizingPlaintext,
+    pub(crate) plaintext_bytes: u64,
+    pub(crate) plaintext_sha256: String,
+    pub(crate) claim_expires_at: DateTime<Utc>,
+}
+
 impl ActiveDocumentSession {
     fn purge_and_close(&self) -> usize {
         self.doc_registry.on_file_close().purged_targets
@@ -7365,11 +7386,52 @@ impl DesktopAppState {
         expected_session_id: Uuid,
         document_session_id: Uuid,
         initial_switch_epoch: u64,
+        commit: SavedDocumentCommit,
+    ) -> Result<OpenDocumentSessionDto, DesktopError> {
+        self.commit_saved_document_state_with_continuity(
+            expected_session_id,
+            document_session_id,
+            initial_switch_epoch,
+            None,
+            None,
+            commit,
+        )
+    }
+
+    /// Atomically installs updated saved-document state while enforcing sandbox posture,
+    /// display-capture protection, `initial_display_guard.failure_epoch()`, and
+    /// `display_protection_purge_epoch` continuity under canonical lock order.
+    #[allow(
+        clippy::used_underscore_binding,
+        clippy::too_many_arguments,
+        clippy::too_many_lines
+    )]
+    pub(crate) fn commit_saved_document_state_with_continuity(
+        &self,
+        expected_session_id: Uuid,
+        document_session_id: Uuid,
+        initial_switch_epoch: u64,
+        initial_display_purge_epoch: Option<u64>,
+        initial_display_guard: Option<&(Arc<DisplayProtectionManager>, u64)>,
         mut commit: SavedDocumentCommit,
     ) -> Result<OpenDocumentSessionDto, DesktopError> {
+        if let Err(err) = self.ensure_sandbox_allowed() {
+            commit.plaintext.purge();
+            return Err(err);
+        }
         if let Err(err) = self.ensure_display_capture_protection_for_document_access() {
             commit.plaintext.purge();
             return Err(err);
+        }
+        if let Some((mgr, initial_failure_epoch)) = initial_display_guard
+            && (mgr.ensure_sensitive_document_access_allowed().is_err()
+                || mgr.failure_epoch() != *initial_failure_epoch)
+        {
+            commit.plaintext.purge();
+            return Err(DesktopError::SecurityPolicyViolation(
+                "display-capture protection changed before committing saved document state"
+                    .to_owned(),
+            ));
         }
 
         let now = self.now();
@@ -7403,6 +7465,15 @@ impl DesktopAppState {
             commit.plaintext.purge();
             return Err(DesktopError::SessionLocked(
                 "workspace switched before committing saved document state".to_owned(),
+            ));
+        }
+        if let Some(expected_purge_epoch) = initial_display_purge_epoch
+            && docs_state.display_protection_purge_epoch != expected_purge_epoch
+        {
+            commit.plaintext.purge();
+            return Err(DesktopError::SecurityPolicyViolation(
+                "display-capture protection purge occurred before committing saved document state"
+                    .to_owned(),
             ));
         }
         let Some(doc) = docs_state.docs.get_mut(&document_session_id) else {
@@ -7453,6 +7524,146 @@ impl DesktopAppState {
         doc.summary.document_version = commit.metadata.version;
         doc.summary.plaintext_bytes = commit.plaintext_bytes;
         doc.summary.plaintext_sha256 = commit.plaintext_sha256;
+        doc.summary.modified_at = commit.metadata.modified_at;
+        doc.summary.claim_expires_at = commit.claim_expires_at;
+
+        // Immediately scrub superseded metadata & plaintext before replacing handles.
+        doc._metadata_handle.purge_now();
+        doc._plaintext_handle.purge_now();
+        doc._metadata_handle = doc.doc_registry.register_secret(commit.metadata);
+        doc._plaintext_handle = doc.doc_registry.register_secret(commit.plaintext);
+
+        Ok(doc.summary.clone())
+    }
+
+    /// Atomically replaces the in-memory metadata, capability claim, swap-pinned plaintext,
+    /// `opaque_blob_id`, `key_version`, `wk_version`, and `blob_version` of an open
+    /// [`ActiveDocumentSession`] in place after fetching the latest live server version
+    /// (`reload_document_session`), while purging superseded handles, clearing cached draft
+    /// state, and advancing `save_commit_epoch`.
+    #[allow(
+        clippy::used_underscore_binding,
+        clippy::too_many_arguments,
+        clippy::too_many_lines
+    )]
+    pub(crate) fn commit_reloaded_document_state(
+        &self,
+        expected_session_id: Uuid,
+        document_session_id: Uuid,
+        initial_switch_epoch: u64,
+        initial_display_purge_epoch: u64,
+        initial_display_guard: Option<&(Arc<DisplayProtectionManager>, u64)>,
+        mut commit: ReloadedDocumentCommit,
+    ) -> Result<OpenDocumentSessionDto, DesktopError> {
+        if let Err(err) = self.ensure_sandbox_allowed() {
+            commit.plaintext.purge();
+            return Err(err);
+        }
+        if let Err(err) = self.ensure_display_capture_protection_for_document_access() {
+            commit.plaintext.purge();
+            return Err(err);
+        }
+        if let Some((mgr, initial_failure_epoch)) = initial_display_guard
+            && (mgr.ensure_sensitive_document_access_allowed().is_err()
+                || mgr.failure_epoch() != *initial_failure_epoch)
+        {
+            commit.plaintext.purge();
+            return Err(DesktopError::SecurityPolicyViolation(
+                "display-capture protection changed before committing reloaded document state"
+                    .to_owned(),
+            ));
+        }
+
+        let now = self.now();
+        let mut slot = lock_unpoisoned(&self.session);
+        match &*slot {
+            SessionSlot::Authenticated {
+                session_id,
+                access_expires_at,
+                ..
+            } if *session_id == expected_session_id => {
+                if now >= *access_expires_at {
+                    commit.plaintext.purge();
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session expired before committing reloaded document state"
+                            .to_owned(),
+                    ));
+                }
+            }
+            _ => {
+                commit.plaintext.purge();
+                return Err(DesktopError::SessionLocked(
+                    "session changed or locked before committing reloaded document state"
+                        .to_owned(),
+                ));
+            }
+        }
+
+        let mut docs_state = lock_unpoisoned(&self.active_documents);
+        if docs_state.workspace_switch_epoch != initial_switch_epoch {
+            commit.plaintext.purge();
+            return Err(DesktopError::SessionLocked(
+                "workspace switched before committing reloaded document state".to_owned(),
+            ));
+        }
+        if docs_state.display_protection_purge_epoch != initial_display_purge_epoch {
+            commit.plaintext.purge();
+            return Err(DesktopError::SecurityPolicyViolation(
+                "display-capture protection purge occurred before committing reloaded document state"
+                    .to_owned(),
+            ));
+        }
+        let Some(doc) = docs_state.docs.get_mut(&document_session_id) else {
+            commit.plaintext.purge();
+            return Err(DesktopError::DocumentSessionNotFound(document_session_id));
+        };
+        if now >= commit.claim_expires_at {
+            commit.plaintext.purge();
+            return Err(DesktopError::CapabilityDenied(
+                "fresh document capability claim expired before committing reloaded state"
+                    .to_owned(),
+            ));
+        }
+
+        doc.blob_version = commit.blob_version;
+        doc.is_workspace_wrapped = commit.is_workspace_wrapped;
+        doc.wrapped_wk_version = commit.wrapped_wk_version;
+        if let Some(ref mut digest) = doc.last_persisted_draft_sha256 {
+            digest.zeroize();
+        }
+        doc.last_persisted_draft_sha256 = None;
+        doc.last_persisted_editor_revision = None;
+        doc.save_commit_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        doc.summary.opaque_blob_id = commit.opaque_blob_id;
+        doc.summary.key_version = commit.key_version;
+        doc.summary.cipher_suite = commit.cipher_suite;
+        doc.summary.claim_id = commit.claim_id;
+        doc.summary.server_key_id = commit.server_key_id;
+        doc.summary.access_mode = commit.access_mode;
+        doc.summary.watermark_required = commit.watermark_required;
+        doc.summary.watermark_label = commit.watermark_label;
+        doc.summary.key_wrapping_mode = Some(if commit.is_workspace_wrapped {
+            "workspace_wrapped".to_owned()
+        } else {
+            "restricted_device_envelopes".to_owned()
+        });
+        doc.summary.wk_version = commit.wrapped_wk_version;
+        doc.summary
+            .virtual_path
+            .clone_from(&commit.metadata.virtual_path);
+        doc.summary
+            .original_filename
+            .clone_from(&commit.metadata.original_filename);
+        doc.summary.mime_hint.clone_from(&commit.metadata.mime_hint);
+        doc.summary.document_version = commit.metadata.version;
+        doc.summary.plaintext_bytes = commit.plaintext_bytes;
+        doc.summary.plaintext_sha256 = commit.plaintext_sha256;
+        doc.summary.created_at = commit.metadata.created_at;
         doc.summary.modified_at = commit.metadata.modified_at;
         doc.summary.claim_expires_at = commit.claim_expires_at;
 
@@ -7619,6 +7830,52 @@ impl DesktopAppState {
                 false
             }
         }
+    }
+
+    /// Non-blocking async variant of [`Self::delete_local_draft_best_effort`]: immediately clears
+    /// cached draft state & advances `save_commit_epoch`, then executes `EncryptedDraftStore::delete_draft`
+    /// on `tokio::task::spawn_blocking` while respecting `logout_epoch` (zero blocking `std::fs`
+    /// I/O on Tokio worker threads).
+    pub(crate) async fn delete_local_draft_async_best_effort(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        expected_logout_epoch: u64,
+    ) -> bool {
+        self.clear_last_persisted_draft_sha256_for_resource(
+            workspace_id.as_str(),
+            resource_id.as_str(),
+        );
+        let draft_store = Arc::clone(&self.draft_store);
+        let logout_epoch = Arc::clone(&self.logout_epoch);
+        let uid = user_id.clone();
+        let dev_id = device_id.clone();
+        let ws_id = workspace_id.clone();
+        let res_id = resource_id.clone();
+
+        tokio::task::spawn_blocking(move || {
+            if logout_epoch.load(std::sync::atomic::Ordering::SeqCst) != expected_logout_epoch {
+                return false;
+            }
+            match draft_store.delete_draft(&uid, &dev_id, &ws_id, &res_id) {
+                Ok(removed) => removed,
+                Err(err) => {
+                    tracing::warn!(
+                        user_id = %uid,
+                        device_id = %dev_id,
+                        workspace_id = %ws_id,
+                        resource_id = %res_id,
+                        error_code = err.ipc_code(),
+                        "best-effort async local encrypted draft cleanup failed"
+                    );
+                    false
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Best-effort deletes ALL local `.vdraft` files matching `(user_id, workspace_id,
@@ -10231,6 +10488,163 @@ mod tests {
             assert_eq!(state.open_document_session_count(), 0);
             assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
         }
+    }
+
+    fn make_saved_commit_for_continuity_test(base: DateTime<Utc>) -> SavedDocumentCommit {
+        SavedDocumentCommit {
+            opaque_blob_id: "blob_v2".to_owned(),
+            blob_version: VersionToken::new("v2").unwrap(),
+            key_version: 2,
+            cipher_suite: "aes-256-gcm".to_owned(),
+            is_workspace_wrapped: false,
+            wrapped_wk_version: None,
+            metadata: DocumentMetadata::new(
+                "secret.md".to_owned(),
+                "/Docs/secret.md".to_owned(),
+                "text/markdown".to_owned(),
+                2,
+                base,
+                base,
+            )
+            .unwrap(),
+            plaintext: ZeroizingPlaintext::with_policy(
+                b"NEW_PLAINTEXT",
+                MemoryLockPolicy::BestEffort,
+            )
+            .unwrap(),
+            plaintext_bytes: 13,
+            plaintext_sha256: "33".repeat(32),
+            claim_expires_at: base + chrono::Duration::seconds(300),
+        }
+    }
+
+    #[test]
+    fn commit_saved_document_state_with_continuity_enforces_display_and_sandbox_guards() {
+        use veil_sandbox::display_capture::{
+            DisplayCaptureMode, DisplayCaptureStatus, MockDisplayCaptureProtector,
+        };
+
+        let base = DateTime::<Utc>::from_timestamp(1_760_000_000, 0).unwrap();
+        let make_commit = || make_saved_commit_for_continuity_test(base);
+
+        // 1. Advancing `display_protection_purge_epoch` rejects commit fail-closed.
+        {
+            let (_tmp, state, _clock, sid, doc_id, _sp_hits, _dc_hits) =
+                build_seeded_desktop_state(base, 3600, 300);
+            let switch_epoch = lock_unpoisoned(&state.active_documents).workspace_switch_epoch;
+            let initial_purge_epoch =
+                lock_unpoisoned(&state.active_documents).display_protection_purge_epoch;
+            lock_unpoisoned(&state.active_documents).display_protection_purge_epoch =
+                initial_purge_epoch.saturating_add(1);
+
+            let err = state
+                .commit_saved_document_state_with_continuity(
+                    sid,
+                    doc_id,
+                    switch_epoch,
+                    Some(initial_purge_epoch),
+                    None,
+                    make_commit(),
+                )
+                .unwrap_err();
+            assert!(matches!(err, DesktopError::SecurityPolicyViolation(_)));
+        }
+
+        // 2. Advancing `initial_display_guard.failure_epoch()` rejects commit fail-closed.
+        {
+            let (_tmp, state, _clock, sid, doc_id, _sp_hits, _dc_hits) =
+                build_seeded_desktop_state(base, 3600, 300);
+            let protector = Arc::new(MockDisplayCaptureProtector::new_verified());
+            let dp = Arc::new(
+                crate::display_protection::DisplayProtectionManager::with_protector(
+                    crate::display_protection::DisplayProtectionConfig {
+                        mode: DisplayCaptureMode::MonitorOnly,
+                        enforcement:
+                            crate::display_protection::DisplayProtectionEnforcement::StrictFailClosed,
+                        host_platform: "windows".to_owned(),
+                    },
+                    protector.clone(),
+                )
+                .unwrap(),
+            );
+            dp.protect_synthetic("main", "win32", "window_created", Ok(()))
+                .unwrap();
+            state.attach_display_protection(Arc::clone(&dp));
+            let switch_epoch = lock_unpoisoned(&state.active_documents).workspace_switch_epoch;
+            let initial_guard = state
+                .current_display_protection_manager_and_epoch()
+                .unwrap();
+
+            // Simulate transient failure + re-protection so current access looks OK while failure_epoch advanced.
+            protector.queue_query_result(Ok(DisplayCaptureStatus::Unprotected));
+            let _ = dp.verify_synthetic_query("main", "win32", "transient_trip");
+            protector.queue_query_result(Ok(DisplayCaptureStatus::Protected {
+                mode: DisplayCaptureMode::MonitorOnly,
+                verified_readback: true,
+            }));
+            let _ = dp.protect_synthetic("main", "win32", "reprotected", Ok(()));
+
+            let err = state
+                .commit_saved_document_state_with_continuity(
+                    sid,
+                    doc_id,
+                    switch_epoch,
+                    None,
+                    initial_guard.as_ref(),
+                    make_commit(),
+                )
+                .unwrap_err();
+            assert!(matches!(err, DesktopError::SecurityPolicyViolation(_)));
+        }
+    }
+
+    #[test]
+    fn commit_saved_document_state_with_continuity_rejects_degraded_strict_sandbox() {
+        use veil_sandbox::{
+            HardwareAttestationReport, HardwareIsolationPosture, OsPipeSandboxExecutor,
+            SandboxConfinementTier, SandboxExecutor, SandboxHostPosture, SandboxPlatform,
+        };
+
+        let base = DateTime::<Utc>::from_timestamp(1_760_000_000, 0).unwrap();
+        let (_tmp, state, _clock, sid, doc_id, _sp_hits, _dc_hits) =
+            build_seeded_desktop_state(base, 3600, 300);
+        let switch_epoch = lock_unpoisoned(&state.active_documents).workspace_switch_epoch;
+        let fallback = OsPipeSandboxExecutor::new();
+        let degraded_posture = SandboxHostPosture {
+            platform: SandboxPlatform::Linux,
+            os_sandbox_available: false,
+            active_tier: SandboxConfinementTier::OsPipeOnly,
+            active_executor_name: fallback.name().to_owned(),
+            capabilities: fallback.capabilities(),
+            hardware_attestation: HardwareAttestationReport {
+                posture: HardwareIsolationPosture::SoftwareOnly,
+                verified: false,
+                platform: "linux".to_owned(),
+                key_algorithm: "x25519".to_owned(),
+                details: "simulated degraded strict sandbox".to_owned(),
+            },
+            details: "simulated degraded strict sandbox".to_owned(),
+        };
+        let degraded_mgr = Arc::new(SandboxPostureManager::with_posture_and_executor(
+            SandboxSecurityConfig {
+                enforcement: SandboxEnforcementMode::StrictFailClosed,
+            },
+            degraded_posture,
+            None,
+        ));
+        state.attach_sandbox_posture(degraded_mgr);
+
+        let err = state
+            .commit_saved_document_state_with_continuity(
+                sid,
+                doc_id,
+                switch_epoch,
+                None,
+                None,
+                make_saved_commit_for_continuity_test(base),
+            )
+            .unwrap_err();
+        assert!(matches!(err, DesktopError::SecurityPolicyViolation(_)));
     }
 
     #[test]

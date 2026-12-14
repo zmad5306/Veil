@@ -4038,13 +4038,94 @@ impl EditorRuntimeManager {
     ///
     /// Supports both post-crash opening (installing a new `ActiveEditorSession` bound to
     /// `document_session_id`) and in-place reload of an already-open editor session.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn load_recovered_draft_buffer(
         self: &Arc<Self>,
         state: &DesktopAppState,
         document_session_id: Uuid,
         expected_session_id: Option<Uuid>,
         recovered_plaintext: &SecretBuffer,
+    ) -> Result<EditorBufferDto, DesktopError> {
+        self.reload_buffer_internal(
+            state,
+            document_session_id,
+            expected_session_id,
+            recovered_plaintext,
+            true,
+            None,
+        )
+    }
+
+    /// Pre-validates and canonicalizes freshly fetched live plaintext bytes for `format`
+    /// strictly BEFORE `commit_reloaded_document_state` or live buffer mutation so corrupt,
+    /// malformed, or oversized remote payloads leave the active document and dirty editor
+    /// session 100% untouched. Immediately zeroizes temporary parsed content before returning.
+    pub(crate) fn prevalidate_live_reload_buffer(
+        &self,
+        format: EditableDocumentFormat,
+        incoming_plaintext: &SecretBuffer,
+    ) -> Result<(), DesktopError> {
+        self.config.validate()?;
+        let incoming_slice = incoming_plaintext.try_as_slice()?;
+        if incoming_slice.len() > self.config.max_document_bytes {
+            return Err(DesktopError::InvalidInput(format!(
+                "document payload exceeds maximum editable size of {} bytes",
+                self.config.max_document_bytes
+            )));
+        }
+        let (mut content, canonical_bytes) = parse_and_canonicalize_with_limit(
+            format,
+            incoming_slice,
+            self.config.max_document_bytes,
+        )?;
+        let canonical_len = canonical_bytes.len();
+        content.zeroize();
+        drop(content);
+        drop(canonical_bytes);
+        if canonical_len > self.config.max_document_bytes {
+            return Err(DesktopError::InvalidInput(format!(
+                "canonicalized document payload exceeds maximum editable size of {} bytes",
+                self.config.max_document_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Reloads freshly fetched live server document bytes strictly inside Rust memory into an
+    /// active Basic or Markdown Wiki editor session marked `dirty = false`, synchronizing the
+    /// live `(virtual_path, original_filename, modified_at)` metadata atomically.
+    ///
+    /// Parses and canonicalizes `live_plaintext` strictly BEFORE mutating the active session
+    /// table so any validation or parse error leaves the prior session untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reload_live_document_buffer(
+        self: &Arc<Self>,
+        state: &DesktopAppState,
+        document_session_id: Uuid,
+        expected_session_id: Option<Uuid>,
+        live_plaintext: &SecretBuffer,
+        live_virtual_path: String,
+        live_original_filename: String,
+        live_modified_at: DateTime<Utc>,
+    ) -> Result<EditorBufferDto, DesktopError> {
+        self.reload_buffer_internal(
+            state,
+            document_session_id,
+            expected_session_id,
+            live_plaintext,
+            false,
+            Some((live_virtual_path, live_original_filename, live_modified_at)),
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn reload_buffer_internal(
+        self: &Arc<Self>,
+        state: &DesktopAppState,
+        document_session_id: Uuid,
+        expected_session_id: Option<Uuid>,
+        incoming_plaintext: &SecretBuffer,
+        mark_dirty: bool,
+        live_meta_override: Option<(String, String, DateTime<Utc>)>,
     ) -> Result<EditorBufferDto, DesktopError> {
         self.config.validate()?;
         let start_epoch = lock_unpoisoned(&self.inner).teardown_epoch;
@@ -4060,10 +4141,10 @@ impl EditorRuntimeManager {
             )));
         }
 
-        let recovered_slice = recovered_plaintext.try_as_slice()?;
-        if recovered_slice.len() > self.config.max_document_bytes {
+        let incoming_slice = incoming_plaintext.try_as_slice()?;
+        if incoming_slice.len() > self.config.max_document_bytes {
             return Err(DesktopError::InvalidInput(format!(
-                "recovered draft exceeds maximum editable size of {} bytes",
+                "document payload exceeds maximum editable size of {} bytes",
                 self.config.max_document_bytes
             )));
         }
@@ -4073,10 +4154,10 @@ impl EditorRuntimeManager {
                 document_session_id,
                 expected_session_id,
                 |summary, _| {
-                    let format = EditableDocumentFormat::detect(
-                        &summary.original_filename,
-                        &summary.mime_hint,
-                    )?;
+                    let filename = live_meta_override
+                        .as_ref()
+                        .map_or(summary.original_filename.as_str(), |(_, f, _)| f.as_str());
+                    let format = EditableDocumentFormat::detect(filename, &summary.mime_hint)?;
                     Ok(format)
                 },
             )?;
@@ -4090,13 +4171,13 @@ impl EditorRuntimeManager {
 
         let (content, canonical_bytes) = parse_and_canonicalize_with_limit(
             format,
-            recovered_slice,
+            incoming_slice,
             self.config.max_document_bytes,
         )?;
 
         if canonical_bytes.len() > self.config.max_document_bytes {
             return Err(DesktopError::InvalidInput(format!(
-                "canonicalized recovered draft exceeds maximum editable size of {} bytes",
+                "canonicalized document payload exceeds maximum editable size of {} bytes",
                 self.config.max_document_bytes
             )));
         }
@@ -4106,6 +4187,11 @@ impl EditorRuntimeManager {
         let next_bytes = canonical_bytes.len();
         let next_sha256 = hex::encode(Sha256::digest(&canonical_bytes));
         let now = Utc::now();
+        let (effective_virtual_path, effective_filename, effective_modified_at) =
+            match live_meta_override {
+                Some((vp, fname, mod_at)) => (vp, fname, mod_at),
+                None => (summary.virtual_path, summary.original_filename, now),
+            };
 
         let doc_purge_registry = PurgeRegistry::new();
         let secret_buf = SecretBuffer::with_policy(&canonical_bytes, MemoryLockPolicy::NoLock)?;
@@ -4117,13 +4203,13 @@ impl EditorRuntimeManager {
             owner_session_id,
             workspace_id: summary.workspace_id,
             resource_id: summary.resource_id,
-            original_filename: summary.original_filename,
-            virtual_path: summary.virtual_path,
+            original_filename: effective_filename,
+            virtual_path: effective_virtual_path,
             format,
             revision: 2,
-            dirty: true,
+            dirty: mark_dirty,
             opened_at: now,
-            modified_at: now,
+            modified_at: effective_modified_at,
             plaintext_bytes: next_bytes,
             plaintext_sha256: next_sha256,
             doc_purge_registry,
@@ -4158,7 +4244,7 @@ impl EditorRuntimeManager {
                 drop(guard);
                 let _ = candidate_session.purge_and_zeroize();
                 return Err(DesktopError::SessionLocked(
-                    "editor runtime was torn down before recovered draft could be committed"
+                    "editor runtime was torn down before document buffer could be committed"
                         .to_owned(),
                 ));
             }

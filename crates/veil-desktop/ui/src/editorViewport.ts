@@ -35,6 +35,7 @@ import {
   type EditorIoCloseResponseDto,
   type EditorIoOpenRequest,
   type EditorIoOpenResponseDto,
+  type EditorSaveControlsCallbacks,
   type EditorSaveControlsIpcDeps,
   type EditorSaveDocumentResponseDto,
 } from "./editorSaveControls.ts";
@@ -59,6 +60,14 @@ export interface EditorViewportSaveOptions {
   onRequestCloseTab?: (documentSessionId: string) => void | Promise<void>;
   canRefreshWorkspaceKeys?: () => boolean;
   onRefreshWorkspaceKeys?: () => void;
+  onConflictStateChanged?: (
+    documentSessionId: string,
+    inConflict: boolean,
+  ) => void;
+  onConflictSaveAsCopy?: (documentSessionId: string) => void | Promise<void>;
+  onConflictReloadLatest?: (documentSessionId: string) => void | Promise<void>;
+  onConflictRequestOverwrite?: (documentSessionId: string) => void;
+  onSessionEnded?: (err: unknown) => void;
   runWithJitAuth?: <T>(
     options: JitAuthActionOptions,
     actionFn: () => Promise<T>,
@@ -380,47 +389,109 @@ export class EditorViewportController {
     const { onRender, saveOptions } = ctx;
     host.replaceChildren(
       this.saveControls.renderBar(buffer, disabled, {
-        expectedSessionId: saveOptions?.expectedSessionId,
-        documentLabel: buffer.original_filename,
-        showCloseButton: false,
-        onRender,
-        runWithJitAuth: saveOptions?.runWithJitAuth,
-        ipc: saveOptions?.saveIpc,
-        onSaved: (res) => {
-          if (
-            this.state.activeBuffer &&
-            this.state.activeBuffer.document_session_id ===
-              res.document_session_id
-          ) {
-            this.state.activeBuffer = {
-              ...this.state.activeBuffer,
-              dirty: false,
-              modified_at: res.modified_at,
-              plaintext_bytes: res.plaintext_bytes,
-              plaintext_sha256: res.plaintext_sha256,
-            };
-          }
-          this.state.onDirtyChanged?.(res.document_session_id, false);
-          saveOptions?.onDirtyChanged?.(res.document_session_id, false);
-          saveOptions?.onDocumentSaved?.(res);
-        },
-        onBeforeClose: () => {
-          this.wipeForPurge("editor_io_close");
-        },
-        onClosed: (docId, res) => {
-          if (
-            this.state.activeBuffer?.document_session_id === docId ||
-            this.state.watermarkBlockedDocId === docId
-          ) {
-            this.wipeForPurge("editor_io_close");
-          }
-          saveOptions?.onDocumentClosed?.(docId, res);
-        },
-        onRequestCloseTab: saveOptions?.onRequestCloseTab,
+        ...this.buildSaveControlsCallbacks(buffer, onRender, saveOptions, false),
         canRefreshWorkspaceKeys: saveOptions?.canRefreshWorkspaceKeys,
         onRefreshWorkspaceKeys: saveOptions?.onRefreshWorkspaceKeys,
       }),
     );
+  }
+
+  private buildSaveControlsCallbacks(
+    buffer: EditorBufferDto,
+    onRender: () => void,
+    saveOptions?: EditorViewportSaveOptions,
+    showCloseButton?: boolean,
+  ): EditorSaveControlsCallbacks {
+    return {
+      expectedSessionId: saveOptions?.expectedSessionId,
+      documentLabel: buffer.original_filename,
+      ...(showCloseButton !== undefined ? { showCloseButton } : {}),
+      onRender,
+      runWithJitAuth: saveOptions?.runWithJitAuth,
+      ipc: saveOptions?.saveIpc,
+      onSaved: (res) => {
+        if (
+          this.state.activeBuffer &&
+          this.state.activeBuffer.document_session_id ===
+            res.document_session_id
+        ) {
+          this.state.activeBuffer = {
+            ...this.state.activeBuffer,
+            dirty: false,
+            modified_at: res.modified_at,
+            plaintext_bytes: res.plaintext_bytes,
+            plaintext_sha256: res.plaintext_sha256,
+          };
+        }
+        this.state.onDirtyChanged?.(res.document_session_id, false);
+        saveOptions?.onDirtyChanged?.(res.document_session_id, false);
+        saveOptions?.onDocumentSaved?.(res);
+      },
+      onBeforeClose: () => {
+        this.wipeForPurge("editor_io_close");
+      },
+      onClosed: (docId, res) => {
+        if (
+          this.state.activeBuffer?.document_session_id === docId ||
+          this.state.watermarkBlockedDocId === docId
+        ) {
+          this.wipeForPurge("editor_io_close");
+        }
+        saveOptions?.onDocumentClosed?.(docId, res);
+      },
+      onRequestCloseTab: saveOptions?.onRequestCloseTab,
+      canRefreshWorkspaceKeys: saveOptions?.canRefreshWorkspaceKeys,
+      onRefreshWorkspaceKeys: saveOptions?.onRefreshWorkspaceKeys,
+      onConflictStateChanged: saveOptions?.onConflictStateChanged,
+      onConflictSaveAsCopy: saveOptions?.onConflictSaveAsCopy,
+      onConflictReloadLatest: saveOptions?.onConflictReloadLatest,
+      onConflictRequestOverwrite: saveOptions?.onConflictRequestOverwrite,
+      onSessionEnded: saveOptions?.onSessionEnded,
+    };
+  }
+
+  private rerenderSaveControlsIfMounted(onRender?: () => void): void {
+    if (
+      this.saveControlsHostEl &&
+      this.lastSaveBarContext &&
+      this.state.activeBuffer
+    ) {
+      this.renderSaveControlsIntoHost();
+      return;
+    }
+    onRender?.();
+  }
+
+  hasConflict(): boolean {
+    return this.saveControls.hasConflict();
+  }
+
+  setConflictState(message?: string, onRender?: () => void): void {
+    this.saveControls.setConflictState(message, () => {
+      this.rerenderSaveControlsIfMounted(onRender);
+    });
+  }
+
+  setConflictActionBusy(busy: boolean, onRender?: () => void): void {
+    this.saveControls.setConflictActionBusy(busy, () => {
+      this.rerenderSaveControlsIfMounted(onRender);
+    });
+  }
+
+  setConflictError(
+    message: string | null,
+    requiresKeyRefresh = false,
+    onRender?: () => void,
+  ): void {
+    this.saveControls.setConflictError(message, requiresKeyRefresh, () => {
+      this.rerenderSaveControlsIfMounted(onRender);
+    });
+  }
+
+  clearConflict(notice?: string | null, onRender?: () => void): void {
+    this.saveControls.clearConflict(notice, () => {
+      this.rerenderSaveControlsIfMounted(onRender);
+    });
   }
 
   isBusy(): boolean {
@@ -435,19 +506,24 @@ export class EditorViewportController {
     return this.state.activeBuffer;
   }
 
-  applyRecoveredBuffer(
+  private applyExternalBuffer(
     buffer: EditorBufferDto,
     onRender: () => void,
-    options?: { watermarkSpec?: WatermarkSpecDto },
+    options: {
+      dirty: boolean;
+      notice: string | null;
+      clearConflictAndDraft: boolean;
+      watermarkSpec?: WatermarkSpecDto;
+    },
   ): boolean {
     if (this.state.watermarkTamperLocked) {
       return false;
     }
     const nextBuffer: EditorBufferDto = {
       ...buffer,
-      dirty: true,
+      dirty: options.dirty,
     };
-    if (options?.watermarkSpec) {
+    if (options.watermarkSpec) {
       const violation = validateWatermarkSpecForEditor(
         options.watermarkSpec,
         nextBuffer.document_session_id,
@@ -505,8 +581,7 @@ export class EditorViewportController {
     this.state.health = nextBuffer.runtime;
     this.state.hasOpenRustEditorSession = true;
     this.state.error = null;
-    this.state.notice =
-      "Local draft restored. Review your changes and click Save when ready.";
+    this.state.notice = options.notice;
     if (nextBuffer.content.format === "xlsx") {
       this.state.activeSheetIndex = Math.min(
         this.state.activeSheetIndex,
@@ -524,9 +599,64 @@ export class EditorViewportController {
       this.state.activeSlideIndex = 0;
     }
     this.saveControls.syncDocument(nextBuffer.document_session_id);
-    this.state.onDirtyChanged?.(nextBuffer.document_session_id, true);
+    if (options.clearConflictAndDraft) {
+      this.saveControls.clearConflict(options.notice);
+      this.saveControls.clearStaleKeyError();
+      this.saveControls.setDraftStatus(null);
+    }
+    this.state.onDirtyChanged?.(nextBuffer.document_session_id, options.dirty);
     onRender();
     return true;
+  }
+
+  applyRecoveredBuffer(
+    buffer: EditorBufferDto,
+    onRender: () => void,
+    options?: { watermarkSpec?: WatermarkSpecDto },
+  ): boolean {
+    return this.applyExternalBuffer(buffer, onRender, {
+      dirty: true,
+      notice:
+        "Local draft restored. Review your changes and click Save when ready.",
+      clearConflictAndDraft: false,
+      watermarkSpec: options?.watermarkSpec,
+    });
+  }
+
+  applyReloadedBuffer(
+    buffer: EditorBufferDto,
+    onRender: () => void,
+    options?: { watermarkSpec?: WatermarkSpecDto },
+  ): boolean {
+    return this.applyExternalBuffer(buffer, onRender, {
+      dirty: false,
+      notice: "Reloaded latest saved version.",
+      clearConflictAndDraft: true,
+      watermarkSpec: options?.watermarkSpec,
+    });
+  }
+
+  applyOverwriteSuccess(
+    res: EditorSaveDocumentResponseDto,
+    onRender: () => void,
+  ): void {
+    if (
+      this.state.activeBuffer &&
+      this.state.activeBuffer.document_session_id === res.document_session_id
+    ) {
+      this.state.activeBuffer = {
+        ...this.state.activeBuffer,
+        dirty: false,
+        modified_at: res.modified_at,
+        plaintext_bytes: res.plaintext_bytes,
+        plaintext_sha256: res.plaintext_sha256,
+      };
+    }
+    this.state.error = null;
+    this.state.notice = null;
+    this.saveControls.applyOverwriteSuccess(res);
+    this.state.onDirtyChanged?.(res.document_session_id, false);
+    onRender();
   }
 
   async openRecoveredBuffer(
@@ -2161,45 +2291,7 @@ export class EditorViewportController {
       buffer.document_session_id,
       undefined,
       rotateKey,
-      {
-        expectedSessionId: saveOptions?.expectedSessionId,
-        documentLabel: buffer.original_filename,
-        onRender,
-        runWithJitAuth: saveOptions?.runWithJitAuth,
-        ipc: saveOptions?.saveIpc,
-        onSaved: (saved) => {
-          if (
-            this.state.activeBuffer &&
-            this.state.activeBuffer.document_session_id ===
-              saved.document_session_id
-          ) {
-            this.state.activeBuffer = {
-              ...this.state.activeBuffer,
-              dirty: false,
-              modified_at: saved.modified_at,
-              plaintext_bytes: saved.plaintext_bytes,
-              plaintext_sha256: saved.plaintext_sha256,
-            };
-          }
-          this.state.onDirtyChanged?.(saved.document_session_id, false);
-          saveOptions?.onDirtyChanged?.(saved.document_session_id, false);
-          saveOptions?.onDocumentSaved?.(saved);
-        },
-        onBeforeClose: () => {
-          this.wipeForPurge("editor_io_close");
-        },
-        onClosed: (docId, closeRes) => {
-          if (
-            this.state.activeBuffer?.document_session_id === docId ||
-            this.state.watermarkBlockedDocId === docId
-          ) {
-            this.wipeForPurge("editor_io_close");
-          }
-          saveOptions?.onDocumentClosed?.(docId, closeRes);
-        },
-        canRefreshWorkspaceKeys: saveOptions?.canRefreshWorkspaceKeys,
-        onRefreshWorkspaceKeys: saveOptions?.onRefreshWorkspaceKeys,
-      },
+      this.buildSaveControlsCallbacks(buffer, onRender, saveOptions),
     );
     return res !== null;
   }

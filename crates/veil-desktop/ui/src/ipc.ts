@@ -13,6 +13,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { EditorBufferDto } from "./editorIpc.ts";
 import type { LokOpenDocumentResponseDto } from "./lokIpc.ts";
+import type { WatermarkSpecDto } from "./watermarkIpc.ts";
 
 export type SessionLifecycleStatus =
   | "unauthenticated"
@@ -552,6 +553,86 @@ export interface DiscardDocumentDraftResponseDto {
   deleted: boolean;
 }
 
+export interface SaveDocumentAsCopyRequest {
+  document_session_id: string;
+  expected_session_id?: string;
+  device_id?: string;
+  markdown_content?: string;
+  cipher_suite?: string;
+}
+
+export interface SaveDocumentAsCopyResponseDto {
+  workspace_id: string;
+  resource_id: string;
+  virtual_path: string;
+  filename: string;
+  opaque_blob_id: string;
+  mime_type: string;
+  plaintext_bytes: number;
+  ciphertext_bytes: number;
+  manifest_revision: number;
+  key_wrapping_mode: string;
+  wk_version?: number;
+  original_document_session_id: string;
+  original_draft_preserved: boolean;
+}
+
+export interface ReloadDocumentSessionRequest {
+  document_session_id: string;
+  expected_session_id?: string;
+  device_id?: string;
+}
+
+export interface ReloadDocumentSessionResponseDto {
+  document: OpenDocumentSessionDto;
+  editor_kind: DraftEditorKind;
+  dirty: boolean;
+  draft_deleted: boolean;
+  editor_buffer?: EditorBufferDto;
+  lok_session?: LokOpenDocumentResponseDto;
+  watermark_spec?: WatermarkSpecDto;
+}
+
+export type ForceOverwriteBranch = "key_rotation" | "in_place_if_match";
+
+export interface ForceOverwriteDocumentSessionRequest {
+  document_session_id: string;
+  confirm_overwrite: boolean;
+  expected_session_id?: string;
+  device_id?: string;
+  markdown_content?: string;
+  cipher_suite?: string;
+  additional_recipient_users?: string[];
+}
+
+export interface ForceOverwriteDocumentSessionResponseDto {
+  document_session_id: string;
+  workspace_id: string;
+  resource_id: string;
+  previous_opaque_blob_id: string;
+  opaque_blob_id: string;
+  blob_version: string;
+  previous_key_version: number;
+  key_version: number;
+  rotated: boolean;
+  nonce_refreshed: boolean;
+  cipher_suite: string;
+  document_version: number;
+  plaintext_bytes: number;
+  ciphertext_bytes: number;
+  plaintext_sha256: string;
+  modified_at: string;
+  revoked_previous_envelopes: number;
+  stored_new_envelopes: number;
+  manifest_revision?: number;
+  closed_after_save: boolean;
+  purged_targets: number;
+  key_wrapping_mode?: string;
+  wk_version?: number;
+  draft_deleted: boolean;
+  overwrite_branch: ForceOverwriteBranch;
+}
+
 export interface SetWindowFullscreenRequest {
   fullscreen: boolean;
 }
@@ -780,6 +861,33 @@ export function discardDocumentDraft(
   });
 }
 
+export function saveDocumentAsCopy(
+  request: SaveDocumentAsCopyRequest,
+): Promise<SaveDocumentAsCopyResponseDto> {
+  return invoke<SaveDocumentAsCopyResponseDto>("save_document_as_copy", {
+    request,
+  });
+}
+
+export function reloadDocumentSession(
+  request: ReloadDocumentSessionRequest,
+): Promise<ReloadDocumentSessionResponseDto> {
+  return invoke<ReloadDocumentSessionResponseDto>("reload_document_session", {
+    request,
+  });
+}
+
+export function forceOverwriteDocumentSession(
+  request: ForceOverwriteDocumentSessionRequest,
+): Promise<ForceOverwriteDocumentSessionResponseDto> {
+  return invoke<ForceOverwriteDocumentSessionResponseDto>(
+    "force_overwrite_document_session",
+    {
+      request,
+    },
+  );
+}
+
 export function setWindowFullscreen(
   request: SetWindowFullscreenRequest,
 ): Promise<void> {
@@ -953,6 +1061,11 @@ export function isVaultLockedError(err: unknown): boolean {
 export function isDraftAccessRevokedError(err: unknown): boolean {
   const parsed = parseIpcError(err);
   return parsed?.code === "draft_access_revoked";
+}
+
+export function isStorageConflictError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  return parsed?.code === "storage_conflict";
 }
 
 const ACCOUNT_INACTIVE_ERROR_CODES = new Set([

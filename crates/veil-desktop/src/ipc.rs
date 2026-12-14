@@ -24,9 +24,16 @@ use crate::display_protection::{
     self, DISPLAY_PROTECTION_MAIN_THREAD_TIMEOUT, DisplayProtectionManager,
     EVENT_DISPLAY_PROTECTION_STATUS,
 };
+use crate::editor_io::{
+    EditorIoService, ForceOverwriteDocumentSessionRequest,
+    ForceOverwriteDocumentSessionResponseDto, ReloadDocumentSessionRequest,
+    ReloadDocumentSessionResponseDto, SaveDocumentAsCopyRequest, SaveDocumentAsCopyResponseDto,
+    force_overwrite_document_session_inner, reload_document_session_inner,
+    save_document_as_copy_inner,
+};
 use crate::editor_runtime::EditorRuntimeManager;
 use crate::error::DesktopError;
-use crate::lok_bridge::LokBridgeManager;
+use crate::lok_bridge::{LokBridgeManager, TauriLokEventSink};
 use crate::state::{DesktopAppState, SessionLifecycleStatus};
 
 /// Non-secret Tauri event emitted when the session transitions to locked and
@@ -893,6 +900,66 @@ pub async fn revoke_document_access(
     request: RevokeDocumentAccessRequest,
 ) -> Result<RevokeDocumentAccessResponseDto, DesktopError> {
     state.revoke_document_access(request).await
+}
+
+/// Captures the dirty active editor's plaintext in RAM and saves it as a unique non-colliding
+/// sibling copy in the same parent folder (`#193`).
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn save_document_as_copy(
+    state: State<'_, Arc<DesktopAppState>>,
+    editor: State<'_, Arc<EditorRuntimeManager>>,
+    lok_bridge: State<'_, Arc<LokBridgeManager>>,
+    request: SaveDocumentAsCopyRequest,
+) -> Result<SaveDocumentAsCopyResponseDto, DesktopError> {
+    save_document_as_copy_inner(state.inner(), editor.inner(), lok_bridge.inner(), request).await
+}
+
+/// Re-fetches and decrypts the latest live version of an active editable document, reloads the
+/// live editor buffer cleanly (`dirty = false`) across Basic, LOK Office, and Markdown Wiki, and
+/// deletes any obsolete local encrypted draft (`#193`).
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn reload_document_session(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopAppState>>,
+    editor: State<'_, Arc<EditorRuntimeManager>>,
+    editor_io: State<'_, Arc<EditorIoService>>,
+    lok_bridge: State<'_, Arc<LokBridgeManager>>,
+    request: ReloadDocumentSessionRequest,
+) -> Result<ReloadDocumentSessionResponseDto, DesktopError> {
+    let sink = TauriLokEventSink::new(app);
+    reload_document_session_inner(
+        state.inner(),
+        editor.inner(),
+        editor_io.inner(),
+        lok_bridge.inner(),
+        &sink,
+        request,
+    )
+    .await
+}
+
+/// Explicitly overwrites the remote version of an active editable document after `confirm_overwrite:
+/// true` and fresh TOTP step-up, automatically selecting Branch A (fresh DEK + `POST /v1/keys/rotate`
+/// CAS) vs Branch B (`IfMatch` against freshly fetched `blob_version`) (`#193`).
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn force_overwrite_document_session(
+    state: State<'_, Arc<DesktopAppState>>,
+    editor: State<'_, Arc<EditorRuntimeManager>>,
+    editor_io: State<'_, Arc<EditorIoService>>,
+    lok_bridge: State<'_, Arc<LokBridgeManager>>,
+    request: ForceOverwriteDocumentSessionRequest,
+) -> Result<ForceOverwriteDocumentSessionResponseDto, DesktopError> {
+    force_overwrite_document_session_inner(
+        state.inner(),
+        editor.inner(),
+        editor_io.inner(),
+        lok_bridge.inner(),
+        request,
+    )
+    .await
 }
 
 #[cfg(test)]

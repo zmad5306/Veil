@@ -33,7 +33,7 @@ class MiniMockElement {
   constructor(tagName) {
     this.tagName = tagName.toUpperCase();
     this.className = "";
-    this.textContent = "";
+    this._textContent = "";
     this.value = "";
     this.disabled = false;
     this.type = "";
@@ -46,6 +46,18 @@ class MiniMockElement {
     this.classList = {
       contains: (cls) => this.className.split(/\s+/).includes(cls),
     };
+  }
+
+  get textContent() {
+    if (this.children.length > 0) {
+      return this.children.map((c) => c.textContent).join("");
+    }
+    return this._textContent;
+  }
+
+  set textContent(value) {
+    this._textContent = value == null ? "" : String(value);
+    this.children = [];
   }
 
   setAttribute(name, value) {

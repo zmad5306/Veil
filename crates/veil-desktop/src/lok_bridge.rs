@@ -87,10 +87,31 @@ pub const DEFAULT_LOK_IPC_TIMEOUT: Duration = Duration::from_secs(60);
 /// worker cannot hang background autosave for the full 60-second LOK I/O timeout (`M-5`).
 pub const LOK_DRAFT_EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Validates recovered OOXML draft bytes strictly host-side (`1..=MAX_DOCUMENT_BYTES` and,
-/// when running `RealSandboxedBinary`, full OOXML archive validation via
-/// [`veil_lok_worker::validate_ooxml_archive`]) BEFORE killing/reloading/spawning any worker
-/// (`H-4`, `H-5`).
+/// Strips deterministic trailing `\n<!--MOCK_EDITED:...-->` / `\n<!--MOCK_CELL:...-->`
+/// markers appended by `veil_lok_worker::MockLokEngine::save_document` so host-side OOXML
+/// archive validation runs the real `veil_lok_worker::validate_ooxml_archive` parser even
+/// under mock launch modes. NEVER invoked under `LokWorkerLaunchMode::RealSandboxedBinary`.
+fn strip_mock_lok_trailing_markers(mut bytes: &[u8]) -> &[u8] {
+    while let Some(without_end) = bytes.strip_suffix(b"-->") {
+        let Some(marker_pos) = without_end
+            .windows(b"\n<!--MOCK_".len())
+            .rposition(|w| w == b"\n<!--MOCK_")
+        else {
+            break;
+        };
+        let marker_body = &without_end[marker_pos + b"\n<!--MOCK_".len()..];
+        if marker_body.starts_with(b"EDITED:") || marker_body.starts_with(b"CELL:") {
+            bytes = &without_end[..marker_pos];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Validates incoming/recovered OOXML bytes strictly host-side (`1..=MAX_DOCUMENT_BYTES`
+/// and full OOXML archive validation via [`veil_lok_worker::validate_ooxml_archive`])
+/// BEFORE killing/reloading/spawning any worker (`H-4`, `H-5`).
 fn validate_recovered_lok_bytes(
     launch_mode: LokWorkerLaunchMode,
     format: LokDocumentFormat,
@@ -107,9 +128,13 @@ fn validate_recovered_lok_bytes(
             bytes.len()
         )));
     }
-    if launch_mode == LokWorkerLaunchMode::RealSandboxedBinary {
-        veil_lok_worker::validate_ooxml_archive(format, bytes).map_err(DesktopError::from)?;
-    }
+    let ooxml_bytes = match launch_mode {
+        LokWorkerLaunchMode::RealSandboxedBinary => bytes,
+        LokWorkerLaunchMode::MockSandboxedBinary | LokWorkerLaunchMode::InProcessMockPipe => {
+            strip_mock_lok_trailing_markers(bytes)
+        }
+    };
+    veil_lok_worker::validate_ooxml_archive(format, ooxml_bytes).map_err(DesktopError::from)?;
     Ok(())
 }
 
@@ -2847,6 +2872,26 @@ impl fmt::Debug for LokDraftSnapshot {
     }
 }
 
+/// Swap-pinned live document export snapshot from an active sandboxed `veil-lok-worker`
+/// carrying session-epoch coordinates for clean post-save dirty reset.
+pub(crate) struct LokLiveExportSnapshot {
+    pub(crate) plaintext_handle: SharedSecretHandle<SecretBuffer>,
+    pub(crate) edit_revision: u64,
+    pub(crate) session_epoch: u64,
+    pub(crate) owner_session_id: Uuid,
+}
+
+impl fmt::Debug for LokLiveExportSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LokLiveExportSnapshot")
+            .field("edit_revision", &self.edit_revision)
+            .field("session_epoch", &self.session_epoch)
+            .field("owner_session_id", &self.owner_session_id)
+            .field("plaintext", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
 struct ActiveLokSession {
     document_session_id: Uuid,
     owner_session_id: Uuid,
@@ -4731,6 +4776,37 @@ impl LokBridgeManager {
         Ok(lok_format)
     }
 
+    /// Validates freshly fetched live document bytes against the active LOK session's
+    /// fixed format (`active_format == editable_to_lok_format(live_format)`) and OOXML
+    /// bounds/archive rules strictly BEFORE committing `ActiveDocumentSession` or touching
+    /// the live worker.
+    pub(crate) fn validate_live_reload_bytes_for_session(
+        &self,
+        document_session_id: Uuid,
+        live_format: EditableDocumentFormat,
+        live_plaintext: &SecretBuffer,
+    ) -> Result<LokDocumentFormat, DesktopError> {
+        let active_format = {
+            let guard = lock_unpoisoned(&self.inner);
+            guard
+                .sessions
+                .get(&document_session_id)
+                .filter(|s| s.active.load(Ordering::SeqCst))
+                .map(|s| s.format)
+                .ok_or(DesktopError::DocumentSessionNotFound(document_session_id))?
+        };
+        let live_lok_format = editable_to_lok_format(live_format)?;
+        if live_lok_format != active_format {
+            return Err(DesktopError::InvalidInput(
+                "document format changed remotely; close and reopen the document to reload"
+                    .to_owned(),
+            ));
+        }
+        let slice = live_plaintext.try_as_slice()?;
+        validate_recovered_lok_bytes(self.config().launch_mode, live_lok_format, slice)?;
+        Ok(live_lok_format)
+    }
+
     /// Exports the current in-RAM `LibreOfficeKit` document bytes strictly over
     /// `MemoryPipeChannel` into a swap-pinned [`SecretBuffer`] registered in `registry`
     /// (zero plaintext over IPC; `LibreOffice` built-in autosave/recovery stay 100% disabled).
@@ -4816,6 +4892,108 @@ impl LokBridgeManager {
         })
     }
 
+    /// Exports the current in-RAM `LibreOfficeKit` document bytes strictly over
+    /// `MemoryPipeChannel` into a swap-pinned [`SecretBuffer`] registered in `registry` using the
+    /// full configured `io_timeout` (for explicit user-triggered Save-as-Copy and Force-Overwrite
+    /// actions). Zero plaintext crosses IPC or touches disk.
+    pub(crate) async fn export_live_secret_buffer(
+        &self,
+        state: &DesktopAppState,
+        document_session_id: Uuid,
+        expected_session_id: Option<Uuid>,
+        registry: &PurgeRegistry,
+    ) -> Result<LokLiveExportSnapshot, DesktopError> {
+        let checked = self.verify_and_checkout_session(
+            state,
+            document_session_id,
+            expected_session_id,
+            false,
+        )?;
+        let edit_revision = {
+            let guard = lock_unpoisoned(&self.inner);
+            let Some(session) = guard
+                .sessions
+                .get(&document_session_id)
+                .filter(|s| s.session_epoch == checked.token.session_epoch)
+            else {
+                return Err(DesktopError::DocumentSessionNotFound(document_session_id));
+            };
+            session.edit_revision
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        checked.cmd_queue.try_enqueue(SupervisorCmd::SaveDocument {
+            target_format: checked.format,
+            reply: reply_tx,
+        })?;
+
+        let export_timeout = self.config().io_timeout;
+        let saved_bytes = match tokio::time::timeout(export_timeout, reply_rx).await {
+            Ok(Ok(Ok(bytes))) => bytes,
+            Ok(Ok(Err(err))) => return Err(err),
+            Ok(Err(_)) => {
+                return Err(DesktopError::Runtime(
+                    "LOK worker terminated during live document export".to_owned(),
+                ));
+            }
+            Err(_) => {
+                return Err(DesktopError::Runtime(format!(
+                    "LOK worker timed out during live document export after {}ms",
+                    export_timeout.as_millis()
+                )));
+            }
+        };
+
+        let _ = self.verify_post_op_and_emit_events(
+            state,
+            &NoopLokEventSink,
+            checked.token,
+            Vec::new(),
+        )?;
+
+        if saved_bytes.len() > MAX_DOCUMENT_BYTES {
+            return Err(DesktopError::InvalidInput(format!(
+                "LibreOfficeKit document size ({} bytes) exceeds maximum ({MAX_DOCUMENT_BYTES} bytes)",
+                saved_bytes.len()
+            )));
+        }
+
+        let secret_buf =
+            SecretBuffer::with_policy(saved_bytes.as_slice(), MemoryLockPolicy::BestEffort)?;
+        drop(saved_bytes);
+        let plaintext_handle = registry.register_secret(secret_buf);
+
+        Ok(LokLiveExportSnapshot {
+            plaintext_handle,
+            edit_revision,
+            session_epoch: checked.token.session_epoch,
+            owner_session_id: checked.token.owner_session_id,
+        })
+    }
+
+    /// Marks an active `LibreOfficeKit` session clean (`dirty = false`) and updates its
+    /// `base_plaintext_sha256` after an atomic save/overwrite commit if and only if its
+    /// `session_epoch`, `owner_session_id`, and `edit_revision` still match the exported snapshot.
+    pub(crate) fn mark_session_saved_if_revision_matches(
+        &self,
+        document_session_id: Uuid,
+        owner_session_id: Uuid,
+        session_epoch: u64,
+        saved_edit_revision: u64,
+        saved_sha256: [u8; 32],
+    ) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        if let Some(session) = guard.sessions.get_mut(&document_session_id)
+            && session.session_epoch == session_epoch
+            && session.owner_session_id == owner_session_id
+        {
+            session.base_plaintext_sha256 = saved_sha256;
+            if session.edit_revision == saved_edit_revision {
+                session.dirty = false;
+            }
+        }
+    }
+
     /// Reloads decrypted draft recovery bytes in-place into an already-open sandboxed
     /// `veil-lok-worker` via `SupervisorCmd::ReloadDocument`, marking the session `dirty = true`.
     ///
@@ -4830,6 +5008,68 @@ impl LokBridgeManager {
         document_session_id: Uuid,
         expected_session_id: Option<Uuid>,
         recovered_plaintext: &SecretBuffer,
+    ) -> Result<
+        (
+            DocumentMetadata,
+            LokDocumentFormat,
+            SandboxConfinementTier,
+            Vec<LokInitialEventDto>,
+        ),
+        DesktopError,
+    > {
+        self.reload_document_bytes_internal(
+            state,
+            sink,
+            document_session_id,
+            expected_session_id,
+            recovered_plaintext,
+            true,
+        )
+        .await
+    }
+
+    /// Reloads freshly fetched live server document bytes in-place into an already-open sandboxed
+    /// `veil-lok-worker` via `SupervisorCmd::ReloadDocument`, marking the session `dirty = false`,
+    /// updating `base_plaintext_sha256`, and bumping `edit_revision`.
+    ///
+    /// Pre-validates OOXML bytes strictly BEFORE touching the live worker and deterministically
+    /// reaps the worker via [`Self::force_kill_document`] on ANY failure or continuity loss so
+    /// zero zombie `ActiveLokSession` can remain.
+    pub(crate) async fn reload_live_document_bytes(
+        &self,
+        state: &DesktopAppState,
+        sink: &dyn LokEventSink,
+        document_session_id: Uuid,
+        expected_session_id: Option<Uuid>,
+        live_plaintext: &SecretBuffer,
+    ) -> Result<
+        (
+            DocumentMetadata,
+            LokDocumentFormat,
+            SandboxConfinementTier,
+            Vec<LokInitialEventDto>,
+        ),
+        DesktopError,
+    > {
+        self.reload_document_bytes_internal(
+            state,
+            sink,
+            document_session_id,
+            expected_session_id,
+            live_plaintext,
+            false,
+        )
+        .await
+    }
+
+    async fn reload_document_bytes_internal(
+        &self,
+        state: &DesktopAppState,
+        sink: &dyn LokEventSink,
+        document_session_id: Uuid,
+        expected_session_id: Option<Uuid>,
+        incoming_plaintext: &SecretBuffer,
+        mark_dirty: bool,
     ) -> Result<
         (
             DocumentMetadata,
@@ -4855,8 +5095,9 @@ impl LokBridgeManager {
                 .ok_or(DesktopError::DocumentSessionNotFound(document_session_id))?
         };
 
-        let slice = recovered_plaintext.try_as_slice()?;
+        let slice = incoming_plaintext.try_as_slice()?;
         validate_recovered_lok_bytes(self.config().launch_mode, checked.format, slice)?;
+        let reloaded_sha256: [u8; 32] = Sha256::digest(slice).into();
         let bytes = Zeroizing::new(slice.to_vec());
 
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -4869,7 +5110,7 @@ impl LokBridgeManager {
             })?;
 
         let (metadata, initial_events) = self
-            .await_reload_reply(document_session_id, reply_rx)
+            .await_reload_reply(document_session_id, reply_rx, mark_dirty)
             .await?;
 
         let initial_event_dtos: Vec<LokInitialEventDto> = initial_events
@@ -4884,13 +5125,38 @@ impl LokBridgeManager {
             })
             .collect();
 
-        if let Err(err) =
-            self.verify_post_op_and_emit_events(state, sink, checked.token, initial_events)
-        {
-            let _ = self.force_kill_document(document_session_id, "draft_reload_aborted");
+        let post_emit_res = self
+            .verify_post_op_and_emit_events(state, sink, checked.token, initial_events)
+            .and_then(|_| {
+                state.ensure_display_capture_protection_for_document_access()?;
+                state.verify_authenticated_session_continuity(
+                    checked.token.owner_session_id,
+                    Some(document_session_id),
+                )
+            });
+        if let Err(err) = post_emit_res {
+            let abort_reason = if mark_dirty {
+                "draft_reload_aborted"
+            } else {
+                "live_reload_aborted"
+            };
+            let _ = self.force_kill_document(document_session_id, abort_reason);
             return Err(err);
         }
-        self.mark_document_dirty(checked.token);
+
+        if mark_dirty {
+            self.mark_document_dirty(checked.token);
+        } else {
+            let mut guard = lock_unpoisoned(&self.inner);
+            if let Some(session) = guard.sessions.get_mut(&document_session_id)
+                && session.session_epoch == checked.token.session_epoch
+                && session.owner_session_id == checked.token.owner_session_id
+            {
+                session.base_plaintext_sha256 = reloaded_sha256;
+                session.dirty = false;
+                session.edit_revision = session.edit_revision.saturating_add(1);
+            }
+        }
 
         Ok((metadata, checked.format, sandbox_tier, initial_event_dtos))
     }
@@ -4901,18 +5167,27 @@ impl LokBridgeManager {
         reply_rx: oneshot::Receiver<
             Result<(DocumentMetadata, Vec<LokCallbackEvent>), DesktopError>,
         >,
+        mark_dirty: bool,
     ) -> Result<(DocumentMetadata, Vec<LokCallbackEvent>), DesktopError> {
+        let fail_reason = if mark_dirty {
+            "draft_reload_failed"
+        } else {
+            "live_reload_failed"
+        };
+        let terminated_msg = if mark_dirty {
+            "LOK worker terminated during draft reload"
+        } else {
+            "LOK worker terminated during live reload"
+        };
         match reply_rx.await {
             Ok(Ok(ok)) => Ok(ok),
             Ok(Err(err)) => {
-                let _ = self.force_kill_document(document_session_id, "draft_reload_failed");
+                let _ = self.force_kill_document(document_session_id, fail_reason);
                 Err(err)
             }
             Err(_) => {
-                let _ = self.force_kill_document(document_session_id, "draft_reload_failed");
-                Err(DesktopError::Runtime(
-                    "LOK worker terminated during draft reload".to_owned(),
-                ))
+                let _ = self.force_kill_document(document_session_id, fail_reason);
+                Err(DesktopError::Runtime(terminated_msg.to_owned()))
             }
         }
     }
@@ -6451,6 +6726,26 @@ mod tests {
                 validate_recovered_lok_bytes(mode, LokDocumentFormat::Docx, b"").is_err(),
                 "empty recovered LOK draft must fail closed in {mode:?}"
             );
+            // Corrupted / non-ZIP bytes MUST fail closed in EVERY mode BEFORE touching any worker.
+            assert!(
+                validate_recovered_lok_bytes(
+                    mode,
+                    LokDocumentFormat::Docx,
+                    b"NOT_A_VALID_OOXML_ZIP_ARCHIVE",
+                )
+                .is_err(),
+                "corrupt non-ZIP payload must fail closed in {mode:?}"
+            );
+            // Corrupt bytes with trailing mock marker MUST STILL fail closed in EVERY mode.
+            assert!(
+                validate_recovered_lok_bytes(
+                    mode,
+                    LokDocumentFormat::Docx,
+                    b"NOT_A_VALID_OOXML_ZIP\n<!--MOCK_EDITED:Hi-->",
+                )
+                .is_err(),
+                "corrupt payload with trailing mock marker must fail closed in {mode:?}"
+            );
         }
 
         // Oversized drafts (> MAX_DOCUMENT_BYTES) MUST fail closed before worker spawn/reload.
@@ -6465,40 +6760,56 @@ mod tests {
         ));
         drop(oversized);
 
-        // Under RealSandboxedBinary, corrupted / non-ZIP bytes MUST fail closed BEFORE killing
-        // any live worker or spawning a new worker (`H-4`, `H-5`).
-        assert!(
-            validate_recovered_lok_bytes(
-                LokWorkerLaunchMode::RealSandboxedBinary,
-                LokDocumentFormat::Docx,
-                b"NOT_A_VALID_OOXML_ZIP_ARCHIVE",
-            )
-            .is_err()
-        );
-
-        // Valid minimal `.docx` OOXML archive MUST pass RealSandboxedBinary pre-validation,
+        // Valid minimal `.docx` OOXML archive MUST pass pre-validation in all modes,
         // while presenting that `.docx` archive as `.xlsx` MUST fail closed!
         let valid_docx = crate::document_create::generate_blank_office_bytes(
             crate::document_create::OfficeDocumentFormat::Docx,
         )
         .unwrap();
+        for mode in [
+            LokWorkerLaunchMode::RealSandboxedBinary,
+            LokWorkerLaunchMode::MockSandboxedBinary,
+            LokWorkerLaunchMode::InProcessMockPipe,
+        ] {
+            assert!(
+                validate_recovered_lok_bytes(mode, LokDocumentFormat::Docx, valid_docx.as_slice())
+                    .is_ok(),
+                "valid docx must pass in {mode:?}"
+            );
+            assert!(
+                validate_recovered_lok_bytes(mode, LokDocumentFormat::Xlsx, valid_docx.as_slice())
+                    .is_err(),
+                "wrong OOXML format (.docx presented as .xlsx) must fail closed in {mode:?}"
+            );
+        }
+
+        // Mock-edited OOXML (`valid_docx + \n<!--MOCK_EDITED:Hi-->`) MUST FAIL strictly under
+        // `RealSandboxedBinary` (zero suffix stripping in production) and succeed under mock modes.
+        let mut mock_edited_docx = valid_docx.as_slice().to_vec();
+        mock_edited_docx.extend_from_slice(b"\n<!--MOCK_EDITED:Hi-->");
         assert!(
             validate_recovered_lok_bytes(
                 LokWorkerLaunchMode::RealSandboxedBinary,
                 LokDocumentFormat::Docx,
-                valid_docx.as_slice(),
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_recovered_lok_bytes(
-                LokWorkerLaunchMode::RealSandboxedBinary,
-                LokDocumentFormat::Xlsx,
-                valid_docx.as_slice(),
+                mock_edited_docx.as_slice(),
             )
             .is_err(),
-            "wrong OOXML format (.docx presented as .xlsx) must fail closed"
+            "RealSandboxedBinary MUST NOT strip mock trailing markers"
         );
+        for mock_mode in [
+            LokWorkerLaunchMode::MockSandboxedBinary,
+            LokWorkerLaunchMode::InProcessMockPipe,
+        ] {
+            assert!(
+                validate_recovered_lok_bytes(
+                    mock_mode,
+                    LokDocumentFormat::Docx,
+                    mock_edited_docx.as_slice(),
+                )
+                .is_ok(),
+                "mock mode {mock_mode:?} must accept deterministic MockLokEngine trailing markers on valid OOXML"
+            );
+        }
     }
 
     #[tokio::test]
@@ -6508,7 +6819,9 @@ mod tests {
         ));
         let mgr = LokBridgeManager::new_with_sandbox_posture(posture);
 
-        for simulate_termination in [false, true] {
+        for (mark_dirty, simulate_termination) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
             let doc_id = Uuid::new_v4();
             let owner_sid = Uuid::new_v4();
             let worker_purge_registry = PurgeRegistry::new();
@@ -6560,20 +6873,36 @@ mod tests {
                 )));
             }
 
-            let err = mgr.await_reload_reply(doc_id, reply_rx).await.unwrap_err();
+            let err = mgr
+                .await_reload_reply(doc_id, reply_rx, mark_dirty)
+                .await
+                .unwrap_err();
             assert!(
                 matches!(err, DesktopError::Runtime(_)),
                 "expected Runtime error on reload failure, got: {err:?}"
             );
+            if simulate_termination {
+                if mark_dirty {
+                    assert!(
+                        err.to_string().contains("during draft reload"),
+                        "expected draft reload label, got: {err}"
+                    );
+                } else {
+                    assert!(
+                        err.to_string().contains("during live reload"),
+                        "expected live reload label, got: {err}"
+                    );
+                }
+            }
             assert!(
                 !mgr.is_document_active(doc_id),
-                "H-5: failed draft reload MUST reap ActiveLokSession (zero zombie session)"
+                "H-5: failed reload MUST reap ActiveLokSession (zero zombie session)"
             );
             assert_eq!(mgr.session_count(), 0);
             assert!(!active.load(Ordering::SeqCst));
             assert!(
                 secret_handle.is_purged(),
-                "H-5: failed draft reload MUST purge worker_purge_registry"
+                "H-5: failed reload MUST purge worker_purge_registry"
             );
         }
     }
