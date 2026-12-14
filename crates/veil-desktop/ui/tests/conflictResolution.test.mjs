@@ -3667,7 +3667,9 @@ test("[#193] Round-1 UI regressions: H-3/H-4/H-5/M-6/M-7 main.ts wiring and relo
     assert.equal(overwriteClicks, 0);
 
     // 2. Static verification of main.ts Round-1 invariants (H-3, H-4, H-5, M-6, M-7, opened check)
-    const mainSrc = fs.readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8");
+    const mainSrc = fs
+      .readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8")
+      .replace(/\r\n/g, "\n");
     const restoreFn = mainSrc.slice(
       mainSrc.indexOf("async function executeRestoreTabDraft("),
       mainSrc.indexOf("async function handleDiscardTabDraft("),
@@ -3707,7 +3709,7 @@ test("[#193] Round-1 UI regressions: H-3/H-4/H-5/M-6/M-7 main.ts wiring and relo
         copyFn.indexOf("refreshWorkspaceTreeAfterKeyRefresh"),
     );
     assert.ok(copyFn.includes("const opened = await handleOpenDocument("));
-    assert.ok(copyFn.includes("if (\n        !opened &&"));
+    assert.match(copyFn, /if\s*\(\s*!opened\s*&&/);
 
     // H-3 + H-4 + M-7 in reload handler:
     // - !wmGate.ok fail-closes surface and clears local draft if resp.draft_deleted
