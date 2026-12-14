@@ -630,6 +630,14 @@ impl LockedBuffer {
         Ok(self.as_slice())
     }
 
+    /// Mutably borrows the underlying bytes, returning [`CryptoError::SecretPurged`] if [`Self::purge`] ran.
+    pub fn try_as_mut_slice(&mut self) -> Result<&mut [u8], CryptoError> {
+        if self.purged {
+            return Err(CryptoError::SecretPurged);
+        }
+        Ok(self.as_mut_slice())
+    }
+
     /// Returns the logical length in bytes.
     #[must_use]
     pub const fn len(&self) -> usize {
@@ -826,6 +834,52 @@ impl SecretBuffer {
             expected: N,
             actual: slice.len(),
         })
+    }
+
+    /// Mutably borrows the secret bytes, returning [`CryptoError::SecretPurged`] if purged.
+    pub fn try_as_mut_slice(&mut self) -> Result<&mut [u8], CryptoError> {
+        self.inner.try_as_mut_slice()
+    }
+
+    /// Executes `f` with scoped read-only access to the underlying secret bytes,
+    /// returning [`CryptoError::SecretPurged`] without invoking `f` if [`Self::purge`] ran.
+    ///
+    /// Immediately scrubs the transient stack frame via [`crate::envelope::scrub_stack_frame`]
+    /// on return (including `Ok`, `Err`, and panic unwind paths via an RAII drop guard) so
+    /// intermediate registers or stack copies created inside `f` do not linger.
+    pub fn with_lock<T, F>(&self, f: F) -> Result<T, CryptoError>
+    where
+        F: FnOnce(&[u8]) -> Result<T, CryptoError>,
+    {
+        struct StackScrubGuard;
+        impl Drop for StackScrubGuard {
+            fn drop(&mut self) {
+                crate::envelope::scrub_stack_frame();
+            }
+        }
+
+        let slice = self.try_as_slice()?;
+        let _scrub_guard = StackScrubGuard;
+        f(slice)
+    }
+
+    /// Executes `f` with scoped mutable access to the underlying secret bytes,
+    /// returning [`CryptoError::SecretPurged`] without invoking `f` if [`Self::purge`] ran,
+    /// and scrubbing the transient stack frame via an RAII drop guard on all exit paths.
+    pub fn with_lock_mut<T, F>(&mut self, f: F) -> Result<T, CryptoError>
+    where
+        F: FnOnce(&mut [u8]) -> Result<T, CryptoError>,
+    {
+        struct StackScrubGuard;
+        impl Drop for StackScrubGuard {
+            fn drop(&mut self) {
+                crate::envelope::scrub_stack_frame();
+            }
+        }
+
+        let slice = self.try_as_mut_slice()?;
+        let _scrub_guard = StackScrubGuard;
+        f(slice)
     }
 
     /// Returns the logical secret length in bytes.
@@ -1845,6 +1899,51 @@ mod tests {
         buf.purge();
         assert!(buf.is_purged());
         assert_eq!(buf.try_as_slice(), Err(CryptoError::SecretPurged));
+        assert_eq!(buf.try_as_mut_slice(), Err(CryptoError::SecretPurged));
+    }
+
+    #[test]
+    fn secret_buffer_with_lock_and_with_lock_mut_enforce_purge_and_error_propagation() {
+        let mut buf =
+            SecretBuffer::with_policy([0x11u8; 32], MemoryLockPolicy::BestEffort).unwrap();
+        let sum = buf
+            .with_lock(|bytes| Ok(bytes.iter().map(|&b| u32::from(b)).sum::<u32>()))
+            .unwrap();
+        assert_eq!(sum, 32 * 0x11);
+
+        buf.with_lock_mut(|bytes| {
+            bytes[0] = 0x22;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(buf.as_slice()[0], 0x22);
+
+        // Closure error propagates cleanly
+        let err: Result<(), CryptoError> =
+            buf.with_lock(|_| Err(CryptoError::AuthenticationFailed));
+        assert_eq!(err, Err(CryptoError::AuthenticationFailed));
+
+        // Empty non-purged buffer invokes closure with empty slice
+        let empty = SecretBuffer::zeroed(0, MemoryLockPolicy::BestEffort).unwrap();
+        let empty_len = empty.with_lock(|slice| Ok(slice.len())).unwrap();
+        assert_eq!(empty_len, 0);
+
+        // Purged buffer fails closed WITHOUT invoking closure
+        buf.purge();
+        let mut called = false;
+        let purged_read = buf.with_lock(|_| {
+            called = true;
+            Ok(())
+        });
+        assert_eq!(purged_read, Err(CryptoError::SecretPurged));
+        assert!(!called);
+
+        let purged_write = buf.with_lock_mut(|_| {
+            called = true;
+            Ok(())
+        });
+        assert_eq!(purged_write, Err(CryptoError::SecretPurged));
+        assert!(!called);
     }
 
     #[cfg(windows)]

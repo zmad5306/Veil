@@ -1310,6 +1310,7 @@ async fn t1_desktop_workspace_entries_and_tree_expose_stale_wkek_posture() {
         &state_bob,
         RevokeAccountDeviceRequest {
             device_id: "dev_t12_bob_2".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_bob),
         },
     )
@@ -1422,6 +1423,7 @@ async fn t1_desktop_list_account_devices_non_secret_fields_and_badges() {
         &state_alice,
         RevokeAccountDeviceRequest {
             device_id: "dev_revoked".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_alice),
         },
     )
@@ -1548,6 +1550,7 @@ async fn t1_desktop_revoke_account_device_sibling_returns_affected_stale_workspa
     let resp = state_alice
         .revoke_account_device(RevokeAccountDeviceRequest {
             device_id: "dev_t14_a2".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_alice),
         })
         .await
@@ -1639,6 +1642,7 @@ async fn t1_desktop_rotate_workspace_wkek_ram_vault_dpop_recovers_stale_to_activ
         &state_bob,
         RevokeAccountDeviceRequest {
             device_id: "dev_t15_bob_2".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_bob),
         },
     )
@@ -1671,6 +1675,7 @@ async fn t1_desktop_rotate_workspace_wkek_ram_vault_dpop_recovers_stale_to_activ
         .rotate_workspace_wkek(RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         })
@@ -1761,6 +1766,7 @@ async fn t1_desktop_rotate_workspace_wkek_require_pq_succeeds_on_pq_fleet() {
         &state_bob,
         RevokeAccountDeviceRequest {
             device_id: "dev_t16_bob_2".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_bob),
         },
     )
@@ -1782,6 +1788,7 @@ async fn t1_desktop_rotate_workspace_wkek_require_pq_succeeds_on_pq_fleet() {
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id,
             require_pq: true,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -1871,6 +1878,7 @@ async fn t1_desktop_rotate_workspace_wkek_also_succeeds_for_admin_role() {
         &state_alice,
         RevokeAccountDeviceRequest {
             device_id: "dev_t17_alice_2".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_alice),
         },
     )
@@ -1894,6 +1902,7 @@ async fn t1_desktop_rotate_workspace_wkek_also_succeeds_for_admin_role() {
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_dan),
         },
@@ -2089,6 +2098,7 @@ async fn t2_desktop_expected_session_id_mismatch_fails_closed_across_all_three_c
         &state_alice,
         RevokeAccountDeviceRequest {
             device_id: "dev_t22_a2".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(wrong_sid),
         },
     )
@@ -2102,6 +2112,7 @@ async fn t2_desktop_expected_session_id_mismatch_fails_closed_across_all_three_c
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(wrong_sid),
         },
@@ -2224,6 +2235,7 @@ async fn t2_desktop_display_protection_degraded_before_and_across_await_fails_cl
         &state_alice,
         RevokeAccountDeviceRequest {
             device_id: "dev_t23_a2".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_alice),
         },
     )
@@ -2241,6 +2253,7 @@ async fn t2_desktop_display_protection_degraded_before_and_across_await_fails_cl
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -2272,6 +2285,7 @@ async fn t2_desktop_display_protection_degraded_before_and_across_await_fails_cl
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id,
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -2334,6 +2348,7 @@ async fn t2_desktop_display_protection_degraded_before_and_across_await_fails_cl
         &state_alice,
         RevokeAccountDeviceRequest {
             device_id: "dev_t23_a2".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_alice),
         },
     )
@@ -2419,6 +2434,7 @@ async fn t2_desktop_vault_locked_and_missing_or_expired_totp_step_up_fail_closed
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -2436,6 +2452,7 @@ async fn t2_desktop_vault_locked_and_missing_or_expired_totp_step_up_fail_closed
         &state_alice,
         RevokeAccountDeviceRequest {
             device_id: "dev_t24_a2".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_alice),
         },
     )
@@ -2465,6 +2482,7 @@ async fn t2_desktop_vault_locked_and_missing_or_expired_totp_step_up_fail_closed
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id,
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -2482,6 +2500,7 @@ async fn t2_desktop_vault_locked_and_missing_or_expired_totp_step_up_fail_closed
         &state_alice,
         RevokeAccountDeviceRequest {
             device_id: "dev_t24_a2".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_alice),
         },
     )
@@ -2583,6 +2602,7 @@ async fn t2_desktop_self_device_revocation_deterministically_purges_vault_and_lo
         &state_alice,
         RevokeAccountDeviceRequest {
             device_id: "dev_t25_a1".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_alice),
         },
     )
@@ -2622,6 +2642,7 @@ async fn t2_desktop_self_device_revocation_deterministically_purges_vault_and_lo
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -2716,6 +2737,7 @@ async fn t2_desktop_server_409_codes_surfaced_verbatim_with_staged_blob_rollback
         &state_bob,
         RevokeAccountDeviceRequest {
             device_id: "dev_t26_bob_2".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_bob),
         },
     )
@@ -2833,6 +2855,7 @@ async fn t2_desktop_server_409_codes_surfaced_verbatim_with_staged_blob_rollback
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -2888,6 +2911,7 @@ async fn t2_desktop_server_409_codes_surfaced_verbatim_with_staged_blob_rollback
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id,
             require_pq: true,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -2988,6 +3012,7 @@ async fn t2_desktop_editor_and_viewer_denied_rotate_workspace_wkek() {
         &state_alice,
         RevokeAccountDeviceRequest {
             device_id: "dev_t27_alice_2".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_alice),
         },
     )
@@ -3010,6 +3035,7 @@ async fn t2_desktop_editor_and_viewer_denied_rotate_workspace_wkek() {
             RotateWorkspaceWkekRequest {
                 workspace_id: ws_id.clone(),
                 require_pq: false,
+                confirm_revoked_signer: None,
                 device_id: None,
                 expected_session_id: Some(sid),
             },
@@ -3090,6 +3116,7 @@ async fn t2_desktop_mid_await_workspace_switch_or_session_lock_aborts_rotation_c
         &state_alice,
         RevokeAccountDeviceRequest {
             device_id: "dev_t28_a2".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_alice),
         },
     )
@@ -3129,6 +3156,7 @@ async fn t2_desktop_mid_await_workspace_switch_or_session_lock_aborts_rotation_c
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -3158,6 +3186,7 @@ async fn t2_desktop_mid_await_workspace_switch_or_session_lock_aborts_rotation_c
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -3314,6 +3343,7 @@ async fn t3_desktop_full_revoke_browse_stale_gate_preserved_read_rotate_resume_c
         &state_alice,
         RevokeAccountDeviceRequest {
             device_id: "dev_t31_a2".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_alice),
         },
     )
@@ -3454,6 +3484,7 @@ async fn t3_desktop_full_revoke_browse_stale_gate_preserved_read_rotate_resume_c
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -3620,6 +3651,7 @@ async fn t3_desktop_paginated_multi_device_member_roster_rotate_workspace_wkek()
         &state_bob_pri,
         RevokeAccountDeviceRequest {
             device_id: "dev_t32_bob_rev".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_bob_pri),
         },
     )
@@ -3643,6 +3675,7 @@ async fn t3_desktop_paginated_multi_device_member_roster_rotate_workspace_wkek()
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: true,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -3794,6 +3827,7 @@ async fn t3_desktop_strict_dpop_ram_vault_lifecycle_across_all_story_183_command
         &state_alice,
         RevokeAccountDeviceRequest {
             device_id: "dev_t33_a2".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_alice),
         },
     )
@@ -3812,6 +3846,7 @@ async fn t3_desktop_strict_dpop_ram_vault_lifecycle_across_all_story_183_command
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: true,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -3882,6 +3917,7 @@ async fn t3_desktop_strict_dpop_ram_vault_lifecycle_across_all_story_183_command
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id,
             require_pq: true,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -4046,6 +4082,7 @@ async fn t4_desktop_owner_revokes_stolen_laptop_and_refreshes_keys_while_viewer_
         &state_alice_desk,
         RevokeAccountDeviceRequest {
             device_id: "dev_alice_laptop".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_alice_desk),
         },
     )
@@ -4123,6 +4160,7 @@ async fn t4_desktop_owner_revokes_stolen_laptop_and_refreshes_keys_while_viewer_
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice_desk),
         },
@@ -4282,6 +4320,7 @@ async fn t4_desktop_self_revocation_emergency_lockout_and_surviving_device_recov
         &state_comp,
         RevokeAccountDeviceRequest {
             device_id: "dev_alice_compromised".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_comp),
         },
     )
@@ -4322,6 +4361,7 @@ async fn t4_desktop_self_revocation_emergency_lockout_and_surviving_device_recov
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_backup),
         },
@@ -4490,6 +4530,7 @@ async fn t4_desktop_strict_pq_migration_across_hybrid_and_legacy_desktop_devices
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: true,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -4543,6 +4584,7 @@ async fn t4_desktop_strict_pq_migration_across_hybrid_and_legacy_desktop_devices
         &state_bob_pq,
         RevokeAccountDeviceRequest {
             device_id: "dev_t43_bob_legacy".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_bob_pq),
         },
     )
@@ -4565,6 +4607,7 @@ async fn t4_desktop_strict_pq_migration_across_hybrid_and_legacy_desktop_devices
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: true,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -4699,6 +4742,7 @@ async fn t5_desktop_rotate_wkek_concurrent_manifest_version_change_rolls_back_st
         &state_alice,
         RevokeAccountDeviceRequest {
             device_id: "dev_t51_a2".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_alice),
         },
     )
@@ -4767,6 +4811,7 @@ async fn t5_desktop_rotate_wkek_concurrent_manifest_version_change_rolls_back_st
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },

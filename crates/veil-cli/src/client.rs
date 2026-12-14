@@ -18,6 +18,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
 use rand::RngCore as _;
 use rand::rngs::OsRng;
@@ -31,12 +33,22 @@ use veil_core::dpop::{
     canonicalize_dpop_query_pairs, encode_b64url_nopad, format_dpop_proof_header,
 };
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId, is_workspace_manifest_resource_id};
-use veil_crypto::{CryptoError, SharedSecretHandle};
+use veil_crypto::{
+    CipherSuite, CryptoError, DeviceRosterEntry, DeviceRosterStatement, ED25519_PUBLIC_KEY_LEN,
+    ED25519_SIGNATURE_LEN, Ed25519Signature, RosterDeviceStatus, RosterKemAlgorithm,
+    SharedSecretHandle, SigningAlgorithm, WkekEpochCommitment, WkekWrapPosture,
+    WorkspaceAuthorityMember, WorkspaceAuthorityRole, WorkspaceAuthorityStatement,
+    X25519_PUBLIC_KEY_LEN, constant_time_eq_digest, hash_device_roster_statement,
+    hash_wkek_epoch_commitment, hash_workspace_authority_statement,
+};
 use zeroize::Zeroizing;
 
 use crate::capability::{CapabilityAccessMode, CapabilityPublicKeyDto, SignedCapabilityClaimDto};
 use crate::commands::CliClock;
-use crate::error::CliError;
+use crate::error::{
+    CliError, ERR_DEVICE_ROSTER_UNVERIFIED, ERR_WKEK_COMMITMENT_INVALID,
+    ERR_WORKSPACE_AUTHORITY_INVALID,
+};
 use crate::keystore::UnlockedDeviceKeypair;
 use crate::secret::SecretText;
 
@@ -279,6 +291,15 @@ pub struct DeviceListDto {
     /// Indicates whether the server truncated this page and more devices remain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
+    /// Account root identity summary when the account has registered `RPK_u`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_identity: Option<AccountRootIdentitySummaryDto>,
+    /// Latest signed [`DeviceRosterStatementDto`] head for the current `root_generation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roster_statement: Option<DeviceRosterStatementDto>,
+    /// Ordered signed [`DeviceRosterStatementDto`] delta (`roster_seq > since_roster_seq`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roster_statements: Vec<DeviceRosterStatementDto>,
 }
 
 /// Device revocation acknowledgement returned by `POST /v1/devices/{device_id}/revoke`.
@@ -552,6 +573,9 @@ pub struct CreateResourceEnvelopesResponseDto {
     pub wk_version: Option<u32>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
+    /// Optional signed [`WkekEpochCommitmentDto`] atomically recorded on manifest creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wkek_commitment: Option<WkekEpochCommitmentDto>,
 }
 
 /// Response returned by `POST /v1/keys/exchange/session`.
@@ -639,6 +663,9 @@ pub struct KeyEnvelopeAccessResponseDto {
     /// envelope remains (`Some(false)`).
     #[serde(default)]
     pub all_active_envelopes_pq_hybrid: Option<bool>,
+    /// Signed [`WkekEpochCommitmentDto`] embedded by `veil-server` on workspace manifest reads.
+    #[serde(default)]
+    pub wkek_commitment: Option<WkekEpochCommitmentDto>,
 }
 
 impl KeyEnvelopeAccessResponseDto {
@@ -683,6 +710,9 @@ pub struct KeyRotateResponseDto {
     pub wk_version: Option<u32>,
     /// Rotation timestamp.
     pub updated_at: DateTime<Utc>,
+    /// Optional signed [`WkekEpochCommitmentDto`] atomically recorded on manifest rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wkek_commitment: Option<WkekEpochCommitmentDto>,
 }
 
 /// Workspace RBAC role assignment item returned by `GET /v1/policies/{workspace_id}/roles`.
@@ -805,6 +835,858 @@ pub struct DeviceSelfPopProof<'a> {
     pub sig_b64: &'a str,
 }
 
+/// Summary of a user's `account_root_identities` record (ADR-005 §3.1.3 / §3.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRootIdentitySummaryDto {
+    /// Owning user identifier.
+    pub user_id: String,
+    /// Monotonic root signing key generation (`>= 1`).
+    pub root_generation: u64,
+    /// Signature algorithm (`"ed25519"` or `"ed25519-mldsa65"`).
+    pub signature_algorithm: String,
+    /// Standard Base64-encoded 32-byte Ed25519 root public key (`RPK_u`).
+    pub root_public_key_b64: String,
+    /// Optional Phase-2 Base64-encoded 1,952-byte ML-DSA-65 public key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signing_pk_b64: Option<String>,
+    /// Latest `roster_seq` in `root_generation` (`0` right after break-glass reset).
+    pub current_roster_seq: u64,
+    /// 64-char lowercase hex hash of latest roster statement (`None` iff `current_roster_seq == 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_roster_hash_hex: Option<String>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last updated timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Wire JSON DTO for a single entry inside a signed `DeviceRosterStatement`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRosterEntryDto {
+    /// Opaque device identifier.
+    pub device_id: String,
+    /// Roster device status (`"active"` or `"revoked"`).
+    pub status: String,
+    /// KEM algorithm (`"x25519"` or `"x25519-mlkem768"`).
+    pub kem_algorithm: String,
+    /// Standard Base64-encoded 32-byte X25519 public key.
+    pub public_key_x25519_b64: String,
+    /// Standard Base64-encoded 1,184-byte ML-KEM-768 public key (present iff `x25519-mlkem768`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_mlkem768_b64: Option<String>,
+    /// Standard Base64-encoded 32-byte Ed25519 device signing public key (`DPK_d`).
+    pub device_signing_pk_b64: String,
+    /// Enrollment timestamp in UTC Unix seconds.
+    pub enrolled_at: i64,
+    /// Revocation timestamp in UTC Unix seconds (`None` iff `"active"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<i64>,
+}
+
+impl DeviceRosterEntryDto {
+    /// Converts a domain [`DeviceRosterEntry`] into its canonical wire DTO.
+    #[must_use]
+    pub fn from_entry(entry: &DeviceRosterEntry) -> Self {
+        let public_key_mlkem768_b64 = if entry.public_key_mlkem.is_empty() {
+            None
+        } else {
+            Some(BASE64_STANDARD.encode(&entry.public_key_mlkem))
+        };
+        Self {
+            device_id: entry.device_id.clone(),
+            status: entry.status.as_str().to_owned(),
+            kem_algorithm: entry.kem_algorithm.as_str().to_owned(),
+            public_key_x25519_b64: BASE64_STANDARD.encode(entry.public_key_x25519),
+            public_key_mlkem768_b64,
+            device_signing_pk_b64: BASE64_STANDARD.encode(entry.device_signing_pk),
+            enrolled_at: entry.enrolled_at,
+            revoked_at: entry.revoked_at,
+        }
+    }
+
+    /// Decodes and validates this wire DTO into a domain [`DeviceRosterEntry`].
+    pub fn to_entry(&self) -> Result<DeviceRosterEntry, CliError> {
+        let status = RosterDeviceStatus::from_str_name(&self.status).map_err(|err| {
+            CliError::security_code(
+                ERR_DEVICE_ROSTER_UNVERIFIED,
+                format!("invalid device roster status: {err}"),
+            )
+        })?;
+        let kem_algorithm =
+            RosterKemAlgorithm::from_str_name(&self.kem_algorithm).map_err(|err| {
+                CliError::security_code(
+                    ERR_DEVICE_ROSTER_UNVERIFIED,
+                    format!("invalid device roster kem_algorithm: {err}"),
+                )
+            })?;
+        let x25519_bytes = decode_b64_exact::<X25519_PUBLIC_KEY_LEN>(
+            &self.public_key_x25519_b64,
+            ERR_DEVICE_ROSTER_UNVERIFIED,
+            "public_key_x25519_b64",
+        )?;
+        let public_key_mlkem = match &self.public_key_mlkem768_b64 {
+            Some(b64) => BASE64_STANDARD.decode(b64.trim()).map_err(|_| {
+                CliError::security_code(
+                    ERR_DEVICE_ROSTER_UNVERIFIED,
+                    "invalid Base64 in device roster public_key_mlkem768_b64",
+                )
+            })?,
+            None => Vec::new(),
+        };
+        let device_signing_pk = decode_b64_exact::<ED25519_PUBLIC_KEY_LEN>(
+            &self.device_signing_pk_b64,
+            ERR_DEVICE_ROSTER_UNVERIFIED,
+            "device_signing_pk_b64",
+        )?;
+        Ok(DeviceRosterEntry {
+            device_id: self.device_id.clone(),
+            status,
+            kem_algorithm,
+            public_key_x25519: x25519_bytes,
+            public_key_mlkem,
+            device_signing_pk,
+            enrolled_at: self.enrolled_at,
+            revoked_at: self.revoked_at,
+        })
+    }
+}
+
+/// Wire JSON input DTO for submitting a signed `DeviceRosterStatement` (`deny_unknown_fields` safe).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRosterStatementInputDto {
+    /// Wire format version (`1`).
+    pub format_version: u16,
+    /// Signature algorithm (`"ed25519"`).
+    pub signature_algorithm: String,
+    /// Owning user identifier.
+    pub user_id: String,
+    /// Monotonic root key generation (`>= 1`).
+    pub root_generation: u64,
+    /// Monotonic per-generation roster sequence (`>= 1`).
+    pub roster_seq: u64,
+    /// 64-char lowercase hex hash of previous statement (all-zero iff `roster_seq == 1`).
+    pub prev_hash_hex: String,
+    /// Standard Base64-encoded 32-byte Ed25519 root public key (`RPK_u`).
+    pub root_pk_b64: String,
+    /// Client issuance timestamp in UTC Unix seconds.
+    pub issued_at: i64,
+    /// Strictly ascending UTF-8 sorted roster entries.
+    pub entries: Vec<DeviceRosterEntryDto>,
+    /// Standard Base64-encoded 64-byte Ed25519 signature.
+    pub signature_b64: String,
+    /// Optional Phase-2 Base64-encoded ML-DSA-65 signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature_b64: Option<String>,
+}
+
+impl DeviceRosterStatementInputDto {
+    /// Builds a wire submission DTO from a signed domain [`DeviceRosterStatement`].
+    #[must_use]
+    pub fn from_statement(stmt: &DeviceRosterStatement) -> Self {
+        Self {
+            format_version: stmt.format_version,
+            signature_algorithm: stmt.signature_algorithm.as_str().to_owned(),
+            user_id: stmt.user_id.clone(),
+            root_generation: stmt.root_generation,
+            roster_seq: stmt.roster_seq,
+            prev_hash_hex: hex::encode(stmt.prev_hash),
+            root_pk_b64: BASE64_STANDARD.encode(&stmt.root_pk),
+            issued_at: stmt.issued_at,
+            entries: stmt
+                .entries
+                .iter()
+                .map(DeviceRosterEntryDto::from_entry)
+                .collect(),
+            signature_b64: BASE64_STANDARD.encode(stmt.signature.as_bytes()),
+            pq_signature_b64: stmt
+                .pq_signature
+                .as_ref()
+                .map(|bytes| BASE64_STANDARD.encode(bytes)),
+        }
+    }
+}
+
+/// Wire JSON output DTO for a persisted signed `DeviceRosterStatement`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRosterStatementDto {
+    /// Wire format version (`1`).
+    pub format_version: u16,
+    /// Signature algorithm (`"ed25519"` or `"ed25519-mldsa65"`).
+    pub signature_algorithm: String,
+    /// Owning user identifier.
+    pub user_id: String,
+    /// Monotonic root key generation (`>= 1`).
+    pub root_generation: u64,
+    /// Monotonic per-generation roster sequence (`>= 1`).
+    pub roster_seq: u64,
+    /// 64-char lowercase hex previous statement hash.
+    pub prev_hash_hex: String,
+    /// 64-char lowercase hex statement hash.
+    pub statement_hash_hex: String,
+    /// Standard Base64-encoded 32-byte Ed25519 root public key (`RPK_u`).
+    pub root_pk_b64: String,
+    /// Client issuance timestamp in UTC Unix seconds.
+    pub issued_at: i64,
+    /// Authoritative server recording timestamp.
+    pub recorded_at: DateTime<Utc>,
+    /// Strictly ascending UTF-8 sorted roster entries.
+    pub entries: Vec<DeviceRosterEntryDto>,
+    /// Standard Base64-encoded 64-byte Ed25519 signature.
+    pub signature_b64: String,
+    /// Optional Phase-2 Base64-encoded ML-DSA-65 signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature_b64: Option<String>,
+}
+
+impl DeviceRosterStatementDto {
+    /// Decodes this wire DTO into a domain [`DeviceRosterStatement`] and verifies in constant
+    /// time that `statement_hash_hex` matches the recomputed canonical transcript hash.
+    pub fn to_statement(&self) -> Result<DeviceRosterStatement, CliError> {
+        let signature_algorithm = SigningAlgorithm::from_str_name(&self.signature_algorithm)
+            .map_err(|err| {
+                CliError::security_code(
+                    ERR_DEVICE_ROSTER_UNVERIFIED,
+                    format!("invalid device roster signature_algorithm: {err}"),
+                )
+            })?;
+        let prev_hash = decode_hex_32(
+            &self.prev_hash_hex,
+            ERR_DEVICE_ROSTER_UNVERIFIED,
+            "prev_hash_hex",
+        )?;
+        let claimed_hash = decode_hex_32(
+            &self.statement_hash_hex,
+            ERR_DEVICE_ROSTER_UNVERIFIED,
+            "statement_hash_hex",
+        )?;
+        let root_pk = BASE64_STANDARD
+            .decode(self.root_pk_b64.trim())
+            .map_err(|_| {
+                CliError::security_code(
+                    ERR_DEVICE_ROSTER_UNVERIFIED,
+                    "invalid Base64 in device roster root_pk_b64",
+                )
+            })?;
+        let sig_bytes = decode_b64_exact::<ED25519_SIGNATURE_LEN>(
+            &self.signature_b64,
+            ERR_DEVICE_ROSTER_UNVERIFIED,
+            "signature_b64",
+        )?;
+        let pq_signature = match &self.pq_signature_b64 {
+            Some(b64) => Some(BASE64_STANDARD.decode(b64.trim()).map_err(|_| {
+                CliError::security_code(
+                    ERR_DEVICE_ROSTER_UNVERIFIED,
+                    "invalid Base64 in device roster pq_signature_b64",
+                )
+            })?),
+            None => None,
+        };
+        let mut entries = Vec::with_capacity(self.entries.len());
+        for entry_dto in &self.entries {
+            entries.push(entry_dto.to_entry()?);
+        }
+        let stmt = DeviceRosterStatement {
+            format_version: self.format_version,
+            signature_algorithm,
+            user_id: self.user_id.clone(),
+            root_generation: self.root_generation,
+            roster_seq: self.roster_seq,
+            prev_hash,
+            root_pk,
+            issued_at: self.issued_at,
+            entries,
+            signature: Ed25519Signature::from_bytes(sig_bytes),
+            pq_signature,
+        };
+        let computed_hash = hash_device_roster_statement(&stmt).map_err(|err| {
+            CliError::security_code(
+                ERR_DEVICE_ROSTER_UNVERIFIED,
+                format!("failed to hash device roster statement: {err}"),
+            )
+        })?;
+        if !constant_time_eq_digest(&computed_hash, &claimed_hash) {
+            return Err(CliError::security_code(
+                ERR_DEVICE_ROSTER_UNVERIFIED,
+                "server statement_hash_hex does not match canonical device roster hash",
+            ));
+        }
+        Ok(stmt)
+    }
+}
+
+/// Response returned by `POST /v1/identity/root`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterIdentityRootResponseDto {
+    /// Persisted account root identity summary.
+    pub root_identity: AccountRootIdentitySummaryDto,
+    /// Persisted genesis `DeviceRosterStatement[root_generation=1, roster_seq=1]`.
+    pub roster_statement: DeviceRosterStatementDto,
+}
+
+/// Response returned by `POST /v1/identity/roster`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppendDeviceRosterResponseDto {
+    /// Updated account root identity summary.
+    pub root_identity: AccountRootIdentitySummaryDto,
+    /// Persisted signed device roster statement.
+    pub roster_statement: DeviceRosterStatementDto,
+    /// Devices newly activated (`pending_approval -> active`) in this transition.
+    pub activated_device_ids: Vec<String>,
+    /// Devices newly revoked (`active -> revoked`) in this transition.
+    pub revoked_device_ids: Vec<String>,
+    /// Count of sessions cascade-revoked for revoked devices.
+    pub revoked_sessions: u64,
+    /// Count of wrapped envelopes cascade-revoked for revoked devices.
+    pub revoked_envelopes: u64,
+    /// Workspaces whose active WKEK epoch was atomically marked stale.
+    pub affected_stale_workspace_ids: Vec<String>,
+    /// Device ID newly bound to the caller's session on scoped `pending_approval` recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_bound_device_id: Option<String>,
+}
+
+/// Response returned by `POST /v1/identity/root/reset`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetIdentityRootResponseDto {
+    /// Updated account root identity summary (incremented `root_generation`).
+    pub root_identity: AccountRootIdentitySummaryDto,
+    /// Count of devices revoked by break-glass reset.
+    pub revoked_devices: u64,
+    /// Count of sessions revoked by break-glass reset.
+    pub revoked_sessions: u64,
+    /// Count of wrapped key envelopes revoked by break-glass reset.
+    pub revoked_envelopes: u64,
+    /// Workspaces whose active WKEK epoch was atomically marked stale.
+    pub affected_stale_workspace_ids: Vec<String>,
+}
+
+/// Wire JSON DTO for a workspace authority member entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceAuthorityMemberDto {
+    /// Member user identifier.
+    pub user_id: String,
+    /// Member role (`"viewer"`, `"editor"`, `"admin"`, `"owner"`).
+    pub role: String,
+    /// Standard Base64-encoded 32-byte Ed25519 root public key (`RPK_u`).
+    pub member_root_pk_b64: String,
+}
+
+impl WorkspaceAuthorityMemberDto {
+    /// Converts a domain [`WorkspaceAuthorityMember`] into its canonical wire DTO.
+    #[must_use]
+    pub fn from_member(member: &WorkspaceAuthorityMember) -> Self {
+        Self {
+            user_id: member.user_id.clone(),
+            role: member.role.as_str().to_owned(),
+            member_root_pk_b64: BASE64_STANDARD.encode(&member.member_root_pk),
+        }
+    }
+
+    /// Decodes this wire DTO into a domain [`WorkspaceAuthorityMember`].
+    pub fn to_member(&self) -> Result<WorkspaceAuthorityMember, CliError> {
+        let role = WorkspaceAuthorityRole::from_str_name(&self.role).map_err(|err| {
+            CliError::security_code(
+                ERR_WORKSPACE_AUTHORITY_INVALID,
+                format!("invalid workspace authority member role: {err}"),
+            )
+        })?;
+        let member_root_pk = BASE64_STANDARD
+            .decode(self.member_root_pk_b64.trim())
+            .map_err(|_| {
+                CliError::security_code(
+                    ERR_WORKSPACE_AUTHORITY_INVALID,
+                    "invalid Base64 in workspace authority member_root_pk_b64",
+                )
+            })?;
+        Ok(WorkspaceAuthorityMember {
+            user_id: self.user_id.clone(),
+            role,
+            member_root_pk,
+        })
+    }
+}
+
+/// Wire JSON input DTO for submitting a signed `WorkspaceAuthorityStatement`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceAuthorityStatementInputDto {
+    /// Wire format version (`1`).
+    pub format_version: u16,
+    /// Signature algorithm (`"ed25519"`).
+    pub signature_algorithm: String,
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Strictly monotonic per-workspace sequence number (`>= 1`).
+    pub authority_seq: u64,
+    /// Immutable initial committed `wk_version` pinned at `authority_seq == 1`.
+    pub genesis_wk_version: u32,
+    /// 64-char lowercase hex previous statement hash.
+    pub prev_hash_hex: String,
+    /// Signing user identifier.
+    pub signer_user_id: String,
+    /// Standard Base64-encoded 32-byte Ed25519 root public key (`RPK_signer`).
+    pub signer_root_pk_b64: String,
+    /// Client issuance timestamp in UTC Unix seconds.
+    pub issued_at: i64,
+    /// Strictly ascending UTF-8 sorted member entries.
+    pub members: Vec<WorkspaceAuthorityMemberDto>,
+    /// Standard Base64-encoded 64-byte Ed25519 signature.
+    pub signature_b64: String,
+    /// Optional Phase-2 Base64-encoded ML-DSA-65 signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature_b64: Option<String>,
+}
+
+impl WorkspaceAuthorityStatementInputDto {
+    /// Builds a wire submission DTO from a signed domain [`WorkspaceAuthorityStatement`].
+    #[must_use]
+    pub fn from_statement(stmt: &WorkspaceAuthorityStatement) -> Self {
+        Self {
+            format_version: stmt.format_version,
+            signature_algorithm: stmt.signature_algorithm.as_str().to_owned(),
+            workspace_id: stmt.workspace_id.clone(),
+            authority_seq: stmt.authority_seq,
+            genesis_wk_version: stmt.genesis_wk_version,
+            prev_hash_hex: hex::encode(stmt.prev_hash),
+            signer_user_id: stmt.signer_user_id.clone(),
+            signer_root_pk_b64: BASE64_STANDARD.encode(&stmt.signer_root_pk),
+            issued_at: stmt.issued_at,
+            members: stmt
+                .members
+                .iter()
+                .map(WorkspaceAuthorityMemberDto::from_member)
+                .collect(),
+            signature_b64: BASE64_STANDARD.encode(stmt.signature.as_bytes()),
+            pq_signature_b64: stmt
+                .pq_signature
+                .as_ref()
+                .map(|bytes| BASE64_STANDARD.encode(bytes)),
+        }
+    }
+}
+
+/// Wire JSON output DTO for a persisted signed `WorkspaceAuthorityStatement`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceAuthorityStatementDto {
+    /// Wire format version (`1`).
+    pub format_version: u16,
+    /// Signature algorithm (`"ed25519"` or `"ed25519-mldsa65"`).
+    pub signature_algorithm: String,
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Strictly monotonic per-workspace sequence number (`>= 1`).
+    pub authority_seq: u64,
+    /// Immutable initial committed `wk_version`.
+    pub genesis_wk_version: u32,
+    /// 64-char lowercase hex previous statement hash.
+    pub prev_hash_hex: String,
+    /// 64-char lowercase hex hash of this statement.
+    pub authority_statement_hash_hex: String,
+    /// Signing user identifier.
+    pub signer_user_id: String,
+    /// Standard Base64-encoded 32-byte Ed25519 root public key (`RPK_signer`).
+    pub signer_root_pk_b64: String,
+    /// Client issuance timestamp in UTC Unix seconds.
+    pub issued_at: i64,
+    /// Authoritative server recording timestamp.
+    pub recorded_at: DateTime<Utc>,
+    /// Strictly ascending UTF-8 sorted member entries.
+    pub members: Vec<WorkspaceAuthorityMemberDto>,
+    /// Standard Base64-encoded 64-byte Ed25519 signature.
+    pub signature_b64: String,
+    /// Optional Phase-2 Base64-encoded ML-DSA-65 signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature_b64: Option<String>,
+}
+
+impl WorkspaceAuthorityStatementDto {
+    /// Decodes this wire DTO into a domain [`WorkspaceAuthorityStatement`] and verifies in
+    /// constant time that `authority_statement_hash_hex` matches the canonical transcript hash.
+    pub fn to_statement(&self) -> Result<WorkspaceAuthorityStatement, CliError> {
+        let signature_algorithm = SigningAlgorithm::from_str_name(&self.signature_algorithm)
+            .map_err(|err| {
+                CliError::security_code(
+                    ERR_WORKSPACE_AUTHORITY_INVALID,
+                    format!("invalid workspace authority signature_algorithm: {err}"),
+                )
+            })?;
+        let prev_hash = decode_hex_32(
+            &self.prev_hash_hex,
+            ERR_WORKSPACE_AUTHORITY_INVALID,
+            "prev_hash_hex",
+        )?;
+        let claimed_hash = decode_hex_32(
+            &self.authority_statement_hash_hex,
+            ERR_WORKSPACE_AUTHORITY_INVALID,
+            "authority_statement_hash_hex",
+        )?;
+        let signer_root_pk = BASE64_STANDARD
+            .decode(self.signer_root_pk_b64.trim())
+            .map_err(|_| {
+                CliError::security_code(
+                    ERR_WORKSPACE_AUTHORITY_INVALID,
+                    "invalid Base64 in workspace authority signer_root_pk_b64",
+                )
+            })?;
+        let sig_bytes = decode_b64_exact::<ED25519_SIGNATURE_LEN>(
+            &self.signature_b64,
+            ERR_WORKSPACE_AUTHORITY_INVALID,
+            "signature_b64",
+        )?;
+        let pq_signature = match &self.pq_signature_b64 {
+            Some(b64) => Some(BASE64_STANDARD.decode(b64.trim()).map_err(|_| {
+                CliError::security_code(
+                    ERR_WORKSPACE_AUTHORITY_INVALID,
+                    "invalid Base64 in workspace authority pq_signature_b64",
+                )
+            })?),
+            None => None,
+        };
+        let mut members = Vec::with_capacity(self.members.len());
+        for member_dto in &self.members {
+            members.push(member_dto.to_member()?);
+        }
+        let stmt = WorkspaceAuthorityStatement {
+            format_version: self.format_version,
+            signature_algorithm,
+            workspace_id: self.workspace_id.clone(),
+            authority_seq: self.authority_seq,
+            genesis_wk_version: self.genesis_wk_version,
+            prev_hash,
+            signer_user_id: self.signer_user_id.clone(),
+            signer_root_pk,
+            issued_at: self.issued_at,
+            members,
+            signature: Ed25519Signature::from_bytes(sig_bytes),
+            pq_signature,
+        };
+        let computed_hash = hash_workspace_authority_statement(&stmt).map_err(|err| {
+            CliError::security_code(
+                ERR_WORKSPACE_AUTHORITY_INVALID,
+                format!("failed to hash workspace authority statement: {err}"),
+            )
+        })?;
+        if !constant_time_eq_digest(&computed_hash, &claimed_hash) {
+            return Err(CliError::security_code(
+                ERR_WORKSPACE_AUTHORITY_INVALID,
+                "server authority_statement_hash_hex does not match canonical authority hash",
+            ));
+        }
+        Ok(stmt)
+    }
+}
+
+/// Response returned by `GET /v1/workspaces/{workspace_id}/authority`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceAuthorityChainResponseDto {
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Latest persisted `authority_seq` (`0` on legacy unsigned workspaces).
+    pub latest_authority_seq: u64,
+    /// Immutable `genesis_wk_version` once genesis authority exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_wk_version: Option<u32>,
+    /// Ordered signed authority statements (`authority_seq > since_authority_seq`).
+    pub statements: Vec<WorkspaceAuthorityStatementDto>,
+}
+
+/// Response returned by `POST /v1/workspaces/{workspace_id}/authority`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppendWorkspaceAuthorityResponseDto {
+    /// Persisted signed workspace authority statement.
+    pub statement: WorkspaceAuthorityStatementDto,
+    /// Members removed by this authority transition.
+    pub removed_user_ids: Vec<String>,
+    /// Wrapped key envelopes cascade-revoked for removed members.
+    pub revoked_envelopes: u64,
+    /// Whether the workspace WKEK epoch was marked stale by this mutation.
+    pub wkek_marked_stale: bool,
+    /// Workspaces whose active WKEK epoch was marked stale.
+    pub affected_stale_workspace_ids: Vec<String>,
+}
+
+/// Wire JSON input DTO for submitting a signed `WkekEpochCommitment`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WkekEpochCommitmentInputDto {
+    /// Wire format version (`1`).
+    pub format_version: u16,
+    /// Signature algorithm (`"ed25519"`).
+    pub signature_algorithm: String,
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Committed workspace key version (`>= 1`).
+    pub wk_version: u32,
+    /// 64-char lowercase hex hash of previous commitment.
+    pub prev_commitment_hash_hex: String,
+    /// Referenced workspace authority sequence (`>= 1`).
+    pub authority_seq: u64,
+    /// 64-char lowercase hex hash of `WorkspaceAuthorityStatement[authority_seq]`.
+    pub authority_statement_hash_hex: String,
+    /// Wrap posture (`"mixed_classical"` or `"strict_pq_hybrid"`).
+    pub wrap_posture: String,
+    /// Payload cipher suite (`"aes-256-gcm"` or `"chacha20-poly1305"`).
+    pub payload_cipher_suite: String,
+    /// 64-char lowercase hex hash of sorted active recipient devices.
+    pub recipient_devices_hash_hex: String,
+    /// 64-char lowercase hex HKDF-SHA256 key confirmation tag.
+    pub wkek_key_commitment_hex: String,
+    /// Client issuance timestamp in UTC Unix seconds.
+    pub issued_at: i64,
+    /// Signing user identifier.
+    pub signer_user_id: String,
+    /// Signer's root signing generation (`>= 1`).
+    pub signer_root_generation: u64,
+    /// Signer's roster sequence (`0` iff `RSK_signer`; `>= 1` iff `DSK_signer`).
+    pub signer_roster_seq: u64,
+    /// Optional signing device ID (`None` iff `signer_roster_seq == 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_device_id: Option<String>,
+    /// Standard Base64-encoded 64-byte Ed25519 signature.
+    pub signature_b64: String,
+    /// Optional Phase-2 Base64-encoded ML-DSA-65 signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature_b64: Option<String>,
+}
+
+impl WkekEpochCommitmentInputDto {
+    /// Builds a wire submission DTO from a signed domain [`WkekEpochCommitment`].
+    #[must_use]
+    pub fn from_commitment(c: &WkekEpochCommitment) -> Self {
+        Self {
+            format_version: c.format_version,
+            signature_algorithm: c.signature_algorithm.as_str().to_owned(),
+            workspace_id: c.workspace_id.clone(),
+            wk_version: c.wk_version,
+            prev_commitment_hash_hex: hex::encode(c.prev_commitment_hash),
+            authority_seq: c.authority_seq,
+            authority_statement_hash_hex: hex::encode(c.authority_statement_hash),
+            wrap_posture: c.wrap_posture.as_str().to_owned(),
+            payload_cipher_suite: c.payload_cipher_suite.as_str().to_owned(),
+            recipient_devices_hash_hex: hex::encode(c.recipient_devices_hash),
+            wkek_key_commitment_hex: hex::encode(c.wkek_key_commitment),
+            issued_at: c.issued_at,
+            signer_user_id: c.signer_user_id.clone(),
+            signer_root_generation: c.signer_root_generation,
+            signer_roster_seq: c.signer_roster_seq,
+            signer_device_id: c.signer_device_id.clone(),
+            signature_b64: BASE64_STANDARD.encode(c.signature.as_bytes()),
+            pq_signature_b64: c
+                .pq_signature
+                .as_ref()
+                .map(|bytes| BASE64_STANDARD.encode(bytes)),
+        }
+    }
+}
+
+/// Wire JSON output DTO for a persisted signed `WkekEpochCommitment`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WkekEpochCommitmentDto {
+    /// Wire format version (`1`).
+    pub format_version: u16,
+    /// Signature algorithm (`"ed25519"` or `"ed25519-mldsa65"`).
+    pub signature_algorithm: String,
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Committed workspace key version (`>= 1`).
+    pub wk_version: u32,
+    /// 64-char lowercase hex hash of previous commitment.
+    pub prev_commitment_hash_hex: String,
+    /// 64-char lowercase hex hash of this commitment.
+    pub commitment_hash_hex: String,
+    /// Referenced workspace authority sequence (`>= 1`).
+    pub authority_seq: u64,
+    /// 64-char lowercase hex hash of `WorkspaceAuthorityStatement[authority_seq]`.
+    pub authority_statement_hash_hex: String,
+    /// Wrap posture (`"mixed_classical"` or `"strict_pq_hybrid"`).
+    pub wrap_posture: String,
+    /// Payload cipher suite (`"aes-256-gcm"` or `"chacha20-poly1305"`).
+    pub payload_cipher_suite: String,
+    /// 64-char lowercase hex hash of sorted active recipient devices.
+    pub recipient_devices_hash_hex: String,
+    /// 64-char lowercase hex HKDF-SHA256 key confirmation tag.
+    pub wkek_key_commitment_hex: String,
+    /// Client issuance timestamp in UTC Unix seconds.
+    pub issued_at: i64,
+    /// Authoritative server recording timestamp.
+    pub recorded_at: DateTime<Utc>,
+    /// Signing user identifier.
+    pub signer_user_id: String,
+    /// Signer's root signing generation (`>= 1`).
+    pub signer_root_generation: u64,
+    /// Signer's roster sequence (`0` iff `RSK_signer`; `>= 1` iff `DSK_signer`).
+    pub signer_roster_seq: u64,
+    /// Optional signing device ID (`None` iff `signer_roster_seq == 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_device_id: Option<String>,
+    /// Standard Base64-encoded 64-byte Ed25519 signature.
+    pub signature_b64: String,
+    /// Optional Phase-2 Base64-encoded ML-DSA-65 signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature_b64: Option<String>,
+}
+
+impl WkekEpochCommitmentDto {
+    /// Decodes this wire DTO into a domain [`WkekEpochCommitment`] and verifies in constant
+    /// time that `commitment_hash_hex` matches the recomputed canonical commitment hash.
+    pub fn to_commitment(&self) -> Result<WkekEpochCommitment, CliError> {
+        let signature_algorithm = SigningAlgorithm::from_str_name(&self.signature_algorithm)
+            .map_err(|err| {
+                CliError::security_code(
+                    ERR_WKEK_COMMITMENT_INVALID,
+                    format!("invalid WKEK commitment signature_algorithm: {err}"),
+                )
+            })?;
+        let prev_commitment_hash = decode_hex_32(
+            &self.prev_commitment_hash_hex,
+            ERR_WKEK_COMMITMENT_INVALID,
+            "prev_commitment_hash_hex",
+        )?;
+        let claimed_hash = decode_hex_32(
+            &self.commitment_hash_hex,
+            ERR_WKEK_COMMITMENT_INVALID,
+            "commitment_hash_hex",
+        )?;
+        let authority_statement_hash = decode_hex_32(
+            &self.authority_statement_hash_hex,
+            ERR_WKEK_COMMITMENT_INVALID,
+            "authority_statement_hash_hex",
+        )?;
+        let wrap_posture = WkekWrapPosture::from_str_name(&self.wrap_posture).map_err(|err| {
+            CliError::security_code(
+                ERR_WKEK_COMMITMENT_INVALID,
+                format!("invalid WKEK commitment wrap_posture: {err}"),
+            )
+        })?;
+        let payload_cipher_suite = CipherSuite::from_str_name(&self.payload_cipher_suite)
+            .ok_or_else(|| {
+                CliError::security_code(
+                    ERR_WKEK_COMMITMENT_INVALID,
+                    format!(
+                        "unsupported WKEK commitment payload_cipher_suite `{}`",
+                        self.payload_cipher_suite
+                    ),
+                )
+            })?;
+        let recipient_devices_hash = decode_hex_32(
+            &self.recipient_devices_hash_hex,
+            ERR_WKEK_COMMITMENT_INVALID,
+            "recipient_devices_hash_hex",
+        )?;
+        let wkek_key_commitment = decode_hex_32(
+            &self.wkek_key_commitment_hex,
+            ERR_WKEK_COMMITMENT_INVALID,
+            "wkek_key_commitment_hex",
+        )?;
+        let sig_bytes = decode_b64_exact::<ED25519_SIGNATURE_LEN>(
+            &self.signature_b64,
+            ERR_WKEK_COMMITMENT_INVALID,
+            "signature_b64",
+        )?;
+        let pq_signature = match &self.pq_signature_b64 {
+            Some(b64) => Some(BASE64_STANDARD.decode(b64.trim()).map_err(|_| {
+                CliError::security_code(
+                    ERR_WKEK_COMMITMENT_INVALID,
+                    "invalid Base64 in WKEK commitment pq_signature_b64",
+                )
+            })?),
+            None => None,
+        };
+        let commitment = WkekEpochCommitment {
+            format_version: self.format_version,
+            signature_algorithm,
+            workspace_id: self.workspace_id.clone(),
+            wk_version: self.wk_version,
+            prev_commitment_hash,
+            authority_seq: self.authority_seq,
+            authority_statement_hash,
+            wrap_posture,
+            payload_cipher_suite,
+            recipient_devices_hash,
+            wkek_key_commitment,
+            issued_at: self.issued_at,
+            signer_user_id: self.signer_user_id.clone(),
+            signer_root_generation: self.signer_root_generation,
+            signer_roster_seq: self.signer_roster_seq,
+            signer_device_id: self.signer_device_id.clone(),
+            signature: Ed25519Signature::from_bytes(sig_bytes),
+            pq_signature,
+        };
+        let computed_hash = hash_wkek_epoch_commitment(&commitment).map_err(|err| {
+            CliError::security_code(
+                ERR_WKEK_COMMITMENT_INVALID,
+                format!("failed to hash WKEK epoch commitment: {err}"),
+            )
+        })?;
+        if !constant_time_eq_digest(&computed_hash, &claimed_hash) {
+            return Err(CliError::security_code(
+                ERR_WKEK_COMMITMENT_INVALID,
+                "server commitment_hash_hex does not match canonical WKEK commitment hash",
+            ));
+        }
+        Ok(commitment)
+    }
+}
+
+/// Response returned by `GET /v1/workspaces/{workspace_id}/historical-signers/{user_id}/roster`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoricalSignerRosterResponseDto {
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Historical signer user identifier.
+    pub user_id: String,
+    /// Read-only signed device roster statements ordered by `(root_generation ASC, roster_seq ASC)`.
+    pub statements: Vec<DeviceRosterStatementDto>,
+}
+
+/// Extended response from `GET /v1/users/{user_id}/devices/public-keys` carrying signed
+/// device roster metadata (preserves untouched 4-field [`UserDevicePublicKeysResponseDto`]
+/// for downstream struct literals).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedUserDevicePublicKeysResponseDto {
+    /// Target user identifier.
+    pub user_id: String,
+    /// Active registered device public keys for `user_id`.
+    pub devices: Vec<UserDevicePublicKeyDto>,
+    /// Next pagination offset when additional active devices exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
+    /// Indicates whether the server truncated this page and more devices remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    /// Target user's account root identity summary when registered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_identity: Option<AccountRootIdentitySummaryDto>,
+    /// Latest signed [`DeviceRosterStatementDto`] head for the current `root_generation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roster_statement: Option<DeviceRosterStatementDto>,
+    /// Ordered signed [`DeviceRosterStatementDto`] delta (`roster_seq > since_roster_seq`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roster_statements: Vec<DeviceRosterStatementDto>,
+}
+
+fn decode_hex_32(raw: &str, code: &'static str, field: &str) -> Result<[u8; 32], CliError> {
+    let bytes = hex::decode(raw.trim())
+        .map_err(|_| CliError::security_code(code, format!("invalid hex encoding in `{field}`")))?;
+    bytes.try_into().map_err(|_| {
+        CliError::security_code(
+            code,
+            format!("`{field}` must be exactly 32 bytes (64 hex chars)"),
+        )
+    })
+}
+
+fn decode_b64_exact<const N: usize>(
+    raw: &str,
+    code: &'static str,
+    field: &str,
+) -> Result<[u8; N], CliError> {
+    let bytes = BASE64_STANDARD.decode(raw.trim()).map_err(|_| {
+        CliError::security_code(code, format!("invalid standard Base64 in `{field}`"))
+    })?;
+    bytes.try_into().map_err(|_| {
+        CliError::security_code(code, format!("`{field}` must decode to exactly {N} bytes"))
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Private Request DTOs & Error Envelope
 // ---------------------------------------------------------------------------
@@ -851,6 +1733,24 @@ struct DeviceEnrollPayload<'a> {
 }
 
 #[derive(Serialize)]
+struct RegisterIdentityRootPayload<'a> {
+    signature_algorithm: &'a str,
+    root_public_key_b64: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pq_signing_pk_b64: Option<&'a str>,
+    genesis_statement: &'a DeviceRosterStatementInputDto,
+}
+
+#[derive(Serialize)]
+struct ResetIdentityRootPayload<'a> {
+    user_id: &'a str,
+    signature_algorithm: &'a str,
+    new_root_public_key_b64: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_pq_signing_pk_b64: Option<&'a str>,
+}
+
+#[derive(Serialize)]
 struct CreateResourceEnvelopesPayload<'a> {
     current_blob_id: &'a str,
     key_version: u32,
@@ -859,6 +1759,8 @@ struct CreateResourceEnvelopesPayload<'a> {
     envelopes: &'a [WrappedEnvelopeInputDto],
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace_wrapped_dek: Option<&'a WorkspaceWrappedDekInputDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wkek_commitment: Option<&'a WkekEpochCommitmentInputDto>,
 }
 
 #[derive(Serialize)]
@@ -895,6 +1797,8 @@ struct KeyRotatePayload<'a> {
     workspace_wrapped_dek: Option<&'a WorkspaceWrappedDekInputDto>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     require_pq: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wkek_commitment: Option<&'a WkekEpochCommitmentInputDto>,
 }
 
 #[derive(Serialize)]
@@ -1346,12 +2250,28 @@ impl VeilApiClient {
         limit: Option<u64>,
         offset: Option<u64>,
     ) -> Result<DeviceListDto, CliError> {
+        self.list_devices_page_since(access_token, limit, offset, None)
+            .await
+    }
+
+    /// Fetches a single paginated slice of enrolled devices and optional signed roster delta
+    /// (`?since_roster_seq=N`) via `GET /v1/devices`.
+    pub async fn list_devices_page_since(
+        &self,
+        access_token: &SecretText,
+        limit: Option<u64>,
+        offset: Option<u64>,
+        since_roster_seq: Option<u64>,
+    ) -> Result<DeviceListDto, CliError> {
         let mut query_pairs: Vec<(&str, String)> = Vec::new();
         if let Some(limit_val) = limit {
             query_pairs.push(("limit", limit_val.to_string()));
         }
         if let Some(offset_val) = offset {
             query_pairs.push(("offset", offset_val.to_string()));
+        }
+        if let Some(since_seq) = since_roster_seq {
+            query_pairs.push(("since_roster_seq", since_seq.to_string()));
         }
         let resp = self
             .send_request(
@@ -1374,15 +2294,42 @@ impl VeilApiClient {
         &self,
         access_token: &SecretText,
     ) -> Result<DeviceListDto, CliError> {
-        self.list_all_devices_with_bounds(access_token, None, MAX_DEVICE_KEY_PAGES)
-            .await
+        self.list_all_devices_since(access_token, None).await
     }
 
+    /// Fetches all pages of enrolled devices plus signed roster delta (`since_roster_seq`) via
+    /// `GET /v1/devices`.
+    pub async fn list_all_devices_since(
+        &self,
+        access_token: &SecretText,
+        since_roster_seq: Option<u64>,
+    ) -> Result<DeviceListDto, CliError> {
+        self.list_all_devices_with_bounds_since(
+            access_token,
+            None,
+            MAX_DEVICE_KEY_PAGES,
+            since_roster_seq,
+        )
+        .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn list_all_devices_with_bounds(
         &self,
         access_token: &SecretText,
         page_size: Option<u64>,
         max_pages: usize,
+    ) -> Result<DeviceListDto, CliError> {
+        self.list_all_devices_with_bounds_since(access_token, page_size, max_pages, None)
+            .await
+    }
+
+    pub(crate) async fn list_all_devices_with_bounds_since(
+        &self,
+        access_token: &SecretText,
+        page_size: Option<u64>,
+        max_pages: usize,
+        since_roster_seq: Option<u64>,
     ) -> Result<DeviceListDto, CliError> {
         if max_pages == 0 {
             return Err(CliError::Transport(
@@ -1393,12 +2340,22 @@ impl VeilApiClient {
         let mut aggregated = Vec::new();
         let mut seen_device_ids = BTreeSet::new();
         let mut current_offset = 0_u64;
+        let mut root_identity = None;
+        let mut roster_statement = None;
+        let mut roster_statements = Vec::new();
 
         for page_idx in 0..max_pages {
             let page_offset = (page_idx > 0).then_some(current_offset);
+            let page_since = (page_idx == 0).then_some(since_roster_seq).flatten();
             let page = self
-                .list_devices_page(access_token, page_size, page_offset)
+                .list_devices_page_since(access_token, page_size, page_offset, page_since)
                 .await?;
+
+            if page_idx == 0 {
+                root_identity = page.root_identity;
+                roster_statement = page.roster_statement;
+                roster_statements = page.roster_statements;
+            }
 
             for dev in page.devices {
                 if seen_device_ids.insert(dev.device_id.clone()) {
@@ -1435,6 +2392,9 @@ impl VeilApiClient {
             devices: aggregated,
             next_offset: None,
             truncated: None,
+            root_identity,
+            roster_statement,
+            roster_statements,
         })
     }
 
@@ -1632,6 +2592,37 @@ impl VeilApiClient {
         device_id: &DeviceId,
         envelopes: &[WrappedEnvelopeInputDto],
     ) -> Result<CreateResourceEnvelopesResponseDto, CliError> {
+        self.create_resource_envelopes_with_commitment(
+            access_token,
+            step_up_token,
+            workspace_id,
+            resource_id,
+            current_blob_id,
+            key_version,
+            classification_tags,
+            device_id,
+            envelopes,
+            None,
+        )
+        .await
+    }
+
+    /// Publishes an opaque resource and initial per-device wrapped key envelopes with an optional
+    /// inline signed [`WkekEpochCommitmentInputDto`] (genesis workspace manifest creation).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_resource_envelopes_with_commitment(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        current_blob_id: &str,
+        key_version: u32,
+        classification_tags: &[String],
+        device_id: &DeviceId,
+        envelopes: &[WrappedEnvelopeInputDto],
+        wkek_commitment: Option<&WkekEpochCommitmentInputDto>,
+    ) -> Result<CreateResourceEnvelopesResponseDto, CliError> {
         let path = format!(
             "/v1/workspaces/{}/resources/{}/envelopes",
             workspace_id.as_str(),
@@ -1644,6 +2635,7 @@ impl VeilApiClient {
             device_id: device_id.as_str(),
             envelopes,
             workspace_wrapped_dek: None,
+            wkek_commitment,
         };
         let resp = self
             .send_json(
@@ -1684,6 +2676,7 @@ impl VeilApiClient {
             device_id: device_id.as_str(),
             envelopes: &[],
             workspace_wrapped_dek: Some(workspace_wrapped_dek),
+            wkek_commitment: None,
         };
         let resp = self
             .send_json(
@@ -1836,6 +2829,39 @@ impl VeilApiClient {
         envelopes: &[WrappedEnvelopeInputDto],
         require_pq: bool,
     ) -> Result<KeyRotateResponseDto, CliError> {
+        self.rotate_keys_checked_with_commitment(
+            access_token,
+            step_up_token,
+            workspace_id,
+            resource_id,
+            new_blob_id,
+            new_key_version,
+            expected_current_key_version,
+            device_id,
+            envelopes,
+            require_pq,
+            None,
+        )
+        .await
+    }
+
+    /// Publishes rotated per-device wrapped key envelopes with an optional inline signed
+    /// [`WkekEpochCommitmentInputDto`] via `POST /v1/keys/rotate`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rotate_keys_checked_with_commitment(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: &str,
+        new_key_version: u32,
+        expected_current_key_version: Option<u32>,
+        device_id: &DeviceId,
+        envelopes: &[WrappedEnvelopeInputDto],
+        require_pq: bool,
+        wkek_commitment: Option<&WkekEpochCommitmentInputDto>,
+    ) -> Result<KeyRotateResponseDto, CliError> {
         let payload = KeyRotatePayload {
             workspace_id: workspace_id.as_str(),
             resource_id: resource_id.as_str(),
@@ -1846,6 +2872,7 @@ impl VeilApiClient {
             envelopes,
             workspace_wrapped_dek: None,
             require_pq,
+            wkek_commitment,
         };
         let resp = self
             .send_json(
@@ -1884,6 +2911,7 @@ impl VeilApiClient {
             envelopes: &[],
             workspace_wrapped_dek: Some(workspace_wrapped_dek),
             require_pq: false,
+            wkek_commitment: None,
         };
         let resp = self
             .send_json(
@@ -2108,6 +3136,371 @@ impl VeilApiClient {
                 Some(access_token),
                 step_up_token,
                 &payload,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    // -----------------------------------------------------------------------
+    // ADR-005 Story 3 Pillar 1 & 2 Signed Rosters, Authority & WKEK Commitments
+    // -----------------------------------------------------------------------
+
+    /// Fetches a single paginated slice of `target_user_id`'s active device public keys PLUS
+    /// their signed [`DeviceRosterStatementDto`] metadata via
+    /// `GET /v1/users/{user_id}/devices/public-keys`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_user_device_public_keys_with_roster_page(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        target_user_id: &UserId,
+        workspace_id: Option<&WorkspaceId>,
+        resource_id: Option<&ResourceId>,
+        caller_device_id: Option<&DeviceId>,
+        limit: Option<u64>,
+        offset: Option<u64>,
+        since_roster_seq: Option<u64>,
+    ) -> Result<SignedUserDevicePublicKeysResponseDto, CliError> {
+        let path = format!("/v1/users/{}/devices/public-keys", target_user_id.as_str());
+        let mut query_pairs: Vec<(&str, String)> = Vec::new();
+        if let Some(ws_id) = workspace_id {
+            query_pairs.push(("workspace_id", ws_id.as_str().to_owned()));
+        }
+        if let Some(dev_id) = caller_device_id {
+            query_pairs.push(("device_id", dev_id.as_str().to_owned()));
+        }
+        if let Some(res_id) = resource_id {
+            query_pairs.push(("resource_id", res_id.as_str().to_owned()));
+        }
+        if let Some(limit_val) = limit {
+            query_pairs.push(("limit", limit_val.to_string()));
+        }
+        if let Some(offset_val) = offset {
+            query_pairs.push(("offset", offset_val.to_string()));
+        }
+        if let Some(since_seq) = since_roster_seq {
+            query_pairs.push(("since_roster_seq", since_seq.to_string()));
+        }
+        let resp = self
+            .send_request(
+                Method::GET,
+                &path,
+                &query_pairs,
+                Some(access_token),
+                step_up_token,
+                true,
+                None,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Fetches all pages of `target_user_id`'s active device public keys PLUS signed roster delta
+    /// (`since_roster_seq`) via `GET /v1/users/{user_id}/devices/public-keys`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_all_user_device_public_keys_with_roster(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        target_user_id: &UserId,
+        workspace_id: Option<&WorkspaceId>,
+        resource_id: Option<&ResourceId>,
+        caller_device_id: Option<&DeviceId>,
+        since_roster_seq: Option<u64>,
+    ) -> Result<SignedUserDevicePublicKeysResponseDto, CliError> {
+        let max_pages = MAX_DEVICE_KEY_PAGES;
+        let mut aggregated = Vec::new();
+        let mut seen_device_ids = BTreeSet::new();
+        let mut current_offset = 0_u64;
+        let mut root_identity = None;
+        let mut roster_statement = None;
+        let mut roster_statements = Vec::new();
+
+        for page_idx in 0..max_pages {
+            let page_offset = (page_idx > 0).then_some(current_offset);
+            let page_since = (page_idx == 0).then_some(since_roster_seq).flatten();
+            let page = self
+                .get_user_device_public_keys_with_roster_page(
+                    access_token,
+                    step_up_token,
+                    target_user_id,
+                    workspace_id,
+                    resource_id,
+                    caller_device_id,
+                    None,
+                    page_offset,
+                    page_since,
+                )
+                .await?;
+
+            if page.user_id != target_user_id.as_str() {
+                return Err(CliError::Transport(format!(
+                    "key directory returned mismatched user_id `{}` when querying `{target_user_id}`",
+                    page.user_id
+                )));
+            }
+            if page_idx == 0 {
+                root_identity = page.root_identity;
+                roster_statement = page.roster_statement;
+                roster_statements = page.roster_statements;
+            }
+            for dev in page.devices {
+                if dev.user_id != target_user_id.as_str() {
+                    return Err(CliError::Transport(format!(
+                        "key directory returned device `{}` owned by `{}` when querying `{target_user_id}`",
+                        dev.device_id, dev.user_id
+                    )));
+                }
+                if seen_device_ids.insert(dev.device_id.clone()) {
+                    aggregated.push(dev);
+                }
+            }
+
+            let is_truncated = page.truncated == Some(true);
+            match (is_truncated, page.next_offset) {
+                (false, None) => break,
+                (true, None) => {
+                    return Err(CliError::Transport(format!(
+                        "key directory truncated device keys for `{target_user_id}` without providing next_offset"
+                    )));
+                }
+                (_, Some(next)) => {
+                    if next <= current_offset {
+                        return Err(CliError::Transport(format!(
+                            "key directory returned non-advancing pagination offset {next} (current {current_offset}) for `{target_user_id}`"
+                        )));
+                    }
+                    if page_idx + 1 >= max_pages {
+                        return Err(CliError::Transport(format!(
+                            "key directory for `{target_user_id}` exceeded bounded pagination limit ({max_pages} pages)"
+                        )));
+                    }
+                    current_offset = next;
+                }
+            }
+        }
+
+        Ok(SignedUserDevicePublicKeysResponseDto {
+            user_id: target_user_id.as_str().to_owned(),
+            devices: aggregated,
+            next_offset: None,
+            truncated: None,
+            root_identity,
+            roster_statement,
+            roster_statements,
+        })
+    }
+
+    /// Registers the caller's initial account root public key (`RPK_u`, `root_generation = 1`)
+    /// and genesis `DeviceRosterStatement[1, 1]` via `POST /v1/identity/root`.
+    pub async fn register_identity_root(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        root_public_key_b64: &str,
+        genesis_statement: &DeviceRosterStatementInputDto,
+    ) -> Result<RegisterIdentityRootResponseDto, CliError> {
+        let payload = RegisterIdentityRootPayload {
+            signature_algorithm: SigningAlgorithm::Ed25519.as_str(),
+            root_public_key_b64,
+            pq_signing_pk_b64: None,
+            genesis_statement,
+        };
+        let resp = self
+            .send_json(
+                Method::POST,
+                "/v1/identity/root",
+                Some(access_token),
+                step_up_token,
+                &payload,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Appends a signed [`DeviceRosterStatementInputDto`] via `POST /v1/identity/roster`
+    /// (supports both standard active-device approval/revocation and ADR-005 §3.3.3 scoped
+    /// `pending_approval` `DPoP` recovery-activation).
+    pub async fn append_device_roster(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        statement: &DeviceRosterStatementInputDto,
+    ) -> Result<AppendDeviceRosterResponseDto, CliError> {
+        let resp = self
+            .send_json(
+                Method::POST,
+                "/v1/identity/roster",
+                Some(access_token),
+                step_up_token,
+                statement,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Executes an admin break-glass account root identity reset via `POST /v1/identity/root/reset`.
+    pub async fn admin_reset_identity_root(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        target_user_id: &UserId,
+        new_root_public_key_b64: &str,
+    ) -> Result<ResetIdentityRootResponseDto, CliError> {
+        let payload = ResetIdentityRootPayload {
+            user_id: target_user_id.as_str(),
+            signature_algorithm: SigningAlgorithm::Ed25519.as_str(),
+            new_root_public_key_b64,
+            new_pq_signing_pk_b64: None,
+        };
+        let resp = self
+            .send_json(
+                Method::POST,
+                "/v1/identity/root/reset",
+                Some(access_token),
+                step_up_token,
+                &payload,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Fetches the signed `WorkspaceAuthorityStatement` chain (or delta after `since_authority_seq`)
+    /// via `GET /v1/workspaces/{workspace_id}/authority`.
+    pub async fn get_workspace_authority(
+        &self,
+        access_token: &SecretText,
+        workspace_id: &WorkspaceId,
+        since_authority_seq: Option<u64>,
+    ) -> Result<WorkspaceAuthorityChainResponseDto, CliError> {
+        let path = format!("/v1/workspaces/{}/authority", workspace_id.as_str());
+        let mut query_pairs: Vec<(&str, String)> = Vec::new();
+        if let Some(since_seq) = since_authority_seq {
+            query_pairs.push(("since_authority_seq", since_seq.to_string()));
+        }
+        let resp = self
+            .send_request(
+                Method::GET,
+                &path,
+                &query_pairs,
+                Some(access_token),
+                None,
+                true,
+                None,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Appends a signed [`WorkspaceAuthorityStatementInputDto`] via
+    /// `POST /v1/workspaces/{workspace_id}/authority`.
+    pub async fn append_workspace_authority(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        statement: &WorkspaceAuthorityStatementInputDto,
+    ) -> Result<AppendWorkspaceAuthorityResponseDto, CliError> {
+        let path = format!("/v1/workspaces/{}/authority", workspace_id.as_str());
+        let resp = self
+            .send_json(
+                Method::POST,
+                &path,
+                Some(access_token),
+                step_up_token,
+                statement,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Fetches a signed [`WkekEpochCommitmentDto`] for `wk_version` (or latest if `None`) via
+    /// `GET /v1/workspaces/{workspace_id}/wkek-commitment`.
+    pub async fn get_wkek_commitment(
+        &self,
+        access_token: &SecretText,
+        workspace_id: &WorkspaceId,
+        wk_version: Option<u32>,
+    ) -> Result<WkekEpochCommitmentDto, CliError> {
+        let path = format!("/v1/workspaces/{}/wkek-commitment", workspace_id.as_str());
+        let mut query_pairs: Vec<(&str, String)> = Vec::new();
+        if let Some(ver) = wk_version {
+            query_pairs.push(("wk_version", ver.to_string()));
+        }
+        let resp = self
+            .send_request(
+                Method::GET,
+                &path,
+                &query_pairs,
+                Some(access_token),
+                None,
+                true,
+                None,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Publishes a standalone signed [`WkekEpochCommitmentInputDto`] via
+    /// `POST /v1/workspaces/{workspace_id}/wkek-commitment`.
+    pub async fn publish_wkek_commitment(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        commitment: &WkekEpochCommitmentInputDto,
+    ) -> Result<WkekEpochCommitmentDto, CliError> {
+        let path = format!("/v1/workspaces/{}/wkek-commitment", workspace_id.as_str());
+        let resp = self
+            .send_json(
+                Method::POST,
+                &path,
+                Some(access_token),
+                step_up_token,
+                commitment,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Fetches the read-only historical device roster chain for `target_user_id` (including
+    /// tombstoned `Revoked` devices and prior `root_generation`s) via
+    /// `GET /v1/workspaces/{workspace_id}/historical-signers/{user_id}/roster`.
+    pub async fn get_historical_signer_roster(
+        &self,
+        access_token: &SecretText,
+        workspace_id: &WorkspaceId,
+        target_user_id: &UserId,
+        root_generation: Option<u64>,
+        since_roster_seq: Option<u64>,
+    ) -> Result<HistoricalSignerRosterResponseDto, CliError> {
+        if since_roster_seq.is_some() && root_generation.is_none() {
+            return Err(CliError::InvalidInput(
+                "since_roster_seq requires root_generation when querying historical signer roster"
+                    .to_owned(),
+            ));
+        }
+        let path = format!(
+            "/v1/workspaces/{}/historical-signers/{}/roster",
+            workspace_id.as_str(),
+            target_user_id.as_str()
+        );
+        let mut query_pairs: Vec<(&str, String)> = Vec::new();
+        if let Some(root_gen) = root_generation {
+            query_pairs.push(("root_generation", root_gen.to_string()));
+        }
+        if let Some(since_seq) = since_roster_seq {
+            query_pairs.push(("since_roster_seq", since_seq.to_string()));
+        }
+        let resp = self
+            .send_request(
+                Method::GET,
+                &path,
+                &query_pairs,
+                Some(access_token),
+                None,
+                true,
+                None,
             )
             .await?;
         parse_json_response(resp).await

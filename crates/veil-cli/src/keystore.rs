@@ -36,11 +36,11 @@ use veil_crypto::{
     FileKeyEnvelope, HybridClientKeyPair, HybridPublicKey, KdfParams, ML_KEM_768_SEED_LEN,
     MemoryLockPolicy, MlKem768PublicKey, MlKem768SecretSeed, PACKED_V3_KEYSTORE_PLAINTEXT_LEN,
     PayloadKey, PurgeRegistry, Purgeable, SIGNING_ALGORITHM_ED25519, SecretBuffer,
-    SharedSecretHandle, WorkspaceKeyEnvelope, X25519_PUBLIC_KEY_LEN, X25519_SECRET_KEY_LEN,
-    X25519PublicKey, X25519SecretKey, decrypt_bytes_with_policy,
-    derive_hybrid_public_key_from_packed_v3, derive_master_key, ed25519_sign_with_packed_v3,
-    ed25519_verifying_key_from_packed_v3, encrypt_bytes_pinned, generate_symmetric_key,
-    inspect_header,
+    SharedSecretHandle, UnsignedWkekEpochCommitment, WkekEpochCommitment, WorkspaceKeyEnvelope,
+    X25519_PUBLIC_KEY_LEN, X25519_SECRET_KEY_LEN, X25519PublicKey, X25519SecretKey,
+    decrypt_bytes_with_policy, derive_hybrid_public_key_from_packed_v3, derive_master_key,
+    ed25519_sign_with_packed_v3, ed25519_verifying_key_from_packed_v3, encrypt_bytes_pinned,
+    generate_symmetric_key, inspect_header, sign_wkek_epoch_commitment_with_packed_v3,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -132,6 +132,21 @@ impl HybridSignedDeviceKeypair {
     /// immediately and allocating zero additional pinned pages.
     pub fn sign_ed25519(&self, message: &[u8]) -> Result<Ed25519Signature, CryptoError> {
         ed25519_sign_with_packed_v3(&self.secret, message)
+    }
+
+    /// Validates and signs an [`UnsignedWkekEpochCommitment`] directly from `[96..128]` of the
+    /// packed 128-byte v3 [`SecretBuffer`] (`DSK_signer`), allocating zero extra pinned pages.
+    pub fn sign_wkek_epoch_commitment(
+        &self,
+        unsigned: UnsignedWkekEpochCommitment,
+    ) -> Result<WkekEpochCommitment, CryptoError> {
+        if unsigned.signer_roster_seq == 0 || unsigned.signer_device_id.is_none() {
+            return Err(CryptoError::EnvelopeValidationFailed(
+                "device-signed WkekEpochCommitment requires signer_roster_seq >= 1 and signer_device_id"
+                    .to_owned(),
+            ));
+        }
+        sign_wkek_epoch_commitment_with_packed_v3(unsigned, &self.secret)
     }
 
     /// Returns a read-only reference to the single 128-byte packed [`SecretBuffer`].
@@ -306,6 +321,21 @@ impl UnlockedDeviceKeypair {
             Self::HybridSigned(kp) => kp.sign_ed25519(message),
             Self::Classical(_) | Self::Hybrid(_) => Err(CryptoError::InvalidSignature(
                 "legacy v1/v2 device keystore does not contain an Ed25519 DPoP signing key"
+                    .to_owned(),
+            )),
+        }
+    }
+
+    /// Validates and signs an [`UnsignedWkekEpochCommitment`] with this device's v3 Ed25519
+    /// signing key (`DSK_signer`), allocating zero extra pinned pages.
+    pub fn sign_wkek_epoch_commitment(
+        &self,
+        unsigned: UnsignedWkekEpochCommitment,
+    ) -> Result<WkekEpochCommitment, CryptoError> {
+        match self {
+            Self::HybridSigned(kp) => kp.sign_wkek_epoch_commitment(unsigned),
+            Self::Classical(_) | Self::Hybrid(_) => Err(CryptoError::InvalidSignature(
+                "legacy v1/v2 device keystore does not contain an Ed25519 signing key for WKEK commitments"
                     .to_owned(),
             )),
         }

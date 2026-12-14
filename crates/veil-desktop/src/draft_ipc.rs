@@ -35,12 +35,15 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use uuid::Uuid;
-use veil_cli::envelope_codec::WORKSPACE_MANIFEST_AAD_CONTEXT;
-use veil_cli::{CapabilityAccessMode, SecretText, UnlockedDeviceKeypair};
+use veil_cli::envelope_codec::WORKSPACE_MANIFEST_RESOURCE_ID;
+use veil_cli::{
+    CapabilityAccessMode, CliError, EpochVerificationMode, SecretText, UnlockedDeviceKeypair,
+    ephemeral_retrieve_verified,
+};
 use veil_core::{DeviceId, ResourceId, WorkspaceId, is_workspace_manifest_resource_id};
 use veil_crypto::{
-    CipherSuite, EncryptedWorkspaceManifest, KeyWrapAlgorithm, MemoryLockPolicy, PurgeRegistry,
-    Purgeable as _, SecretBuffer, SharedSecretHandle,
+    CipherSuite, KeyWrapAlgorithm, MemoryLockPolicy, PurgeRegistry, Purgeable as _, SecretBuffer,
+    SharedSecretHandle,
 };
 use veil_storage::StorageError;
 use zeroize::Zeroizing;
@@ -48,9 +51,7 @@ use zeroize::Zeroizing;
 use crate::draft_store::{
     DraftEditorKind, DraftMetadata, derive_opaque_draft_id, extract_owned_recipient_public_key,
 };
-use crate::editor_io::{
-    EditorIoService, ScopedPurgeGuard, parse_optional_cipher_suite, unlock_manifest_with_mode,
-};
+use crate::editor_io::{EditorIoService, ScopedPurgeGuard, parse_optional_cipher_suite};
 use crate::editor_runtime::{EditableDocumentFormat, EditorBufferDto, EditorRuntimeManager};
 use crate::error::DesktopError;
 use crate::ipc::{LockSessionResponseDto, OpenDocumentSessionDto, OpenDocumentSessionRequest};
@@ -58,7 +59,7 @@ use crate::lok_bridge::{
     LokBridgeManager, LokEventSink, LokOpenDocumentResponseDto, NoopLokEventSink, TauriLokEventSink,
 };
 use crate::markdown_wiki::sync_and_capture_wiki_draft;
-use crate::state::{DesktopAppState, MAX_MANIFEST_BLOB_BYTES};
+use crate::state::DesktopAppState;
 use crate::watermark::GetDocumentWatermarkSpecRequest;
 
 /// Hard upper bound on best-effort pre-lock encrypted draft flushing prior to
@@ -575,97 +576,113 @@ async fn verify_document_present_in_manifest_if_accessible(
     op_registry: &PurgeRegistry,
     active_session_id: Uuid,
     core_ws_id: &WorkspaceId,
-    crypto_ws_id: &veil_crypto::WorkspaceId,
+    _crypto_ws_id: &veil_crypto::WorkspaceId,
     device_id: &DeviceId,
     vault_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
     live_opaque_blob_id: &str,
     resource_id: &str,
 ) -> Result<ManifestDocumentPresence, DesktopError> {
-    let storage_ws_id = core_ws_id.to_storage_id()?;
     let (session_handle, _, _, _) =
         state.clone_non_expired_authenticated_session(Some(active_session_id), op_registry)?;
+    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+    let dpop_api = state.api_client_for_keypair(device_id, vault_handle);
 
-    let mctx_res = unlock_manifest_with_mode(
-        state,
-        op_registry,
-        &session_handle,
-        core_ws_id,
-        &storage_ws_id,
-        device_id,
-        vault_handle,
-        None,
-    )
-    .await;
-    session_handle.purge_now();
+    let retrieve_res = {
+        let mut session_snapshot = session_handle.with_lock(|s| s.clone());
+        let res = ephemeral_retrieve_verified(
+            &dpop_api,
+            state.session_store(),
+            &session_snapshot,
+            state.pinned_capability_key_fingerprint(),
+            core_ws_id,
+            &manifest_res_id,
+            device_id,
+            None,
+            state.now(),
+        )
+        .await;
+        session_snapshot.purge();
+        res
+    };
 
-    let mctx = match mctx_res {
-        Ok(Some(mctx)) => mctx,
-        Ok(None) => return Ok(ManifestDocumentPresence::Unavailable),
-        Err(err) if is_manifest_access_unavailable_error(&err) => {
+    let retrieved = match retrieve_res {
+        Ok(resp) => resp,
+        Err(CliError::Server { status: 404, .. }) => {
+            session_handle.purge_now();
             return Ok(ManifestDocumentPresence::Unavailable);
         }
-        Err(err) => return Err(err),
+        Err(err) => {
+            session_handle.purge_now();
+            let derr = crate::state::map_dpop_missing_to_vault_locked(err);
+            if is_manifest_access_unavailable_error(&derr) {
+                return Ok(ManifestDocumentPresence::Unavailable);
+            }
+            return Err(derr);
+        }
     };
 
     let backend = match state.resolve_mounted_storage_backend(core_ws_id).await {
         Ok(b) => b,
         Err(err) => {
-            mctx.purge_now();
+            session_handle.purge_now();
             return Err(err);
         }
     };
 
-    let blob_obj = match backend.get_blob(&mctx.manifest_addr).await {
-        Ok(obj) => obj,
-        Err(StorageError::NotFound { .. }) => {
-            mctx.purge_now();
-            return Ok(ManifestDocumentPresence::Unavailable);
-        }
-        Err(err) => {
-            mctx.purge_now();
-            return Err(DesktopError::Storage(err));
-        }
-    };
-    let bytes_res = blob_obj.into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES).await;
-    let (manifest_bytes, _) = match bytes_res {
-        Ok(pair) => pair,
-        Err(err) => {
-            mctx.purge_now();
-            return Err(DesktopError::Storage(err));
-        }
-    };
+    let presence_res = crate::verification_adapter::run_verified_epoch_extract(
+        state,
+        &dpop_api,
+        &session_handle,
+        core_ws_id,
+        device_id,
+        retrieved,
+        vault_handle,
+        op_registry,
+        Some(backend.as_ref()),
+        EpochVerificationMode::ReadOnlyUnwrap,
+        true,
+        || {
+            if vault_handle.is_purged() {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked while verifying draft manifest presence".to_owned(),
+                ));
+            }
+            Ok(())
+        },
+        |unlocked| {
+            let Some(ref mh) = unlocked.manifest_handle else {
+                return Ok(ManifestDocumentPresence::Unavailable);
+            };
+            let is_present = mh.with_lock(|m| {
+                let blob_present = m
+                    .entries
+                    .values()
+                    .any(|opaque_name| opaque_name.as_str() == live_opaque_blob_id);
+                let res_present = m
+                    .custom_attributes
+                    .iter()
+                    .any(|(k, v)| k.starts_with("res:") && v == resource_id);
+                blob_present || res_present
+            });
+            if is_present {
+                Ok(ManifestDocumentPresence::Present)
+            } else {
+                Ok(ManifestDocumentPresence::ConfirmedDeleted)
+            }
+        },
+    )
+    .await;
+    session_handle.purge_now();
 
-    let encrypted = match EncryptedWorkspaceManifest::from_bytes(&manifest_bytes) {
-        Ok(enc) => enc,
-        Err(err) => {
-            mctx.purge_now();
-            return Err(DesktopError::Crypto(err));
+    match presence_res {
+        Ok(presence) => Ok(presence),
+        Err(DesktopError::Storage(StorageError::NotFound { .. })) => {
+            Ok(ManifestDocumentPresence::Unavailable)
         }
-    };
-    let manifest_res = mctx
-        .wkek_handle
-        .with_lock(|key| encrypted.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT));
-    mctx.purge_now();
-    let manifest = manifest_res?;
-    let manifest_handle = op_registry.register_secret(manifest);
-
-    let is_present = manifest_handle.with_lock(|m| {
-        let blob_present = m
-            .entries
-            .values()
-            .any(|opaque_name| opaque_name.as_str() == live_opaque_blob_id);
-        let res_present = m
-            .custom_attributes
-            .iter()
-            .any(|(k, v)| k.starts_with("res:") && v == resource_id);
-        blob_present || res_present
-    });
-    manifest_handle.purge_now();
-
-    if is_present {
-        Ok(ManifestDocumentPresence::Present)
-    } else {
-        Ok(ManifestDocumentPresence::ConfirmedDeleted)
+        Err(err) if is_manifest_access_unavailable_error(&err) => {
+            Ok(ManifestDocumentPresence::Unavailable)
+        }
+        Err(err) => Err(err),
     }
 }
 

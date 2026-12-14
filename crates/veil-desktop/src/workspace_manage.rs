@@ -38,8 +38,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
-use veil_cli::CapabilityAccessMode;
 use veil_cli::envelope_codec::{WORKSPACE_MANIFEST_AAD_CONTEXT, manifest_resource_attr_key};
+use veil_cli::{CapabilityAccessMode, EpochVerificationMode};
 use veil_core::{ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
     EncryptedWorkspaceManifest, MAX_FOLDER_PATH_SEGMENTS, MAX_VIRTUAL_PATH_BYTES,
@@ -55,7 +55,7 @@ use crate::document_create::{
 };
 use crate::editor_io::{ScopedPurgeGuard, UnlockedManifestContext, unlock_manifest_with_mode};
 use crate::error::DesktopError;
-use crate::state::{DesktopAppState, MAX_MANIFEST_BLOB_BYTES};
+use crate::state::{DesktopAppState, MAX_MANIFEST_BLOB_BYTES, ResolvedDeviceKeypair};
 
 /// Maximum optimistic-concurrency CAS retries when committing `EncryptedWorkspaceManifest`.
 const MAX_MANIFEST_UPDATE_RETRIES: usize = 4;
@@ -592,6 +592,7 @@ struct PreparedWorkspaceMutationSession {
     storage_ws_id: veil_storage::WorkspaceId,
     crypto_ws_id: veil_crypto::WorkspaceId,
     continuity: ContinuityGuard,
+    resolved_keypair: ResolvedDeviceKeypair,
     mctx: UnlockedManifestContext,
     backend: Arc<dyn StorageBackend>,
 }
@@ -641,7 +642,25 @@ impl PreparedWorkspaceMutationSession {
             ));
         }
 
-        // Verify server-signed Ed25519 Editable capability & unwrap WKEK into SecretBuffer.
+        continuity.verify(state)?;
+        let backend_res = state.resolve_mounted_storage_backend(&core_ws_id).await;
+        // Check continuity AFTER `.await` INCLUDING on error paths.
+        if let Err(err) = continuity.verify(state) {
+            resolved_keypair.release_if_ephemeral();
+            session_handle.purge_now();
+            return Err(err);
+        }
+        let backend = match backend_res {
+            Ok(b) => b,
+            Err(err) => {
+                resolved_keypair.release_if_ephemeral();
+                session_handle.purge_now();
+                return Err(err);
+            }
+        };
+
+        // Verify server-signed Ed25519 Editable capability + §3.2.3 Path A ActiveWrite gate
+        // with `Some(backend.as_ref())` so manifest decrypt runs BEFORE Phase 3 pin persistence.
         let mctx_res = unlock_manifest_with_mode(
             state,
             &op_registry,
@@ -650,24 +669,30 @@ impl PreparedWorkspaceMutationSession {
             &storage_ws_id,
             &resolved_device_id,
             resolved_keypair.handle(),
+            Some(backend.as_ref()),
             Some(CapabilityAccessMode::Editable),
+            EpochVerificationMode::ActiveWrite { require_pq: false },
+            || continuity.verify(state),
         )
         .await;
-        resolved_keypair.release_if_ephemeral();
         session_handle.purge_now();
         // Check continuity AFTER `.await` INCLUDING on error paths.
-        continuity.verify(state)?;
-        let Some(mctx) = mctx_res? else {
+        if let Err(err) = continuity.verify(state) {
+            resolved_keypair.release_if_ephemeral();
+            return Err(err);
+        }
+        let Some(mctx) = (match mctx_res {
+            Ok(opt) => opt,
+            Err(err) => {
+                resolved_keypair.release_if_ephemeral();
+                return Err(err);
+            }
+        }) else {
+            resolved_keypair.release_if_ephemeral();
             return Err(DesktopError::Config(
                 "workspace manifest not initialized on server".to_owned(),
             ));
         };
-
-        continuity.verify(state)?;
-        let backend_res = state.resolve_mounted_storage_backend(&core_ws_id).await;
-        // Check continuity AFTER `.await` INCLUDING on error paths.
-        continuity.verify(state)?;
-        let backend = backend_res?;
 
         Ok(Self {
             op_registry,
@@ -677,6 +702,7 @@ impl PreparedWorkspaceMutationSession {
             storage_ws_id,
             crypto_ws_id,
             continuity,
+            resolved_keypair,
             mctx,
             backend,
         })
@@ -704,38 +730,41 @@ impl PreparedWorkspaceMutationSession {
             self.continuity.verify(state)?;
             let (manifest_bytes, manifest_meta) = bytes_res?;
 
-            if self.mctx.wkek_handle.is_purged() {
+            if self.resolved_keypair.handle().is_purged() {
                 return Err(DesktopError::SessionLocked(
                     "desktop session locked before decrypting workspace manifest".to_owned(),
                 ));
             }
 
             let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
-            let manifest = self.mctx.wkek_handle.with_lock(|key| {
-                encrypted.open(&self.crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
-            })?;
-            let manifest_handle = self.op_registry.register_secret(manifest);
-
             let now = state.now();
-            let seal_res = manifest_handle.with_lock(|m| {
-                let output = mutate(m)?;
-                let effective_ts = now.max(m.created_at);
-                m.bump_revision(effective_ts)?;
-                let rev = m.revision;
-                let wire = self.mctx.wkek_handle.with_lock(|key| {
-                    let enc = EncryptedWorkspaceManifest::seal(
-                        &self.crypto_ws_id,
-                        m,
-                        self.mctx.manifest_cipher,
-                        key,
-                        WORKSPACE_MANIFEST_AAD_CONTEXT,
-                    )?;
-                    enc.to_bytes()
-                })?;
-                Ok::<(u64, Vec<u8>, T), DesktopError>((rev, wire, output))
-            });
-            manifest_handle.purge_now();
-            let (new_rev, updated_wire, output) = seal_res?;
+            let (new_rev, updated_wire, output) = self.mctx.with_ephemeral_wkek_key(
+                self.resolved_keypair.handle(),
+                &self.op_registry,
+                state.keystore_memory_lock_policy(),
+                |key| {
+                    let manifest =
+                        encrypted.open(&self.crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)?;
+                    let manifest_handle = self.op_registry.register_secret(manifest);
+                    let seal_res = manifest_handle.with_lock(|m| {
+                        let output = mutate(m)?;
+                        let effective_ts = now.max(m.created_at);
+                        m.bump_revision(effective_ts)?;
+                        let rev = m.revision;
+                        let enc = EncryptedWorkspaceManifest::seal(
+                            &self.crypto_ws_id,
+                            m,
+                            self.mctx.manifest_cipher,
+                            key,
+                            WORKSPACE_MANIFEST_AAD_CONTEXT,
+                        )?;
+                        let wire = enc.to_bytes()?;
+                        Ok::<(u64, Vec<u8>, T), DesktopError>((rev, wire, output))
+                    });
+                    manifest_handle.purge_now();
+                    seal_res
+                },
+            )?;
 
             self.continuity.verify(state)?;
             let put_res = self
@@ -774,9 +803,11 @@ impl PreparedWorkspaceMutationSession {
         let backend = Arc::clone(&self.backend);
         let continuity = self.continuity;
 
+        self.resolved_keypair.release_if_ephemeral();
         self.mctx.purge_now();
         let _ = self.op_registry.on_file_close();
         drop(self.mctx);
+        drop(self.resolved_keypair);
         drop(self.purge_guard);
         drop(self.op_registry);
 

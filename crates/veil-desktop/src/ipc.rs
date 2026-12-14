@@ -458,6 +458,13 @@ pub struct WorkspaceEntriesDto {
     /// workspace keys.
     #[serde(default)]
     pub caller_can_rotate_wkek: bool,
+    /// Latest verified signed `WorkspaceAuthorityStatement` sequence number (`None` for legacy
+    /// unsigned workspaces).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_seq: Option<u64>,
+    /// Optional canonical ADR-005 security alert code surfaced to the workspace hub banner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_alert_code: Option<String>,
 }
 
 /// Non-secret summary returned by `close_document_session`.
@@ -1317,6 +1324,8 @@ mod tests {
             wkek_stale_reason: None,
             wkek_stale_since: None,
             caller_can_rotate_wkek: true,
+            authority_seq: Some(3),
+            security_alert_code: None,
         };
         let entries_val = serde_json::to_value(&entries_dto).expect("serialize entries");
         assert_eq!(entries_val["wk_version"], serde_json::json!(2));
@@ -1327,6 +1336,8 @@ mod tests {
             entries_val["caller_can_rotate_wkek"],
             serde_json::json!(true)
         );
+        assert_eq!(entries_val["authority_seq"], serde_json::json!(3));
+        assert!(entries_val.get("security_alert_code").is_none());
 
         // RotateWorkspaceWkekResponseDto exact keys.
         let rot_resp = RotateWorkspaceWkekResponseDto {
@@ -1371,6 +1382,7 @@ mod tests {
                 is_current_device: false,
                 enrolled_at: ts,
                 revoked_at: None,
+                roster_verified: true,
             }],
         };
         let dev_val = serde_json::to_value(&dev_resp).expect("serialize devices");
@@ -1387,11 +1399,13 @@ mod tests {
                 "is_post_quantum",
                 "label",
                 "revoked_at",
+                "roster_verified",
                 "status",
             ])
         );
         assert_eq!(item_obj["label"], serde_json::Value::Null);
         assert_eq!(item_obj["revoked_at"], serde_json::Value::Null);
+        assert_eq!(item_obj["roster_verified"], serde_json::json!(true));
 
         // RevokeAccountDeviceResponseDto exact keys.
         let rev_resp = RevokeAccountDeviceResponseDto {

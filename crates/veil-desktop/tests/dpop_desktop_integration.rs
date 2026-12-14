@@ -1113,6 +1113,7 @@ async fn desktop_strict_dpop_stale_wkek_device_list_revoke_rotate_and_self_revok
         &state_alice,
         RevokeAccountDeviceRequest {
             device_id: "dev_s183_alice_sec".to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid_alice),
         },
     )
@@ -1262,6 +1263,7 @@ async fn desktop_strict_dpop_stale_wkek_device_list_revoke_rotate_and_self_revok
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_bob),
         },
@@ -1303,6 +1305,7 @@ async fn desktop_strict_dpop_stale_wkek_device_list_revoke_rotate_and_self_revok
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: true,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -1385,6 +1388,7 @@ async fn desktop_strict_dpop_stale_wkek_device_list_revoke_rotate_and_self_revok
         &state_alice,
         RevokeAccountDeviceRequest {
             device_id: alice.device_id.clone(),
+            root_passphrase: None,
             expected_session_id: Some(sid_alice),
         },
     )

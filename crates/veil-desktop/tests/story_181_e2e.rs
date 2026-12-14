@@ -3693,6 +3693,8 @@ async fn t2_tree_builder_dos_budgets_for_explicit_folders() {
         wkek_stale_reason: None,
         wkek_stale_since: None,
         caller_can_rotate_wkek: false,
+        authority_seq: None,
+        security_alert_code: None,
     };
 
     // Fits comfortably when budget is 100 nodes / 64 KiB.

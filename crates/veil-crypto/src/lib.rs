@@ -13,7 +13,13 @@ pub mod envelope;
 pub mod error;
 pub mod memory;
 pub mod metadata;
+#[forbid(unsafe_code)]
+pub mod roster;
+#[forbid(unsafe_code)]
+pub mod sas;
 pub mod signing;
+#[forbid(unsafe_code)]
+pub mod wkek_commitment;
 
 pub use aead::{
     ChunkDecryptor, ChunkEncryptor, CipherSuite, DEFAULT_CHUNK_SIZE, ENVELOPE_FORMAT_VERSION,
@@ -69,12 +75,51 @@ pub use metadata::{
     decrypt_sealed_blob_metadata, is_reserved_manifest_name, is_windows_reserved_device_name,
     open_blob_stream, seal_blob_stream, validate_folder_path, validate_folder_segment,
 };
+pub use roster::{
+    DEVICE_ROSTER_FORMAT_VERSION, DEVICE_ROSTER_HASH_DOMAIN, DEVICE_ROSTER_STATEMENT_DOMAIN,
+    DeviceRosterEntry, DeviceRosterStatement, RosterDeviceStatus, UnsignedDeviceRosterStatement,
+    UnsignedWorkspaceAuthorityStatement, WORKSPACE_AUTHORITY_FORMAT_VERSION,
+    WORKSPACE_AUTHORITY_HASH_DOMAIN, WORKSPACE_AUTHORITY_STATEMENT_DOMAIN,
+    WorkspaceAuthorityMember, WorkspaceAuthorityRole, WorkspaceAuthorityStatement,
+    decode_device_roster_transcript, decode_workspace_authority_transcript,
+    encode_device_roster_transcript, encode_workspace_authority_transcript,
+    hash_device_roster_statement, hash_device_roster_transcript_bytes,
+    hash_workspace_authority_statement, hash_workspace_authority_transcript_bytes,
+    sign_device_roster_statement, sign_workspace_authority_statement, verify_device_roster_chain,
+    verify_device_roster_statement, verify_device_roster_transition,
+    verify_workspace_authority_chain, verify_workspace_authority_statement,
+    verify_workspace_authority_transition,
+};
+pub use sas::{
+    BECH32_MAX_LEN, BECH32M_CONST, DEVICE_PAIRING_SAS_DOMAIN, IDENTITY_SAS_DOMAIN,
+    RECOVERY_KEY_BECH32M_HRP, RECOVERY_KEY_BECH32M_LEN, RECOVERY_KEY_LEN,
+    RECOVERY_ROOT_SEED_HKDF_SALT, SAS_FORMATTED_LEN, SAS_TRUNCATED_BYTES,
+    compute_device_pairing_digest, compute_device_pairing_sas, compute_identity_sas,
+    compute_identity_sas_digest, constant_time_eq_digest, decode_recovery_key_bech32m,
+    derive_recovery_ed25519_key, derive_recovery_root_seed, encode_base32_rfc4648,
+    encode_recovery_key_bech32m, format_device_pairing_sas_from_digest, format_sas_8x4,
+    generate_recovery_key, normalize_sas_code, verify_device_pairing_digest,
+    verify_device_pairing_sas, verify_sas_constant_time,
+};
 pub use signing::{
     DEVICE_SELF_POP_SIGNING_DOMAIN, ED25519_PUBLIC_KEY_LEN, ED25519_SEED_LEN,
     ED25519_SIGNATURE_LEN, Ed25519Signature, Ed25519SigningKey, Ed25519VerifyingKey,
-    HTTP_DPOP_SIGNING_DOMAIN, PACKED_V3_ED25519_SEED_OFFSET, SIGNING_ALGORITHM_ED25519,
+    HTTP_DPOP_SIGNING_DOMAIN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN,
+    PACKED_V3_ED25519_SEED_OFFSET, RosterKemAlgorithm, SIGNING_ALGORITHM_ED25519,
     SIGNING_ALGORITHM_ED25519_MLDSA65, SIGNING_ALGORITHM_ED25519_MLDSA65_WIRE_ID,
-    SIGNING_ALGORITHM_ED25519_WIRE_ID, ed25519_sign_with_packed_v3, ed25519_sign_with_seed,
-    ed25519_verifying_key_from_packed_v3, ed25519_verifying_key_from_seed, sha256_digest,
-    sha256_hex_lower,
+    SIGNING_ALGORITHM_ED25519_WIRE_ID, SigningAlgorithm, ed25519_sign_with_packed_v3,
+    ed25519_sign_with_seed, ed25519_verifying_key_from_packed_v3, ed25519_verifying_key_from_seed,
+    sha256_digest, sha256_hex_lower,
+};
+pub use wkek_commitment::{
+    UnsignedWkekEpochCommitment, WKEK_EPOCH_COMMITMENT_DOMAIN,
+    WKEK_EPOCH_COMMITMENT_FORMAT_VERSION, WKEK_EPOCH_COMMITMENT_HASH_DOMAIN,
+    WKEK_KEY_COMMITMENT_INFO_PREFIX, WKEK_KEY_COMMITMENT_SALT, WKEK_RECIPIENT_ROSTER_DOMAIN,
+    WkekEpochCommitment, WkekRecipientDevice, WkekWrapPosture, compute_recipient_devices_hash,
+    compute_wkek_key_commitment, decode_wkek_epoch_commitment_transcript,
+    encode_wkek_epoch_commitment_transcript, hash_wkek_epoch_commitment,
+    hash_wkek_epoch_commitment_transcript_bytes, sign_wkek_epoch_commitment,
+    sign_wkek_epoch_commitment_with_packed_v3, validate_recipient_devices_for_posture,
+    verify_wkek_epoch_commitment, verify_wkek_epoch_commitment_against_prev_pin,
+    verify_wkek_epoch_commitment_transition, verify_wkek_key_commitment,
 };

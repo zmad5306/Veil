@@ -3630,6 +3630,7 @@ async fn workspace_keys_and_devices_enforce_vault_step_up_continuity_display_pro
             RotateWorkspaceWkekRequest {
                 workspace_id: ws_id.clone(),
                 require_pq: false,
+                confirm_revoked_signer: None,
                 device_id: None,
                 expected_session_id: None,
             },
@@ -3643,6 +3644,7 @@ async fn workspace_keys_and_devices_enforce_vault_step_up_continuity_display_pro
             &state,
             RevokeAccountDeviceRequest {
                 device_id: alice_sec_device.to_owned(),
+                root_passphrase: None,
                 expected_session_id: None,
             },
         )
@@ -3695,6 +3697,7 @@ async fn workspace_keys_and_devices_enforce_vault_step_up_continuity_display_pro
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid),
         },
@@ -3708,6 +3711,7 @@ async fn workspace_keys_and_devices_enforce_vault_step_up_continuity_display_pro
         &state,
         RevokeAccountDeviceRequest {
             device_id: alice_sec_device.to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid),
         },
     )
@@ -3733,6 +3737,7 @@ async fn workspace_keys_and_devices_enforce_vault_step_up_continuity_display_pro
             RotateWorkspaceWkekRequest {
                 workspace_id: ws_id.clone(),
                 require_pq: false,
+                confirm_revoked_signer: None,
                 device_id: None,
                 expected_session_id: Some(wrong_sid),
             },
@@ -3751,6 +3756,7 @@ async fn workspace_keys_and_devices_enforce_vault_step_up_continuity_display_pro
             &state,
             RevokeAccountDeviceRequest {
                 device_id: alice_sec_device.to_owned(),
+                root_passphrase: None,
                 expected_session_id: Some(wrong_sid),
             },
         )
@@ -3779,6 +3785,7 @@ async fn workspace_keys_and_devices_enforce_vault_step_up_continuity_display_pro
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid),
         },
@@ -3792,6 +3799,7 @@ async fn workspace_keys_and_devices_enforce_vault_step_up_continuity_display_pro
         &state,
         RevokeAccountDeviceRequest {
             device_id: alice_sec_device.to_owned(),
+            root_passphrase: None,
             expected_session_id: Some(sid),
         },
     )
@@ -3828,6 +3836,7 @@ async fn workspace_keys_and_devices_enforce_vault_step_up_continuity_display_pro
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid),
         },
@@ -3852,6 +3861,7 @@ async fn workspace_keys_and_devices_enforce_vault_step_up_continuity_display_pro
             RotateWorkspaceWkekRequest {
                 workspace_id: ws_dp_a,
                 require_pq: false,
+                confirm_revoked_signer: None,
                 device_id: None,
                 expected_session_id: Some(sid),
             },
@@ -3891,6 +3901,7 @@ async fn workspace_keys_and_devices_enforce_vault_step_up_continuity_display_pro
             RotateWorkspaceWkekRequest {
                 workspace_id: ws_dp_t,
                 require_pq: false,
+                confirm_revoked_signer: None,
                 device_id: None,
                 expected_session_id: Some(sid),
             },
@@ -3926,6 +3937,7 @@ async fn workspace_keys_and_devices_enforce_vault_step_up_continuity_display_pro
             &state_rev_dp,
             RevokeAccountDeviceRequest {
                 device_id: alice_sec_device.to_owned(),
+                root_passphrase: None,
                 expected_session_id: Some(sid),
             },
         )
@@ -4532,6 +4544,7 @@ async fn story_183_iter2_self_revocation_races_and_device_directory_user_id_isol
             &state_d1,
             RevokeAccountDeviceRequest {
                 device_id: dev_b.to_owned(),
+                root_passphrase: None,
                 expected_session_id: Some(sid1),
             },
         )
@@ -4611,6 +4624,7 @@ async fn story_183_iter2_self_revocation_races_and_device_directory_user_id_isol
             &state_d2a,
             RevokeAccountDeviceRequest {
                 device_id: dev_c.to_owned(),
+                root_passphrase: None,
                 expected_session_id: Some(sid2),
             },
         )
@@ -4677,6 +4691,7 @@ async fn story_183_iter2_self_revocation_races_and_device_directory_user_id_isol
             &state_d2b,
             RevokeAccountDeviceRequest {
                 device_id: dev_d.to_owned(),
+                root_passphrase: None,
                 expected_session_id: Some(sid3),
             },
         )

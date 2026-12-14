@@ -1,4 +1,5 @@
 import {
+  approvePairedDevice,
   approveWindowClose,
   appStatus,
   closeDocumentSession,
@@ -11,9 +12,11 @@ import {
   getSecurityPosture,
   isDpopDeviceRevokedError,
   isDraftAccessRevokedError,
+  isIdentityVerificationError,
   isSessionEndedError,
   isSessionRefreshAuthError,
   isStorageConflictError,
+  isWorkspaceIntegrityError,
   isWorkspaceKeysStaleError,
   listAccountDevices,
   listDocumentAccess,
@@ -212,6 +215,7 @@ interface UiState {
   error: string | null;
   errorActionKind: "refresh_workspace_keys" | null;
   errorWorkspaceId: string | null;
+  verificationAlertCode: string | null;
   busy: boolean;
   sessionRefreshInFlight: boolean;
   sessionRefreshFailed: boolean;
@@ -232,6 +236,7 @@ const state: UiState = {
   error: null,
   errorActionKind: null,
   errorWorkspaceId: null,
+  verificationAlertCode: null,
   busy: false,
   sessionRefreshInFlight: false,
   sessionRefreshFailed: false,
@@ -402,6 +407,7 @@ const keyRefreshModal = new WorkspaceKeyRefreshModalController({
   onToast: showToast,
   onRefreshCompleted: async (result) => {
     devicesSettingsPanel.markWorkspaceKeysRefreshed(result.workspace_id);
+    state.verificationAlertCode = null;
     if (
       state.errorActionKind === "refresh_workspace_keys" &&
       (state.errorWorkspaceId === null ||
@@ -436,6 +442,10 @@ const keyRefreshModal = new WorkspaceKeyRefreshModalController({
       );
     }
   },
+  onVerificationAlert: (code) => {
+    state.verificationAlertCode = code;
+    updateAmbientHealthDom();
+  },
   onSessionEnded: () => {
     void refreshSnapshot();
   },
@@ -447,6 +457,9 @@ const keyRefreshModal = new WorkspaceKeyRefreshModalController({
 const devicesSettingsPanel = new DevicesSettingsPanelController({
   listAccountDevices,
   revokeAccountDevice,
+  approvePairedDevice,
+  requestRootPassphrase: (actionContext) =>
+    jitAuth.requestRootPassphrase(actionContext),
   runWithJitAuth,
   getSession: () => state.session,
   getDeviceId: () => workspaceBrowser.getActiveDeviceId(),
@@ -458,6 +471,10 @@ const devicesSettingsPanel = new DevicesSettingsPanelController({
     render();
   },
   onToast: showToast,
+  onVerificationAlert: (code) => {
+    state.verificationAlertCode = code;
+    updateAmbientHealthDom();
+  },
   onSelfDeviceRevoked: async (result) => {
     await handleSelfDeviceRevoked(result);
   },
@@ -468,6 +485,18 @@ const devicesSettingsPanel = new DevicesSettingsPanelController({
       result.affected_stale_workspace_ids.includes(activeWsId)
     ) {
       await workspaceBrowser.refreshWorkspaceTreeAfterKeyRefresh(activeWsId);
+      updateAmbientHealthDom();
+    }
+  },
+  onDeviceApproved: () => {
+    if (
+      state.verificationAlertCode &&
+      isIdentityVerificationError({
+        code: state.verificationAlertCode,
+        message: "",
+      })
+    ) {
+      state.verificationAlertCode = null;
       updateAmbientHealthDom();
     }
   },
@@ -3433,6 +3462,17 @@ const workspaceBrowser = new WorkspaceBrowserController({
   },
   onTreeUpdated: (tree) => {
     wikiController.setWorkspaceTree(tree);
+    if (
+      tree !== null &&
+      !tree.security_alert_code &&
+      state.verificationAlertCode !== null &&
+      isWorkspaceIntegrityError({
+        code: state.verificationAlertCode,
+        message: "",
+      })
+    ) {
+      state.verificationAlertCode = null;
+    }
     updateAmbientHealthDom();
   },
   onSyncSnapshotChanged: () => {
@@ -4148,6 +4188,7 @@ function clearLocalActiveSessionState(
   nextStatus: "locked" | "unauthenticated",
 ): void {
   clearWorkspaceScopedStaleErrorBanner();
+  state.verificationAlertCode = null;
   destroyAllWatermarks(true);
   state.sessionRefreshFailed = false;
   detachInFlightSessionRefresh();
@@ -4173,6 +4214,7 @@ async function handleWorkspacePurge(
 ): Promise<void> {
   if (preserveWorkspaceId === undefined) {
     clearWorkspaceScopedStaleErrorBanner();
+    state.verificationAlertCode = null;
     contextualModal.close();
     shareModal.close(`workspace_purge:${reason}`);
     moveModal.close(`workspace_purge:${reason}`);
@@ -4192,6 +4234,15 @@ async function handleWorkspacePurge(
   }
 
   clearWorkspaceScopedStaleErrorBanner(preserveWorkspaceId);
+  if (
+    state.verificationAlertCode !== null &&
+    isWorkspaceIntegrityError({
+      code: state.verificationAlertCode,
+      message: "",
+    })
+  ) {
+    state.verificationAlertCode = null;
+  }
   contextualModal.close();
   draftConflictModal.close(false);
   const activeShareWs = shareModal.getActiveWorkspaceId();
@@ -4391,7 +4442,7 @@ function closeSettingsModal(): void {
   if (!state.settingsModalOpen) {
     return;
   }
-  if (devicesSettingsPanel.isRevoking()) {
+  if (devicesSettingsPanel.isRevoking() || devicesSettingsPanel.isApproving()) {
     return;
   }
   devicesSettingsPanel.teardown("settings_closed", {
@@ -4412,6 +4463,7 @@ function computeProtectionHealth(): ProtectionHealthSummary {
     nowMs: Date.now(),
     sessionRefreshFailed: state.sessionRefreshFailed,
     activeTree: workspaceBrowser.getActiveTree(),
+    workspaceVerificationAlertCode: state.verificationAlertCode,
   });
 }
 
@@ -4663,6 +4715,8 @@ function populateAlertHost(
           void handleVerifyDisplayProtection();
         } else if (actionKind === "open_settings") {
           openSettingsModal("security");
+        } else if (actionKind === "open_devices_settings") {
+          openSettingsModal("devices");
         } else if (actionKind === "view_conflicts") {
           workspaceBrowser.setConflictsOnly(true);
         } else if (actionKind === "refresh_workspace_keys") {
@@ -4901,7 +4955,8 @@ function renderSettingsModal(): HTMLElement {
 
   const closeBtn = el("button", "hub-icon-btn");
   closeBtn.type = "button";
-  closeBtn.disabled = devicesSettingsPanel.isRevoking();
+  closeBtn.disabled =
+    devicesSettingsPanel.isRevoking() || devicesSettingsPanel.isApproving();
   closeBtn.setAttribute("aria-label", "Close Security & Settings");
   closeBtn.appendChild(createNavIcon("close", "hub-btn-icon"));
   closeBtn.addEventListener("click", () => {
@@ -4930,7 +4985,7 @@ function renderSettingsModal(): HTMLElement {
     tabBtn.disabled =
       !active &&
       state.activeSettingsTab === "devices" &&
-      devicesSettingsPanel.isRevoking();
+      (devicesSettingsPanel.isRevoking() || devicesSettingsPanel.isApproving());
     tabBtn.setAttribute("role", "tab");
     tabBtn.setAttribute("aria-selected", String(active));
     tabBtn.setAttribute("data-settings-tab", tab.id);
@@ -4938,7 +4993,7 @@ function renderSettingsModal(): HTMLElement {
       if (
         state.activeSettingsTab === "devices" &&
         tab.id !== "devices" &&
-        devicesSettingsPanel.isRevoking()
+        (devicesSettingsPanel.isRevoking() || devicesSettingsPanel.isApproving())
       ) {
         return;
       }
@@ -5164,7 +5219,10 @@ function renderSettingsModal(): HTMLElement {
       const signOutRow = el("div", "hub-modal-actions-row");
       const logoutBtn = el("button", "btn btn-danger", "Sign Out");
       logoutBtn.type = "button";
-      logoutBtn.disabled = state.busy || devicesSettingsPanel.isRevoking();
+      logoutBtn.disabled =
+        state.busy ||
+        devicesSettingsPanel.isRevoking() ||
+        devicesSettingsPanel.isApproving();
       logoutBtn.addEventListener("click", () => {
         state.settingsModalOpen = false;
         void handleLogout();
@@ -5656,6 +5714,9 @@ async function runAction(fn: () => Promise<void>): Promise<void> {
     await fn();
   } catch (err) {
     if (!isJitAuthCancelledError(err)) {
+      if (isWorkspaceIntegrityError(err) || isIdentityVerificationError(err)) {
+        state.verificationAlertCode = parseIpcError(err)?.code ?? null;
+      }
       if (isWorkspaceKeysStaleError(err)) {
         const activeTree = workspaceBrowser.getActiveTree();
         setWorkspaceKeysStaleBanner(
@@ -7227,7 +7288,7 @@ function handleGlobalEscapeKey(): boolean {
   if (state.settingsModalOpen) {
     if (
       state.activeSettingsTab === "devices" &&
-      devicesSettingsPanel.isRevoking()
+      (devicesSettingsPanel.isRevoking() || devicesSettingsPanel.isApproving())
     ) {
       return true;
     }

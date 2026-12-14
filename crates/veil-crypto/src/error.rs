@@ -40,6 +40,12 @@ pub enum CryptoError {
     TruncatedStream,
     /// Stream chunk counter overflowed or attempted to seal after finalization.
     SequenceOverflow,
+    /// Monotonic sequence counter did not match the expected next sequence number.
+    SequenceMismatch { expected: u64, actual: u64 },
+    /// Workspace authority statement violated the `>= 1` active `Owner` invariant (`LAST_WORKSPACE_OWNER`).
+    LastWorkspaceOwner,
+    /// Signer lacked workspace RBAC permission for the attempted authority transition (`403 FORBIDDEN`).
+    AuthorityPermissionDenied(String),
     /// Client-side metadata manifest or opaque blob identifier failed validation.
     InvalidMetadata(String),
     /// Underlying streaming `Read` or `Write` transport failed.
@@ -102,6 +108,18 @@ impl fmt::Display for CryptoError {
             ),
             Self::SequenceOverflow => {
                 f.write_str("AEAD chunk sequence overflow or write attempted after final chunk")
+            }
+            Self::SequenceMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "sequence mismatch: expected sequence {expected}, got {actual}"
+                )
+            }
+            Self::LastWorkspaceOwner => {
+                f.write_str("workspace authority statement must retain at least one active Owner")
+            }
+            Self::AuthorityPermissionDenied(detail) => {
+                write!(f, "workspace authority permission denied: {detail}")
             }
             Self::InvalidMetadata(detail) => write!(f, "invalid encrypted metadata: {detail}"),
             Self::Io { kind, message } => write!(f, "stream I/O error ({kind:?}): {message}"),

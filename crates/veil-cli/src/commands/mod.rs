@@ -1,8 +1,9 @@
-//! CLI subcommand implementations (`auth`, `totp`, `device`, `workspace`, `documents`).
+//! CLI subcommand implementations (`auth`, `totp`, `identity`, `device`, `workspace`, `documents`).
 
 pub mod auth;
 pub mod device;
 pub mod documents;
+pub mod identity;
 pub mod totp;
 pub mod workspace;
 
@@ -347,6 +348,41 @@ fn unlock_loaded_device_keypair(
     Ok(handle)
 }
 
+/// Prompts for the account root identity keystore passphrase, rejecting empty input fail-closed.
+pub(crate) fn read_root_passphrase(
+    ctx: &mut CommandContext<'_>,
+    from_stdin: bool,
+) -> Result<crate::secret::SecretText, CliError> {
+    let mut passphrase = ctx.input.read_secret(
+        "Root identity keystore passphrase: ",
+        from_stdin,
+        ctx.stderr,
+    )?;
+    if passphrase.is_empty() {
+        passphrase.purge();
+        return Err(CliError::InvalidInput(
+            "root identity keystore passphrase must not be empty".to_owned(),
+        ));
+    }
+    Ok(passphrase)
+}
+
+/// Parses and validates a 64-character hexadecimal 32-byte SHA-256 fingerprint.
+pub(crate) fn verify_hex_fingerprint_32(raw: &str, label: &str) -> Result<[u8; 32], CliError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 {
+        return Err(CliError::InvalidInput(format!(
+            "{label} must be a 64-character hex SHA-256 digest"
+        )));
+    }
+    let decoded = hex::decode(trimmed).map_err(|_| {
+        CliError::InvalidInput(format!("{label} contains invalid hexadecimal characters"))
+    })?;
+    decoded
+        .try_into()
+        .map_err(|_| CliError::InvalidInput(format!("{label} must decode to exactly 32 bytes")))
+}
+
 /// Mounted blind storage handle backed by `Arc<dyn StorageBackend>`.
 ///
 /// Optionally retains a typed Nextcloud handle strictly for non-secret workspace location
@@ -436,6 +472,18 @@ pub(crate) async fn open_mounted_storage(
                 .to_owned(),
         )),
     }
+}
+
+/// Mounts the workspace storage backend when configured, returning `Ok(None)` ONLY when
+/// `ctx.storage` is `CliStorageConfig::Unconfigured` (never swallowing real storage I/O errors).
+pub(crate) async fn open_mounted_storage_optional(
+    ctx: &CommandContext<'_>,
+    workspace_id: &WorkspaceId,
+) -> Result<Option<MountedCliStorage>, CliError> {
+    if matches!(ctx.storage, CliStorageConfig::Unconfigured) {
+        return Ok(None);
+    }
+    open_mounted_storage(ctx, workspace_id).await.map(Some)
 }
 
 /// Inspects `path` via `lstat`/`symlink_metadata` without following symlinks and without creating

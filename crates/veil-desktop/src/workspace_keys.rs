@@ -31,18 +31,27 @@ use tauri::{AppHandle, State};
 use uuid::Uuid;
 use veil_cli::envelope_codec::{
     RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
-    collect_verified_caller_active_devices, find_active_device_envelope,
-    unwrap_workspace_key_from_server, wrap_workspace_key_for_server,
+    wrap_workspace_key_for_server,
 };
 use veil_cli::{
-    CapabilityAccessMode, CliError, DeviceKeyDto, LocalSession, LocalWorkspaceState,
-    MAX_DEVICE_KEY_PAGES, WORKSPACE_STATE_VERSION, WorkspaceStateStore,
-    ephemeral_retrieve_verified,
+    CapabilityAccessMode, CliError, DeviceKeyDto, DeviceRosterStatementInputDto,
+    DirectoryDeviceView, ERR_DEVICE_ROSTER_UNVERIFIED, ERR_PQ_HYBRID_KEM_REQUIRED,
+    ERR_SIGNED_AUTHORITY_REQUIRED, ERR_WORKSPACE_AUTHORITY_INVALID, EpochVerificationMode,
+    IdentityPinStore, LocalSession, MAX_DEVICE_KEY_PAGES, RootKeystore, SecretText,
+    VerifiedRecipientDevice, VerifiedWorkspaceAuthorityChain, WkekEpochCommitmentInputDto,
+    WorkspaceStateStore, ephemeral_retrieve_verified, prefetch_and_verify_workspace_epoch_metadata,
+    update_authority_pin_fields, update_wkek_pin_fields, verify_and_unwrap_prefetched_epoch,
+    verify_directory_devices_against_roster, verify_recipient_devices_against_roster,
 };
 use veil_core::{DeviceId, DeviceKeyAlgorithm, ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
     EncryptedWorkspaceManifest, OpaqueBlobName, PayloadKey, PurgeRegistry, Purgeable as _,
-    SharedSecretHandle, WrappedWorkspaceKeyLink, generate_symmetric_key, scrub_stack_frame,
+    RosterDeviceStatus, RosterKemAlgorithm, SharedSecretHandle, UnsignedDeviceRosterStatement,
+    UnsignedWkekEpochCommitment, WkekEpochCommitment, WkekRecipientDevice, WkekWrapPosture,
+    WorkspaceAuthorityRole, WrappedWorkspaceKeyLink, compute_recipient_devices_hash,
+    compute_wkek_key_commitment, generate_symmetric_key, hash_wkek_epoch_commitment,
+    scrub_stack_frame, sign_device_roster_statement, validate_recipient_devices_for_posture,
+    verify_device_roster_transition,
 };
 use veil_storage::{BlobAddress, BlobId, BlobStream, StorageError, WriteCondition};
 
@@ -50,7 +59,11 @@ use crate::display_protection::DisplayProtectionManager;
 use crate::editor_io::ScopedPurgeGuard;
 use crate::error::DesktopError;
 use crate::ipc::exit_main_window_fullscreen_best_effort;
-use crate::state::{DesktopAppState, MAX_MANIFEST_BLOB_BYTES, map_dpop_missing_to_vault_locked};
+use crate::state::{DesktopAppState, map_dpop_missing_to_vault_locked};
+use crate::verification_adapter::{
+    load_identity_pins_and_local_rpk_blocking, load_workspace_and_identity_pins_blocking,
+    persist_verified_epoch_pins_blocking, sanitize_local_store_error, save_identity_pins_blocking,
+};
 
 /// Server error code emitted when strict post-quantum rotation is blocked by an active
 /// classical (`x25519`) device belonging to any active workspace member.
@@ -72,6 +85,10 @@ pub struct RotateWorkspaceWkekRequest {
     /// member devices and forwards `require_pq: true` to `veil-server`.
     #[serde(default)]
     pub require_pq: bool,
+    /// Explicit operator confirmation to recover and rotate a stale workspace epoch whose
+    /// previous `WkekEpochCommitment` was signed by a now-revoked device (ADR-005 §3.2.3 Path B).
+    #[serde(default)]
+    pub confirm_revoked_signer: Option<bool>,
     /// Optional explicit enrolled device identifier matching the RAM-only unlocked vault.
     #[serde(default)]
     pub device_id: Option<String>,
@@ -85,6 +102,7 @@ impl fmt::Debug for RotateWorkspaceWkekRequest {
         f.debug_struct("RotateWorkspaceWkekRequest")
             .field("workspace_id", &self.workspace_id)
             .field("require_pq", &self.require_pq)
+            .field("confirm_revoked_signer", &self.confirm_revoked_signer)
             .field("has_device_id", &self.device_id.is_some())
             .field(
                 "has_expected_session_id",
@@ -115,12 +133,17 @@ impl fmt::Debug for ListAccountDevicesRequest {
 }
 
 /// Request payload for `revoke_account_device` (`Deserialize` ONLY — NEVER `Serialize`,
-/// ZERO inline `passphrase`).
-#[derive(Clone, Deserialize)]
+/// redacted [`fmt::Debug`]).
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RevokeAccountDeviceRequest {
     /// Opaque target enrolled device identifier to revoke (`dev_...`).
     pub device_id: String,
+    /// Optional account identity passphrase required when the account has a signed
+    /// `DeviceRosterStatement` (`RPK_u`) so revocation commits a signed `Revoked` tombstone via
+    /// `POST /v1/identity/roster`. Omitted on legacy unbootstrapped accounts.
+    #[serde(default)]
+    pub root_passphrase: Option<SecretText>,
     /// Optional expected desktop session identifier for strict session-continuity enforcement.
     #[serde(default)]
     pub expected_session_id: Option<Uuid>,
@@ -130,6 +153,7 @@ impl fmt::Debug for RevokeAccountDeviceRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RevokeAccountDeviceRequest")
             .field("device_id", &self.device_id)
+            .field("has_root_passphrase", &self.root_passphrase.is_some())
             .field(
                 "has_expected_session_id",
                 &self.expected_session_id.is_some(),
@@ -183,7 +207,7 @@ pub struct AccountDeviceSummaryDto {
     pub algorithm: String,
     /// `true` iff the device uses a Post-Quantum Hybrid KEM algorithm.
     pub is_post_quantum: bool,
-    /// Current enrollment status (`"active"` or `"revoked"`).
+    /// Current enrollment status (`"pending_approval"`, `"active"`, or `"revoked"`).
     pub status: String,
     /// `true` iff this device matches the currently active/unlocked desktop device.
     pub is_current_device: bool,
@@ -193,6 +217,12 @@ pub struct AccountDeviceSummaryDto {
     /// `null` when active.
     #[serde(default)]
     pub revoked_at: Option<DateTime<Utc>>,
+    /// `true` strictly iff this device is `"active"` and its identity and key material were
+    /// verified as `RosterDeviceStatus::Active` against the account's signed
+    /// `DeviceRosterStatement` chain pinned in `IdentityPinStore`.
+    /// Always `false` for `"pending_approval"` devices, `"revoked"` devices, and unbootstrapped
+    /// accounts without `RPK_u`.
+    pub roster_verified: bool,
 }
 
 /// Non-secret account device directory returned by `list_account_devices`.
@@ -202,7 +232,7 @@ pub struct AccountDevicesDto {
     /// when unknown.
     #[serde(default)]
     pub current_device_id: Option<String>,
-    /// Enrolled active and revoked devices belonging to the authenticated account.
+    /// Enrolled active, pending, and revoked devices belonging to the authenticated account.
     pub devices: Vec<AccountDeviceSummaryDto>,
 }
 
@@ -231,18 +261,21 @@ pub struct RevokeAccountDeviceResponseDto {
 
 /// Non-secret continuity guard checked before and after every `.await` (including error
 /// paths). Holds zero cryptographic secrets so it remains safe across post-commit cleanup.
-struct ContinuityGuard {
-    active_session_id: Uuid,
-    initial_switch_epoch: u64,
-    initial_display_purge_epoch: u64,
-    initial_display_guard: Option<(Arc<DisplayProtectionManager>, u64)>,
+pub(crate) struct ContinuityGuard {
+    pub(crate) active_session_id: Uuid,
+    pub(crate) initial_switch_epoch: u64,
+    pub(crate) initial_display_purge_epoch: u64,
+    pub(crate) initial_display_guard: Option<(Arc<DisplayProtectionManager>, u64)>,
 }
 
 impl ContinuityGuard {
     /// Verifies session continuity, workspace-switch epoch, and OS display-capture protection
     /// without re-checking TOTP step-up TTL (used for read-only `list_account_devices` and
     /// post-commit cleanup after durable server commit).
-    fn verify_session_and_display(&self, state: &DesktopAppState) -> Result<(), DesktopError> {
+    pub(crate) fn verify_session_and_display(
+        &self,
+        state: &DesktopAppState,
+    ) -> Result<(), DesktopError> {
         state.verify_workspace_mutation_continuity(
             self.active_session_id,
             self.initial_switch_epoch,
@@ -253,13 +286,13 @@ impl ContinuityGuard {
 
     /// Verifies session continuity, workspace-switch epoch, OS display-capture protection,
     /// AND fresh TOTP step-up assertion TTL.
-    fn verify(&self, state: &DesktopAppState) -> Result<(), DesktopError> {
+    pub(crate) fn verify(&self, state: &DesktopAppState) -> Result<(), DesktopError> {
         self.verify_session_and_display(state)?;
         state.ensure_fresh_step_up(self.active_session_id)
     }
 }
 
-fn snapshot_session(
+pub(crate) fn snapshot_session(
     session_handle: &SharedSecretHandle<LocalSession>,
 ) -> Result<LocalSession, DesktopError> {
     session_handle.with_lock(|session| {
@@ -312,6 +345,7 @@ pub(crate) fn next_pagination_offset(
 pub(crate) fn map_device_key_to_summary(
     dev: &DeviceKeyDto,
     current_device_id: Option<&str>,
+    roster_verified: bool,
 ) -> AccountDeviceSummaryDto {
     let is_post_quantum = DeviceKeyAlgorithm::parse(&dev.algorithm)
         .is_ok_and(DeviceKeyAlgorithm::is_post_quantum_hybrid);
@@ -325,16 +359,27 @@ pub(crate) fn map_device_key_to_summary(
         is_current_device,
         enrolled_at: dev.enrolled_at,
         revoked_at: dev.revoked_at,
+        roster_verified,
     }
 }
 
 /// Sanitizes caller local keystore verification errors so no local filesystem path can ever
-/// cross the IPC error boundary.
-fn sanitize_caller_device_verification_error(err: CliError) -> DesktopError {
+/// cross the IPC error boundary, while preserving ALL canonical Story 3 security error codes.
+pub(crate) fn sanitize_caller_device_verification_error(err: CliError) -> DesktopError {
+    if let CliError::CapabilityDenied(ref msg) = err
+        && crate::error::extract_story3_security_code(msg).is_some()
+    {
+        return DesktopError::from(err);
+    }
     match err {
         CliError::CapabilityDenied(msg) if msg.contains("while verifying server key directory") => {
             DesktopError::SecurityPolicyViolation(
                 "failed to verify caller device keystore against server key directory".to_owned(),
+            )
+        }
+        CliError::CapabilityDenied(msg) if msg.contains("is missing or not active") => {
+            DesktopError::SecurityPolicyViolation(
+                "active caller device was omitted or not active in server key directory".to_owned(),
             )
         }
         CliError::CapabilityDenied(msg) => DesktopError::SecurityPolicyViolation(msg),
@@ -345,10 +390,51 @@ fn sanitize_caller_device_verification_error(err: CliError) -> DesktopError {
     }
 }
 
-async fn best_effort_update_workspace_state(
+fn build_sorted_wkek_recipient_devices(
+    devices: &[VerifiedRecipientDevice],
+) -> Result<Vec<WkekRecipientDevice>, DesktopError> {
+    let mut out = Vec::with_capacity(devices.len());
+    for dev in devices {
+        let dpk = dev.device_signing_pk.ok_or_else(|| {
+            DesktopError::Config(format!(
+                "recipient device `{}:{}` missing verified Ed25519 signing key for WkekEpochCommitment",
+                dev.user_id, dev.device_id
+            ))
+        })?;
+        let (kem_algorithm, public_key_x25519, public_key_mlkem768) = match &dev.pubkey {
+            RecipientDevicePublicKey::Classical(x) => {
+                (RosterKemAlgorithm::X25519, *x.as_bytes(), Vec::new())
+            }
+            RecipientDevicePublicKey::Hybrid(h) => (
+                RosterKemAlgorithm::X25519MlKem768,
+                *h.x25519.as_bytes(),
+                h.ml_kem_768.as_bytes().to_vec(),
+            ),
+        };
+        out.push(WkekRecipientDevice {
+            user_id: dev.user_id.clone(),
+            device_id: dev.device_id.clone(),
+            kem_algorithm,
+            public_key_x25519,
+            public_key_mlkem768,
+            device_signing_pk: dpk,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.user_id
+            .as_bytes()
+            .cmp(b.user_id.as_bytes())
+            .then_with(|| a.device_id.as_bytes().cmp(b.device_id.as_bytes()))
+    });
+    Ok(out)
+}
+
+async fn best_effort_update_workspace_state_v2(
     state: &DesktopAppState,
     core_ws_id: &WorkspaceId,
     new_manifest_blob_id: &str,
+    verified_authority_opt: Option<VerifiedWorkspaceAuthorityChain>,
+    signed_new_commitment: Option<(WkekEpochCommitment, [u8; 32])>,
     now: DateTime<Utc>,
 ) {
     let session_store = state.session_store().clone();
@@ -356,31 +442,21 @@ async fn best_effort_update_workspace_state(
     let new_blob_id = new_manifest_blob_id.to_owned();
     let _ = tokio::task::spawn_blocking(move || {
         let ws_store = WorkspaceStateStore::from_session_store(&session_store);
-        let updated_state = match ws_store.load_optional(&ws_id) {
-            Ok(Some(mut st)) => {
-                st.manifest_blob_id = Some(new_blob_id);
-                st
+        let res = ws_store.update_security_pin(&ws_id, Some(&new_blob_id), now, |pin| {
+            if let Some(ref auth) = verified_authority_opt
+                && !auth.statements.is_empty()
+            {
+                update_authority_pin_fields(pin, auth);
             }
-            Ok(None) => LocalWorkspaceState {
-                version: WORKSPACE_STATE_VERSION,
-                workspace_id: ws_id.as_str().to_owned(),
-                manifest_resource_id: WORKSPACE_MANIFEST_RESOURCE_ID.to_owned(),
-                manifest_blob_id: Some(new_blob_id),
-                mounted_at: now,
-                pending_wkek_envelopes: Vec::new(),
-            },
-            Err(_) => {
-                tracing::warn!(
-                    workspace_id = %ws_id,
-                    "best-effort local workspace state load failed after WKEK rotation commit"
-                );
-                return;
+            if let Some((ref comm, ref comm_hash)) = signed_new_commitment {
+                update_wkek_pin_fields(pin, comm, comm_hash);
             }
-        };
-        if ws_store.save(&ws_id, &updated_state).is_err() {
+            Ok(())
+        });
+        if res.is_err() {
             tracing::warn!(
                 workspace_id = %ws_id,
-                "best-effort local workspace state save failed after WKEK rotation commit"
+                "best-effort local workspace v2 state save failed after WKEK rotation commit"
             );
         }
     })
@@ -388,10 +464,10 @@ async fn best_effort_update_workspace_state(
 }
 
 // ---------------------------------------------------------------------------
-// F14: rotate_workspace_wkek
+// F14 + F21/F23: rotate_workspace_wkek
 // ---------------------------------------------------------------------------
 
-/// Deterministic Rust-only implementation of `rotate_workspace_wkek` (F14).
+/// Deterministic Rust-only implementation of `rotate_workspace_wkek` (F14 + ADR-005 §3.2.3 Path B).
 #[allow(clippy::too_many_lines)]
 pub async fn rotate_workspace_wkek_inner(
     state: &DesktopAppState,
@@ -401,6 +477,7 @@ pub async fn rotate_workspace_wkek_inner(
     let crypto_ws_id = veil_crypto::WorkspaceId::parse(&request.workspace_id)?;
     let core_ws_id = WorkspaceId::new(crypto_ws_id.as_str())?;
     let storage_ws_id = core_ws_id.to_storage_id()?;
+    let confirm_revoked_signer = request.confirm_revoked_signer.unwrap_or(false);
     let normalized_device_id = request
         .device_id
         .as_deref()
@@ -441,6 +518,7 @@ pub async fn rotate_workspace_wkek_inner(
     }
 
     let (caller_user_id, _, _) = state.authenticated_session_device_snapshot(active_session_id)?;
+    let caller_uid = UserId::new(&caller_user_id)?;
     let dpop_api = state.api_client_for_keypair(&device_id, resolved_keypair.handle());
     let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
     let lock_policy = state.keystore_memory_lock_policy();
@@ -480,53 +558,193 @@ pub async fn rotate_workspace_wkek_inner(
         DesktopError::InvalidInput("workspace key version overflow during rotation".to_owned())
     })?;
 
-    // .await #2: Fetch active workspace-level role roster (M-3: strictly BEFORE downloading
-    // or decrypting the manifest and BEFORE generating plaintext `new_wkek` so ZERO network
-    // `.await` points occur while plaintext WKEK material is live in RAM).
+    // .await #2: Phase 0 (`spawn_blocking`): load local v2 workspace state & identity pins.
     continuity.verify(state)?;
-    let roles_res = {
+    let load_pins_res =
+        load_workspace_and_identity_pins_blocking(state.session_store(), &core_ws_id).await;
+    continuity.verify(state)?;
+    let (local_ws, initial_identity_pins) = load_pins_res?;
+
+    // .await #3: Mount blind storage BEFORE Phase 1 so Phase 1 downloads the encrypted manifest
+    // blob + `manifest_version_token` strictly BEFORE any plaintext WKEK is unwrapped.
+    continuity.verify(state)?;
+    let backend_res = state.resolve_mounted_storage_backend(&core_ws_id).await;
+    continuity.verify(state)?;
+    let backend = backend_res?;
+
+    // .await #4: Phase 1 (Async, ZERO plaintext WKEK in RAM — single authoritative GET /authority).
+    let now = state.now();
+    continuity.verify(state)?;
+    let prefetched_res = {
         let mut session_snapshot = snapshot_session(&session_handle)?;
-        let res = dpop_api
-            .list_workspace_roles(
-                &session_snapshot.access_token,
-                session_snapshot.step_up_token.as_ref(),
-                &core_ws_id,
-                false,
-            )
-            .await;
+        let res = prefetch_and_verify_workspace_epoch_metadata(
+            &dpop_api,
+            &session_snapshot,
+            &core_ws_id,
+            retrieved,
+            local_ws.as_ref(),
+            initial_identity_pins,
+            Some(backend.as_ref()),
+            EpochVerificationMode::RotateWkekRecovery {
+                confirm_revoked_signer,
+            },
+            now,
+        )
+        .await;
         session_snapshot.purge();
         res
     };
     continuity.verify(state)?;
-    let roles_resp = roles_res.map_err(map_dpop_missing_to_vault_locked)?;
+    let prefetched = prefetched_res.map_err(|err| match err {
+        veil_cli::VerificationGateError::Cli(cli_err) => map_dpop_missing_to_vault_locked(cli_err),
+        other => DesktopError::from(other),
+    })?;
 
-    let mut member_user_ids = BTreeSet::new();
-    for assignment in &roles_resp.roles {
-        if assignment.resource_id.is_none() && assignment.revoked_at.is_none() {
-            member_user_ids.insert(assignment.user_id.clone());
+    // Early synchronous Phase 2 preflight when stale revoked-signer is unconfirmed:
+    // proves HKDF + `key_chain` back to `local_highest_wk_version` BEFORE prompting confirmation
+    // (a forged `key_chain` fails closed with `WKEK_COMMITMENT_INVALID` rather than prompting!)
+    // and returns `WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED` with 0 member/storage mutations.
+    if prefetched.stale_revoked_signer_warning.is_some() && !confirm_revoked_signer {
+        if resolved_keypair.handle().is_purged() {
+            return Err(DesktopError::SessionLocked(
+                "desktop session locked while verifying stale workspace epoch".to_owned(),
+            ));
+        }
+        match verify_and_unwrap_prefetched_epoch(
+            prefetched.clone(),
+            &device_id,
+            resolved_keypair.handle(),
+            &op_registry,
+            lock_policy,
+        ) {
+            Ok(unlocked) => {
+                unlocked.purge_secrets();
+            }
+            Err(err) => {
+                scrub_stack_frame();
+                return Err(DesktopError::from(err));
+            }
         }
     }
-    member_user_ids.insert(caller_user_id.clone());
 
+    let signed_authority_active =
+        prefetched.signed_mode && !prefetched.verified_authority_chain.is_empty();
+    let verified_authority = VerifiedWorkspaceAuthorityChain {
+        statements: prefetched.verified_authority_chain.clone(),
+        hashes: prefetched.verified_authority_hashes.clone(),
+        genesis_wk_version: prefetched.genesis_wk_version,
+    };
+    let prev_commitment_strict_pq = prefetched
+        .head_commitment
+        .as_ref()
+        .is_some_and(|c| c.wrap_posture.is_strict_pq_hybrid());
+    let effective_require_pq = request.require_pq || prev_commitment_strict_pq;
+    let prev_commitment_hash_for_next = prefetched.head_commitment_hash.unwrap_or([0u8; 32]);
+    let genesis_wk_version_opt = prefetched.genesis_wk_version;
+    let old_manifest_blob_id_str = prefetched.retrieved.current_blob_id.clone();
+    let old_manifest_version = prefetched
+        .manifest_version_token
+        .clone()
+        .ok_or_else(|| DesktopError::Config("manifest blob version token missing".to_owned()))?;
+
+    // Target member enumeration: signed authority members in signed mode; unsigned roles fallback
+    // strictly for legacy unsigned workspaces (rolling compatibility).
+    let mut member_user_ids = BTreeSet::new();
+    if signed_authority_active {
+        let latest_auth = verified_authority.latest().ok_or_else(|| {
+            DesktopError::security_verification(
+                ERR_WORKSPACE_AUTHORITY_INVALID,
+                "verified authority chain missing latest statement".to_owned(),
+            )
+        })?;
+        let caller_member = latest_auth
+            .members
+            .iter()
+            .find(|m| m.user_id == caller_user_id)
+            .ok_or_else(|| {
+                DesktopError::security_verification(
+                    ERR_WORKSPACE_AUTHORITY_INVALID,
+                    format!(
+                        "caller `{caller_user_id}` is not an active member in signed workspace authority"
+                    ),
+                )
+            })?;
+        if !matches!(
+            caller_member.role,
+            WorkspaceAuthorityRole::Owner | WorkspaceAuthorityRole::Admin
+        ) {
+            return Err(DesktopError::CapabilityDenied(
+                "only workspace owners and admins in signed authority can rotate workspace encryption keys".to_owned(),
+            ));
+        }
+        for member in &latest_auth.members {
+            member_user_ids.insert(member.user_id.clone());
+        }
+    } else {
+        continuity.verify(state)?;
+        let roles_res = {
+            let mut session_snapshot = snapshot_session(&session_handle)?;
+            let res = dpop_api
+                .list_workspace_roles(
+                    &session_snapshot.access_token,
+                    session_snapshot.step_up_token.as_ref(),
+                    &core_ws_id,
+                    false,
+                )
+                .await;
+            session_snapshot.purge();
+            res
+        };
+        continuity.verify(state)?;
+        let roles_resp = roles_res.map_err(map_dpop_missing_to_vault_locked)?;
+        for assignment in &roles_resp.roles {
+            if assignment.resource_id.is_none() && assignment.revoked_at.is_none() {
+                member_user_ids.insert(assignment.user_id.clone());
+            }
+        }
+        member_user_ids.insert(caller_user_id.clone());
+    }
+
+    let mut identity_pins = prefetched.staged_identity_pins.clone();
+    let caller_auth_rpk = verified_authority.member_root_pk(caller_uid.as_str())?;
     let mut seen_devices = BTreeSet::new();
-    let mut target_devices: Vec<(String, String, RecipientDevicePublicKey)> = Vec::new();
+    let mut target_devices: Vec<VerifiedRecipientDevice> = Vec::new();
 
-    // .await #3 (loop): Paginate caller's own enrolled devices & verify against local keystores.
+    // .await #5 (loop): Paginate caller's own enrolled devices + signed roster.
     let mut aggregated_own_devices = Vec::new();
+    let mut own_root_identity = None;
+    let mut own_roster_statement = None;
+    let mut own_roster_statements = Vec::new();
     let mut own_offset = 0u64;
+    let own_since_seq = identity_pins
+        .get_pin(dpop_api.base_url(), &caller_uid)
+        .map_err(|err| sanitize_local_store_error(err, "identity pin store"))?
+        .and_then(|p| (p.last_verified_roster_seq > 0).then_some(p.last_verified_roster_seq));
+
     for page_idx in 0..MAX_DEVICE_KEY_PAGES {
         continuity.verify(state)?;
         let page_offset = (page_idx > 0).then_some(own_offset);
+        let page_since = (page_idx == 0).then_some(own_since_seq).flatten();
         let page_res = {
             let mut session_snapshot = snapshot_session(&session_handle)?;
             let res = dpop_api
-                .list_devices_page(&session_snapshot.access_token, None, page_offset)
+                .list_devices_page_since(
+                    &session_snapshot.access_token,
+                    None,
+                    page_offset,
+                    page_since,
+                )
                 .await;
             session_snapshot.purge();
             res
         };
         continuity.verify(state)?;
         let page = page_res.map_err(map_dpop_missing_to_vault_locked)?;
+        if page_idx == 0 {
+            own_root_identity = page.root_identity;
+            own_roster_statement = page.roster_statement;
+            own_roster_statements = page.roster_statements;
+        }
         aggregated_own_devices.extend(page.devices);
 
         match next_pagination_offset(
@@ -542,65 +760,89 @@ pub async fn rotate_workspace_wkek_inner(
         }
     }
 
-    // Pass `require_pq = false` here so we enforce full local keystore pinning while emitting
-    // the exact `409 CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION` code in our preflight check.
-    // Offload local keystore file I/O to `spawn_blocking` (Low polish).
+    // Offload caller local keystore + signed roster verification to `spawn_blocking`.
+    // Pass `require_pq = false` here so strict-PQ preflight below emits canonical error codes
+    // while `identity_pins` still enforces `device_kem_floors` anti-downgrade.
     continuity.verify(state)?;
-    let verified_caller_devices = {
+    let (verified_caller_devices, caller_roster_head, updated_pins_after_caller) = {
         let store_for_task = state.session_store().clone();
-        let uid_for_task = caller_user_id.clone();
+        let server_url = dpop_api.base_url().to_owned();
+        let uid_for_task = caller_uid.clone();
         let dev_for_task = device_id.clone();
         let own_for_task = aggregated_own_devices;
-        tokio::task::spawn_blocking(move || {
-            collect_verified_caller_active_devices(
-                &store_for_task,
+        let mut pins_for_task = identity_pins;
+        let verify_res = tokio::task::spawn_blocking(move || {
+            let views: Vec<DirectoryDeviceView<'_>> =
+                own_for_task.iter().map(DirectoryDeviceView::from).collect();
+            let (devices, roster_head) = verify_recipient_devices_against_roster(
+                &server_url,
                 &uid_for_task,
-                &dev_for_task,
-                &own_for_task,
+                &views,
+                own_root_identity.as_ref(),
+                own_roster_statement.as_ref(),
+                &own_roster_statements,
+                caller_auth_rpk.as_ref(),
+                &mut pins_for_task,
+                Some((&store_for_task, &dev_for_task)),
                 false,
+                now,
             )
+            .map_err(sanitize_caller_device_verification_error)?;
+            Ok::<_, DesktopError>((devices, roster_head, pins_for_task))
         })
-        .await
-        .map_err(|_| {
+        .await;
+        continuity.verify(state)?;
+        verify_res.map_err(|_| {
             DesktopError::SecurityPolicyViolation(
                 "failed to verify caller device keystore against server key directory".to_owned(),
             )
-        })?
-        .map_err(sanitize_caller_device_verification_error)?
+        })??
     };
-    continuity.verify(state)?;
+    identity_pins = updated_pins_after_caller;
+    let caller_roster_coords = caller_roster_head.map(|h| (h.root_generation, h.roster_seq));
 
-    for (uid, dev_id, pk) in verified_caller_devices {
-        if seen_devices.insert(dev_id.clone()) {
-            target_devices.push((uid, dev_id, pk));
+    for dev in verified_caller_devices {
+        if seen_devices.insert(dev.device_id.clone()) {
+            target_devices.push(dev);
         }
     }
 
-    // .await #4 (loop): Paginate each other active workspace member's device public keys.
+    // .await #6 (loop): Paginate & verify each other active workspace member's device roster.
     for member_uid_str in &member_user_ids {
         if member_uid_str == &caller_user_id {
             continue;
         }
         let member_uid = UserId::new(member_uid_str)?;
+        let member_auth_rpk = verified_authority.member_root_pk(member_uid.as_str())?;
+        let member_since_seq = identity_pins
+            .get_pin(dpop_api.base_url(), &member_uid)
+            .map_err(|err| sanitize_local_store_error(err, "identity pin store"))?
+            .and_then(|p| (p.last_verified_roster_seq > 0).then_some(p.last_verified_roster_seq));
+
         let mut aggregated_member_devices = Vec::new();
+        let mut member_root_identity = None;
+        let mut member_roster_statement = None;
+        let mut member_roster_statements = Vec::new();
         let mut member_offset = 0u64;
         let mut member_missing = false;
 
         for page_idx in 0..MAX_DEVICE_KEY_PAGES {
             continuity.verify(state)?;
             let page_offset = (page_idx > 0).then_some(member_offset);
+            let page_since = (page_idx == 0).then_some(member_since_seq).flatten();
             let page_res = {
                 let mut session_snapshot = snapshot_session(&session_handle)?;
                 let res = dpop_api
-                    .get_user_device_public_keys_page(
+                    .get_user_device_public_keys_with_roster_page(
                         &session_snapshot.access_token,
                         session_snapshot.step_up_token.as_ref(),
                         &member_uid,
-                        &core_ws_id,
+                        Some(&core_ws_id),
                         Some(&manifest_res_id),
-                        &device_id,
+                        Some(&device_id),
                         None,
                         page_offset,
+                        page_since,
                     )
                     .await;
                 session_snapshot.purge();
@@ -609,7 +851,7 @@ pub async fn rotate_workspace_wkek_inner(
             continuity.verify(state)?;
             let page = match page_res {
                 Ok(p) => p,
-                Err(CliError::Server { status: 404, .. }) => {
+                Err(CliError::Server { status: 404, .. }) if !signed_authority_active => {
                     member_missing = true;
                     break;
                 }
@@ -620,6 +862,11 @@ pub async fn rotate_workspace_wkek_inner(
                     "device key directory returned keys for unexpected user `{}` (expected `{member_uid}`)",
                     page.user_id
                 )));
+            }
+            if page_idx == 0 {
+                member_root_identity = page.root_identity;
+                member_roster_statement = page.roster_statement;
+                member_roster_statements = page.roster_statements;
             }
             aggregated_member_devices.extend(page.devices);
 
@@ -640,20 +887,26 @@ pub async fn rotate_workspace_wkek_inner(
             continue;
         }
 
-        for dev in &aggregated_member_devices {
-            if dev.status != "active" {
-                continue;
-            }
-            if dev.user_id != member_uid.as_str() {
-                return Err(DesktopError::SecurityPolicyViolation(format!(
-                    "device key directory entry `{}` belonged to unexpected user `{}` (expected `{member_uid}`)",
-                    dev.device_id, dev.user_id
-                )));
-            }
-            let _ = DeviceId::new(&dev.device_id)?;
+        let member_views: Vec<DirectoryDeviceView<'_>> = aggregated_member_devices
+            .iter()
+            .map(DirectoryDeviceView::from)
+            .collect();
+        let (verified_member_devices, _) = verify_recipient_devices_against_roster(
+            dpop_api.base_url(),
+            &member_uid,
+            &member_views,
+            member_root_identity.as_ref(),
+            member_roster_statement.as_ref(),
+            &member_roster_statements,
+            member_auth_rpk.as_ref(),
+            &mut identity_pins,
+            None,
+            false,
+            now,
+        )?;
+        for dev in verified_member_devices {
             if seen_devices.insert(dev.device_id.clone()) {
-                let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
-                target_devices.push((dev.user_id.clone(), dev.device_id.clone(), pk));
+                target_devices.push(dev);
             }
         }
     }
@@ -664,98 +917,96 @@ pub async fn rotate_workspace_wkek_inner(
         ));
     }
 
-    // Strict-PQ preflight: reject any active classical device BEFORE downloading/decrypting the
-    // manifest, generating `new_wkek`, or staging any manifest blob.
-    if request.require_pq {
+    // Strict-PQ preflight: reject any active classical device BEFORE entering Phase 2 or staging!
+    if effective_require_pq {
         let blocking_ids: Vec<String> = target_devices
             .iter()
-            .filter(|(_, _, pk)| !pk.is_hybrid())
-            .map(|(uid, dev_id, _)| format!("{uid}:{dev_id}"))
+            .filter(|dev| !dev.pubkey.is_hybrid())
+            .map(|dev| format!("{}:{}", dev.user_id, dev.device_id))
             .collect();
         if !blocking_ids.is_empty() {
-            return Err(DesktopError::Server {
-                status: 409,
-                code: CODE_CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION.to_owned(),
-                message: format!(
-                    "strict post-quantum rotation blocked by legacy device(s): {}",
+            if request.require_pq {
+                return Err(DesktopError::Server {
+                    status: 409,
+                    code: CODE_CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION.to_owned(),
+                    message: format!(
+                        "strict post-quantum rotation blocked by legacy device(s): {}",
+                        blocking_ids.join(", ")
+                    ),
+                    retry_after_seconds: None,
+                });
+            }
+            return Err(DesktopError::security_verification(
+                ERR_PQ_HYBRID_KEM_REQUIRED,
+                format!(
+                    "workspace requires strict post-quantum hybrid keys; classical device(s) block rotation: {}",
                     blocking_ids.join(", ")
                 ),
-                retry_after_seconds: None,
-            });
+            ));
         }
     }
 
     let wrapped_device_count = target_devices.len();
     let recipient_user_count = target_devices
         .iter()
-        .map(|(uid, _, _)| uid.as_str())
+        .map(|dev| dev.user_id.as_str())
         .collect::<BTreeSet<&str>>()
         .len();
-    let all_pq_hybrid = target_devices.iter().all(|(_, _, pk)| pk.is_hybrid());
+    let all_pq_hybrid = target_devices.iter().all(|dev| dev.pubkey.is_hybrid());
 
-    // .await #5a/5b/5c: Mount blind storage & download current encrypted manifest blob BEFORE
-    // unwrapping `old_wkek` or generating `new_wkek`.
-    continuity.verify(state)?;
-    let backend_res = state.resolve_mounted_storage_backend(&core_ws_id).await;
-    continuity.verify(state)?;
-    let backend = backend_res?;
+    // Phase 2 — 100% Synchronous, ZERO-`.await` Crypto Critical Section:
+    // Verify & unwrap old WKEK + manifest (+ Path B key_chain proof) -> generate new WKEK ->
+    // wrap chain link -> seal new manifest -> wrap envelopes -> sign WkekEpochCommitment ->
+    // UNCONDITIONALLY purge all plaintext WKEK & manifest handles before ANY `.await`!
+    if resolved_keypair.handle().is_purged() {
+        return Err(DesktopError::SessionLocked(
+            "desktop session locked while unwrapping workspace key".to_owned(),
+        ));
+    }
+    let unlocked = verify_and_unwrap_prefetched_epoch(
+        prefetched,
+        &device_id,
+        resolved_keypair.handle(),
+        &op_registry,
+        lock_policy,
+    )
+    .map_err(DesktopError::from)?;
 
-    let old_manifest_blob_id = BlobId::new(&retrieved.current_blob_id)?;
-    let old_manifest_addr = BlobAddress::new(storage_ws_id.clone(), old_manifest_blob_id);
+    let manifest_cipher = unlocked.manifest_cipher;
+    let mut pin_updates = unlocked.pin_updates.clone();
+    pin_updates.staged_identity_pins = identity_pins;
 
-    continuity.verify(state)?;
-    let blob_res = backend.get_blob(&old_manifest_addr).await;
-    continuity.verify(state)?;
-    let blob_obj = blob_res?;
+    let old_wkek_buf_handle = unlocked.wkek_buf_handle.clone();
+    unlocked.wkek_key_handle.purge_now();
+    let Some(manifest_handle) = unlocked.manifest_handle.clone() else {
+        unlocked.purge_secrets();
+        return Err(DesktopError::Config(
+            "decrypted workspace manifest unavailable for key rotation".to_owned(),
+        ));
+    };
 
-    continuity.verify(state)?;
-    let bytes_res = blob_obj.into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES).await;
-    continuity.verify(state)?;
-    let (old_manifest_bytes, old_manifest_meta) = bytes_res?;
-
-    // Synchronous zero-await crypto critical section (M-3):
-    // Unwrap old WKEK -> decrypt manifest -> generate swap-pinned new WKEK -> wrap chain link ->
-    // seal manifest -> wrap new WKEK for every preflighted device -> purge all plaintext WKEK RAM.
-    let caller_env = find_active_device_envelope(
-        &retrieved.envelopes,
-        device_id.as_str(),
-        previous_wk_version,
-    )?;
-    let (old_wkek_buf, manifest_cipher) = resolved_keypair.handle().with_lock(|kp| {
-        if kp.is_purged() {
-            return Err(DesktopError::SessionLocked(
-                "desktop session locked while unwrapping workspace key".to_owned(),
-            ));
+    let new_wkek_buf = match generate_symmetric_key(lock_policy) {
+        Ok(buf) => buf,
+        Err(err) => {
+            unlocked.purge_secrets();
+            return Err(DesktopError::from(err));
         }
-        unwrap_workspace_key_from_server(
-            caller_env,
-            kp,
-            core_ws_id.as_str(),
-            device_id.as_str(),
-            previous_wk_version,
-            lock_policy,
-        )
-        .map_err(DesktopError::from)
-    })?;
-    scrub_stack_frame();
-
-    let old_wkek_key = PayloadKey::from_secret_buffer(old_wkek_buf.try_clone()?)?;
-    let old_wkek_buf_handle = op_registry.register_secret(old_wkek_buf);
-    let old_wkek_key_handle = op_registry.register_secret(old_wkek_key);
-
-    let old_encrypted_manifest = EncryptedWorkspaceManifest::from_bytes(&old_manifest_bytes)?;
-    let manifest = old_wkek_key_handle.with_lock(|key| {
-        old_encrypted_manifest.open(&crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
-    })?;
-    old_wkek_key_handle.purge_now();
-    let manifest_handle = op_registry.register_secret(manifest);
-
-    let new_wkek_buf = generate_symmetric_key(lock_policy)?;
-    let new_wkek_key = PayloadKey::from_secret_buffer(new_wkek_buf.try_clone()?)?;
+    };
+    let new_wkek_key = match new_wkek_buf
+        .try_clone()
+        .and_then(PayloadKey::from_secret_buffer)
+    {
+        Ok(key) => key,
+        Err(err) => {
+            drop(new_wkek_buf);
+            unlocked.purge_secrets();
+            return Err(DesktopError::from(err));
+        }
+    };
     let new_wkek_buf_handle = op_registry.register_secret(new_wkek_buf);
     let new_wkek_key_handle = op_registry.register_secret(new_wkek_key);
 
-    let chain_link = old_wkek_buf_handle.with_lock(|old_wkek| {
+    let chain_link_res = old_wkek_buf_handle.with_lock(|old_wkek| {
         new_wkek_buf_handle.with_lock(|new_wkek| {
             WrappedWorkspaceKeyLink::wrap(
                 old_wkek,
@@ -766,12 +1017,21 @@ pub async fn rotate_workspace_wkek_inner(
                 manifest_cipher,
             )
         })
-    })?;
+    });
     old_wkek_buf_handle.purge_now();
     scrub_stack_frame();
+    let chain_link = match chain_link_res {
+        Ok(link) => link,
+        Err(err) => {
+            manifest_handle.purge_now();
+            new_wkek_key_handle.purge_now();
+            new_wkek_buf_handle.purge_now();
+            scrub_stack_frame();
+            return Err(DesktopError::from(err));
+        }
+    };
 
-    let now = state.now();
-    let new_manifest_wire = manifest_handle.with_lock(|m| {
+    let new_manifest_wire_res = manifest_handle.with_lock(|m| {
         m.record_wkek_link(chain_link)?;
         let effective_ts = now.max(m.created_at);
         m.bump_revision(effective_ts)?;
@@ -786,23 +1046,31 @@ pub async fn rotate_workspace_wkek_inner(
             .to_bytes()
         })?;
         Ok::<Vec<u8>, DesktopError>(wire)
-    })?;
+    });
     manifest_handle.purge_now();
     new_wkek_key_handle.purge_now();
     scrub_stack_frame();
+    let new_manifest_wire = match new_manifest_wire_res {
+        Ok(wire) => wire,
+        Err(err) => {
+            new_wkek_buf_handle.purge_now();
+            scrub_stack_frame();
+            return Err(err);
+        }
+    };
 
     let mut new_envelopes = Vec::with_capacity(wrapped_device_count);
-    for (rec_user_id, rec_dev_id, rec_pk) in &target_devices {
+    for dev in &target_devices {
         let wrapped = new_wkek_buf_handle.with_lock(|new_wkek| {
             wrap_workspace_key_for_server(
                 new_wkek,
                 core_ws_id.as_str(),
-                rec_user_id,
-                rec_dev_id,
+                &dev.user_id,
+                &dev.device_id,
                 manifest_cipher,
                 new_wk_version,
-                rec_pk,
-                request.require_pq,
+                &dev.pubkey,
+                effective_require_pq,
             )
         });
         match wrapped {
@@ -814,10 +1082,107 @@ pub async fn rotate_workspace_wkek_inner(
             }
         }
     }
+
+    // Sign WkekEpochCommitment[new_wk_version] inside the zero-`.await` critical section!
+    let signed_new_commitment: Option<(WkekEpochCommitment, [u8; 32])> = if signed_authority_active
+        && genesis_wk_version_opt.is_some_and(|g| new_wk_version >= g)
+    {
+        let comm_res: Result<(WkekEpochCommitment, [u8; 32]), DesktopError> = (|| {
+            let latest_auth = verified_authority.latest().ok_or_else(|| {
+                DesktopError::security_verification(
+                    ERR_WORKSPACE_AUTHORITY_INVALID,
+                    "verified authority chain missing latest statement".to_owned(),
+                )
+            })?;
+            let latest_auth_hash = verified_authority.latest_hash().ok_or_else(|| {
+                DesktopError::security_verification(
+                    ERR_WORKSPACE_AUTHORITY_INVALID,
+                    "verified authority hash missing".to_owned(),
+                )
+            })?;
+            let (signer_root_gen, signer_roster_seq) = caller_roster_coords.ok_or_else(|| {
+                DesktopError::Config(
+                    "caller signed device roster required to sign rotated WkekEpochCommitment"
+                        .to_owned(),
+                )
+            })?;
+            let wrap_posture = if effective_require_pq {
+                WkekWrapPosture::StrictPqHybrid
+            } else {
+                WkekWrapPosture::MixedClassical
+            };
+            let recipient_devices = build_sorted_wkek_recipient_devices(&target_devices)?;
+            validate_recipient_devices_for_posture(wrap_posture, &recipient_devices)?;
+            let recipient_devices_hash = compute_recipient_devices_hash(&recipient_devices)?;
+            let wkek_key_commitment = new_wkek_buf_handle.with_lock(|new_wkek| {
+                compute_wkek_key_commitment(
+                    new_wkek,
+                    core_ws_id.as_str(),
+                    new_wk_version,
+                    &prev_commitment_hash_for_next,
+                    latest_auth.authority_seq,
+                    &latest_auth_hash,
+                    wrap_posture,
+                    manifest_cipher,
+                    &recipient_devices_hash,
+                )
+            })?;
+            let unsigned_comm = UnsignedWkekEpochCommitment {
+                workspace_id: core_ws_id.as_str().to_owned(),
+                wk_version: new_wk_version,
+                prev_commitment_hash: prev_commitment_hash_for_next,
+                authority_seq: latest_auth.authority_seq,
+                authority_statement_hash: latest_auth_hash,
+                wrap_posture,
+                payload_cipher_suite: manifest_cipher,
+                recipient_devices_hash,
+                wkek_key_commitment,
+                issued_at: now.timestamp(),
+                signer_user_id: caller_user_id.clone(),
+                signer_root_generation: signer_root_gen,
+                signer_roster_seq,
+                signer_device_id: Some(device_id.as_str().to_owned()),
+            };
+            let signed = resolved_keypair
+                .handle()
+                .with_lock(|kp| kp.sign_wkek_epoch_commitment(unsigned_comm))?;
+            let hash = hash_wkek_epoch_commitment(&signed)?;
+            Ok((signed, hash))
+        })();
+        match comm_res {
+            Ok(pair) => Some(pair),
+            Err(err) => {
+                new_wkek_buf_handle.purge_now();
+                scrub_stack_frame();
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    // MANDATORY: purge ALL plaintext WKEK handles + scrub stack BEFORE ANY `.await`!
     new_wkek_buf_handle.purge_now();
     scrub_stack_frame();
 
-    // .await #6: Stage new encrypted manifest blob under a fresh opaque blob ID (`IfNotExists`).
+    // Phase 3a (`spawn_blocking`, pre-commit, `persist_wkek_pin = false`):
+    // Persist verified member identity pins & authority pins without advancing `highest_wk_version`.
+    continuity.verify(state)?;
+    let pre_persist_res = persist_verified_epoch_pins_blocking(
+        state.session_store(),
+        &core_ws_id,
+        pin_updates,
+        false,
+        now,
+    )
+    .await;
+    continuity.verify(state)?;
+    pre_persist_res?;
+
+    // .await #7: Stage new encrypted manifest blob under a fresh opaque blob ID (`IfNotExists`).
+    let old_manifest_blob_id = BlobId::new(&old_manifest_blob_id_str)?;
+    let old_manifest_addr = BlobAddress::new(storage_ws_id.clone(), old_manifest_blob_id);
+
     let new_manifest_blob_name = OpaqueBlobName::random();
     let new_manifest_blob_id = BlobId::new(new_manifest_blob_name.as_str())?;
     let new_manifest_addr = BlobAddress::new(storage_ws_id.clone(), new_manifest_blob_id);
@@ -846,7 +1211,7 @@ pub async fn rotate_workspace_wkek_inner(
         }
     };
 
-    // .await #7: Verify old manifest blob VersionToken is unchanged right before committing.
+    // .await #8: Verify old manifest blob VersionToken is unchanged right before committing.
     if let Err(cont_err) = continuity.verify(state) {
         let _ = backend
             .delete_blob(&new_manifest_addr, Some(&new_manifest_meta.version))
@@ -871,9 +1236,9 @@ pub async fn rotate_workspace_wkek_inner(
     };
     let observed_old_version = current_blobs
         .iter()
-        .find(|meta| meta.id.as_str() == retrieved.current_blob_id)
+        .find(|meta| meta.id.as_str() == old_manifest_blob_id_str)
         .map(|meta| &meta.version);
-    if observed_old_version != Some(&old_manifest_meta.version) {
+    if observed_old_version != Some(&old_manifest_version) {
         let _ = backend
             .delete_blob(&new_manifest_addr, Some(&new_manifest_meta.version))
             .await;
@@ -882,7 +1247,7 @@ pub async fn rotate_workspace_wkek_inner(
         ));
     }
 
-    // .await #8: Atomic server rotation commit (`POST /v1/keys/rotate`).
+    // .await #9: Atomic server rotation commit (`POST /v1/keys/rotate`) with signed commitment.
     if let Err(cont_err) = continuity.verify(state) {
         let _ = backend
             .delete_blob(&new_manifest_addr, Some(&new_manifest_meta.version))
@@ -898,9 +1263,12 @@ pub async fn rotate_workspace_wkek_inner(
             return Err(err);
         }
     };
+    let commitment_input_opt = signed_new_commitment
+        .as_ref()
+        .map(|(comm, _)| WkekEpochCommitmentInputDto::from_commitment(comm));
     let rotate_res = {
         let res = dpop_api
-            .rotate_keys_checked_with_options(
+            .rotate_keys_checked_with_commitment(
                 &session_snapshot.access_token,
                 session_snapshot.step_up_token.as_ref(),
                 &core_ws_id,
@@ -910,7 +1278,8 @@ pub async fn rotate_workspace_wkek_inner(
                 Some(previous_wk_version),
                 &device_id,
                 &new_envelopes,
-                request.require_pq,
+                effective_require_pq,
+                commitment_input_opt.as_ref(),
             )
             .await;
         session_snapshot.purge();
@@ -945,14 +1314,22 @@ pub async fn rotate_workspace_wkek_inner(
     // Verify session & display continuity (step-up TTL is no longer needed post-commit).
     continuity.verify_session_and_display(state)?;
 
-    // Best-effort post-commit local state update (offloaded to spawn_blocking; never fails commit).
-    best_effort_update_workspace_state(state, &core_ws_id, &rotate_resp.current_blob_id, now).await;
+    // Phase 3b (`spawn_blocking`): Post-commit local v2 pin persistence (authority + new WKEK commitment).
+    best_effort_update_workspace_state_v2(
+        state,
+        &core_ws_id,
+        &rotate_resp.current_blob_id,
+        signed_authority_active.then_some(verified_authority),
+        signed_new_commitment,
+        now,
+    )
+    .await;
 
-    // .await #9: Best-effort deletion of superseded old manifest blob (never fails commit),
+    // .await #10: Best-effort deletion of superseded old manifest blob (never fails commit),
     // explicitly distinguishing `StorageError::Conflict` from transient offline errors (M-4).
     continuity.verify_session_and_display(state)?;
     let del_res = backend
-        .delete_blob(&old_manifest_addr, Some(&old_manifest_meta.version))
+        .delete_blob(&old_manifest_addr, Some(&old_manifest_version))
         .await;
     continuity.verify_session_and_display(state)?;
     let superseded_manifest_conflict = match del_res {
@@ -960,7 +1337,7 @@ pub async fn rotate_workspace_wkek_inner(
         Err(StorageError::Conflict { .. }) => {
             tracing::error!(
                 workspace_id = %core_ws_id,
-                opaque_blob_id = %retrieved.current_blob_id,
+                opaque_blob_id = %old_manifest_blob_id_str,
                 new_manifest_blob_id = %rotate_resp.current_blob_id,
                 "superseded manifest blob changed concurrently after WKEK rotation commit; retaining old blob (decryptable via key_chain) for reconciliation"
             );
@@ -969,7 +1346,7 @@ pub async fn rotate_workspace_wkek_inner(
         Err(_) => {
             tracing::warn!(
                 workspace_id = %core_ws_id,
-                opaque_blob_id = %retrieved.current_blob_id,
+                opaque_blob_id = %old_manifest_blob_id_str,
                 "best-effort cleanup of superseded manifest blob failed after WKEK rotation commit"
             );
             false
@@ -1001,10 +1378,11 @@ pub async fn rotate_workspace_wkek_inner(
 }
 
 // ---------------------------------------------------------------------------
-// F15: list_account_devices
+// F15 + F23: list_account_devices
 // ---------------------------------------------------------------------------
 
-/// Deterministic Rust-only implementation of `list_account_devices` (F15).
+/// Deterministic Rust-only implementation of `list_account_devices` (F15 + Story 3 roster verification).
+#[allow(clippy::too_many_lines)]
 pub async fn list_account_devices_inner(
     state: &DesktopAppState,
     request: ListAccountDevicesRequest,
@@ -1027,23 +1405,47 @@ pub async fn list_account_devices_inner(
 
     let (caller_user_id, active_device_id, unlocked_vault_device_id) =
         state.authenticated_session_device_snapshot(active_session_id)?;
+    let caller_uid = UserId::new(&caller_user_id)?;
     let current_device_id = unlocked_vault_device_id
         .map(|d| d.as_str().to_owned())
         .or(active_device_id);
 
     let api = state.optional_dpop_or_bearer_api_client(active_session_id)?;
 
+    // Step 1 (`spawn_blocking`): Load IdentityPinsSnapshot AND local RootKeystore public RPK_u
+    // off Tokio async threads (zero passphrase required) so first-contact MITM `RPK_evil` fails
+    // closed with `IDENTITY_KEY_MISMATCH` without poisoning `IdentityPinStore`.
+    continuity.verify_session_and_display(state)?;
+    let pins_res =
+        load_identity_pins_and_local_rpk_blocking(state.session_store(), &caller_uid).await;
+    continuity.verify_session_and_display(state)?;
+    let (mut identity_pins, local_rpk) = pins_res?;
+    let since_roster_seq = identity_pins
+        .get_pin(api.base_url(), &caller_uid)
+        .map_err(|err| sanitize_local_store_error(err, "identity pin store"))?
+        .and_then(|p| (p.last_verified_roster_seq > 0).then_some(p.last_verified_roster_seq));
+
+    // Step 2: Aggregate ALL pages BEFORE cross-checking the signed device roster.
     let mut seen_device_ids = BTreeSet::new();
-    let mut devices = Vec::new();
+    let mut raw_devices: Vec<DeviceKeyDto> = Vec::new();
+    let mut root_identity = None;
+    let mut roster_statement = None;
+    let mut roster_statements = Vec::new();
     let mut current_offset = 0u64;
 
     for page_idx in 0..MAX_DEVICE_KEY_PAGES {
         continuity.verify_session_and_display(state)?;
         let page_offset = (page_idx > 0).then_some(current_offset);
+        let page_since = (page_idx == 0).then_some(since_roster_seq).flatten();
         let page_res = {
             let mut session_snapshot = snapshot_session(&session_handle)?;
             let res = api
-                .list_devices_page(&session_snapshot.access_token, None, page_offset)
+                .list_devices_page_since(
+                    &session_snapshot.access_token,
+                    None,
+                    page_offset,
+                    page_since,
+                )
                 .await;
             session_snapshot.purge();
             res
@@ -1051,7 +1453,13 @@ pub async fn list_account_devices_inner(
         continuity.verify_session_and_display(state)?;
         let page = page_res.map_err(map_dpop_missing_to_vault_locked)?;
 
-        for dev in &page.devices {
+        if page_idx == 0 {
+            root_identity = page.root_identity;
+            roster_statement = page.roster_statement;
+            roster_statements = page.roster_statements;
+        }
+
+        for dev in page.devices {
             if dev.user_id != caller_user_id {
                 return Err(DesktopError::SecurityPolicyViolation(
                     "device directory response contained an entry belonging to a different account"
@@ -1059,7 +1467,7 @@ pub async fn list_account_devices_inner(
                 ));
             }
             if seen_device_ids.insert(dev.device_id.clone()) {
-                devices.push(map_device_key_to_summary(dev, current_device_id.as_deref()));
+                raw_devices.push(dev);
             }
         }
 
@@ -1076,6 +1484,50 @@ pub async fn list_account_devices_inner(
         }
     }
 
+    // Step 3: Verify signed DeviceRosterStatement chain anchored to local `RootKeystore` RPK_u
+    // & cross-check all aggregated devices.
+    let verified_outcome = identity_pins.verify_server_roster_response(
+        api.base_url(),
+        &caller_uid,
+        root_identity.as_ref(),
+        roster_statement.as_ref(),
+        &roster_statements,
+        local_rpk.as_ref(),
+        state.now(),
+    )?;
+    let verified_head = if let Some(outcome) = verified_outcome {
+        let views: Vec<DirectoryDeviceView<'_>> =
+            raw_devices.iter().map(DirectoryDeviceView::from).collect();
+        verify_directory_devices_against_roster(&caller_uid, &views, &outcome.head)?;
+        Some(outcome.head)
+    } else {
+        None
+    };
+
+    // Step 4 (`spawn_blocking`): Persist dirty IdentityPinStore snapshot off Tokio threads.
+    if identity_pins.is_dirty() {
+        continuity.verify_session_and_display(state)?;
+        let save_res = save_identity_pins_blocking(state.session_store(), identity_pins).await;
+        continuity.verify_session_and_display(state)?;
+        save_res?;
+    }
+
+    // Step 5: Map strictly non-secret summaries with verified roster flag strictly for Active devices.
+    let mut devices = Vec::with_capacity(raw_devices.len());
+    for dev in &raw_devices {
+        let roster_verified = verified_head.as_ref().is_some_and(|head| {
+            dev.status == "active"
+                && head.entries.iter().any(|entry| {
+                    entry.device_id == dev.device_id && entry.status == RosterDeviceStatus::Active
+                })
+        });
+        devices.push(map_device_key_to_summary(
+            dev,
+            current_device_id.as_deref(),
+            roster_verified,
+        ));
+    }
+
     session_handle.purge_now();
     let _ = op_registry.on_file_close();
     continuity.verify_session_and_display(state)?;
@@ -1083,6 +1535,7 @@ pub async fn list_account_devices_inner(
     tracing::info!(
         device_count = devices.len(),
         has_current_device = current_device_id.is_some(),
+        roster_verified_chain = verified_head.is_some(),
         "listed account devices for desktop settings"
     );
 
@@ -1096,7 +1549,9 @@ pub async fn list_account_devices_inner(
 // F16: revoke_account_device
 // ---------------------------------------------------------------------------
 
-/// Deterministic Rust-only implementation of `revoke_account_device` (F16).
+/// Deterministic Rust-only implementation of `revoke_account_device` (F16 + Story #184 signed
+/// roster revocation).
+#[allow(clippy::too_many_lines)]
 pub async fn revoke_account_device_inner(
     state: &DesktopAppState,
     request: RevokeAccountDeviceRequest,
@@ -1105,6 +1560,9 @@ pub async fn revoke_account_device_inner(
 
     let op_registry = PurgeRegistry::new();
     let _purge_guard = ScopedPurgeGuard::new(op_registry.clone());
+    let root_pw_handle = request
+        .root_passphrase
+        .map(|pw| op_registry.register_secret(pw));
 
     let initial_display_guard = state.current_display_protection_manager_and_epoch()?;
     let (session_handle, active_session_id, initial_switch_epoch, initial_display_purge_epoch) =
@@ -1119,21 +1577,348 @@ pub async fn revoke_account_device_inner(
     // Enforce display protection, session continuity, AND fresh TOTP step-up up front.
     continuity.verify(state)?;
 
-    // Require RAM-unlocked DPoP transport (returns `VaultLocked` when v3 vault is locked).
-    let dpop_api = state
+    // Require RAM-unlocked DPoP transport (returns `VaultLocked` when v3 vault is locked),
+    // enforcing post-`.await` continuity on BOTH Ok and Err paths.
+    let dpop_api_res = state
         .require_dpop_or_legacy_api_client(active_session_id)
-        .await?;
+        .await;
     continuity.verify(state)?;
+    let dpop_api = dpop_api_res?;
 
     // Detect self-revocation pre-`.await` against BOTH active_device_id AND unlocked_vault
     // device_id; post-`.await` re-checks atomically under `self.session` to close any
     // mid-flight `unlock_vault(target)` or `lock_session()` / expiry TOCTOU races.
     let (caller_user_id, active_device_id, unlocked_vault_device_id) =
         state.authenticated_session_device_snapshot(active_session_id)?;
+    let caller_uid = UserId::new(&caller_user_id)?;
     let pre_revoked_current_device = active_device_id.as_deref() == Some(target_device_id.as_str())
         || unlocked_vault_device_id
             .as_ref()
             .is_some_and(|dev_id| dev_id == &target_device_id);
+
+    // Inspect whether this account uses a signed DeviceRosterStatement (`RPK_u`) BEFORE choosing
+    // signed `POST /v1/identity/roster` vs legacy unbootstrapped `POST /v1/devices/{id}/revoke`.
+    continuity.verify(state)?;
+    let pins_res =
+        load_identity_pins_and_local_rpk_blocking(state.session_store(), &caller_uid).await;
+    continuity.verify(state)?;
+    let (identity_pins_pre, local_rpk_pre) = pins_res?;
+    let existing_pin_pre = identity_pins_pre
+        .get_pin(dpop_api.base_url(), &caller_uid)
+        .map_err(|err| sanitize_local_store_error(err, "identity pin store"))?;
+    let has_local_pin = existing_pin_pre.is_some();
+    let since_roster_seq = existing_pin_pre
+        .and_then(|p| (p.last_verified_roster_seq > 0).then_some(p.last_verified_roster_seq));
+
+    let mut seen_device_ids = BTreeSet::new();
+    let mut raw_devices: Vec<DeviceKeyDto> = Vec::new();
+    let mut root_identity = None;
+    let mut roster_statement = None;
+    let mut roster_statements = Vec::new();
+    let mut current_offset = 0u64;
+
+    for page_idx in 0..MAX_DEVICE_KEY_PAGES {
+        continuity.verify(state)?;
+        let page_offset = (page_idx > 0).then_some(current_offset);
+        let page_since = (page_idx == 0).then_some(since_roster_seq).flatten();
+        let page_res = {
+            let mut session_snapshot = snapshot_session(&session_handle)?;
+            let res = dpop_api
+                .list_devices_page_since(
+                    &session_snapshot.access_token,
+                    None,
+                    page_offset,
+                    page_since,
+                )
+                .await;
+            session_snapshot.purge();
+            res
+        };
+        continuity.verify(state)?;
+        let page = page_res.map_err(map_dpop_missing_to_vault_locked)?;
+
+        if page_idx == 0 {
+            root_identity = page.root_identity;
+            roster_statement = page.roster_statement;
+            roster_statements = page.roster_statements;
+        }
+
+        for dev in page.devices {
+            if dev.user_id != caller_user_id {
+                return Err(DesktopError::SecurityPolicyViolation(
+                    "device directory response contained an entry belonging to a different account"
+                        .to_owned(),
+                ));
+            }
+            if seen_device_ids.insert(dev.device_id.clone()) {
+                raw_devices.push(dev);
+            }
+        }
+
+        match next_pagination_offset(
+            page.truncated,
+            page.next_offset,
+            current_offset,
+            page_idx,
+            MAX_DEVICE_KEY_PAGES,
+            &caller_user_id,
+        )? {
+            Some(next) => current_offset = next,
+            None => break,
+        }
+    }
+
+    let has_signed_roster = root_identity.is_some()
+        || roster_statement.is_some()
+        || !roster_statements.is_empty()
+        || local_rpk_pre.is_some()
+        || has_local_pin;
+
+    if has_signed_roster {
+        // Signed-roster account: NEVER call unsigned `/v1/devices/{id}/revoke` (which would
+        // desynchronize directory vs signed roster and self-DoS `list_account_devices`).
+        let Some(pw_handle) = root_pw_handle else {
+            session_handle.purge_now();
+            let _ = op_registry.on_file_close();
+            scrub_stack_frame();
+            return Err(DesktopError::security_verification(
+                ERR_SIGNED_AUTHORITY_REQUIRED,
+                "signed-roster device revocation requires your account identity passphrase"
+                    .to_owned(),
+            ));
+        };
+
+        let now = state.now();
+        let lock_policy = state.keystore_memory_lock_policy();
+        continuity.verify(state)?;
+        let sign_task_res = {
+            let session_store = state.session_store().clone();
+            let server_url = dpop_api.base_url().to_owned();
+            let uid_for_task = caller_uid.clone();
+            let target_dev_str = target_device_id.as_str().to_owned();
+            let pw_for_task = pw_handle.clone();
+            tokio::task::spawn_blocking(move || {
+                let root_ks_opt =
+                    RootKeystore::load_optional(&session_store.root_keystore_path(&uid_for_task))
+                        .map_err(|err| {
+                            pw_for_task.purge_now();
+                            sanitize_local_store_error(err, "account root identity keystore")
+                        })?;
+                let Some(root_ks) = root_ks_opt else {
+                    pw_for_task.purge_now();
+                    return Err(DesktopError::Config(
+                        "local account root identity keystore not found on this device".to_owned(),
+                    ));
+                };
+                let local_rpk = root_ks.root_verifying_key().map_err(|err| {
+                    pw_for_task.purge_now();
+                    DesktopError::from(err)
+                })?;
+
+                let mut identity_pins = IdentityPinStore::from_session_store(&session_store)
+                    .load_snapshot()
+                    .map_err(|err| {
+                        pw_for_task.purge_now();
+                        sanitize_local_store_error(err, "identity pin store")
+                    })?;
+
+                let verified_opt = identity_pins
+                    .verify_server_roster_response(
+                        &server_url,
+                        &uid_for_task,
+                        root_identity.as_ref(),
+                        roster_statement.as_ref(),
+                        &roster_statements,
+                        Some(&local_rpk),
+                        now,
+                    )
+                    .map_err(|err| {
+                        pw_for_task.purge_now();
+                        DesktopError::from(err)
+                    })?;
+                let Some(verified) = verified_opt else {
+                    pw_for_task.purge_now();
+                    return Err(DesktopError::security_verification(
+                        ERR_DEVICE_ROSTER_UNVERIFIED,
+                        "server did not return a verified signed device roster for this account"
+                            .to_owned(),
+                    ));
+                };
+
+                let views: Vec<DirectoryDeviceView<'_>> =
+                    raw_devices.iter().map(DirectoryDeviceView::from).collect();
+                verify_directory_devices_against_roster(&uid_for_task, &views, &verified.head)
+                    .map_err(|err| {
+                        pw_for_task.purge_now();
+                        DesktopError::from(err)
+                    })?;
+
+                let mut next_entries = verified.head.entries.clone();
+                let mut found_target = false;
+                for entry in &mut next_entries {
+                    if entry.device_id == target_dev_str {
+                        if entry.status == RosterDeviceStatus::Revoked {
+                            pw_for_task.purge_now();
+                            return Err(DesktopError::Conflict(format!(
+                                "device `{target_dev_str}` is already revoked in the signed device roster"
+                            )));
+                        }
+                        entry.status = RosterDeviceStatus::Revoked;
+                        entry.revoked_at = Some(now.timestamp());
+                        found_target = true;
+                        break;
+                    }
+                }
+                if !found_target {
+                    pw_for_task.purge_now();
+                    return Err(DesktopError::InvalidInput(format!(
+                        "device `{target_dev_str}` is not present in the signed device roster"
+                    )));
+                }
+
+                let next_roster_seq = verified.head.roster_seq.checked_add(1).ok_or_else(|| {
+                    pw_for_task.purge_now();
+                    DesktopError::InvalidInput("device roster sequence overflow".to_owned())
+                })?;
+
+                let unsigned = UnsignedDeviceRosterStatement {
+                    user_id: uid_for_task.as_str().to_owned(),
+                    root_generation: verified.head.root_generation,
+                    roster_seq: next_roster_seq,
+                    prev_hash: verified.head_hash,
+                    issued_at: now.timestamp(),
+                    entries: next_entries,
+                };
+
+                let signing_registry = PurgeRegistry::new();
+                let _signing_guard = ScopedPurgeGuard::new(signing_registry.clone());
+
+                let sign_res = pw_for_task.with_lock(|pw| {
+                    if pw.is_purged() {
+                        return Err(DesktopError::SessionLocked(
+                            "desktop session locked before signing device roster revocation"
+                                .to_owned(),
+                        ));
+                    }
+                    root_ks
+                        .with_unlocked_signing_key(pw, lock_policy, &signing_registry, |rsk| {
+                            Ok(sign_device_roster_statement(unsigned, rsk)?)
+                        })
+                        .map_err(DesktopError::from)
+                });
+                pw_for_task.purge_now();
+                let _ = signing_registry.on_file_close();
+                scrub_stack_frame();
+
+                let next_stmt = sign_res?;
+                verify_device_roster_transition(Some(&verified.head), &next_stmt)
+                    .map_err(DesktopError::from)?;
+                Ok::<_, DesktopError>((next_stmt, local_rpk, identity_pins))
+            })
+            .await
+        };
+        pw_handle.purge_now();
+        continuity.verify(state)?;
+        let (next_stmt, local_rpk, mut identity_pins) = sign_task_res.map_err(|_| {
+            DesktopError::Runtime("device roster revocation signing task failed".to_owned())
+        })??;
+
+        let stmt_input = DeviceRosterStatementInputDto::from_statement(&next_stmt);
+        continuity.verify(state)?;
+        let append_res = {
+            let mut session_snapshot = snapshot_session(&session_handle)?;
+            let res = dpop_api
+                .append_device_roster(
+                    &session_snapshot.access_token,
+                    session_snapshot.step_up_token.as_ref(),
+                    &stmt_input,
+                )
+                .await;
+            session_snapshot.purge();
+            res
+        };
+        session_handle.purge_now();
+
+        match append_res {
+            Ok(append_resp) => {
+                let post_continuity = continuity.verify_session_and_display(state);
+                let pin_persist_res = {
+                    let session_store = state.session_store().clone();
+                    let server_url = dpop_api.base_url().to_owned();
+                    let uid_for_task = caller_uid.clone();
+                    let committed_stmt = next_stmt.clone();
+                    tokio::task::spawn_blocking(move || {
+                        identity_pins
+                            .verify_and_update_roster_chain(
+                                &server_url,
+                                &uid_for_task,
+                                &[committed_stmt],
+                                Some(&local_rpk),
+                                now,
+                            )
+                            .map_err(DesktopError::from)?;
+                        let pin_store = IdentityPinStore::from_session_store(&session_store);
+                        pin_store
+                            .save_snapshot(&identity_pins)
+                            .map_err(|err| sanitize_local_store_error(err, "identity pin store"))?;
+                        Ok::<(), DesktopError>(())
+                    })
+                    .await
+                };
+
+                let (post_purged, _purge_summary) = state
+                    .purge_session_for_revoked_device_if_matching(
+                        active_session_id,
+                        &target_device_id,
+                        pre_revoked_current_device,
+                    );
+                let revoked_current_device = pre_revoked_current_device || post_purged;
+                if !revoked_current_device {
+                    state
+                        .wipe_user_device_drafts_best_effort(&caller_user_id, &target_device_id)
+                        .await;
+                }
+                let _ = op_registry.on_file_close();
+                scrub_stack_frame();
+                post_continuity?;
+                pin_persist_res.map_err(|_| {
+                    DesktopError::Runtime("identity pin persistence task failed".to_owned())
+                })??;
+
+                let revoked_at = DateTime::<Utc>::from_timestamp(now.timestamp(), 0).unwrap_or(now);
+                let response = RevokeAccountDeviceResponseDto {
+                    device_id: target_device_id.as_str().to_owned(),
+                    status: "revoked".to_owned(),
+                    revoked_at,
+                    revoked_envelopes: append_resp.revoked_envelopes,
+                    affected_stale_workspace_ids: append_resp.affected_stale_workspace_ids,
+                    revoked_current_device,
+                };
+
+                tracing::info!(
+                    device_id = %response.device_id,
+                    revoked_envelopes = response.revoked_envelopes,
+                    affected_stale_workspace_count = response.affected_stale_workspace_ids.len(),
+                    revoked_current_device = response.revoked_current_device,
+                    signed_roster_seq = next_stmt.roster_seq,
+                    "revoked enrolled account device via signed DeviceRosterStatement"
+                );
+
+                return Ok(response);
+            }
+            Err(err) => {
+                let _ = op_registry.on_file_close();
+                scrub_stack_frame();
+                continuity.verify(state)?;
+                return Err(map_dpop_missing_to_vault_locked(err));
+            }
+        }
+    }
+
+    // Legacy unbootstrapped account (no signed root identity): run existing unsigned `/revoke`.
+    if let Some(pw_handle) = root_pw_handle {
+        pw_handle.purge_now();
+    }
 
     // .await: Call `POST /v1/devices/{device_id}/revoke`.
     continuity.verify(state)?;
@@ -1305,21 +2090,24 @@ mod tests {
             ..classical_dev.clone()
         };
 
-        let pq_summary = map_device_key_to_summary(&pq_dev, Some("dev_pq_01"));
+        let pq_summary = map_device_key_to_summary(&pq_dev, Some("dev_pq_01"), true);
         assert!(pq_summary.is_post_quantum);
         assert!(pq_summary.is_current_device);
+        assert!(pq_summary.roster_verified);
         assert_eq!(pq_summary.label.as_deref(), Some("Alice Laptop"));
         assert_eq!(pq_summary.revoked_at, None);
 
-        let classical_summary = map_device_key_to_summary(&classical_dev, Some("dev_pq_01"));
+        let classical_summary = map_device_key_to_summary(&classical_dev, Some("dev_pq_01"), false);
         assert!(!classical_summary.is_post_quantum);
         assert!(!classical_summary.is_current_device);
+        assert!(!classical_summary.roster_verified);
         assert_eq!(classical_summary.label, None);
         assert_eq!(classical_summary.revoked_at, Some(revoked_at));
 
-        let unknown_summary = map_device_key_to_summary(&unknown_alg_dev, None);
+        let unknown_summary = map_device_key_to_summary(&unknown_alg_dev, None, false);
         assert!(!unknown_summary.is_post_quantum);
         assert!(!unknown_summary.is_current_device);
+        assert!(!unknown_summary.roster_verified);
 
         // Strictly non-secret JSON check: zero raw key material fields or values.
         let pq_json = serde_json::to_string(&pq_summary).unwrap();
@@ -1330,9 +2118,11 @@ mod tests {
 
         let pq_val = serde_json::to_value(&pq_summary).unwrap();
         assert_eq!(pq_val["revoked_at"], serde_json::Value::Null);
+        assert_eq!(pq_val["roster_verified"], serde_json::json!(true));
 
         let classical_val = serde_json::to_value(&classical_summary).unwrap();
         assert_eq!(classical_val["label"], serde_json::Value::Null);
+        assert_eq!(classical_val["roster_verified"], serde_json::json!(false));
     }
 
     #[test]
@@ -1451,11 +2241,13 @@ mod tests {
         let rotate_req = RotateWorkspaceWkekRequest {
             workspace_id: "ws_11111111-1111-4111-8111-111111111111".to_owned(),
             require_pq: true,
+            confirm_revoked_signer: Some(true),
             device_id: Some("dev_secret_id".to_owned()),
             expected_session_id: Some(session_id),
         };
         let rotate_dbg = format!("{rotate_req:?}");
         assert!(rotate_dbg.contains("RotateWorkspaceWkekRequest"));
+        assert!(rotate_dbg.contains("confirm_revoked_signer: Some(true)"));
         assert!(rotate_dbg.contains("has_device_id: true"));
         assert!(rotate_dbg.contains("has_expected_session_id: true"));
         assert!(!rotate_dbg.contains(&session_id.to_string()));
@@ -1471,17 +2263,20 @@ mod tests {
 
         let revoke_req = RevokeAccountDeviceRequest {
             device_id: "dev_target_01".to_owned(),
+            root_passphrase: Some(SecretText::new("CANARY_ROOT_PW_REVOKE".to_owned())),
             expected_session_id: Some(session_id),
         };
         let revoke_dbg = format!("{revoke_req:?}");
         assert!(revoke_dbg.contains("RevokeAccountDeviceRequest"));
         assert!(revoke_dbg.contains("dev_target_01"));
+        assert!(revoke_dbg.contains("has_root_passphrase: true"));
         assert!(revoke_dbg.contains("has_expected_session_id: true"));
+        assert!(!revoke_dbg.contains("CANARY_ROOT_PW_REVOKE"));
         assert!(!revoke_dbg.contains(&session_id.to_string()));
     }
 
     #[test]
-    fn sanitize_caller_device_verification_error_strips_local_paths() {
+    fn sanitize_caller_device_verification_error_strips_local_paths_and_preserves_story3_codes() {
         let leaky = CliError::CapabilityDenied(
             "failed to load local AEAD-authenticated keystore for active device `dev_1` while verifying server key directory: I/O error: /home/secret-user/.veil/devices/dev_1.keystore.json not found".to_owned(),
         );
@@ -1493,5 +2288,12 @@ mod tests {
             sanitized,
             DesktopError::SecurityPolicyViolation(_)
         ));
+
+        let story3 = CliError::security_code(
+            veil_cli::ERR_IDENTITY_KEY_MISMATCH,
+            "root key mismatch against pinned identity",
+        );
+        let preserved = sanitize_caller_device_verification_error(story3);
+        assert_eq!(preserved.ipc_code(), veil_cli::ERR_IDENTITY_KEY_MISMATCH);
     }
 }

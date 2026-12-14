@@ -10,13 +10,21 @@
 
 import { describeCryptoPosture } from "./desktopSecurityGuards.ts";
 import type { FileIconKind } from "./icons.ts";
-import type {
-  AppStatusDto,
-  CapabilityAccessMode,
-  DesktopSecurityPostureDto,
-  DisplayProtectionSnapshotDto,
-  OpenDocumentSessionDto,
-  SessionStateDto,
+import {
+  DEVICE_ROSTER_EQUIVOCATION_ERROR_MESSAGE,
+  DEVICE_ROSTER_ROLLBACK_ERROR_MESSAGE,
+  DEVICE_ROSTER_UNVERIFIED_ERROR_MESSAGE,
+  IDENTITY_KEY_MISMATCH_ERROR_MESSAGE,
+  PQ_HYBRID_KEM_REQUIRED_ERROR_MESSAGE,
+  SIGNED_AUTHORITY_REQUIRED_ERROR_MESSAGE,
+  WKEK_COMMITMENT_INVALID_ERROR_MESSAGE,
+  WORKSPACE_AUTHORITY_INVALID_ERROR_MESSAGE,
+  type AppStatusDto,
+  type CapabilityAccessMode,
+  type DesktopSecurityPostureDto,
+  type DisplayProtectionSnapshotDto,
+  type OpenDocumentSessionDto,
+  type SessionStateDto,
 } from "./ipc.ts";
 import { isMarkdownFilename } from "./markdownWikiTree.ts";
 import type {
@@ -96,6 +104,8 @@ export interface HubAlertBanner {
     | "sync_conflict"
     | "sync_offline"
     | "workspace_keys_stale"
+    | "workspace_integrity_alert"
+    | "identity_verification_alert"
     | "session_expiring";
   severity: "warning" | "error";
   message: string;
@@ -103,6 +113,7 @@ export interface HubAlertBanner {
   actionKind?:
     | "reverify_display"
     | "open_settings"
+    | "open_devices_settings"
     | "view_conflicts"
     | "refresh_workspace_keys"
     | "refresh_session"
@@ -119,6 +130,7 @@ export interface ProtectionHealthInputs {
   nowMs: number;
   sessionRefreshFailed?: boolean;
   activeTree?: WorkspaceTreeDto | null;
+  workspaceVerificationAlertCode?: string | null;
 }
 
 export interface ProtectionHealthSummary {
@@ -1139,6 +1151,23 @@ export function evaluateProtectionHealth(
     }
   }
 
+  if (inputs.session?.status === "authenticated") {
+    const effectiveAlertCode =
+      inputs.workspaceVerificationAlertCode ??
+      inputs.activeTree?.security_alert_code ??
+      null;
+    const verificationBanner =
+      buildVerificationIntegrityAlert(effectiveAlertCode);
+    if (verificationBanner) {
+      if (verificationBanner.severity === "error") {
+        hasDanger = true;
+      } else {
+        hasWarning = true;
+      }
+      alerts.push(verificationBanner);
+    }
+  }
+
   const cryptoPosture = describeCryptoPosture(inputs.session, inputs.status);
   if (cryptoPosture.tone === "classical") {
     hasWarning = true;
@@ -1329,4 +1358,81 @@ export function switchSettingsModalTab(
   deps.setCurrentTab(nextTab);
   deps.render();
   return true;
+}
+
+export function buildVerificationIntegrityAlert(
+  code: string | null | undefined,
+): HubAlertBanner | null {
+  const normalized = code?.trim();
+  if (!normalized) {
+    return null;
+  }
+  switch (normalized) {
+    case "WORKSPACE_AUTHORITY_INVALID":
+      return {
+        id: "workspace_integrity_alert",
+        severity: "error",
+        message: WORKSPACE_AUTHORITY_INVALID_ERROR_MESSAGE,
+        actionLabel: "Open Settings",
+        actionKind: "open_settings",
+      };
+    case "WKEK_COMMITMENT_INVALID":
+      return {
+        id: "workspace_integrity_alert",
+        severity: "error",
+        message: WKEK_COMMITMENT_INVALID_ERROR_MESSAGE,
+        actionLabel: "Open Settings",
+        actionKind: "open_settings",
+      };
+    case "SIGNED_AUTHORITY_REQUIRED":
+      return {
+        id: "workspace_integrity_alert",
+        severity: "warning",
+        message: SIGNED_AUTHORITY_REQUIRED_ERROR_MESSAGE,
+        actionLabel: "Open Settings",
+        actionKind: "open_settings",
+      };
+    case "PQ_HYBRID_KEM_REQUIRED":
+      return {
+        id: "workspace_integrity_alert",
+        severity: "warning",
+        message: PQ_HYBRID_KEM_REQUIRED_ERROR_MESSAGE,
+        actionLabel: "Open Settings",
+        actionKind: "open_settings",
+      };
+    case "IDENTITY_KEY_MISMATCH":
+      return {
+        id: "identity_verification_alert",
+        severity: "error",
+        message: IDENTITY_KEY_MISMATCH_ERROR_MESSAGE,
+        actionLabel: "Review Devices",
+        actionKind: "open_devices_settings",
+      };
+    case "DEVICE_ROSTER_UNVERIFIED":
+      return {
+        id: "identity_verification_alert",
+        severity: "error",
+        message: DEVICE_ROSTER_UNVERIFIED_ERROR_MESSAGE,
+        actionLabel: "Review Devices",
+        actionKind: "open_devices_settings",
+      };
+    case "DEVICE_ROSTER_ROLLBACK":
+      return {
+        id: "identity_verification_alert",
+        severity: "error",
+        message: DEVICE_ROSTER_ROLLBACK_ERROR_MESSAGE,
+        actionLabel: "Review Devices",
+        actionKind: "open_devices_settings",
+      };
+    case "DEVICE_ROSTER_EQUIVOCATION":
+      return {
+        id: "identity_verification_alert",
+        severity: "error",
+        message: DEVICE_ROSTER_EQUIVOCATION_ERROR_MESSAGE,
+        actionLabel: "Review Devices",
+        actionKind: "open_devices_settings",
+      };
+    default:
+      return null;
+  }
 }

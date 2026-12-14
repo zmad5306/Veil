@@ -505,6 +505,13 @@ pub struct WorkspaceTreeDto {
     /// workspace keys.
     #[serde(default)]
     pub caller_can_rotate_wkek: bool,
+    /// Latest verified signed `WorkspaceAuthorityStatement` sequence number (`None` for legacy
+    /// unsigned workspaces).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_seq: Option<u64>,
+    /// Optional canonical ADR-005 security alert code surfaced to the workspace hub banner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_alert_code: Option<String>,
 }
 
 /// Request payload for `browse_workspace_tree` (`Deserialize` ONLY — NEVER `Serialize`).
@@ -901,6 +908,8 @@ pub fn try_build_workspace_tree_with_limits(
         wkek_stale_reason: listing.wkek_stale_reason.clone(),
         wkek_stale_since: listing.wkek_stale_since,
         caller_can_rotate_wkek: listing.caller_can_rotate_wkek,
+        authority_seq: listing.authority_seq,
+        security_alert_code: listing.security_alert_code.clone(),
     })
 }
 
@@ -1011,6 +1020,8 @@ pub fn build_workspace_tree(
         wkek_stale_reason: listing.wkek_stale_reason.clone(),
         wkek_stale_since: listing.wkek_stale_since,
         caller_can_rotate_wkek: listing.caller_can_rotate_wkek,
+        authority_seq: listing.authority_seq,
+        security_alert_code: listing.security_alert_code.clone(),
     }
 }
 
@@ -2257,6 +2268,8 @@ mod tests {
             wkek_stale_reason: None,
             wkek_stale_since: None,
             caller_can_rotate_wkek: false,
+            authority_seq: None,
+            security_alert_code: None,
         };
 
         let tree = build_workspace_tree(
@@ -2404,6 +2417,8 @@ mod tests {
             wkek_stale_reason: None,
             wkek_stale_since: None,
             caller_can_rotate_wkek: false,
+            authority_seq: None,
+            security_alert_code: None,
         };
 
         let tree = build_workspace_tree(&listing, WorkspaceSyncSnapshotDto::default(), 0);
@@ -2463,6 +2478,8 @@ mod tests {
             wkek_stale_reason: None,
             wkek_stale_since: None,
             caller_can_rotate_wkek: false,
+            authority_seq: None,
+            security_alert_code: None,
         };
 
         let listing_json = serde_json::to_value(&listing).unwrap();
@@ -2528,6 +2545,8 @@ mod tests {
             wkek_stale_reason: None,
             wkek_stale_since: None,
             caller_can_rotate_wkek: false,
+            authority_seq: None,
+            security_alert_code: None,
         };
         let err = try_build_workspace_tree_with_limits(
             &node_bomb_listing,
@@ -2602,6 +2621,8 @@ mod tests {
             wkek_stale_reason: None,
             wkek_stale_since: None,
             caller_can_rotate_wkek: false,
+            authority_seq: None,
+            security_alert_code: None,
         };
 
         let tree_strict =
@@ -2717,6 +2738,8 @@ mod tests {
             wkek_stale_reason: None,
             wkek_stale_since: None,
             caller_can_rotate_wkek: false,
+            authority_seq: None,
+            security_alert_code: None,
         };
         let deep_tree =
             try_build_workspace_tree(&deep_listing, WorkspaceSyncSnapshotDto::default(), 0)
@@ -2748,6 +2771,8 @@ mod tests {
             wkek_stale_reason: None,
             wkek_stale_since: None,
             caller_can_rotate_wkek: false,
+            authority_seq: None,
+            security_alert_code: None,
         };
         let err_nodes = try_build_workspace_tree_with_limits(
             &folder_bomb,
@@ -2801,6 +2826,8 @@ mod tests {
             wkek_stale_reason: None,
             wkek_stale_since: None,
             caller_can_rotate_wkek: false,
+            authority_seq: None,
+            security_alert_code: None,
         };
         let clean_tree =
             try_build_workspace_tree(&malformed_listing, WorkspaceSyncSnapshotDto::default(), 0)
@@ -2832,6 +2859,8 @@ mod tests {
             wkek_stale_reason: None,
             wkek_stale_since: None,
             caller_can_rotate_wkek: false,
+            authority_seq: None,
+            security_alert_code: None,
         };
         let dos_err = try_build_workspace_tree_with_limits(
             &dup_dos_listing,
@@ -2885,6 +2914,8 @@ mod tests {
             wkek_stale_reason: None,
             wkek_stale_since: None,
             caller_can_rotate_wkek: false,
+            authority_seq: None,
+            security_alert_code: None,
         };
         let bounded =
             build_workspace_tree(&phantom_listing, WorkspaceSyncSnapshotDto::default(), 0);
@@ -2912,6 +2943,8 @@ mod tests {
             wkek_stale_reason: Some("DEVICE_REVOKED".to_owned()),
             wkek_stale_since: Some(stale_since),
             caller_can_rotate_wkek: true,
+            authority_seq: None,
+            security_alert_code: None,
         };
 
         let strict_tree =

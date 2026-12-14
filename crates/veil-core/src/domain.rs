@@ -235,6 +235,38 @@ impl DeviceKeyAlgorithm {
             Self::X25519MlKem768 => wrap_algorithm.is_hybrid(),
         }
     }
+
+    /// Converts this domain [`DeviceKeyAlgorithm`] to its canonical
+    /// [`veil_crypto::RosterKemAlgorithm`] transcript variant.
+    #[must_use]
+    pub const fn to_roster_kem_algorithm(self) -> veil_crypto::RosterKemAlgorithm {
+        match self {
+            Self::X25519 => veil_crypto::RosterKemAlgorithm::X25519,
+            Self::X25519MlKem768 => veil_crypto::RosterKemAlgorithm::X25519MlKem768,
+        }
+    }
+
+    /// Converts a canonical [`veil_crypto::RosterKemAlgorithm`] transcript variant to a
+    /// domain [`DeviceKeyAlgorithm`].
+    #[must_use]
+    pub const fn from_roster_kem_algorithm(alg: veil_crypto::RosterKemAlgorithm) -> Self {
+        match alg {
+            veil_crypto::RosterKemAlgorithm::X25519 => Self::X25519,
+            veil_crypto::RosterKemAlgorithm::X25519MlKem768 => Self::X25519MlKem768,
+        }
+    }
+}
+
+impl From<DeviceKeyAlgorithm> for veil_crypto::RosterKemAlgorithm {
+    fn from(value: DeviceKeyAlgorithm) -> Self {
+        value.to_roster_kem_algorithm()
+    }
+}
+
+impl From<veil_crypto::RosterKemAlgorithm> for DeviceKeyAlgorithm {
+    fn from(value: veil_crypto::RosterKemAlgorithm) -> Self {
+        Self::from_roster_kem_algorithm(value)
+    }
 }
 
 impl fmt::Display for DeviceKeyAlgorithm {
@@ -605,5 +637,41 @@ mod tests {
             parsed.open(&marketing_ws, &key, b"manifest:v1"),
             Err(CryptoError::AuthenticationFailed)
         );
+    }
+
+    #[test]
+    fn device_key_algorithm_bridges_roster_kem_algorithm_and_story3_reexports() {
+        for (domain_alg, expected_wire_id) in [
+            (DeviceKeyAlgorithm::X25519, 1u8),
+            (DeviceKeyAlgorithm::X25519MlKem768, 2u8),
+        ] {
+            let roster_alg: crate::crypto::RosterKemAlgorithm = domain_alg.into();
+            assert_eq!(roster_alg, domain_alg.to_roster_kem_algorithm());
+            assert_eq!(roster_alg.wire_id(), expected_wire_id);
+            assert_eq!(roster_alg.as_str(), domain_alg.as_str());
+            assert_eq!(
+                roster_alg.is_post_quantum_hybrid(),
+                domain_alg.is_post_quantum_hybrid()
+            );
+            assert_eq!(
+                crate::dpop::device_self_pop_kem_alg_id(domain_alg),
+                roster_alg.wire_id()
+            );
+
+            let roundtrip: DeviceKeyAlgorithm = roster_alg.into();
+            assert_eq!(roundtrip, domain_alg);
+            assert_eq!(
+                DeviceKeyAlgorithm::from_roster_kem_algorithm(roster_alg),
+                domain_alg
+            );
+        }
+
+        // Verify downstream crates (e.g., veil-server) can resolve Story 3 primitives via veil_core::crypto::*.
+        assert_eq!(crate::crypto::EnvelopeScope::IdentityRoot.id(), 3);
+        assert_eq!(crate::crypto::SigningAlgorithm::Ed25519.wire_id(), 1);
+        assert_eq!(crate::crypto::WkekWrapPosture::StrictPqHybrid.wire_id(), 2);
+        assert_eq!(crate::crypto::WorkspaceAuthorityRole::Owner.wire_id(), 4);
+        assert_eq!(crate::crypto::RosterDeviceStatus::Revoked.wire_id(), 2);
+        assert_eq!(crate::crypto::RECOVERY_KEY_BECH32M_HRP, "veilrec");
     }
 }

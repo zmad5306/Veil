@@ -31,27 +31,29 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
+#[cfg(test)]
+use veil_cli::envelope_codec::RecipientDevicePublicKey;
 use veil_cli::envelope_codec::{
-    RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
-    find_active_device_envelope, manifest_resource_attr_key, unwrap_document_dek_dual_mode,
-    unwrap_file_dek_from_server, unwrap_workspace_key_from_server,
-    verify_server_device_against_local_keystore, wrap_file_dek_for_server,
+    WORKSPACE_MANIFEST_RESOURCE_ID, find_active_device_envelope, manifest_resource_attr_key,
+    unwrap_file_dek_from_server, wrap_file_dek_for_server,
 };
 use veil_cli::{
-    CapabilityAccessMode, CliClock, CliError, DeviceKeyDto, EncryptedDeviceKeystore, LocalSession,
-    SESSION_SCHEMA_VERSION, SecretText, SessionProfileDto, SessionStore, UnlockedDeviceKeypair,
-    VeilApiClient, WorkspaceRoleAssignmentDto, WorkspaceStateStore, WrappedEnvelopeInputDto,
-    ephemeral_retrieve_verified,
+    CapabilityAccessMode, CliClock, CliError, DirectoryDeviceView, EncryptedDeviceKeystore,
+    EpochVerificationMode, LocalSession, SESSION_SCHEMA_VERSION, SecretText, SessionProfileDto,
+    SessionStore, UnlockedDeviceKeypair, VeilApiClient, VerificationGateError,
+    WorkspaceRoleAssignmentDto, WorkspaceStateStore, WrappedEnvelopeInputDto,
+    ephemeral_retrieve_verified, fetch_and_verify_workspace_authority, update_authority_pin_fields,
+    verify_recipient_devices_against_roster,
 };
 use veil_core::{
     ClientEnvironmentConfig, DeviceId, ResourceId, UserId, WorkspaceId,
     is_workspace_manifest_resource_id,
 };
 use veil_crypto::{
-    CipherSuite, CryptoError, DocumentMetadata, ENVELOPE_FORMAT_VERSION,
-    EncryptedWorkspaceManifest, KdfParams, KeyWrapAlgorithm, MemoryLockPolicy, OpaqueBlobName,
-    PayloadKey, PurgeRegistry, Purgeable, SealedBlob, SharedSecretHandle, TerminationPurgeGuard,
-    WorkspaceManifest, ZeroizingPlaintext,
+    CipherSuite, CryptoError, DocumentMetadata, ENVELOPE_FORMAT_VERSION, KdfParams,
+    KeyWrapAlgorithm, MemoryLockPolicy, OpaqueBlobName, PayloadKey, PurgeRegistry, Purgeable,
+    SealedBlob, SharedSecretHandle, TerminationPurgeGuard, WorkspaceManifest, ZeroizingPlaintext,
+    scrub_stack_frame,
 };
 use veil_sandbox::SandboxEnforcementMode;
 use veil_storage::{
@@ -3563,10 +3565,30 @@ impl DesktopAppState {
             pw_handle.purge_now();
         }
 
+        let check_list_continuity = || -> Result<(), DesktopError> {
+            self.ensure_display_capture_protection_for_document_access()?;
+            if let Some((ref mgr, initial_epoch)) = initial_display_guard
+                && mgr.failure_epoch() != initial_epoch
+            {
+                return Err(DesktopError::SecurityPolicyViolation(
+                    "display capture protection degraded while listing workspace entries"
+                        .to_owned(),
+                ));
+            }
+            if !self.is_authenticated_session(expected_session_id) {
+                return Err(DesktopError::SessionLocked(
+                    "session changed, locked, or logged out while listing workspace entries"
+                        .to_owned(),
+                ));
+            }
+            Ok(())
+        };
+
         let dpop_api = self.api_client_for_keypair(&device_id, resolved_keypair.handle());
         let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
-        let retrieved = {
-            let session_snapshot = session_handle.with_lock(|v| v.clone());
+        check_list_continuity()?;
+        let retrieved_res = {
+            let mut session_snapshot = session_handle.with_lock(|v| v.clone());
             let res = veil_cli::ephemeral_retrieve_best_available(
                 &dpop_api,
                 &self.store,
@@ -3578,43 +3600,31 @@ impl DesktopAppState {
                 self.now(),
             )
             .await;
-            drop(session_snapshot);
-            res?
+            session_snapshot.purge();
+            res
         };
+        check_list_continuity()?;
+        let retrieved = retrieved_res?;
 
         let access_mode = retrieved.capability_claim.claims.access_mode;
-        let manifest_env = find_active_device_envelope(
-            &retrieved.envelopes,
-            device_id.as_str(),
-            retrieved.current_key_version,
-        )?;
+        let current_key_version = retrieved.current_key_version;
+        let current_blob_id = retrieved.current_blob_id.clone();
+        let wkek_stale = retrieved.is_wkek_stale();
+        let wkek_stale_reason = retrieved.wkek_stale_reason.clone();
+        let wkek_stale_since = retrieved.wkek_stale_since;
+        let caller_can_rotate_wkek = retrieved.caller_can_rotate_wkek();
 
-        let (wkek_buf, _) = resolved_keypair.handle().with_lock(|kp| {
-            if kp.is_purged() {
-                return Err(DesktopError::SessionLocked(
-                    "desktop session locked while listing workspace entries".to_owned(),
-                ));
-            }
-            unwrap_workspace_key_from_server(
-                manifest_env,
-                kp,
-                core_ws_id.as_str(),
-                device_id.as_str(),
-                retrieved.current_key_version,
-                MemoryLockPolicy::BestEffort,
-            )
-            .map_err(DesktopError::from)
-        })?;
-        resolved_keypair.release_if_ephemeral();
-
-        let wkek_key = PayloadKey::from_secret_buffer(wkek_buf)?;
-        let wkek_handle = op_registry.register_secret(wkek_key);
-
-        let (backend, conflicts) = self
-            .resolve_mounted_backend_for_listing(&core_ws_id)
-            .await?;
+        // Mount storage & list blobs BEFORE entering the §3.2.3 verification gate so ZERO
+        // `.await` occurs while plaintext WKEK is live in RAM.
+        check_list_continuity()?;
+        let backend_res = self.resolve_mounted_backend_for_listing(&core_ws_id).await;
+        check_list_continuity()?;
+        let (backend, conflicts) = backend_res?;
         let storage_ws_id = core_ws_id.to_storage_id()?;
-        let blobs = backend.list_blobs(&storage_ws_id).await?;
+        check_list_continuity()?;
+        let blobs_res = backend.list_blobs(&storage_ws_id).await;
+        check_list_continuity()?;
+        let blobs = blobs_res?;
 
         let blob_map: BTreeMap<String, BlobMetadata> = blobs
             .into_iter()
@@ -3631,109 +3641,114 @@ impl DesktopAppState {
                 .push(conflict_id);
         }
 
-        let manifest_blob_id = BlobId::new(&retrieved.current_blob_id)?;
-        let manifest_addr = BlobAddress::new(storage_ws_id, manifest_blob_id);
-        let (manifest_bytes, _) = backend
-            .get_blob(&manifest_addr)
-            .await?
-            .into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES)
-            .await?;
-        let encrypted_manifest = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
-        let manifest = wkek_handle.with_lock(|key| {
-            encrypted_manifest.open(&crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
-        })?;
-        wkek_handle.purge_now();
+        let output_res = crate::verification_adapter::run_verified_epoch_extract(
+            self,
+            &dpop_api,
+            &session_handle,
+            &core_ws_id,
+            &device_id,
+            retrieved,
+            resolved_keypair.handle(),
+            &op_registry,
+            Some(backend.as_ref()),
+            EpochVerificationMode::ReadOnlyUnwrap,
+            true,
+            check_list_continuity,
+            |unlocked| {
+                let authority_seq = unlocked.latest_authority().map(|s| s.authority_seq);
+                let manifest_handle = unlocked.manifest_handle.as_ref().ok_or_else(|| {
+                    DesktopError::Config(
+                        "decrypted workspace manifest unavailable for workspace listing".to_owned(),
+                    )
+                })?;
+                let dto = manifest_handle.with_lock(|m: &mut WorkspaceManifest| {
+                    let mut indexed_blobs = BTreeSet::new();
+                    indexed_blobs.insert(current_blob_id.clone());
 
-        let manifest_handle = op_registry.register_secret(manifest);
-        let output = manifest_handle.with_lock(|m: &mut WorkspaceManifest| {
-            let mut indexed_blobs = BTreeSet::new();
-            indexed_blobs.insert(retrieved.current_blob_id.clone());
+                    let mut entries = Vec::with_capacity(m.entries.len());
+                    for (vpath, opaque_name) in &m.entries {
+                        let blob_str = opaque_name.as_str().to_owned();
+                        indexed_blobs.insert(blob_str.clone());
+                        let resource_id = m
+                            .custom_attributes
+                            .get(&manifest_resource_attr_key(vpath))
+                            .cloned();
+                        let conflict_blobs =
+                            conflict_map.get(&blob_str).cloned().unwrap_or_default();
 
-            let mut entries = Vec::with_capacity(m.entries.len());
-            for (vpath, opaque_name) in &m.entries {
-                let blob_str = opaque_name.as_str().to_owned();
-                indexed_blobs.insert(blob_str.clone());
-                let resource_id = m
-                    .custom_attributes
-                    .get(&manifest_resource_attr_key(vpath))
-                    .cloned();
-                let conflict_blobs = conflict_map.get(&blob_str).cloned().unwrap_or_default();
-
-                let (size_bytes, hydration, sync_status) = match blob_map.get(&blob_str) {
-                    Some(meta) => {
-                        let hydration_label = match meta.hydration {
-                            BlobHydrationState::Hydrated => "hydrated",
-                            BlobHydrationState::DehydratedPlaceholder => "dehydrated_placeholder",
+                        let (size_bytes, hydration, sync_status) = match blob_map.get(&blob_str) {
+                            Some(meta) => {
+                                let hydration_label = match meta.hydration {
+                                    BlobHydrationState::Hydrated => "hydrated",
+                                    BlobHydrationState::DehydratedPlaceholder => {
+                                        "dehydrated_placeholder"
+                                    }
+                                };
+                                let sync_label = if conflict_blobs.is_empty() {
+                                    "synced"
+                                } else {
+                                    "conflict"
+                                };
+                                (
+                                    meta.size_bytes,
+                                    hydration_label.to_owned(),
+                                    sync_label.to_owned(),
+                                )
+                            }
+                            None => (0, "missing".to_owned(), "missing_on_storage".to_owned()),
                         };
-                        let sync_label = if conflict_blobs.is_empty() {
-                            "synced"
-                        } else {
-                            "conflict"
-                        };
-                        (
-                            meta.size_bytes,
-                            hydration_label.to_owned(),
-                            sync_label.to_owned(),
-                        )
+
+                        entries.push(WorkspaceEntryDto {
+                            virtual_path: vpath.clone(),
+                            resource_id,
+                            opaque_blob_id: blob_str,
+                            size_bytes,
+                            hydration,
+                            sync_status,
+                            conflict_blobs,
+                        });
                     }
-                    None => (0, "missing".to_owned(), "missing_on_storage".to_owned()),
-                };
 
-                entries.push(WorkspaceEntryDto {
-                    virtual_path: vpath.clone(),
-                    resource_id,
-                    opaque_blob_id: blob_str,
-                    size_bytes,
-                    hydration,
-                    sync_status,
-                    conflict_blobs,
+                    let unindexed_blobs: Vec<String> = blob_map
+                        .keys()
+                        .filter(|id| {
+                            !indexed_blobs.contains(*id) && !conflict_blob_ids.contains(*id)
+                        })
+                        .cloned()
+                        .collect();
+
+                    WorkspaceEntriesDto {
+                        workspace_id: core_ws_id.as_str().to_owned(),
+                        display_name: m.display_name.clone(),
+                        manifest_revision: m.revision,
+                        manifest_blob_id: current_blob_id.clone(),
+                        access_mode,
+                        entries,
+                        folders: m.folders.iter().cloned().collect(),
+                        unindexed_blobs,
+                        wk_version: current_key_version,
+                        wkek_stale,
+                        wkek_stale_reason: wkek_stale_reason.clone(),
+                        wkek_stale_since,
+                        caller_can_rotate_wkek,
+                        authority_seq,
+                        security_alert_code: None,
+                    }
                 });
-            }
+                Ok(dto)
+            },
+        )
+        .await;
+        resolved_keypair.release_if_ephemeral();
+        let output = output_res?;
 
-            let unindexed_blobs: Vec<String> = blob_map
-                .keys()
-                .filter(|id| !indexed_blobs.contains(*id) && !conflict_blob_ids.contains(*id))
-                .cloned()
-                .collect();
-
-            WorkspaceEntriesDto {
-                workspace_id: core_ws_id.as_str().to_owned(),
-                display_name: m.display_name.clone(),
-                manifest_revision: m.revision,
-                manifest_blob_id: retrieved.current_blob_id.clone(),
-                access_mode,
-                entries,
-                folders: m.folders.iter().cloned().collect(),
-                unindexed_blobs,
-                wk_version: retrieved.current_key_version,
-                wkek_stale: retrieved.is_wkek_stale(),
-                wkek_stale_reason: retrieved.wkek_stale_reason.clone(),
-                wkek_stale_since: retrieved.wkek_stale_since,
-                caller_can_rotate_wkek: retrieved.caller_can_rotate_wkek(),
-            }
-        });
-        manifest_handle.purge_now();
-
-        // Enforce display-capture protection & session continuity after async I/O so an
-        // in-flight listing cannot leak decrypted workspace names or virtual filenames
-        // after display-protection degradation, lock, logout, or account switch.
-        self.ensure_display_capture_protection_for_document_access()?;
-        if let Some((ref mgr, initial_epoch)) = initial_display_guard
-            && mgr.failure_epoch() != initial_epoch
-        {
-            return Err(DesktopError::SecurityPolicyViolation(
-                "display capture protection degraded while listing workspace entries".to_owned(),
-            ));
-        }
-        if !self.is_authenticated_session(expected_session_id) {
-            return Err(DesktopError::SessionLocked(
-                "session changed, locked, or logged out while listing workspace entries".to_owned(),
-            ));
-        }
+        // Final continuity verification after all async I/O.
+        check_list_continuity()?;
 
         tracing::info!(
             workspace_id = %output.workspace_id,
             entry_count = output.entries.len(),
+            authority_seq = ?output.authority_seq,
             "listed workspace entries for desktop WebView"
         );
         Ok(output)
@@ -3885,71 +3900,168 @@ impl DesktopAppState {
             ));
         }
 
-        let backend = self.resolve_mounted_storage_backend(&core_ws_id).await?;
-        let unwrapped = {
-            let session_snapshot = session_handle.with_lock(|v| v.clone());
-            let res = unwrap_document_dek_dual_mode(
-                &dpop_api,
-                &self.store,
-                &session_snapshot,
-                self.config.pinned_capability_key_fingerprint.as_deref(),
-                backend.as_ref(),
-                &op_registry,
-                &core_ws_id,
-                &resource_id,
-                &device_id,
-                &retrieved,
-                resolved_keypair.handle(),
-                None,
-                self.now(),
-                MemoryLockPolicy::BestEffort,
-            )
-            .await;
-            drop(session_snapshot);
-            match res {
-                Ok(unwrapped) => unwrapped,
-                Err(_err) if resolved_keypair.handle().is_purged() => {
-                    resolved_keypair.release_if_ephemeral();
-                    return Err(DesktopError::SessionLocked(
-                        "desktop session locked, logged out, or switched during document open"
-                            .to_owned(),
-                    ));
-                }
-                Err(err) => return Err(err.into()),
+        let backend_res = self.resolve_mounted_storage_backend(&core_ws_id).await;
+        if !self.is_authenticated_session(expected_session_id)
+            || resolved_keypair.handle().is_purged()
+        {
+            resolved_keypair.release_if_ephemeral();
+            return Err(DesktopError::SessionLocked(
+                "desktop session locked, logged out, or switched during document open".to_owned(),
+            ));
+        }
+        let backend = match backend_res {
+            Ok(backend) => backend,
+            Err(err) => {
+                resolved_keypair.release_if_ephemeral();
+                return Err(err);
             }
         };
-        let cipher_suite = unwrapped.cipher_suite;
-        let is_workspace_wrapped = unwrapped.mode.is_workspace_wrapped();
-        let wrapped_wk_version = unwrapped.mode.wk_version();
-        let wrapping_mode_label = unwrapped.mode.as_str().to_owned();
 
-        let dek_key = PayloadKey::from_secret_buffer(unwrapped.dek)?;
-        let dek_handle = op_registry.register_secret(dek_key);
-
+        // Fetch encrypted document blob BEFORE unwrapping the document DEK so `dek_handle`
+        // is NEVER held live across any storage or network `.await`.
         let storage_ws_id = core_ws_id.to_storage_id()?;
         let blob_name = OpaqueBlobName::parse(&retrieved.current_blob_id)?;
         let blob_id = BlobId::new(blob_name.as_str())?;
         let blob_addr = BlobAddress::new(storage_ws_id.clone(), blob_id);
 
-        let (ciphertext_bytes, blob_meta) = backend
-            .get_blob(&blob_addr)
-            .await?
-            .into_bytes_bounded(MAX_DOCUMENT_BLOB_BYTES)
-            .await?;
+        let blob_obj_res = backend.get_blob(&blob_addr).await;
+        if !self.is_authenticated_session(expected_session_id)
+            || resolved_keypair.handle().is_purged()
+        {
+            resolved_keypair.release_if_ephemeral();
+            return Err(DesktopError::SessionLocked(
+                "desktop session locked, logged out, or switched during document open".to_owned(),
+            ));
+        }
+        let blob_obj = match blob_obj_res {
+            Ok(obj) => obj,
+            Err(err) => {
+                resolved_keypair.release_if_ephemeral();
+                return Err(DesktopError::Storage(err));
+            }
+        };
+        let bytes_res = blob_obj.into_bytes_bounded(MAX_DOCUMENT_BLOB_BYTES).await;
+        if !self.is_authenticated_session(expected_session_id)
+            || resolved_keypair.handle().is_purged()
+        {
+            resolved_keypair.release_if_ephemeral();
+            return Err(DesktopError::SessionLocked(
+                "desktop session locked, logged out, or switched during document open".to_owned(),
+            ));
+        }
+        let (ciphertext_bytes, blob_meta) = match bytes_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                resolved_keypair.release_if_ephemeral();
+                return Err(DesktopError::Storage(err));
+            }
+        };
+
+        let desktop_unwrapped = match crate::verification_adapter::unwrap_document_dek_desktop(
+            self,
+            &dpop_api,
+            &session_handle,
+            backend.as_ref(),
+            &op_registry,
+            &core_ws_id,
+            &resource_id,
+            &device_id,
+            &retrieved,
+            resolved_keypair.handle(),
+            EpochVerificationMode::ReadOnlyUnwrap,
+            self.config.keystore_memory_lock_policy,
+            || {
+                if !self.is_authenticated_session(expected_session_id)
+                    || resolved_keypair.handle().is_purged()
+                {
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session locked, logged out, or switched during document open"
+                            .to_owned(),
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .await
+        {
+            Ok(unwrapped) => unwrapped,
+            Err(_err) if resolved_keypair.handle().is_purged() => {
+                resolved_keypair.release_if_ephemeral();
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked, logged out, or switched during document open"
+                        .to_owned(),
+                ));
+            }
+            Err(err) => {
+                resolved_keypair.release_if_ephemeral();
+                return Err(err);
+            }
+        };
+        let deferred_pin_updates = desktop_unwrapped.deferred_pin_updates;
+        let manifest_path_candidates = desktop_unwrapped.manifest_path_candidates;
+        let unwrapped = desktop_unwrapped.unwrapped;
+        let cipher_suite = unwrapped.cipher_suite;
+        let is_workspace_wrapped = unwrapped.mode.is_workspace_wrapped();
+        let wrapped_wk_version = unwrapped.mode.wk_version();
+        let wrapping_mode_label = unwrapped.mode.as_str().to_owned();
+
+        // 100% synchronous DEK unwrap -> AEAD open -> immediate purge (ZERO `.await` with DEK live).
+        let dek_key = PayloadKey::from_secret_buffer(unwrapped.dek)?;
+        let dek_handle = op_registry.register_secret(dek_key);
         let sealed = SealedBlob {
             workspace_id: crypto_ws_id.clone(),
             blob_name: blob_name.clone(),
             bytes: ciphertext_bytes,
         };
-
-        let (mut doc_meta, plaintext) =
-            dek_handle.with_lock(|key| sealed.open(key, resource_id.as_str().as_bytes()))?;
+        let open_res =
+            dek_handle.with_lock(|key| sealed.open(key, resource_id.as_str().as_bytes()));
         dek_handle.purge_now();
+        scrub_stack_frame();
+        let (mut doc_meta, plaintext) = match open_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                resolved_keypair.release_if_ephemeral();
+                return Err(DesktopError::from(err));
+            }
+        };
+
+        if let Some((pin_updates, pin_now)) = deferred_pin_updates {
+            if !self.is_authenticated_session(expected_session_id) {
+                resolved_keypair.release_if_ephemeral();
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked, logged out, or switched during document open"
+                        .to_owned(),
+                ));
+            }
+            let persist_res = crate::verification_adapter::persist_verified_epoch_pins_blocking(
+                &self.store,
+                &core_ws_id,
+                pin_updates,
+                true,
+                pin_now,
+            )
+            .await;
+            if !self.is_authenticated_session(expected_session_id) {
+                resolved_keypair.release_if_ephemeral();
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked, logged out, or switched during document open"
+                        .to_owned(),
+                ));
+            }
+            if let Err(err) = persist_res {
+                resolved_keypair.release_if_ephemeral();
+                return Err(err);
+            }
+        }
 
         // Reconcile authoritative `(virtual_path, original_filename)` from WorkspaceManifest so
         // zero-copy renames/moves heal `ActiveDocumentSession`, format detection, wiki link
         // resolution, and subsequent saves' `DocumentMetadata`.
-        let reconciled_manifest_path = if self.is_authenticated_session(expected_session_id)
+        // When team-pool unwrap already verified & decrypted the manifest in Phase 2, reuse its
+        // pre-extracted candidates synchronously without a redundant second manifest download.
+        let reconciled_manifest_path = if let Some(candidates) = manifest_path_candidates {
+            Ok(candidates.resolve(Some(&doc_meta.virtual_path)))
+        } else if self.is_authenticated_session(expected_session_id)
             && !resolved_keypair.handle().is_purged()
         {
             crate::editor_io::resolve_authoritative_manifest_path_for_open(
@@ -4383,6 +4495,83 @@ impl DesktopAppState {
         )?;
         let dpop_api = self.api_client_for_keypair(&device_id, resolved_keypair.handle());
 
+        // Phase 2b (`spawn_blocking`): Load local v2 workspace state & IdentityPinStore snapshot
+        // and verify WorkspaceAuthorityStatement chain + server-independent StrictPqHybrid posture
+        // STRICTLY BEFORE mutating any server role binding or unwrapping DEK!
+        self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
+        let load_pins_res = crate::verification_adapter::load_workspace_and_identity_pins_blocking(
+            &self.store,
+            &core_ws_id,
+        )
+        .await;
+        self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
+        let (local_ws, mut identity_pins) = load_pins_res?;
+        let local_has_any_signed_pin = local_ws
+            .as_ref()
+            .is_some_and(|w| w.security_pin.has_any_signed_pin());
+
+        self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
+        let auth_res = {
+            let mut session_snapshot = snapshot_session_for_sharing(&session_handle)?;
+            let res = fetch_and_verify_workspace_authority(
+                &dpop_api,
+                &session_snapshot,
+                &core_ws_id,
+                local_ws.as_ref(),
+            )
+            .await;
+            session_snapshot.purge();
+            res
+        };
+        self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
+        let (verified_authority, authority_returned_403) = match auth_res {
+            Ok(chain) => (Some(chain), false),
+            // 403 authority-stripping guard: tentatively tolerate 403 ONLY when caller has no
+            // local signed pin (potentially an external share-only collaborator). Verified against
+            // `caller_workspace_role` below before unwrapping or posting any envelopes.
+            Err(VerificationGateError::Cli(CliError::Server { status: 403, .. }))
+                if !local_has_any_signed_pin =>
+            {
+                (None, true)
+            }
+            Err(err) => return Err(DesktopError::from(err)),
+        };
+
+        let recipient_auth_rpk = verified_authority
+            .as_ref()
+            .and_then(|a| a.member_root_pk(recipient_user_id.as_str()).transpose())
+            .transpose()?;
+
+        // Determine server-independent `require_pq` strictly from cryptographically verified
+        // `WkekEpochCommitment.wrap_posture` (NEVER trusting unverified DTOs or swallowing 404).
+        let mut require_pq = local_ws.as_ref().is_some_and(|w| {
+            w.security_pin.last_wkek_wrap_posture.as_deref() == Some("strict_pq_hybrid")
+        });
+        if let Some(ref auth_chain) = verified_authority
+            && !auth_chain.statements.is_empty()
+        {
+            let verified_comm =
+                crate::verification_adapter::verify_workspace_wkek_commitment_for_share(
+                    &dpop_api,
+                    &session_handle,
+                    &core_ws_id,
+                    auth_chain,
+                    local_ws.as_ref(),
+                    &mut identity_pins,
+                    self.now(),
+                    || {
+                        self.ensure_sharing_session_continuity(
+                            expected_session_id,
+                            "sharing document",
+                        )
+                    },
+                )
+                .await?;
+            if verified_comm.wrap_posture.is_strict_pq_hybrid() {
+                require_pq = true;
+            }
+        }
+
         // Phase 3: Inspect current workspace roles & retrieve caller's DEK envelope BEFORE
         // mutating any server role binding.
         self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
@@ -4430,6 +4619,14 @@ impl DesktopAppState {
             })
             .max_by_key(|r| workspace_role_rank(&r.role))
             .map(|r| r.role.clone());
+
+        if authority_returned_403 && caller_workspace_role.is_some() {
+            return Err(DesktopError::security_verification(
+                veil_cli::ERR_WORKSPACE_AUTHORITY_INVALID,
+                "server refused workspace authority verification (HTTP 403) for an active workspace member; refusing to share without verified workspace authority"
+                    .to_owned(),
+            ));
+        }
 
         let has_workspace_wide_role = recipient_workspace_role.is_some();
         let has_role_covering_this_doc = has_workspace_wide_role || prior_resource_role.is_some();
@@ -4501,8 +4698,6 @@ impl DesktopAppState {
 
         // Step 4a: Pre-assign the resource-scoped role on `resource_id` whenever the recipient
         // does not yet hold a workspace-wide role or prior direct role on *this* document.
-        // This satisfies `ensure_target_in_workspace` for external users AND guarantees that
-        // cross-document-only users never leave unrolled-back envelopes on `resource_id`.
         if !has_role_covering_this_doc {
             self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
             let assign_res = {
@@ -4526,27 +4721,46 @@ impl DesktopAppState {
         }
 
         let share_outcome: Result<(u64, usize, usize), DesktopError> = async {
-            // Step 4b: Paginate `GET /devices/public-keys` up to a bounded limit and strictly
-            // validate recipient user_id binding, device_id syntax, duplicate active device
-            // rejection, local AEAD keystore pinning (when self-sharing), and public keys
-            // BEFORE unwrapping the document DEK.
+            // Step 4b: Paginate `GET /devices/public-keys` with signed roster delta, strictly
+            // verifying recipient user_id binding, device_id syntax, duplicate active device
+            // rejection, signed `DeviceRosterStatement` + `IdentityPinStore` (anchored to
+            // `WorkspaceAuthorityStatement` over blind TOFU), local AEAD keystore pinning
+            // (offloaded to `spawn_blocking` when self-sharing), and `StrictPqHybrid` BEFORE
+            // unwrapping the document DEK.
+            let since_seq = identity_pins
+                .get_pin(dpop_api.base_url(), &recipient_user_id)
+                .map_err(|err| {
+                    crate::verification_adapter::sanitize_local_store_error(
+                        err,
+                        "identity pin store",
+                    )
+                })?
+                .and_then(|p| {
+                    (p.last_verified_roster_seq > 0).then_some(p.last_verified_roster_seq)
+                });
+
             let mut aggregated_devices = Vec::new();
+            let mut root_identity = None;
+            let mut roster_statement = None;
+            let mut roster_statements = Vec::new();
             let mut current_offset = 0u64;
             for page_idx in 0..MAX_RECIPIENT_DEVICE_KEY_PAGES {
                 self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
                 let page_offset = (page_idx > 0).then_some(current_offset);
+                let page_since = (page_idx == 0).then_some(since_seq).flatten();
                 let page_res = {
                     let mut session_snapshot = snapshot_session_for_sharing(&session_handle)?;
                     let res = dpop_api
-                        .get_user_device_public_keys_page(
+                        .get_user_device_public_keys_with_roster_page(
                             &session_snapshot.access_token,
                             session_snapshot.step_up_token.as_ref(),
                             &recipient_user_id,
-                            &core_ws_id,
+                            Some(&core_ws_id),
                             Some(&resource_id),
-                            &device_id,
+                            Some(&device_id),
                             None,
                             page_offset,
+                            page_since,
                         )
                         .await;
                     session_snapshot.purge();
@@ -4559,6 +4773,11 @@ impl DesktopAppState {
                         "key directory returned device keys for unexpected user `{}` while sharing with `{recipient_user_id}`",
                         page.user_id
                     )));
+                }
+                if page_idx == 0 {
+                    root_identity = page.root_identity;
+                    roster_statement = page.roster_statement;
+                    roster_statements = page.roster_statements;
                 }
                 aggregated_devices.extend(page.devices);
 
@@ -4586,28 +4805,130 @@ impl DesktopAppState {
                 }
             }
 
-            let recipient_keys_resp = veil_cli::UserDevicePublicKeysResponseDto {
-                user_id: recipient_user_id.as_str().to_owned(),
-                devices: aggregated_devices,
-                next_offset: None,
-                truncated: None,
-            };
+            // Preserve explicit duplicate active device_id & user_id mismatch checks before roster check.
+            let mut seen_active_ids = BTreeSet::new();
+            for dev in &aggregated_devices {
+                if dev.status != "active" {
+                    continue;
+                }
+                if dev.user_id != recipient_user_id.as_str() {
+                    return Err(DesktopError::SecurityPolicyViolation(format!(
+                        "device `{}` in key directory belongs to unexpected user `{}` instead of `{recipient_user_id}`",
+                        dev.device_id, dev.user_id
+                    )));
+                }
+                let validated_dev_id = DeviceId::new(&dev.device_id)?;
+                if !seen_active_ids.insert(validated_dev_id.as_str().to_owned()) {
+                    return Err(DesktopError::SecurityPolicyViolation(format!(
+                        "key directory returned duplicate active device `{}` for recipient `{recipient_user_id}`",
+                        validated_dev_id.as_str()
+                    )));
+                }
+            }
 
-            let self_pin = (recipient_user_id.as_str() == caller_user_id)
-                .then_some((&self.store, &device_id));
-            let ActiveRecipientDevices {
-                devices: recipient_devices,
-                pq_protected_devices,
-                classical_devices,
-            } = collect_active_recipient_devices(
-                &recipient_user_id,
-                &recipient_keys_resp,
-                self_pin,
-            )?;
+            // Offload signed roster + optional self local-keystore verification to `spawn_blocking`.
+            let share_now = self.now();
+            self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
+            let (verified_recipient_devices, updated_pins) = {
+                let store_for_task = self.store.clone();
+                let server_url = dpop_api.base_url().to_owned();
+                let target_uid = recipient_user_id.clone();
+                let dev_for_task = device_id.clone();
+                let is_self_share = recipient_user_id.as_str() == caller_user_id;
+                let mut pins_for_task = identity_pins;
+                let verify_res = tokio::task::spawn_blocking(move || {
+                    let views: Vec<DirectoryDeviceView<'_>> = aggregated_devices
+                        .iter()
+                        .map(DirectoryDeviceView::from)
+                        .collect();
+                    let local_check = is_self_share.then_some((&store_for_task, &dev_for_task));
+                    let res = verify_recipient_devices_against_roster(
+                        &server_url,
+                        &target_uid,
+                        &views,
+                        root_identity.as_ref(),
+                        roster_statement.as_ref(),
+                        &roster_statements,
+                        recipient_auth_rpk.as_ref(),
+                        &mut pins_for_task,
+                        local_check,
+                        false,
+                        share_now,
+                    );
+                    let (devices, _) = res
+                        .map_err(crate::workspace_keys::sanitize_caller_device_verification_error)?;
+                    if require_pq && devices.iter().any(|d| !d.pubkey.is_hybrid()) {
+                        return Err(DesktopError::security_verification(
+                            veil_cli::ERR_PQ_HYBRID_KEM_REQUIRED,
+                            format!(
+                                "workspace requires post-quantum hybrid device keys; recipient `{target_uid}` has an active legacy device"
+                            ),
+                        ));
+                    }
+                    Ok::<_, DesktopError>((devices, pins_for_task))
+                })
+                .await;
+                self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
+                verify_res.map_err(|_| {
+                    DesktopError::Runtime("recipient device roster verification task failed".to_owned())
+                })??
+            };
+            identity_pins = updated_pins;
+
+            if verified_recipient_devices.is_empty() {
+                return Err(DesktopError::InvalidInput(format!(
+                    "recipient `{recipient_user_id}` has no active enrolled devices; ask them to sign in and enroll a device first"
+                )));
+            }
+
+            // Persist verified identity & authority pins via `spawn_blocking` BEFORE unwrapping DEK!
+            if identity_pins.is_dirty() {
+                self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
+                let save_res = crate::verification_adapter::save_identity_pins_blocking(
+                    &self.store,
+                    identity_pins,
+                )
+                .await;
+                self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
+                save_res?;
+            }
+            if let Some(ref auth) = verified_authority
+                && !auth.statements.is_empty()
+            {
+                self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
+                let store_for_task = self.store.clone();
+                let ws_for_task = core_ws_id.clone();
+                let auth_for_task = auth.clone();
+                let auth_save_res = tokio::task::spawn_blocking(move || {
+                    let ws_store = WorkspaceStateStore::from_session_store(&store_for_task);
+                    ws_store
+                        .update_security_pin(&ws_for_task, None, share_now, |pin| {
+                            update_authority_pin_fields(pin, &auth_for_task);
+                            Ok(())
+                        })
+                        .map_err(|err| {
+                            crate::verification_adapter::sanitize_local_store_error(
+                                err,
+                                "workspace security state",
+                            )
+                        })
+                })
+                .await;
+                self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
+                auth_save_res.map_err(|_| {
+                    DesktopError::Runtime("workspace authority pin save task failed".to_owned())
+                })??;
+            }
+
+            let pq_protected_devices = verified_recipient_devices
+                .iter()
+                .filter(|d| d.pubkey.is_hybrid())
+                .count();
+            let classical_devices = verified_recipient_devices.len().saturating_sub(pq_protected_devices);
 
             // Step 4c: Unwrap active DEK into swap-pinned RAM using the configured memory-lock
-            // policy, wrap per-device envelopes, and immediately zeroize DEK on every path
-            // before any subsequent `.await`.
+            // policy, wrap per-device envelopes strictly from verified signed roster entries,
+            // and immediately zeroize DEK on every path before any subsequent `.await`.
             self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
             if resolved_keypair.handle().is_purged() {
                 return Err(DesktopError::SessionLocked(
@@ -4636,19 +4957,19 @@ impl DesktopAppState {
             let dek_handle = op_registry.register_secret(dek_buf);
 
             let wrap_res: Result<Vec<WrappedEnvelopeInputDto>, DesktopError> = (|| {
-                let mut envelopes = Vec::with_capacity(recipient_devices.len());
-                for (rec_dev_id, rec_pk) in &recipient_devices {
+                let mut envelopes = Vec::with_capacity(verified_recipient_devices.len());
+                for rec_dev in &verified_recipient_devices {
                     let wrapped = dek_handle.with_lock(|dek| {
                         wrap_file_dek_for_server(
                             dek,
                             core_ws_id.as_str(),
                             resource_id.as_str(),
                             recipient_user_id.as_str(),
-                            rec_dev_id,
+                            &rec_dev.device_id,
                             payload_cipher,
                             key_version,
-                            rec_pk,
-                            false,
+                            &rec_dev.pubkey,
+                            require_pq,
                         )
                         .map_err(DesktopError::from)
                     })?;
@@ -4657,6 +4978,7 @@ impl DesktopAppState {
                 Ok(envelopes)
             })();
             dek_handle.purge_now();
+            scrub_stack_frame();
             let wrapped_envelopes = wrap_res?;
 
             // Step 4d: Publish wrapped envelopes via `POST /share`. Handle
@@ -8512,109 +8834,6 @@ fn workspace_role_rank(role: &str) -> u8 {
         "owner" => 4,
         _ => 0,
     }
-}
-
-struct ActiveRecipientDevices {
-    devices: Vec<(String, RecipientDevicePublicKey)>,
-    pq_protected_devices: usize,
-    classical_devices: usize,
-}
-
-fn collect_active_recipient_devices(
-    recipient_user_id: &UserId,
-    response: &veil_cli::UserDevicePublicKeysResponseDto,
-    self_keystore_pin: Option<(&SessionStore, &DeviceId)>,
-) -> Result<ActiveRecipientDevices, DesktopError> {
-    if response.user_id != recipient_user_id.as_str() {
-        return Err(DesktopError::SecurityPolicyViolation(format!(
-            "key directory returned device keys for unexpected user `{}` while sharing with `{recipient_user_id}`",
-            response.user_id
-        )));
-    }
-    if response.truncated == Some(true) || response.next_offset.is_some() {
-        return Err(DesktopError::SecurityPolicyViolation(format!(
-            "key directory returned a truncated device list for `{recipient_user_id}`; refusing partial share"
-        )));
-    }
-
-    let mut seen_device_ids = BTreeSet::new();
-    let mut active_devices = Vec::new();
-    let mut pq_protected_devices = 0usize;
-    let mut classical_devices = 0usize;
-    let mut saw_active_caller_device = false;
-
-    for dev in &response.devices {
-        if dev.status != "active" {
-            continue;
-        }
-        if dev.user_id != recipient_user_id.as_str() {
-            return Err(DesktopError::SecurityPolicyViolation(format!(
-                "device `{}` in key directory belongs to unexpected user `{}` instead of `{recipient_user_id}`",
-                dev.device_id, dev.user_id
-            )));
-        }
-        let validated_device_id = DeviceId::new(&dev.device_id)?;
-        if !seen_device_ids.insert(validated_device_id.as_str().to_owned()) {
-            return Err(DesktopError::SecurityPolicyViolation(format!(
-                "key directory returned duplicate active device `{}` for recipient `{recipient_user_id}`",
-                validated_device_id.as_str()
-            )));
-        }
-        let parsed_pk = if let Some((store, active_device_id)) = self_keystore_pin {
-            if validated_device_id == *active_device_id {
-                saw_active_caller_device = true;
-            }
-            let as_device_key = DeviceKeyDto {
-                device_id: dev.device_id.clone(),
-                user_id: dev.user_id.clone(),
-                public_key_b64: dev.public_key_b64.clone(),
-                algorithm: dev.algorithm.clone(),
-                public_key_mlkem768_b64: dev.public_key_mlkem768_b64.clone(),
-                public_key_ed25519_b64: dev.public_key_ed25519_b64.clone(),
-                trust_posture: dev.trust_posture.clone(),
-                hardware_isolation_posture: dev.hardware_isolation_posture.clone(),
-                label: None,
-                status: dev.status.clone(),
-                enrolled_at: dev.enrolled_at,
-                revoked_at: None,
-            };
-            verify_server_device_against_local_keystore(
-                store,
-                recipient_user_id.as_str(),
-                active_device_id,
-                &as_device_key,
-            )
-            .map_err(|err| DesktopError::SecurityPolicyViolation(err.to_string()))?
-        } else {
-            RecipientDevicePublicKey::from_user_device_dto(dev)?
-        };
-        if parsed_pk.is_hybrid() {
-            pq_protected_devices = pq_protected_devices.saturating_add(1);
-        } else {
-            classical_devices = classical_devices.saturating_add(1);
-        }
-        active_devices.push((validated_device_id.as_str().to_owned(), parsed_pk));
-    }
-
-    if active_devices.is_empty() {
-        return Err(DesktopError::InvalidInput(format!(
-            "recipient `{recipient_user_id}` has no active enrolled devices; ask them to sign in and enroll a device first"
-        )));
-    }
-
-    if let Some((_, active_device_id)) = self_keystore_pin
-        && !saw_active_caller_device
-    {
-        return Err(DesktopError::SecurityPolicyViolation(format!(
-            "active caller device `{active_device_id}` was omitted or not active in server key directory while self-sharing (refusing to bypass local keystore pinning)"
-        )));
-    }
-
-    Ok(ActiveRecipientDevices {
-        devices: active_devices,
-        pq_protected_devices,
-        classical_devices,
-    })
 }
 
 #[cfg(test)]
@@ -12706,6 +12925,18 @@ mod tests {
                             .into_response()
                     }
                 }),
+            )
+            .route(
+                "/v1/workspaces/{workspace_id}/authority",
+                axum::routing::get(
+                    |axum::extract::Path(ws_id): axum::extract::Path<String>| async move {
+                        axum::Json(serde_json::json!({
+                            "workspace_id": ws_id,
+                            "latest_authority_seq": 0,
+                            "statements": [],
+                        }))
+                    },
+                ),
             )
             .route(
                 "/v1/auth/logout",

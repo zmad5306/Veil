@@ -491,6 +491,124 @@ impl KeyVaultStore for SpyKeyVaultStore {
             .list_workspace_wrapped_deks(workspace_id, resource_id, active_only)
             .await
     }
+
+    async fn find_account_root_identity(
+        &self,
+        user_id: &UserId,
+    ) -> Result<Option<veil_server::AccountRootIdentityRecord>, ServerError> {
+        self.inner.find_account_root_identity(user_id).await
+    }
+
+    async fn register_account_root_identity(
+        &self,
+        req: veil_server::RegisterAccountRootRequest,
+    ) -> Result<veil_server::RegisterAccountRootResult, ServerError> {
+        self.inner.register_account_root_identity(req).await
+    }
+
+    async fn append_device_roster_statement(
+        &self,
+        req: veil_server::AppendDeviceRosterRequest,
+    ) -> Result<veil_server::AppendDeviceRosterResult, ServerError> {
+        self.inner.append_device_roster_statement(req).await
+    }
+
+    async fn reset_account_root_identity(
+        &self,
+        req: veil_server::ResetAccountRootRequest,
+    ) -> Result<veil_server::ResetAccountRootResult, ServerError> {
+        self.inner.reset_account_root_identity(req).await
+    }
+
+    async fn list_device_roster_statements(
+        &self,
+        user_id: &UserId,
+        root_generation: Option<u64>,
+        since_roster_seq: Option<u64>,
+    ) -> Result<Vec<veil_server::DeviceRosterStatementRecord>, ServerError> {
+        self.inner
+            .list_device_roster_statements(user_id, root_generation, since_roster_seq)
+            .await
+    }
+
+    async fn find_wkek_epoch_commitment(
+        &self,
+        workspace_id: &WorkspaceId,
+        wk_version: Option<u32>,
+    ) -> Result<Option<veil_server::WkekEpochCommitmentRecord>, ServerError> {
+        self.inner
+            .find_wkek_epoch_commitment(workspace_id, wk_version)
+            .await
+    }
+
+    async fn store_wkek_epoch_commitment(
+        &self,
+        workspace_id: &WorkspaceId,
+        submission: veil_server::WkekCommitmentSubmission,
+    ) -> Result<veil_server::WkekEpochCommitmentRecord, ServerError> {
+        self.inner
+            .store_wkek_epoch_commitment(workspace_id, submission)
+            .await
+    }
+
+    async fn create_resource_with_envelopes_and_commitment(
+        &self,
+        resource: OpaqueResourceRecord,
+        envelopes: Vec<WrappedKeyEnvelopeRecord>,
+        commitment: Option<veil_server::WkekCommitmentSubmission>,
+        require_signed_rosters: bool,
+    ) -> Result<
+        (
+            OpaqueResourceRecord,
+            Vec<WrappedKeyEnvelopeRecord>,
+            Option<veil_server::WkekEpochCommitmentRecord>,
+        ),
+        ServerError,
+    > {
+        self.inner
+            .create_resource_with_envelopes_and_commitment(
+                resource,
+                envelopes,
+                commitment,
+                require_signed_rosters,
+            )
+            .await
+    }
+
+    async fn rotate_resource_keys_with_commitment(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: BlobId,
+        new_key_version: u32,
+        expected_current_key_version: Option<u32>,
+        new_envelopes: Vec<WrappedKeyEnvelopeRecord>,
+        strict_pq: bool,
+        commitment: Option<veil_server::WkekCommitmentSubmission>,
+        require_signed_rosters: bool,
+        now: DateTime<Utc>,
+    ) -> Result<
+        (
+            KeyRotationResult,
+            Option<veil_server::WkekEpochCommitmentRecord>,
+        ),
+        ServerError,
+    > {
+        self.inner
+            .rotate_resource_keys_with_commitment(
+                workspace_id,
+                resource_id,
+                new_blob_id,
+                new_key_version,
+                expected_current_key_version,
+                new_envelopes,
+                strict_pq,
+                commitment,
+                require_signed_rosters,
+                now,
+            )
+            .await
+    }
 }
 
 struct Actor {

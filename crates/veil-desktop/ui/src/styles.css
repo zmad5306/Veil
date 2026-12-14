@@ -27,6 +27,7 @@
   --muted: #475569;
   --text-on-accent: #ffffff;
   --text-on-danger: #ffffff;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   /* Fluent / Office Primary Blue */
   --accent: #2563eb;

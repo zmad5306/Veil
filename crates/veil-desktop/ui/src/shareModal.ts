@@ -1,6 +1,7 @@
 import { createNavIcon } from "./icons.ts";
 import {
   formatDpopError,
+  formatStory3SecurityError,
   isDpopDeviceRevokedError,
   isDpopError,
   isForbiddenError,
@@ -192,6 +193,10 @@ export function formatFriendlyShareError(
     }
     if (parsed.code === "PQ_HYBRID_KEM_REQUIRED") {
       return "This workspace requires an updated Veil app on the recipient's device before sharing.";
+    }
+    const story3Msg = formatStory3SecurityError(err);
+    if (story3Msg) {
+      return story3Msg;
     }
     if (parsed.code === "RECIPIENT_ACCOUNT_INACTIVE") {
       return "This account is currently inactive and cannot be granted access.";

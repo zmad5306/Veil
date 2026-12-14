@@ -13,15 +13,20 @@
 import type { CryptoPostureDisplay } from "./desktopSecurityGuards.ts";
 import { createNavIcon } from "./icons.ts";
 import {
+  extractStaleRevokedSignerWarning,
   formatDpopError,
+  formatStory3SecurityError,
   isDpopDeviceRevokedError,
   isDpopError,
   isForbiddenError,
+  isIdentityVerificationError,
   isRecipientNotInWorkspaceError,
   isRotationRosterBlockedError,
   isSessionEndedError,
+  isStaleRevokedSignerConfirmationRequiredError,
   isTotpStepUpError,
   isVaultLockedError,
+  isWorkspaceIntegrityError,
   isWorkspaceKeysStaleError,
   parseIpcError,
   RECIPIENT_NOT_IN_WORKSPACE_ERROR_MESSAGE,
@@ -29,6 +34,7 @@ import {
   WORKSPACE_KEYS_STALE_ERROR_MESSAGE,
   type RotateWorkspaceWkekRequest,
   type RotateWorkspaceWkekResponseDto,
+  type StaleRevokedSignerWarningDto,
 } from "./ipc.ts";
 import {
   isJitAuthCancelledError,
@@ -64,6 +70,7 @@ export interface WorkspaceKeyRefreshModalDeps {
   onRefreshCompleted?: (
     result: RotateWorkspaceWkekResponseDto,
   ) => void | Promise<void>;
+  onVerificationAlert?: (code: string) => void;
   onSessionEnded?: () => void;
   cancelJitPrompt?: (reason: string) => void;
 }
@@ -106,9 +113,31 @@ export function formatKeyRefreshSuccessToast(
   return `Refreshed encryption keys for ‘${name}’.`;
 }
 
+const UTC_TIMESTAMP_FORMATTER = new Intl.DateTimeFormat("en-US", {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  timeZone: "UTC",
+  timeZoneName: "short",
+});
+
+function formatUnixSecondsUtc(unixSeconds: number): string {
+  const date = new Date(unixSeconds * 1000);
+  if (Number.isNaN(date.getTime())) {
+    return "Unknown time";
+  }
+  return UTC_TIMESTAMP_FORMATTER.format(date);
+}
+
 export function formatFriendlyKeyRefreshError(err: unknown): string {
   if (isDpopError(err)) {
     return formatDpopError(err);
+  }
+  const story3Msg = formatStory3SecurityError(err);
+  if (story3Msg) {
+    return story3Msg;
   }
   if (isForbiddenError(err)) {
     return "Only workspace owners and admins can refresh workspace encryption keys.";
@@ -200,6 +229,8 @@ export class WorkspaceKeyRefreshModalController {
   private submitting = false;
   private permissionDenied = false;
   private actionError: string | null = null;
+  private pendingRevokedSignerWarning: StaleRevokedSignerWarningDto | null = null;
+  private revokedSignerAcknowledged = false;
   private pendingInitialFocus = false;
   private pendingFocusStrictPq = false;
   private modalGeneration = 0;
@@ -224,6 +255,32 @@ export class WorkspaceKeyRefreshModalController {
 
   isStrictPostQuantumRequired(): boolean {
     return this.requireStrictPq;
+  }
+
+  getPendingRevokedSignerWarning(): StaleRevokedSignerWarningDto | null {
+    return this.pendingRevokedSignerWarning
+      ? { ...this.pendingRevokedSignerWarning }
+      : null;
+  }
+
+  isRevokedSignerAcknowledged(): boolean {
+    return this.revokedSignerAcknowledged;
+  }
+
+  setRevokedSignerAcknowledged(acknowledged: boolean): void {
+    if (
+      !this.target ||
+      this.submitting ||
+      this.permissionDenied ||
+      !this.pendingRevokedSignerWarning
+    ) {
+      return;
+    }
+    this.revokedSignerAcknowledged = acknowledged;
+    if (acknowledged) {
+      this.actionError = null;
+    }
+    this.deps.onStateChanged();
   }
 
   setStrictPostQuantumRequired(required: boolean): void {
@@ -270,6 +327,8 @@ export class WorkspaceKeyRefreshModalController {
     this.submitting = false;
     this.permissionDenied = false;
     this.actionError = null;
+    this.pendingRevokedSignerWarning = null;
+    this.revokedSignerAcknowledged = false;
     this.pendingInitialFocus = true;
     this.pendingFocusStrictPq = false;
     this.deps.onStateChanged();
@@ -291,6 +350,8 @@ export class WorkspaceKeyRefreshModalController {
     this.submitting = false;
     this.permissionDenied = false;
     this.actionError = null;
+    this.pendingRevokedSignerWarning = null;
+    this.revokedSignerAcknowledged = false;
     this.pendingInitialFocus = false;
     this.pendingFocusStrictPq = false;
     this.deps.onStateChanged();
@@ -313,11 +374,23 @@ export class WorkspaceKeyRefreshModalController {
       this.close("display_protection_blocked");
       return false;
     }
+    if (
+      this.pendingRevokedSignerWarning !== null &&
+      !this.revokedSignerAcknowledged
+    ) {
+      this.actionError =
+        "Confirm that you have reviewed the removed device details before continuing.";
+      this.deps.onStateChanged();
+      return false;
+    }
 
     const generation = this.modalGeneration;
     const deviceId = activeTarget.deviceId ?? this.deps.getDeviceId();
     const expectedSessionId = this.deps.getExpectedSessionId?.();
     const requirePq = this.requireStrictPq;
+    const confirmRevokedSigner =
+      this.pendingRevokedSignerWarning !== null &&
+      this.revokedSignerAcknowledged;
 
     this.submitting = true;
     this.actionError = null;
@@ -350,6 +423,7 @@ export class WorkspaceKeyRefreshModalController {
           return this.deps.rotateWorkspaceWkek({
             workspace_id: activeTarget.workspaceId,
             require_pq: requirePq,
+            ...(confirmRevokedSigner ? { confirm_revoked_signer: true } : {}),
             device_id: deviceId ?? null,
             expected_session_id: expectedSessionId ?? null,
           });
@@ -385,6 +459,18 @@ export class WorkspaceKeyRefreshModalController {
         return false;
       }
       this.submitting = false;
+      if (this.deps.isDisplayProtectionBlocked?.()) {
+        this.close("display_protection_blocked");
+        return false;
+      }
+      if (
+        expectedSessionId !== undefined &&
+        this.deps.getExpectedSessionId?.() !== expectedSessionId
+      ) {
+        this.close("session_changed");
+        this.deps.onSessionEnded?.();
+        return false;
+      }
       if (isJitAuthCancelledError(err)) {
         this.pendingInitialFocus = true;
         this.deps.onStateChanged();
@@ -394,6 +480,21 @@ export class WorkspaceKeyRefreshModalController {
         this.close(isDpopDeviceRevokedError(err) ? "dpop_device_revoked" : "session_ended");
         this.deps.onSessionEnded?.();
         return false;
+      }
+      if (isStaleRevokedSignerConfirmationRequiredError(err)) {
+        const warning = extractStaleRevokedSignerWarning(err);
+        this.pendingRevokedSignerWarning = warning;
+        this.revokedSignerAcknowledged = false;
+        this.actionError = warning ? null : formatFriendlyKeyRefreshError(err);
+        this.pendingInitialFocus = true;
+        this.deps.onStateChanged();
+        return false;
+      }
+      if (isWorkspaceIntegrityError(err) || isIdentityVerificationError(err)) {
+        const alertCode = parseIpcError(err)?.code;
+        if (alertCode) {
+          this.deps.onVerificationAlert?.(alertCode);
+        }
       }
       if (isForbiddenError(err)) {
         this.permissionDenied = true;
@@ -611,6 +712,67 @@ export class WorkspaceKeyRefreshModalController {
     strictOption.appendChild(strictCopy);
     form.appendChild(strictOption);
 
+    if (this.pendingRevokedSignerWarning) {
+      const warning = this.pendingRevokedSignerWarning;
+      const warnBox = el("div", "key-refresh-revoked-warning");
+      warnBox.setAttribute("role", "alert");
+      warnBox.setAttribute("data-key-refresh-revoked-signer-warning", "true");
+
+      warnBox.appendChild(
+        el(
+          "p",
+          "key-refresh-revoked-warning-title",
+          "Confirm Key Refresh After Device Removal",
+        ),
+      );
+      warnBox.appendChild(
+        el(
+          "p",
+          "key-refresh-revoked-warning-text",
+          "The previous workspace key update was signed by a device that has since been removed. Verify out of band with your team before continuing.",
+        ),
+      );
+
+      const metaList = el("dl", "key-refresh-warning-meta");
+      const addMetaRow = (label: string, value: string): void => {
+        const row = el("div", "key-refresh-warning-row");
+        row.appendChild(el("dt", "key-refresh-warning-key", label));
+        row.appendChild(el("dd", "key-refresh-warning-val", value));
+        metaList.appendChild(row);
+      };
+      addMetaRow("Key version", `v${warning.wk_version}`);
+      addMetaRow("Account", warning.signer_user_id);
+      addMetaRow("Removed device", warning.signer_device_id);
+      addMetaRow(
+        "Identity revision",
+        `#${warning.signer_root_generation} / #${warning.signer_roster_seq}`,
+      );
+      if (typeof warning.revoked_at === "number") {
+        addMetaRow("Removed on", formatUnixSecondsUtc(warning.revoked_at));
+      }
+      warnBox.appendChild(metaList);
+
+      const ackLabel = el("label", "key-refresh-confirm-check");
+      const ackInput = el("input", "key-refresh-checkbox");
+      ackInput.type = "checkbox";
+      ackInput.checked = this.revokedSignerAcknowledged;
+      ackInput.disabled = this.isBusy() || this.permissionDenied;
+      ackInput.setAttribute("data-key-refresh-confirm-revoked-signer", "true");
+      ackInput.addEventListener("change", () => {
+        this.setRevokedSignerAcknowledged(ackInput.checked);
+      });
+      ackLabel.appendChild(ackInput);
+      ackLabel.appendChild(
+        el(
+          "span",
+          undefined,
+          "I verified this change and want to continue refreshing workspace keys.",
+        ),
+      );
+      warnBox.appendChild(ackLabel);
+      form.appendChild(warnBox);
+    }
+
     if (this.actionError) {
       const alertEl = el("div", "jit-inline-error key-refresh-action-error");
       alertEl.setAttribute("role", "alert");
@@ -633,11 +795,19 @@ export class WorkspaceKeyRefreshModalController {
     const confirmBtn = el(
       "button",
       "btn btn-primary",
-      this.submitting ? "Refreshing Keys…" : "Refresh Workspace Keys",
+      this.submitting
+        ? "Refreshing Keys…"
+        : this.pendingRevokedSignerWarning
+          ? "Continue Refresh"
+          : "Refresh Workspace Keys",
     );
     confirmBtn.type = "submit";
     confirmBtn.setAttribute("data-key-refresh-action", "confirm");
-    confirmBtn.disabled = this.isBusy() || this.permissionDenied;
+    confirmBtn.disabled =
+      this.isBusy() ||
+      this.permissionDenied ||
+      (this.pendingRevokedSignerWarning !== null &&
+        !this.revokedSignerAcknowledged);
 
     footer.appendChild(cancelBtn);
     footer.appendChild(confirmBtn);

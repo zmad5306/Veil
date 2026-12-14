@@ -192,6 +192,10 @@ const fn lok_error_reason_code(err: &DesktopError) -> &'static str {
         DesktopError::TotpRequired(_) => "totp_required",
         DesktopError::VaultLocked(_) => "vault_locked",
         DesktopError::CapabilityDenied(_) => "capability_denied",
+        DesktopError::SecurityVerification { .. } => "security_verification_failed",
+        DesktopError::StaleRevokedSignerConfirmationRequired { .. } => {
+            "wkek_stale_revoked_signer_confirmation_required"
+        }
         DesktopError::DraftAccessRevoked { .. } => "draft_access_revoked",
         DesktopError::DocumentSessionNotFound(_) => "document_session_not_found",
         DesktopError::SecurityPolicyViolation(_) => "security_policy_violation",

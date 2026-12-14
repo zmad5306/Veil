@@ -18,6 +18,7 @@ pub mod http;
 pub mod keys;
 pub mod policy;
 pub mod secret;
+pub mod signed_rosters;
 pub mod store;
 pub mod totp;
 
@@ -42,7 +43,7 @@ pub use config::{
 pub use dpop::{
     DEFAULT_DPOP_MAX_BODY_BYTES, DEFAULT_MAX_DPOP_NONCES, DEVICE_ID_HEADER, DPOP_HEADER,
     DpopNonceStore, InMemoryDpopNonceStore, VerifiedDevicePop, ensure_unique_auth_and_dpop_headers,
-    require_device_pop,
+    require_device_pop, require_device_pop_for_identity_roster,
 };
 pub use error::{ErrorBody, ErrorEnvelope, ServerError};
 pub use health::HealthStatus;
@@ -71,6 +72,17 @@ pub use policy::{
     evaluate_editor_team_pool_rotation_policy, evaluate_policy,
 };
 pub use secret::{SecretBytes32, SecretString};
+pub use signed_rosters::{
+    AccountRootIdentityRecord, AccountRootIdentitySummaryDto, AppendDeviceRosterRequest,
+    AppendDeviceRosterResult, AppendWorkspaceAuthorityRequest, AppendWorkspaceAuthorityResult,
+    DeviceRosterEntryDto, DeviceRosterEntryInput, DeviceRosterStatementDto,
+    DeviceRosterStatementInput, DeviceRosterStatementRecord, PendingApprovalRecoveryContext,
+    RegisterAccountRootRequest, RegisterAccountRootResult, ResetAccountRootRequest,
+    ResetAccountRootResult, WkekCommitmentSubmission, WkekEpochCommitmentDto,
+    WkekEpochCommitmentInput, WkekEpochCommitmentRecord, WorkspaceAuthorityMemberDto,
+    WorkspaceAuthorityMemberInput, WorkspaceAuthorityStatementDto,
+    WorkspaceAuthorityStatementInput, WorkspaceAuthorityStatementRecord,
+};
 pub use store::{
     AccountDpopDeviceSummary, AtomicRoleAssignmentRequest, AtomicRoleRevocationRequest, AuditStore,
     Clock, DEFAULT_DEVICE_LIST_LIMIT, DeviceListPage, IdentityStore, InMemoryAuditStore,

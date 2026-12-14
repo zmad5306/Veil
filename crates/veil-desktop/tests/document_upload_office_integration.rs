@@ -2130,7 +2130,7 @@ async fn upload_and_office_create_enforce_bounded_manifest_cap() {
 
     let local_file = harness.work_dir.path().join("bounded_upload.txt");
     fs::write(&local_file, b"hello bounded manifest").unwrap();
-    let upload_res = upload_workspace_files_from_paths_inner(
+    let upload_err = upload_workspace_files_from_paths_inner(
         &state,
         UploadWorkspaceFilesRequest {
             workspace_id: ws_id.clone(),
@@ -2145,10 +2145,18 @@ async fn upload_and_office_create_enforce_bounded_manifest_cap() {
         vec![local_file],
     )
     .await
-    .unwrap();
-    assert_eq!(upload_res.uploaded.len(), 0);
-    assert_eq!(upload_res.failed.len(), 1);
-    assert_eq!(upload_res.failed[0].code, "upload_failed");
+    .unwrap_err();
+    match upload_err {
+        DesktopError::Storage(StorageError::StreamError(msg)) => {
+            assert!(
+                msg.contains("exceeded maximum allowed size"),
+                "expected bounded stream cap error, got: {msg}"
+            );
+        }
+        other => panic!(
+            "expected DesktopError::Storage(StreamError) on oversized manifest during upload prepare, got: {other:?}"
+        ),
+    }
     assert_eq!(
         spy.put_count(),
         0,

@@ -1790,6 +1790,7 @@ async fn desktop_rotate_wkek_and_list_devices_paginate_over_100_devices_and_reje
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: true,
+            confirm_revoked_signer: None,
             device_id: Some(alice.device_id.clone()),
             expected_session_id: Some(sid_alice),
         },
@@ -1958,6 +1959,7 @@ async fn desktop_rotate_wkek_and_list_devices_paginate_over_100_devices_and_reje
             RotateWorkspaceWkekRequest {
                 workspace_id: ws_id.clone(),
                 require_pq: false,
+                confirm_revoked_signer: None,
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(sid_proxy),
             },
@@ -2544,6 +2546,7 @@ async fn desktop_rotate_wkek_handles_409_strict_pq_roster_incomplete_and_5xx_sta
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: true,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -2592,6 +2595,7 @@ async fn desktop_rotate_wkek_handles_409_strict_pq_roster_incomplete_and_5xx_sta
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: true,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -2642,6 +2646,7 @@ async fn desktop_rotate_wkek_handles_409_strict_pq_roster_incomplete_and_5xx_sta
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -2677,6 +2682,7 @@ async fn desktop_rotate_wkek_handles_409_strict_pq_roster_incomplete_and_5xx_sta
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: false,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },
@@ -2703,6 +2709,7 @@ async fn desktop_rotate_wkek_handles_409_strict_pq_roster_incomplete_and_5xx_sta
         RotateWorkspaceWkekRequest {
             workspace_id: ws_id.clone(),
             require_pq: true,
+            confirm_revoked_signer: None,
             device_id: None,
             expected_session_id: Some(sid_alice),
         },

@@ -1726,3 +1726,379 @@ fn linux_proc_mem_scan_proves_zero_residual_sealed_draft_sentinels_after_close_a
         assert_eq!(count_pattern_in_process_memory(s), 0);
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn adr005_story3_rsk_with_lock_and_recovery_purge_lifecycle() {
+    use veil_crypto::{
+        Ed25519SigningKey, EnvelopeScope, HybridClientKeyPair, KeyWrapAlgorithm,
+        UnsignedDeviceRosterStatement, UnsignedWkekEpochCommitment,
+        UnsignedWorkspaceAuthorityStatement, WkekWrapPosture, WorkspaceAuthorityMember,
+        WorkspaceAuthorityRole, WrapOptions, compute_wkek_key_commitment,
+        decode_recovery_key_bech32m, derive_recovery_ed25519_key, encode_recovery_key_bech32m,
+        generate_recovery_key, generate_symmetric_key, sign_device_roster_statement,
+        sign_wkek_epoch_commitment, sign_workspace_authority_statement,
+        unwrap_key_hybrid_with_policy, verify_device_roster_statement,
+        verify_wkek_epoch_commitment, verify_workspace_authority_statement,
+        wrap_key_hybrid_with_options,
+    };
+
+    let policy = MemoryLockPolicy::BestEffort;
+    let single_page = SecretBuffer::zeroed(1, policy).unwrap().allocated_bytes();
+
+    // 1. Recovery Key -> Bech32m -> swap-pinned SecretBuffer -> ephemeral RSK_u (1 OS page)
+    let rk = generate_recovery_key(policy).unwrap();
+    assert_eq!(rk.allocated_bytes(), single_page);
+    let encoded_rk = encode_recovery_key_bech32m(&rk).unwrap();
+    let decoded_rk = decode_recovery_key_bech32m(&encoded_rk, policy).unwrap();
+    assert_eq!(decoded_rk.allocated_bytes(), single_page);
+
+    let rsk = derive_recovery_ed25519_key(&decoded_rk, "usr_scrub_s3", policy).unwrap();
+    assert_eq!(rsk.allocated_bytes(), single_page);
+    let rpk = rsk.verifying_key().unwrap();
+
+    // 2. Sign DeviceRosterStatement, WorkspaceAuthorityStatement, and WkekEpochCommitment
+    let roster = sign_device_roster_statement(
+        UnsignedDeviceRosterStatement {
+            user_id: "usr_scrub_s3".to_owned(),
+            root_generation: 1,
+            roster_seq: 1,
+            prev_hash: [0u8; 32],
+            issued_at: 1_700_000_000,
+            entries: vec![],
+        },
+        &rsk,
+    )
+    .unwrap();
+    verify_device_roster_statement(&roster).unwrap();
+
+    let auth = sign_workspace_authority_statement(
+        UnsignedWorkspaceAuthorityStatement {
+            workspace_id: "ws_scrub_s3".to_owned(),
+            authority_seq: 1,
+            genesis_wk_version: 1,
+            prev_hash: [0u8; 32],
+            signer_user_id: "usr_scrub_s3".to_owned(),
+            issued_at: 1_700_000_001,
+            members: vec![WorkspaceAuthorityMember {
+                user_id: "usr_scrub_s3".to_owned(),
+                role: WorkspaceAuthorityRole::Owner,
+                member_root_pk: rpk.as_bytes().to_vec(),
+            }],
+        },
+        &rsk,
+    )
+    .unwrap();
+    let auth_hash = verify_workspace_authority_statement(&auth).unwrap();
+
+    let wkek = generate_symmetric_key(policy).unwrap();
+    assert_eq!(wkek.allocated_bytes(), single_page);
+    let wkc = compute_wkek_key_commitment(
+        &wkek,
+        "ws_scrub_s3",
+        1,
+        &[0u8; 32],
+        1,
+        &auth_hash,
+        WkekWrapPosture::StrictPqHybrid,
+        CipherSuite::Aes256Gcm,
+        &[0x44u8; 32],
+    )
+    .unwrap();
+    let commit = sign_wkek_epoch_commitment(
+        UnsignedWkekEpochCommitment {
+            workspace_id: "ws_scrub_s3".to_owned(),
+            wk_version: 1,
+            prev_commitment_hash: [0u8; 32],
+            authority_seq: 1,
+            authority_statement_hash: auth_hash,
+            wrap_posture: WkekWrapPosture::StrictPqHybrid,
+            payload_cipher_suite: CipherSuite::Aes256Gcm,
+            recipient_devices_hash: [0x44u8; 32],
+            wkek_key_commitment: wkc,
+            issued_at: 1_700_000_002,
+            signer_user_id: "usr_scrub_s3".to_owned(),
+            signer_root_generation: 1,
+            signer_roster_seq: 0,
+            signer_device_id: None,
+        },
+        &rsk,
+    )
+    .unwrap();
+    verify_wkek_epoch_commitment(&commit, &rpk).unwrap();
+    commit.verify_wkek_key_commitment(&wkek).unwrap();
+
+    // 3. Optional EnvelopeScope::IdentityRoot transfer keeps <= 3 simultaneous pinned pages
+    let recipient = HybridClientKeyPair::generate(policy).unwrap();
+    let wrapped_rsk = wrap_key_hybrid_with_options(
+        rsk.seed_buffer(),
+        recipient.public_key(),
+        WrapOptions {
+            algorithm: KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+            scope: EnvelopeScope::IdentityRoot,
+            key_version: 1,
+            aad: b"veil:s3:rsk-transfer",
+            lock_policy: Some(policy),
+        },
+    )
+    .unwrap();
+    let transferred_seed =
+        unwrap_key_hybrid_with_policy(&wrapped_rsk, &recipient, b"veil:s3:rsk-transfer", policy)
+            .unwrap();
+    let transferred_rsk = Ed25519SigningKey::from_secret_buffer(transferred_seed).unwrap();
+    assert_eq!(transferred_rsk.verifying_key().unwrap(), rpk);
+
+    // 4. Unified PurgeRegistry teardown enforces fail-closed SecretPurged across all Story 3 handles
+    let registry = PurgeRegistry::new();
+    let h_recovery_key = registry.register_secret(decoded_rk);
+    let h_rsk = registry.register_secret(rsk);
+    let h_wkek = registry.register_secret(wkek);
+    let h_transferred_root = registry.register_secret(transferred_rsk);
+
+    let report = registry.on_file_close();
+    assert_eq!(report.purged_targets, 4);
+    assert!(h_recovery_key.is_purged());
+    assert!(h_rsk.is_purged());
+    assert!(h_wkek.is_purged());
+    assert!(h_transferred_root.is_purged());
+
+    h_recovery_key.with_lock(|buf| {
+        assert_eq!(
+            encode_recovery_key_bech32m(buf),
+            Err(CryptoError::SecretPurged)
+        );
+        assert_eq!(buf.with_lock(|_| Ok(())), Err(CryptoError::SecretPurged));
+    });
+    h_rsk.with_lock(|k| {
+        assert_eq!(k.with_seed_lock(|_| Ok(())), Err(CryptoError::SecretPurged));
+        assert_eq!(k.sign(b"after-purge"), Err(CryptoError::SecretPurged));
+    });
+    h_wkek.with_lock(|w| {
+        assert_eq!(
+            commit.verify_wkek_key_commitment(w),
+            Err(CryptoError::SecretPurged)
+        );
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn linux_proc_mem_scan_proves_zero_residual_story3_rsk_recovery_and_wkek_sentinels() {
+    use std::fs::{self, File};
+    use std::io::{Read, Seek, SeekFrom};
+
+    use sha2::{Digest, Sha256};
+    use veil_crypto::{
+        UnsignedDeviceRosterStatement, WkekWrapPosture, compute_wkek_key_commitment,
+        decode_recovery_key_bech32m, derive_recovery_ed25519_key, encode_recovery_key_bech32m,
+        sign_device_roster_statement, verify_device_roster_statement, verify_wkek_key_commitment,
+    };
+    use zeroize::Zeroize as _;
+
+    struct Masked32 {
+        mask: u8,
+        bytes: [u8; 32],
+    }
+
+    impl Masked32 {
+        fn from_domain(domain: &[u8], mask: u8) -> Self {
+            let mut digest: [u8; 32] = Sha256::digest(domain).into();
+            for b in &mut digest {
+                *b ^= mask;
+            }
+            Self {
+                mask,
+                bytes: digest,
+            }
+        }
+
+        fn from_raw(raw: &[u8], mask: u8) -> Self {
+            let mut bytes = [0u8; 32];
+            for (dst, &src) in bytes.iter_mut().zip(raw.iter()) {
+                *dst = src ^ mask;
+            }
+            Self { mask, bytes }
+        }
+
+        fn to_secret(&self, policy: MemoryLockPolicy) -> SecretBuffer {
+            let mut buf = SecretBuffer::zeroed(32, policy).unwrap();
+            for (dst, &m) in buf.as_mut_slice().iter_mut().zip(self.bytes.iter()) {
+                *dst = m ^ self.mask;
+            }
+            buf
+        }
+    }
+
+    fn count_sentinel(needle: &Masked32) -> usize {
+        let stack_anchor: u8 = 0;
+        let current_stack_addr = core::ptr::from_ref(&stack_anchor) as usize;
+        let mut read_buf = SecretBuffer::zeroed(64 * 1024 + 32, MemoryLockPolicy::NoLock).unwrap();
+        let self_start = read_buf.as_slice().as_ptr() as usize;
+        let self_end = self_start + read_buf.allocated_bytes();
+
+        let maps = fs::read_to_string("/proc/self/maps").unwrap();
+        let mut mem = File::open("/proc/self/mem").unwrap();
+        let mut total_hits = 0usize;
+
+        let first = needle.bytes[0] ^ needle.mask;
+        let last = needle.bytes[31] ^ needle.mask;
+
+        let mut scan_range = |start: usize, end: usize| {
+            let mut pos = start;
+            let mut carry = 0usize;
+            while pos < end {
+                let cap = read_buf.len() - carry;
+                let to_read = (end - pos).min(cap);
+                if mem.seek(SeekFrom::Start(pos as u64)).is_err() {
+                    break;
+                }
+                let Ok(n) = mem.read(&mut read_buf.as_mut_slice()[carry..carry + to_read]) else {
+                    carry = 0;
+                    pos = pos.saturating_add(4096);
+                    continue;
+                };
+                if n == 0 {
+                    break;
+                }
+                let valid = carry + n;
+                {
+                    let slice = &read_buf.as_slice()[..valid];
+                    if valid >= 32 {
+                        let mut i = 0;
+                        while i <= valid - 32 {
+                            if slice[i] == first && slice[i + 31] == last {
+                                let matched = (1..31)
+                                    .all(|j| (slice[i + j] ^ needle.mask) == needle.bytes[j]);
+                                if matched {
+                                    total_hits += 1;
+                                    i += 32;
+                                    continue;
+                                }
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                if valid > 31 {
+                    read_buf.as_mut_slice().copy_within(valid - 31..valid, 0);
+                    carry = 31;
+                } else {
+                    carry = valid;
+                }
+                read_buf.as_mut_slice()[carry..].zeroize();
+                pos = pos.saturating_add(n);
+            }
+            read_buf.as_mut_slice().zeroize();
+        };
+
+        for line in maps.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(range), Some(perms)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let _ = (parts.next(), parts.next(), parts.next());
+            let path = parts.next().unwrap_or("");
+            if !perms.starts_with("rw") || !perms.ends_with('p') {
+                continue;
+            }
+            if matches!(path, "[stack]" | "[vvar]" | "[vdso]" | "[vsyscall]") {
+                continue;
+            }
+            let Some((s, e)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(start), Ok(end)) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
+            else {
+                continue;
+            };
+            if end <= start || (start <= current_stack_addr && current_stack_addr < end) {
+                continue;
+            }
+            if end <= self_start || start >= self_end {
+                scan_range(start, end);
+            } else {
+                if start < self_start {
+                    scan_range(start, self_start);
+                }
+                if self_end < end {
+                    scan_range(self_end, end);
+                }
+            }
+        }
+
+        read_buf.purge();
+        total_hits
+    }
+
+    let _guard = PROC_MEM_SCAN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let policy = MemoryLockPolicy::BestEffort;
+    let rk_sentinel = Masked32::from_domain(b"veil-story3-recovery-key-sentinel-v1", 0x5B);
+    let wkek_sentinel = Masked32::from_domain(b"veil-story3-wkek-commitment-sentinel-v1", 0xA3);
+
+    let (rsk_seed_sentinel, signed_roster, commitment_digest) = {
+        let rk = rk_sentinel.to_secret(policy);
+        let bech32m = encode_recovery_key_bech32m(&rk).unwrap();
+        let decoded_rk = decode_recovery_key_bech32m(&bech32m, policy).unwrap();
+        let rsk = derive_recovery_ed25519_key(&decoded_rk, "usr_s3_scan", policy).unwrap();
+        let seed_sentinel = rsk
+            .with_seed_lock(|seed| Ok(Masked32::from_raw(seed, 0xC7)))
+            .unwrap();
+        let wkek = wkek_sentinel.to_secret(policy);
+
+        // Positive control: live secrets MUST be observable by the procfs scanner
+        assert!(count_sentinel(&rk_sentinel) >= 1);
+        assert!(count_sentinel(&seed_sentinel) >= 1);
+        assert!(count_sentinel(&wkek_sentinel) >= 1);
+
+        let roster = sign_device_roster_statement(
+            UnsignedDeviceRosterStatement {
+                user_id: "usr_s3_scan".to_owned(),
+                root_generation: 1,
+                roster_seq: 1,
+                prev_hash: [0u8; 32],
+                issued_at: 1_700_000_000,
+                entries: vec![],
+            },
+            &rsk,
+        )
+        .unwrap();
+        let wkc = compute_wkek_key_commitment(
+            &wkek,
+            "ws_s3_scan",
+            1,
+            &[0u8; 32],
+            1,
+            &[0x11; 32],
+            WkekWrapPosture::StrictPqHybrid,
+            CipherSuite::Aes256Gcm,
+            &[0x22; 32],
+        )
+        .unwrap();
+        verify_wkek_key_commitment(
+            &wkek,
+            "ws_s3_scan",
+            1,
+            &[0u8; 32],
+            1,
+            &[0x11; 32],
+            WkekWrapPosture::StrictPqHybrid,
+            CipherSuite::Aes256Gcm,
+            &[0x22; 32],
+            &wkc,
+        )
+        .unwrap();
+
+        (seed_sentinel, roster, wkc)
+    };
+
+    // Public outputs stay alive and valid while zero secret bytes remain in process memory
+    verify_device_roster_statement(&signed_roster).unwrap();
+    std::hint::black_box(&commitment_digest);
+
+    assert_eq!(count_sentinel(&rk_sentinel), 0);
+    assert_eq!(count_sentinel(&rsk_seed_sentinel), 0);
+    assert_eq!(count_sentinel(&wkek_sentinel), 0);
+}

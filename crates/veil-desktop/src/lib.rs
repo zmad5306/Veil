@@ -19,6 +19,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod device_pairing;
 pub mod display_protection;
 pub mod document_create;
 pub mod draft_ipc;
@@ -33,6 +34,7 @@ mod ooxml;
 pub mod sandbox_posture;
 pub mod security;
 pub mod state;
+pub(crate) mod verification_adapter;
 pub mod viewer;
 pub mod watermark;
 pub mod workspace_browser;
@@ -44,6 +46,9 @@ use std::sync::Arc;
 use tauri::webview::NewWindowResponse;
 use tauri::{Emitter as _, Manager as _, RunEvent, WebviewWindowBuilder, WindowEvent};
 
+pub use crate::device_pairing::{
+    ApprovePairedDeviceRequest, ApprovePairedDeviceResponseDto, approve_paired_device_inner,
+};
 pub use crate::display_protection::{
     DISPLAY_PROTECTION_MAIN_THREAD_TIMEOUT, DisplayProtectionConfig, DisplayProtectionEnforcement,
     DisplayProtectionManager, DisplayProtectionSnapshotDto, ENV_DISPLAY_CAPTURE_ENFORCEMENT,
@@ -180,6 +185,7 @@ pub use crate::workspace_manage::{
     create_workspace_folder_inner, delete_workspace_item_inner, move_workspace_item_inner,
     rename_workspace_item_inner,
 };
+pub use veil_cli::StaleRevokedSignerWarning;
 
 /// Builds the hardened Tauri v2 [`tauri::App`] wired to `state`, OS display-capture
 /// protection loaded from `VEIL_DISPLAY_CAPTURE_*` environment configuration, the managed
@@ -348,10 +354,11 @@ pub fn build_app_with_display_protection(
             workspace_manage::rename_workspace_item,
             workspace_manage::move_workspace_item,
             workspace_manage::delete_workspace_item,
-            // Stale-WKEK rotation & account device management (#183)
+            // Stale-WKEK rotation & account device management (#183 / #184)
             workspace_keys::rotate_workspace_wkek,
             workspace_keys::list_account_devices,
             workspace_keys::revoke_account_device,
+            device_pairing::approve_paired_device,
             // Sandboxed LibreOfficeKit WYSIWYG Office bridge (#97)
             lok_bridge::lok_runtime_status,
             lok_bridge::lok_open_document,

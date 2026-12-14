@@ -15,15 +15,20 @@
 import { createNavIcon } from "./icons.ts";
 import {
   formatDpopError,
+  formatStory3SecurityError,
   isDpopDeviceRevokedError,
   isDpopError,
   isForbiddenError,
+  isIdentityVerificationError,
   isSessionEndedError,
   isTotpStepUpError,
   isVaultLockedError,
+  isWorkspaceIntegrityError,
   parseIpcError,
   type AccountDevicesDto,
   type AccountDeviceSummaryDto,
+  type ApprovePairedDeviceRequest,
+  type ApprovePairedDeviceResponseDto,
   type ListAccountDevicesRequest,
   type RevokeAccountDeviceRequest,
   type RevokeAccountDeviceResponseDto,
@@ -43,6 +48,10 @@ export interface DevicesSettingsPanelDeps {
   revokeAccountDevice: (
     request: RevokeAccountDeviceRequest,
   ) => Promise<RevokeAccountDeviceResponseDto>;
+  approvePairedDevice?: (
+    request: ApprovePairedDeviceRequest,
+  ) => Promise<ApprovePairedDeviceResponseDto>;
+  requestRootPassphrase?: (actionContext: string) => Promise<string>;
   runWithJitAuth: <T>(
     options: JitAuthActionOptions,
     actionFn: () => Promise<T>,
@@ -54,11 +63,15 @@ export interface DevicesSettingsPanelDeps {
   resolveWorkspaceLabel: (workspaceId: string) => string;
   onStateChanged: () => void;
   onToast: (message: string, tone?: ToastTone) => void;
+  onVerificationAlert?: (code: string) => void;
   onSelfDeviceRevoked: (
     result: RevokeAccountDeviceResponseDto,
   ) => void | Promise<void>;
   onDeviceRevoked?: (
     result: RevokeAccountDeviceResponseDto,
+  ) => void | Promise<void>;
+  onDeviceApproved?: (
+    result: ApprovePairedDeviceResponseDto,
   ) => void | Promise<void>;
   onRefreshAffectedWorkspaces: (
     workspaceIds: string[],
@@ -107,14 +120,32 @@ export function isDeviceActive(
   return device.status.trim().toLowerCase() === "active";
 }
 
+export function isDevicePendingApproval(
+  device: Pick<AccountDeviceSummaryDto, "status">,
+): boolean {
+  return device.status.trim().toLowerCase() === "pending_approval";
+}
+
+function deviceStatusSortRank(
+  device: Pick<AccountDeviceSummaryDto, "status">,
+): number {
+  if (isDevicePendingApproval(device)) {
+    return 0;
+  }
+  if (isDeviceActive(device)) {
+    return 1;
+  }
+  return 2;
+}
+
 export function sortAccountDevices(
   devices: readonly AccountDeviceSummaryDto[],
 ): AccountDeviceSummaryDto[] {
   return [...devices].sort((a, b) => {
-    const aActive = isDeviceActive(a) ? 0 : 1;
-    const bActive = isDeviceActive(b) ? 0 : 1;
-    if (aActive !== bActive) {
-      return aActive - bActive;
+    const aRank = deviceStatusSortRank(a);
+    const bRank = deviceStatusSortRank(b);
+    if (aRank !== bRank) {
+      return aRank - bRank;
     }
     if (a.is_current_device !== b.is_current_device) {
       return a.is_current_device ? -1 : 1;
@@ -132,26 +163,54 @@ export function sortAccountDevices(
 
 export function formatFriendlyDeviceError(
   err: unknown,
-  action: "list" | "revoke",
+  action: "list" | "revoke" | "approve",
 ): string {
   if (isDpopError(err)) {
     return formatDpopError(err);
   }
+  const parsed = parseIpcError(err);
+  if (action === "revoke" && parsed?.code === "SIGNED_AUTHORITY_REQUIRED") {
+    return "Enter your account identity passphrase to confirm removing this device.";
+  }
+  const story3Msg = formatStory3SecurityError(err);
+  if (story3Msg) {
+    return story3Msg;
+  }
   if (isForbiddenError(err)) {
+    if (action === "approve") {
+      return "You don't have permission to approve this device.";
+    }
     return action === "revoke"
       ? "You don't have permission to remove this device."
       : "You don't have permission to view enrolled devices.";
   }
-  const parsed = parseIpcError(err);
   if (parsed) {
+    if (
+      (action === "approve" || action === "revoke") &&
+      parsed.code === "crypto_error"
+    ) {
+      return "Incorrect account identity passphrase. Please try again.";
+    }
+    if (
+      (action === "approve" || action === "revoke") &&
+      parsed.code === "config_error"
+    ) {
+      return "Your account identity key was not found on this device.";
+    }
     if (parsed.code === "TOTP_ENROLLMENT_REQUIRED") {
-      return "Two-factor authentication must be set up on your account before removing a device.";
+      return action === "approve"
+        ? "Two-factor authentication must be set up on your account before approving a device."
+        : "Two-factor authentication must be set up on your account before removing a device.";
     }
     if (isTotpStepUpError(err)) {
-      return "Two-factor verification is required to remove a device.";
+      return action === "approve"
+        ? "Two-factor verification is required to approve a new device."
+        : "Two-factor verification is required to remove a device.";
     }
     if (isVaultLockedError(err)) {
-      return "Unlock Veil to remove a device from your account.";
+      return action === "approve"
+        ? "Unlock Veil to approve a new device for your account."
+        : "Unlock Veil to remove a device from your account.";
     }
     if (isSessionEndedError(err)) {
       return "Your session has ended. Please sign in again to manage devices.";
@@ -162,7 +221,11 @@ export function formatFriendlyDeviceError(
     if (parsed.code === "transport_error" || parsed.code === "storage_error") {
       return "Unable to reach the Veil server right now. Check your connection and try again.";
     }
-    if (parsed.status === 404 || parsed.code === "not_found" || parsed.code === "NOT_FOUND") {
+    if (
+      parsed.status === 404 ||
+      parsed.code === "not_found" ||
+      parsed.code === "NOT_FOUND"
+    ) {
       return "That device could no longer be found. Refresh the device list and try again.";
     }
     if (parsed.code === "security_policy_violation") {
@@ -171,6 +234,9 @@ export function formatFriendlyDeviceError(
   }
   if (action === "list") {
     return "Unable to load enrolled devices right now. Please try again.";
+  }
+  if (action === "approve") {
+    return "Unable to approve this device right now. Please try again.";
   }
   return "Unable to remove this device right now. Please try again.";
 }
@@ -184,6 +250,9 @@ export class DevicesSettingsPanelController {
   private actionError: string | null = null;
   private confirmingDeviceId: string | null = null;
   private revokingDeviceId: string | null = null;
+  private approvingDeviceId: string | null = null;
+  private submittingApprovalDeviceId: string | null = null;
+  private pairingCodeDraft = "";
   private affectedStaleWorkspaceIds: string[] = [];
   private panelGeneration = 0;
   private loadGeneration = 0;
@@ -195,7 +264,11 @@ export class DevicesSettingsPanelController {
   }
 
   isBusy(): boolean {
-    return this.loading || this.revokingDeviceId !== null;
+    return (
+      this.loading ||
+      this.revokingDeviceId !== null ||
+      this.submittingApprovalDeviceId !== null
+    );
   }
 
   /**
@@ -206,8 +279,19 @@ export class DevicesSettingsPanelController {
     return this.revokingDeviceId !== null;
   }
 
+  /**
+   * Returns `true` strictly while a mutating paired-device approval is in flight.
+   */
+  isApproving(): boolean {
+    return this.submittingApprovalDeviceId !== null;
+  }
+
   isConfirmingRemoval(): boolean {
     return this.confirmingDeviceId !== null;
+  }
+
+  isConfirmingApproval(): boolean {
+    return this.approvingDeviceId !== null;
   }
 
   getDevices(): AccountDeviceSummaryDto[] | null {
@@ -233,10 +317,12 @@ export class DevicesSettingsPanelController {
   }
 
   cancelConfirmation(): boolean {
-    if (this.confirmingDeviceId === null) {
+    if (this.confirmingDeviceId === null && this.approvingDeviceId === null) {
       return false;
     }
     this.confirmingDeviceId = null;
+    this.approvingDeviceId = null;
+    this.pairingCodeDraft = "";
     this.actionError = null;
     this.deps.onStateChanged();
     return true;
@@ -307,6 +393,9 @@ export class DevicesSettingsPanelController {
     this.loading = false;
     this.revokingDeviceId = null;
     this.confirmingDeviceId = null;
+    this.approvingDeviceId = null;
+    this.submittingApprovalDeviceId = null;
+    this.pairingCodeDraft = "";
     this.actionError = null;
     this.loadError = null;
     this.loadedForSessionId = null;
@@ -365,6 +454,16 @@ export class DevicesSettingsPanelController {
       ) {
         this.confirmingDeviceId = null;
       }
+      if (
+        this.approvingDeviceId !== null &&
+        !this.devices.some(
+          (d) =>
+            d.device_id === this.approvingDeviceId && isDevicePendingApproval(d),
+        )
+      ) {
+        this.approvingDeviceId = null;
+        this.pairingCodeDraft = "";
+      }
       this.loadedForSessionId = expectedSessionId ?? null;
       this.loading = false;
       this.loadError = null;
@@ -381,6 +480,12 @@ export class DevicesSettingsPanelController {
         this.deps.onSessionEnded?.();
         return;
       }
+      if (isWorkspaceIntegrityError(err) || isIdentityVerificationError(err)) {
+        const alertCode = parseIpcError(err)?.code;
+        if (alertCode) {
+          this.deps.onVerificationAlert?.(alertCode);
+        }
+      }
       this.loadError = formatFriendlyDeviceError(err, "list");
       this.deps.onStateChanged();
     }
@@ -390,9 +495,203 @@ export class DevicesSettingsPanelController {
     if (this.isBusy()) {
       return;
     }
+    this.approvingDeviceId = null;
+    this.pairingCodeDraft = "";
     this.confirmingDeviceId = deviceId;
     this.actionError = null;
     this.deps.onStateChanged();
+  }
+
+  requestApproveConfirmation(deviceId: string): void {
+    if (this.isBusy()) {
+      return;
+    }
+    this.confirmingDeviceId = null;
+    this.approvingDeviceId = deviceId;
+    this.pairingCodeDraft = "";
+    this.actionError = null;
+    this.deps.onStateChanged();
+  }
+
+  setPairingCodeDraft(value: string): void {
+    this.pairingCodeDraft = value;
+  }
+
+  async confirmApproveDevice(
+    deviceId: string,
+    sasCodeOverride?: string,
+  ): Promise<boolean> {
+    const session = this.deps.getSession();
+    if (!session || session.status !== "authenticated" || this.isBusy()) {
+      return false;
+    }
+    if (
+      !this.deps.approvePairedDevice ||
+      !this.deps.requestRootPassphrase
+    ) {
+      this.actionError =
+        "Device approval is not available in this configuration.";
+      this.deps.onStateChanged();
+      return false;
+    }
+    if (this.deps.isDisplayProtectionBlocked?.()) {
+      this.teardown("display_protection_blocked");
+      this.deps.onStateChanged();
+      return false;
+    }
+
+    const code = (sasCodeOverride ?? this.pairingCodeDraft).trim();
+    if (code.length === 0) {
+      this.actionError =
+        "Enter the verification code shown on your new device before approving.";
+      this.deps.onStateChanged();
+      return false;
+    }
+
+    const generation = this.panelGeneration;
+    const expectedSessionId = this.deps.getExpectedSessionId();
+    const callerDeviceId = this.deps.getDeviceId();
+    const approveFn = this.deps.approvePairedDevice;
+    const requestRootPassphraseFn = this.deps.requestRootPassphrase;
+
+    this.submittingApprovalDeviceId = deviceId;
+    this.actionError = null;
+    this.deps.onStateChanged();
+
+    try {
+      const response = await this.runOwnedJitAuth(
+        {
+          actionContext: "approve a new device for your account",
+          requiresVault: true,
+          requiresStepUp: true,
+          deviceId: callerDeviceId,
+        },
+        async () => {
+          if (!this.isCurrentGeneration(generation)) {
+            throw new JitAuthCancelledError("stale_generation");
+          }
+          if (this.deps.isDisplayProtectionBlocked?.()) {
+            this.teardown("display_protection_blocked");
+            this.deps.onStateChanged();
+            throw new JitAuthCancelledError("display_protection_blocked");
+          }
+          if (
+            expectedSessionId !== undefined &&
+            this.deps.getExpectedSessionId() !== expectedSessionId
+          ) {
+            this.teardown("session_changed");
+            this.deps.onSessionEnded?.();
+            throw new JitAuthCancelledError("session_changed");
+          }
+          const rootPassphrase = await requestRootPassphraseFn(
+            "approve this new device",
+          );
+          if (!this.isCurrentGeneration(generation)) {
+            throw new JitAuthCancelledError("stale_generation");
+          }
+          if (this.deps.isDisplayProtectionBlocked?.()) {
+            this.teardown("display_protection_blocked");
+            this.deps.onStateChanged();
+            throw new JitAuthCancelledError("display_protection_blocked");
+          }
+          if (
+            expectedSessionId !== undefined &&
+            this.deps.getExpectedSessionId() !== expectedSessionId
+          ) {
+            this.teardown("session_changed");
+            this.deps.onSessionEnded?.();
+            throw new JitAuthCancelledError("session_changed");
+          }
+          return approveFn({
+            device_id: deviceId,
+            expected_sas_digest: code,
+            root_passphrase: rootPassphrase,
+            caller_device_id: callerDeviceId ?? null,
+            expected_session_id: expectedSessionId ?? null,
+          });
+        },
+      );
+      if (!this.isCurrentGeneration(generation)) {
+        return false;
+      }
+      if (this.deps.isDisplayProtectionBlocked?.()) {
+        this.teardown("display_protection_blocked");
+        this.deps.onStateChanged();
+        return false;
+      }
+      if (
+        expectedSessionId !== undefined &&
+        this.deps.getExpectedSessionId() !== expectedSessionId
+      ) {
+        this.teardown("session_changed");
+        this.deps.onSessionEnded?.();
+        return false;
+      }
+
+      this.approvingDeviceId = null;
+      this.pairingCodeDraft = "";
+      this.actionError = null;
+      this.deps.onToast("Device approved and added to your account.", "success");
+      this.deps.onStateChanged();
+
+      try {
+        try {
+          await this.deps.onDeviceApproved?.(response);
+        } catch {
+          // Best-effort secondary hook must not overwrite approval success.
+        }
+      } finally {
+        if (this.isCurrentGeneration(generation)) {
+          this.submittingApprovalDeviceId = null;
+        }
+      }
+      if (!this.isCurrentGeneration(generation)) {
+        return true;
+      }
+      this.deps.onStateChanged();
+      if (!this.isBusy()) {
+        await this.loadDevices();
+      }
+      return true;
+    } catch (err) {
+      if (!this.isCurrentGeneration(generation)) {
+        return false;
+      }
+      this.submittingApprovalDeviceId = null;
+      if (this.deps.isDisplayProtectionBlocked?.()) {
+        this.teardown("display_protection_blocked");
+        this.deps.onStateChanged();
+        return false;
+      }
+      if (
+        expectedSessionId !== undefined &&
+        this.deps.getExpectedSessionId() !== expectedSessionId
+      ) {
+        this.teardown("session_changed");
+        this.deps.onSessionEnded?.();
+        return false;
+      }
+      if (isJitAuthCancelledError(err)) {
+        this.deps.onStateChanged();
+        return false;
+      }
+      if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
+        this.teardown(
+          isDpopDeviceRevokedError(err) ? "dpop_device_revoked" : "session_ended",
+        );
+        this.deps.onSessionEnded?.();
+        return false;
+      }
+      if (isWorkspaceIntegrityError(err) || isIdentityVerificationError(err)) {
+        const alertCode = parseIpcError(err)?.code;
+        if (alertCode) {
+          this.deps.onVerificationAlert?.(alertCode);
+        }
+      }
+      this.actionError = formatFriendlyDeviceError(err, "approve");
+      this.deps.onStateChanged();
+      return false;
+    }
   }
 
   async confirmRemoveDevice(deviceId: string): Promise<boolean> {
@@ -410,6 +709,14 @@ export class DevicesSettingsPanelController {
     const expectedSessionId = this.deps.getExpectedSessionId();
     const callerDeviceId = this.deps.getDeviceId();
 
+    const targetDevice = this.devices?.find((d) => d.device_id === deviceId);
+    const requestRootPassphraseFn =
+      (targetDevice?.roster_verified === true ||
+        (this.devices?.some((d) => d.roster_verified === true) ?? false)) &&
+      typeof this.deps.requestRootPassphrase === "function"
+        ? this.deps.requestRootPassphrase
+        : undefined;
+
     this.revokingDeviceId = deviceId;
     this.actionError = null;
     this.deps.onStateChanged();
@@ -422,7 +729,7 @@ export class DevicesSettingsPanelController {
           requiresStepUp: true,
           deviceId: callerDeviceId,
         },
-        () => {
+        async () => {
           if (!this.isCurrentGeneration(generation)) {
             throw new JitAuthCancelledError("stale_generation");
           }
@@ -439,10 +746,70 @@ export class DevicesSettingsPanelController {
             this.deps.onSessionEnded?.();
             throw new JitAuthCancelledError("session_changed");
           }
-          return this.deps.revokeAccountDevice({
-            device_id: deviceId,
-            expected_session_id: expectedSessionId ?? null,
-          });
+          if (requestRootPassphraseFn) {
+            const rootPassphrase = await requestRootPassphraseFn(
+              "remove this device from your account",
+            );
+            if (!this.isCurrentGeneration(generation)) {
+              throw new JitAuthCancelledError("stale_generation");
+            }
+            if (this.deps.isDisplayProtectionBlocked?.()) {
+              this.teardown("display_protection_blocked");
+              this.deps.onStateChanged();
+              throw new JitAuthCancelledError("display_protection_blocked");
+            }
+            if (
+              expectedSessionId !== undefined &&
+              this.deps.getExpectedSessionId() !== expectedSessionId
+            ) {
+              this.teardown("session_changed");
+              this.deps.onSessionEnded?.();
+              throw new JitAuthCancelledError("session_changed");
+            }
+            return this.deps.revokeAccountDevice({
+              device_id: deviceId,
+              root_passphrase: rootPassphrase,
+              expected_session_id: expectedSessionId ?? null,
+            });
+          }
+          try {
+            return await this.deps.revokeAccountDevice({
+              device_id: deviceId,
+              expected_session_id: expectedSessionId ?? null,
+            });
+          } catch (revokeErr) {
+            const parsedRevokeErr = parseIpcError(revokeErr);
+            if (
+              parsedRevokeErr?.code === "SIGNED_AUTHORITY_REQUIRED" &&
+              typeof this.deps.requestRootPassphrase === "function"
+            ) {
+              const rootPassphrase = await this.deps.requestRootPassphrase(
+                "remove this device from your account",
+              );
+              if (!this.isCurrentGeneration(generation)) {
+                throw new JitAuthCancelledError("stale_generation");
+              }
+              if (this.deps.isDisplayProtectionBlocked?.()) {
+                this.teardown("display_protection_blocked");
+                this.deps.onStateChanged();
+                throw new JitAuthCancelledError("display_protection_blocked");
+              }
+              if (
+                expectedSessionId !== undefined &&
+                this.deps.getExpectedSessionId() !== expectedSessionId
+              ) {
+                this.teardown("session_changed");
+                this.deps.onSessionEnded?.();
+                throw new JitAuthCancelledError("session_changed");
+              }
+              return this.deps.revokeAccountDevice({
+                device_id: deviceId,
+                root_passphrase: rootPassphrase,
+                expected_session_id: expectedSessionId ?? null,
+              });
+            }
+            throw revokeErr;
+          }
         },
       );
       if (!this.isCurrentGeneration(generation)) {
@@ -516,6 +883,19 @@ export class DevicesSettingsPanelController {
         return false;
       }
       this.revokingDeviceId = null;
+      if (this.deps.isDisplayProtectionBlocked?.()) {
+        this.teardown("display_protection_blocked");
+        this.deps.onStateChanged();
+        return false;
+      }
+      if (
+        expectedSessionId !== undefined &&
+        this.deps.getExpectedSessionId() !== expectedSessionId
+      ) {
+        this.teardown("session_changed");
+        this.deps.onSessionEnded?.();
+        return false;
+      }
       if (isJitAuthCancelledError(err)) {
         this.deps.onStateChanged();
         return false;
@@ -526,6 +906,12 @@ export class DevicesSettingsPanelController {
         );
         this.deps.onSessionEnded?.();
         return false;
+      }
+      if (isWorkspaceIntegrityError(err) || isIdentityVerificationError(err)) {
+        const alertCode = parseIpcError(err)?.code;
+        if (alertCode) {
+          this.deps.onVerificationAlert?.(alertCode);
+        }
       }
       this.actionError = formatFriendlyDeviceError(err, "revoke");
       this.deps.onStateChanged();
@@ -725,16 +1111,25 @@ export class DevicesSettingsPanelController {
     list.setAttribute("data-devices-list", "true");
 
     for (const device of this.devices) {
+      const pending = isDevicePendingApproval(device);
       const active = isDeviceActive(device);
       const isConfirming = this.confirmingDeviceId === device.device_id;
       const isRevokingThis = this.revokingDeviceId === device.device_id;
+      const isApprovingPanel = this.approvingDeviceId === device.device_id;
+      const isSubmittingApprovalThis =
+        this.submittingApprovalDeviceId === device.device_id;
 
-      const row = el(
-        "li",
-        active ? "devices-row" : "devices-row devices-row-removed",
-      );
+      const rowClass = pending
+        ? "devices-row devices-row-pending"
+        : active
+          ? "devices-row"
+          : "devices-row devices-row-removed";
+      const row = el("li", rowClass);
       row.setAttribute("data-device-id", device.device_id);
-      row.setAttribute("data-device-status", active ? "active" : "removed");
+      row.setAttribute(
+        "data-device-status",
+        pending ? "pending_approval" : active ? "active" : "removed",
+      );
 
       const topRow = el("div", "devices-row-main");
 
@@ -759,6 +1154,16 @@ export class DevicesSettingsPanelController {
       );
       badges.appendChild(protectionBadge);
 
+      if (active && device.roster_verified === true) {
+        const verifiedBadge = el(
+          "span",
+          "devices-badge devices-badge-verified",
+          "Verified",
+        );
+        verifiedBadge.setAttribute("data-device-roster-verified", "true");
+        badges.appendChild(verifiedBadge);
+      }
+
       if (device.is_current_device) {
         const currentBadge = el(
           "span",
@@ -771,23 +1176,39 @@ export class DevicesSettingsPanelController {
 
       const statusBadge = el(
         "span",
-        active
-          ? "devices-badge devices-badge-active"
-          : "devices-badge devices-badge-removed",
-        active ? "Active" : "Removed",
+        pending
+          ? "devices-badge devices-badge-pending"
+          : active
+            ? "devices-badge devices-badge-active"
+            : "devices-badge devices-badge-removed",
+        pending ? "Pending approval" : active ? "Active" : "Removed",
       );
       badges.appendChild(statusBadge);
       titleLine.appendChild(badges);
       info.appendChild(titleLine);
 
       const metaParts = [`Enrolled ${formatDeviceDate(device.enrolled_at)}`];
-      if (!active && device.revoked_at) {
+      if (!active && !pending && device.revoked_at) {
         metaParts.push(`Removed ${formatDeviceDate(device.revoked_at)}`);
       }
       info.appendChild(el("p", "devices-row-meta", metaParts.join(" · ")));
       topRow.appendChild(info);
 
-      if (active) {
+      if (pending) {
+        const approveBtn = el(
+          "button",
+          "btn btn-primary btn-sm devices-approve-btn",
+          "Approve",
+        );
+        approveBtn.type = "button";
+        approveBtn.disabled = this.isBusy() || isApprovingPanel;
+        approveBtn.setAttribute("data-devices-action", "approve");
+        approveBtn.setAttribute("data-device-id", device.device_id);
+        approveBtn.addEventListener("click", () => {
+          this.requestApproveConfirmation(device.device_id);
+        });
+        topRow.appendChild(approveBtn);
+      } else if (active) {
         const removeBtn = el(
           "button",
           "btn btn-secondary btn-sm devices-remove-btn",
@@ -804,6 +1225,69 @@ export class DevicesSettingsPanelController {
       }
 
       row.appendChild(topRow);
+
+      if (pending && isApprovingPanel) {
+        const approveBox = el("div", "devices-approve-box");
+        approveBox.setAttribute("role", "region");
+        approveBox.setAttribute("aria-label", `Approve ${displayName}`);
+        approveBox.setAttribute("data-devices-approve-panel", device.device_id);
+
+        approveBox.appendChild(
+          el(
+            "p",
+            "devices-approve-help",
+            "Compare the verification code shown on your new device, then enter it below to authorize this device.",
+          ),
+        );
+
+        const codeField = el("label", "field devices-approve-field");
+        codeField.appendChild(el("span", "field-label", "Verification code"));
+        const codeInput = el("input", "field-input devices-pairing-input");
+        codeInput.type = "text";
+        codeInput.name = "device_verification_code";
+        codeInput.placeholder = "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX";
+        codeInput.autocomplete = "off";
+        codeInput.value = this.pairingCodeDraft;
+        codeInput.disabled = this.isBusy();
+        codeInput.setAttribute("aria-label", "Verification code");
+        codeInput.setAttribute("data-devices-pairing-code", "true");
+        codeInput.addEventListener("input", () => {
+          this.pairingCodeDraft = codeInput.value;
+        });
+        codeField.appendChild(codeInput);
+        approveBox.appendChild(codeField);
+
+        const approveActions = el("div", "devices-confirm-actions");
+        const cancelApproveBtn = el(
+          "button",
+          "btn btn-secondary btn-sm",
+          "Cancel",
+        );
+        cancelApproveBtn.type = "button";
+        cancelApproveBtn.disabled = this.isBusy();
+        cancelApproveBtn.setAttribute("data-devices-action", "cancel-approve");
+        cancelApproveBtn.addEventListener("click", () => {
+          this.cancelConfirmation();
+        });
+
+        const confirmApproveBtn = el(
+          "button",
+          "btn btn-primary btn-sm",
+          isSubmittingApprovalThis ? "Approving…" : "Approve Device",
+        );
+        confirmApproveBtn.type = "button";
+        confirmApproveBtn.disabled = this.isBusy();
+        confirmApproveBtn.setAttribute("data-devices-action", "confirm-approve");
+        confirmApproveBtn.setAttribute("data-device-id", device.device_id);
+        confirmApproveBtn.addEventListener("click", () => {
+          void this.confirmApproveDevice(device.device_id, codeInput.value);
+        });
+
+        approveActions.appendChild(cancelApproveBtn);
+        approveActions.appendChild(confirmApproveBtn);
+        approveBox.appendChild(approveActions);
+        row.appendChild(approveBox);
+      }
 
       if (active && isConfirming) {
         const confirmBox = el("div", "devices-confirm-box");

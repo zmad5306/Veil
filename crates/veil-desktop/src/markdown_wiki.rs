@@ -17,15 +17,18 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
 use veil_cli::envelope_codec::{
-    WORKSPACE_MANIFEST_AAD_CONTEXT, manifest_resource_attr_key, unwrap_document_dek_dual_mode,
+    WORKSPACE_MANIFEST_AAD_CONTEXT, manifest_resource_attr_key,
     wrap_dek_with_workspace_key_for_server, wrap_file_dek_for_server,
 };
-use veil_cli::{CapabilityAccessMode, SecretText, ephemeral_retrieve_verified};
+use veil_cli::{
+    CapabilityAccessMode, EpochVerificationMode, SecretText, UnlockedDeviceKeypair,
+    ephemeral_retrieve_verified,
+};
 use veil_core::{ResourceId, WorkspaceId};
 use veil_crypto::{
     CipherSuite, DEFAULT_CHUNK_SIZE, DocumentMetadata, EncryptedWorkspaceManifest,
-    MemoryLockPolicy, OpaqueBlobName, PayloadKey, PurgeRegistry, SealedBlob, WorkspaceManifest,
-    generate_symmetric_key, seal_blob_stream,
+    MemoryLockPolicy, OpaqueBlobName, PayloadKey, PurgeRegistry, SealedBlob, SharedSecretHandle,
+    WorkspaceManifest, generate_symmetric_key, scrub_stack_frame, seal_blob_stream,
 };
 use veil_storage::{BlobAddress, BlobId, BlobStream, StorageBackend, WriteCondition};
 use zeroize::{Zeroize, Zeroizing};
@@ -3816,6 +3819,8 @@ async fn read_decrypted_manifest_snapshot(
     registry: &PurgeRegistry,
     crypto_ws_id: &veil_crypto::WorkspaceId,
     mctx: &crate::editor_io::UnlockedManifestContext,
+    keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
+    lock_policy: MemoryLockPolicy,
 ) -> Result<WorkspaceManifest, DesktopError> {
     let (manifest_bytes, _) = backend
         .get_blob(&mctx.manifest_addr)
@@ -3823,13 +3828,14 @@ async fn read_decrypted_manifest_snapshot(
         .into_bytes_bounded(crate::state::MAX_MANIFEST_BLOB_BYTES)
         .await?;
     let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
-    let manifest = mctx
-        .wkek_handle
-        .with_lock(|key| encrypted.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT))?;
-    // Track temporarily in registry to guarantee scrub if anything fails before caller drops it.
-    let handle = registry.register_secret(manifest);
-    let cloned = handle.with_lock(|m| m.clone());
-    handle.purge_now();
+    let cloned = mctx.with_ephemeral_wkek_key(keypair_handle, registry, lock_policy, |key| {
+        let manifest = encrypted.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)?;
+        // Track temporarily in registry to guarantee scrub if anything fails before caller drops it.
+        let handle = registry.register_secret(manifest);
+        let cloned = handle.with_lock(|m| m.clone());
+        handle.purge_now();
+        Ok(cloned)
+    })?;
     Ok(cloned)
 }
 
@@ -4096,6 +4102,15 @@ pub async fn wiki_create_subpage_inner(
             "desktop session locked while creating wiki subpage".to_owned(),
         ));
     }
+    let backend_res = state.resolve_mounted_storage_backend(&core_ws_id).await;
+    state.verify_workspace_mutation_continuity(
+        active_session_id,
+        initial_switch_epoch,
+        initial_display_purge_epoch,
+        initial_display_guard.as_ref(),
+    )?;
+    let backend = backend_res?;
+
     let Some(mctx) = unlock_manifest_with_mode(
         state,
         &op_registry,
@@ -4104,7 +4119,17 @@ pub async fn wiki_create_subpage_inner(
         &storage_ws_id,
         &device_id,
         resolved_keypair.handle(),
+        Some(backend.as_ref()),
         Some(CapabilityAccessMode::Editable),
+        EpochVerificationMode::ActiveWrite { require_pq: false },
+        || {
+            state.verify_workspace_mutation_continuity(
+                active_session_id,
+                initial_switch_epoch,
+                initial_display_purge_epoch,
+                initial_display_guard.as_ref(),
+            )
+        },
     )
     .await?
     else {
@@ -4120,13 +4145,18 @@ pub async fn wiki_create_subpage_inner(
         initial_display_purge_epoch,
         initial_display_guard.as_ref(),
     )?;
-    let backend = state.resolve_mounted_storage_backend(&core_ws_id).await?;
 
     // Inspect decrypted manifest to decide Branch 1 (folder / existing landing page) vs
     // Branch 2 (atomic leaf promotion `Guide.md` -> `Guide/Readme.md` + `Guide/Subpage.md`).
-    let manifest_snapshot =
-        read_decrypted_manifest_snapshot(backend.as_ref(), &op_registry, &crypto_ws_id, &mctx)
-            .await?;
+    let manifest_snapshot = read_decrypted_manifest_snapshot(
+        backend.as_ref(),
+        &op_registry,
+        &crypto_ws_id,
+        &mctx,
+        resolved_keypair.handle(),
+        state.keystore_memory_lock_policy(),
+    )
+    .await?;
     let snapshot_handle = op_registry.register_secret(manifest_snapshot);
 
     let plan = snapshot_handle.with_lock(|manifest| {
@@ -4240,7 +4270,7 @@ pub async fn wiki_create_subpage_inner(
             // or explicit collaborators were requested.
             let use_restricted =
                 request.restricted || !request.additional_recipient_users.is_empty();
-            let (recipients, surviving_collaborators) = if use_restricted {
+            let (recipients, surviving_collaborators, _effective_require_pq) = if use_restricted {
                 let empty_tracked = BTreeSet::new();
                 collect_target_device_pubkeys_with_guard(
                     state,
@@ -4251,6 +4281,8 @@ pub async fn wiki_create_subpage_inner(
                     &device_id,
                     &request.additional_recipient_users,
                     &empty_tracked,
+                    mctx.verified_authority.as_ref(),
+                    mctx.strict_pq_posture,
                     || {
                         state.verify_workspace_mutation_continuity(
                             active_session_id,
@@ -4262,7 +4294,7 @@ pub async fn wiki_create_subpage_inner(
                 )
                 .await?
             } else {
-                (Vec::new(), BTreeSet::new())
+                (Vec::new(), BTreeSet::new(), mctx.strict_pq_posture)
             };
 
             let resource_id = ResourceId::new(format!("res_{}", Uuid::new_v4()))?;
@@ -4327,7 +4359,7 @@ pub async fn wiki_create_subpage_inner(
                                 cipher_suite,
                                 1,
                                 pk,
-                                false,
+                                mctx.strict_pq_posture,
                             )
                         })?;
                         envelopes.push(env);
@@ -4339,20 +4371,26 @@ pub async fn wiki_create_subpage_inner(
                         None,
                     )
                 } else {
-                    let wwd = dek_buf_handle.with_lock(|dek| {
-                        mctx.wkek_buf_handle.with_lock(|wkek| {
-                            wrap_dek_with_workspace_key_for_server(
-                                dek,
-                                wkek,
-                                core_ws_id.as_str(),
-                                resource_id.as_str(),
-                                mctx.manifest_cipher,
-                                cipher_suite,
-                                mctx.wk_version,
-                                1,
-                            )
-                        })
-                    })?;
+                    let wwd = mctx.with_ephemeral_wkek_buf(
+                        resolved_keypair.handle(),
+                        &op_registry,
+                        state.keystore_memory_lock_policy(),
+                        |wkek| {
+                            dek_buf_handle.with_lock(|dek| {
+                                wrap_dek_with_workspace_key_for_server(
+                                    dek,
+                                    wkek,
+                                    core_ws_id.as_str(),
+                                    resource_id.as_str(),
+                                    mctx.manifest_cipher,
+                                    cipher_suite,
+                                    mctx.wk_version,
+                                    1,
+                                )
+                                .map_err(DesktopError::from)
+                            })
+                        },
+                    )?;
                     (
                         Vec::new(),
                         Some(wwd),
@@ -4426,8 +4464,8 @@ pub async fn wiki_create_subpage_inner(
                 drop(session_snapshot);
                 res
             };
-            resolved_keypair.release_if_ephemeral();
             if let Err(err) = create_env_res {
+                resolved_keypair.release_if_ephemeral();
                 rollback_uncommitted_blob(
                     backend.as_ref(),
                     &blob_addr,
@@ -4443,6 +4481,8 @@ pub async fn wiki_create_subpage_inner(
                 &op_registry,
                 &crypto_ws_id,
                 &mctx,
+                resolved_keypair.handle(),
+                state.keystore_memory_lock_policy(),
                 now,
                 |manifest| {
                     if manifest_has_case_insensitive_path(manifest, &subpage_path)
@@ -4468,6 +4508,7 @@ pub async fn wiki_create_subpage_inner(
                 },
             )
             .await;
+            resolved_keypair.release_if_ephemeral();
 
             let manifest_revision = match manifest_rev_res {
                 Ok(rev) => rev,
@@ -4515,8 +4556,8 @@ pub async fn wiki_create_subpage_inner(
                 initial_display_purge_epoch,
                 initial_display_guard.as_ref(),
             )?;
-            let parent_retrieved = {
-                let session_snapshot = session_handle.with_lock(|s| s.clone());
+            let parent_retrieve_res = {
+                let mut session_snapshot = session_handle.with_lock(|s| s.clone());
                 let res = ephemeral_retrieve_verified(
                     &dpop_api,
                     state.session_store(),
@@ -4529,9 +4570,16 @@ pub async fn wiki_create_subpage_inner(
                     state.now(),
                 )
                 .await;
-                drop(session_snapshot);
-                res?
+                session_snapshot.purge();
+                res
             };
+            state.verify_workspace_mutation_continuity(
+                active_session_id,
+                initial_switch_epoch,
+                initial_display_purge_epoch,
+                initial_display_guard.as_ref(),
+            )?;
+            let parent_retrieved = parent_retrieve_res?;
             if parent_retrieved.capability_claim.claims.access_mode
                 != CapabilityAccessMode::Editable
             {
@@ -4557,46 +4605,9 @@ pub async fn wiki_create_subpage_inner(
                     "desktop session locked while promoting wiki page".to_owned(),
                 ));
             }
-            let pre_unlocked = mctx.pre_unlocked_wkek();
-            let parent_unwrapped = {
-                let session_snapshot = session_handle.with_lock(|s| s.clone());
-                let res = unwrap_document_dek_dual_mode(
-                    &dpop_api,
-                    state.session_store(),
-                    &session_snapshot,
-                    state.pinned_capability_key_fingerprint(),
-                    backend.as_ref(),
-                    &op_registry,
-                    &core_ws_id,
-                    &parent_resource_id,
-                    &device_id,
-                    &parent_retrieved,
-                    resolved_keypair.handle(),
-                    Some(&pre_unlocked),
-                    state.now(),
-                    MemoryLockPolicy::BestEffort,
-                )
-                .await;
-                drop(session_snapshot);
-                match res {
-                    Ok(unwrapped) => unwrapped,
-                    Err(_err) if resolved_keypair.handle().is_purged() => {
-                        mctx.purge_now();
-                        return Err(DesktopError::SessionLocked(
-                            "desktop session locked while promoting wiki page".to_owned(),
-                        ));
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-            };
 
-            let parent_is_workspace_wrapped = parent_unwrapped.mode.is_workspace_wrapped();
-            let parent_cipher = parent_unwrapped.cipher_suite;
-            let parent_dek = PayloadKey::from_secret_buffer(parent_unwrapped.dek)?;
-            let parent_dek_handle = op_registry.register_secret(parent_dek);
-
-            // Step B: Fetch and decrypt parent blob strictly in memory so we can re-seal its
-            // encrypted DocumentMetadata (`virtual_path` + `original_filename`) in place.
+            // Step B1: Fetch encrypted parent blob BEFORE unwrapping parent DEK so ZERO plaintext
+            // DEK or WKEK is live across any storage or network `.await`.
             let parent_blob_addr = BlobAddress::new(
                 storage_ws_id.clone(),
                 BlobId::new(parent_blob_name.as_str())?,
@@ -4607,60 +4618,189 @@ pub async fn wiki_create_subpage_inner(
                 initial_display_purge_epoch,
                 initial_display_guard.as_ref(),
             )?;
-            let (parent_ct_bytes, parent_orig_blob_meta) = backend
-                .get_blob(&parent_blob_addr)
-                .await?
+            let parent_blob_res = backend.get_blob(&parent_blob_addr).await;
+            state.verify_workspace_mutation_continuity(
+                active_session_id,
+                initial_switch_epoch,
+                initial_display_purge_epoch,
+                initial_display_guard.as_ref(),
+            )?;
+            let parent_blob_obj = parent_blob_res?;
+            let parent_bytes_res = parent_blob_obj
                 .into_bytes_bounded(crate::state::MAX_DOCUMENT_BLOB_BYTES)
-                .await?;
+                .await;
+            state.verify_workspace_mutation_continuity(
+                active_session_id,
+                initial_switch_epoch,
+                initial_display_purge_epoch,
+                initial_display_guard.as_ref(),
+            )?;
+            let (parent_ct_bytes, parent_orig_blob_meta) = parent_bytes_res?;
+
+            // Step B2: Unwrap parent DEK via desktop §3.2.3 Path A ActiveWrite verification gate.
+            let desktop_parent_unwrapped =
+                match Box::pin(crate::verification_adapter::unwrap_document_dek_desktop(
+                    state,
+                    &dpop_api,
+                    &session_handle,
+                    backend.as_ref(),
+                    &op_registry,
+                    &core_ws_id,
+                    &parent_resource_id,
+                    &device_id,
+                    &parent_retrieved,
+                    resolved_keypair.handle(),
+                    EpochVerificationMode::ActiveWrite { require_pq: false },
+                    state.keystore_memory_lock_policy(),
+                    || {
+                        state.verify_workspace_mutation_continuity(
+                            active_session_id,
+                            initial_switch_epoch,
+                            initial_display_purge_epoch,
+                            initial_display_guard.as_ref(),
+                        )
+                    },
+                ))
+                .await
+                {
+                    Ok(unwrapped) => {
+                        state.verify_workspace_mutation_continuity(
+                            active_session_id,
+                            initial_switch_epoch,
+                            initial_display_purge_epoch,
+                            initial_display_guard.as_ref(),
+                        )?;
+                        unwrapped
+                    }
+                    Err(_err) if resolved_keypair.handle().is_purged() => {
+                        mctx.purge_now();
+                        return Err(DesktopError::SessionLocked(
+                            "desktop session locked while promoting wiki page".to_owned(),
+                        ));
+                    }
+                    Err(err) => {
+                        state.verify_workspace_mutation_continuity(
+                            active_session_id,
+                            initial_switch_epoch,
+                            initial_display_purge_epoch,
+                            initial_display_guard.as_ref(),
+                        )?;
+                        return Err(err);
+                    }
+                };
+            let deferred_parent_pin_updates = desktop_parent_unwrapped.deferred_pin_updates;
+            let parent_unwrapped = desktop_parent_unwrapped.unwrapped;
+            let parent_is_workspace_wrapped = parent_unwrapped.mode.is_workspace_wrapped();
+            let parent_cipher = parent_unwrapped.cipher_suite;
+
+            // Step B3 (100% synchronous, ZERO `.await`): Decrypt parent blob, pre-seal BOTH
+            // promoted metadata ciphertext AND compensating rollback ciphertext with fresh CSPRNG
+            // nonces, then IMMEDIATELY purge `parent_dek_handle` & `parent_pt_handle`.
+            let parent_dek = PayloadKey::from_secret_buffer(parent_unwrapped.dek)?;
+            let parent_dek_handle = op_registry.register_secret(parent_dek);
             let sealed_parent = SealedBlob {
                 workspace_id: crypto_ws_id.clone(),
                 blob_name: parent_blob_name.clone(),
                 bytes: parent_ct_bytes,
             };
-            let (parent_orig_meta, parent_plaintext) = parent_dek_handle
-                .with_lock(|key| sealed_parent.open(key, parent_resource_id.as_str().as_bytes()))?;
-            let parent_pt_handle = op_registry.register_secret(parent_plaintext);
-            let rollback_meta_handle = op_registry.register_secret(parent_orig_meta.clone());
-
             let now = state.now();
-            let parent_pt_len = parent_pt_handle.with_lock(|pt| {
-                pt.try_as_slice()
-                    .map(|s| u64::try_from(s.len()).unwrap_or(u64::MAX))
-                    .map_err(DesktopError::from)
-            })?;
-            let mut promoted_meta = parent_orig_meta;
-            "Readme.md".clone_into(&mut promoted_meta.original_filename);
-            promoted_meta.virtual_path = promoted_readme_path.clone();
-            "text/markdown".clone_into(&mut promoted_meta.mime_hint);
-            promoted_meta.record_revision(
-                now.max(promoted_meta.modified_at)
-                    .max(promoted_meta.created_at),
-                Some(parent_pt_len),
-            )?;
-            let promoted_meta_handle = op_registry.register_secret(promoted_meta);
+            let (promoted_parent_ct, rollback_parent_ct) = {
+                let res: Result<(Vec<u8>, Vec<u8>), DesktopError> = (|| {
+                    let (parent_orig_meta, parent_plaintext) =
+                        parent_dek_handle.with_lock(|key| {
+                            sealed_parent.open(key, parent_resource_id.as_str().as_bytes())
+                        })?;
+                    let parent_pt_handle = op_registry.register_secret(parent_plaintext);
+                    let rollback_meta_handle =
+                        op_registry.register_secret(parent_orig_meta.clone());
 
-            // Pre-seal promoted parent blob with fresh CSPRNG nonces (keeping same DEK, blob_name, resource_id).
-            let mut promoted_parent_ct = Vec::new();
-            parent_pt_handle.with_lock(|pt| {
-                let slice = pt.try_as_slice().map_err(DesktopError::from)?;
-                promoted_meta_handle.with_lock(|meta| {
-                    parent_dek_handle.with_lock(|key| {
-                        seal_blob_stream(
-                            &crypto_ws_id,
-                            &parent_blob_name,
-                            meta,
-                            parent_cipher,
-                            key,
-                            parent_resource_id.as_str().as_bytes(),
-                            DEFAULT_CHUNK_SIZE,
-                            Cursor::new(slice),
-                            &mut promoted_parent_ct,
-                        )
-                    })
-                })?;
-                Ok::<(), DesktopError>(())
-            })?;
-            promoted_meta_handle.purge_now();
+                    let parent_pt_len = parent_pt_handle.with_lock(|pt| {
+                        pt.try_as_slice()
+                            .map(|s| u64::try_from(s.len()).unwrap_or(u64::MAX))
+                            .map_err(DesktopError::from)
+                    })?;
+                    let mut promoted_meta = parent_orig_meta;
+                    "Readme.md".clone_into(&mut promoted_meta.original_filename);
+                    promoted_meta.virtual_path.clone_from(&promoted_readme_path);
+                    "text/markdown".clone_into(&mut promoted_meta.mime_hint);
+                    promoted_meta.record_revision(
+                        now.max(promoted_meta.modified_at)
+                            .max(promoted_meta.created_at),
+                        Some(parent_pt_len),
+                    )?;
+                    let promoted_meta_handle = op_registry.register_secret(promoted_meta);
+
+                    let mut promoted_ct = Vec::new();
+                    let mut rollback_ct = Vec::new();
+                    let seal_res = parent_pt_handle.with_lock(|pt| {
+                        let slice = pt.try_as_slice().map_err(DesktopError::from)?;
+                        promoted_meta_handle.with_lock(|meta| {
+                            parent_dek_handle.with_lock(|key| {
+                                seal_blob_stream(
+                                    &crypto_ws_id,
+                                    &parent_blob_name,
+                                    meta,
+                                    parent_cipher,
+                                    key,
+                                    parent_resource_id.as_str().as_bytes(),
+                                    DEFAULT_CHUNK_SIZE,
+                                    Cursor::new(slice),
+                                    &mut promoted_ct,
+                                )
+                            })
+                        })?;
+                        rollback_meta_handle.with_lock(|meta| {
+                            parent_dek_handle.with_lock(|key| {
+                                seal_blob_stream(
+                                    &crypto_ws_id,
+                                    &parent_blob_name,
+                                    meta,
+                                    parent_cipher,
+                                    key,
+                                    parent_resource_id.as_str().as_bytes(),
+                                    DEFAULT_CHUNK_SIZE,
+                                    Cursor::new(slice),
+                                    &mut rollback_ct,
+                                )
+                            })
+                        })?;
+                        Ok::<(), DesktopError>(())
+                    });
+                    promoted_meta_handle.purge_now();
+                    rollback_meta_handle.purge_now();
+                    parent_pt_handle.purge_now();
+                    seal_res?;
+                    Ok((promoted_ct, rollback_ct))
+                })();
+                parent_dek_handle.purge_now();
+                scrub_stack_frame();
+                res?
+            };
+
+            if let Some((pin_updates, pin_now)) = deferred_parent_pin_updates {
+                state.verify_workspace_mutation_continuity(
+                    active_session_id,
+                    initial_switch_epoch,
+                    initial_display_purge_epoch,
+                    initial_display_guard.as_ref(),
+                )?;
+                let persist_res =
+                    crate::verification_adapter::persist_verified_epoch_pins_blocking(
+                        state.session_store(),
+                        &core_ws_id,
+                        pin_updates,
+                        true,
+                        pin_now,
+                    )
+                    .await;
+                state.verify_workspace_mutation_continuity(
+                    active_session_id,
+                    initial_switch_epoch,
+                    initial_display_purge_epoch,
+                    initial_display_guard.as_ref(),
+                )?;
+                persist_res?;
+            }
 
             // Step C: Preserve restricted mode when promoting a restricted leaf page (never
             // leaking to general WKEK holders!), honoring server-authoritative
@@ -4670,45 +4810,48 @@ pub async fn wiki_create_subpage_inner(
                 || request.restricted
                 || !request.additional_recipient_users.is_empty();
 
-            let (subpage_recipients, surviving_collaborators) = if subpage_restricted {
-                if !parent_is_workspace_wrapped
-                    && parent_retrieved.active_recipient_user_ids.is_empty()
-                {
-                    return Err(DesktopError::CapabilityDenied(
-                        "cannot promote a restricted leaf page without server-authoritative recipient metadata (requires Admin/Owner permission on the restricted parent page to preserve all existing collaborators)"
-                            .to_owned(),
-                    ));
-                }
-                let mut tracked_collaborators: BTreeSet<String> = parent_retrieved
-                    .active_recipient_user_ids
-                    .iter()
-                    .cloned()
-                    .collect();
-                let caller_user_id = session_handle.with_lock(|s| s.user_id.clone());
-                tracked_collaborators.remove(&caller_user_id);
+            let (subpage_recipients, surviving_collaborators, _effective_require_pq) =
+                if subpage_restricted {
+                    if !parent_is_workspace_wrapped
+                        && parent_retrieved.active_recipient_user_ids.is_empty()
+                    {
+                        return Err(DesktopError::CapabilityDenied(
+                            "cannot promote a restricted leaf page without server-authoritative recipient metadata (requires Admin/Owner permission on the restricted parent page to preserve all existing collaborators)"
+                                .to_owned(),
+                        ));
+                    }
+                    let mut tracked_collaborators: BTreeSet<String> = parent_retrieved
+                        .active_recipient_user_ids
+                        .iter()
+                        .cloned()
+                        .collect();
+                    let caller_user_id = session_handle.with_lock(|s| s.user_id.clone());
+                    tracked_collaborators.remove(&caller_user_id);
 
-                collect_target_device_pubkeys_with_guard(
-                    state,
-                    &dpop_api,
-                    &session_handle,
-                    &core_ws_id,
-                    Some(&parent_resource_id),
-                    &device_id,
-                    &request.additional_recipient_users,
-                    &tracked_collaborators,
-                    || {
-                        state.verify_workspace_mutation_continuity(
-                            active_session_id,
-                            initial_switch_epoch,
-                            initial_display_purge_epoch,
-                            initial_display_guard.as_ref(),
-                        )
-                    },
-                )
-                .await?
-            } else {
-                (Vec::new(), BTreeSet::new())
-            };
+                    collect_target_device_pubkeys_with_guard(
+                        state,
+                        &dpop_api,
+                        &session_handle,
+                        &core_ws_id,
+                        Some(&parent_resource_id),
+                        &device_id,
+                        &request.additional_recipient_users,
+                        &tracked_collaborators,
+                        mctx.verified_authority.as_ref(),
+                        mctx.strict_pq_posture,
+                        || {
+                            state.verify_workspace_mutation_continuity(
+                                active_session_id,
+                                initial_switch_epoch,
+                                initial_display_purge_epoch,
+                                initial_display_guard.as_ref(),
+                            )
+                        },
+                    )
+                    .await?
+                } else {
+                    (Vec::new(), BTreeSet::new(), mctx.strict_pq_posture)
+                };
 
             // Step D: Encrypt new subpage strictly in memory with fresh DEK + fresh CSPRNG nonces.
             let subpage_resource_id = ResourceId::new(format!("res_{}", Uuid::new_v4()))?;
@@ -4776,7 +4919,7 @@ pub async fn wiki_create_subpage_inner(
                             cipher_suite,
                             1,
                             pk,
-                            false,
+                            mctx.strict_pq_posture,
                         )
                     })?;
                     envelopes.push(env);
@@ -4788,20 +4931,26 @@ pub async fn wiki_create_subpage_inner(
                     None,
                 )
             } else {
-                let wwd = sub_dek_buf_handle.with_lock(|dek| {
-                    mctx.wkek_buf_handle.with_lock(|wkek| {
-                        wrap_dek_with_workspace_key_for_server(
-                            dek,
-                            wkek,
-                            core_ws_id.as_str(),
-                            subpage_resource_id.as_str(),
-                            mctx.manifest_cipher,
-                            cipher_suite,
-                            mctx.wk_version,
-                            1,
-                        )
-                    })
-                })?;
+                let wwd = mctx.with_ephemeral_wkek_buf(
+                    resolved_keypair.handle(),
+                    &op_registry,
+                    state.keystore_memory_lock_policy(),
+                    |wkek| {
+                        sub_dek_buf_handle.with_lock(|dek| {
+                            wrap_dek_with_workspace_key_for_server(
+                                dek,
+                                wkek,
+                                core_ws_id.as_str(),
+                                subpage_resource_id.as_str(),
+                                mctx.manifest_cipher,
+                                cipher_suite,
+                                mctx.wk_version,
+                                1,
+                            )
+                            .map_err(DesktopError::from)
+                        })
+                    },
+                )?;
                 (
                     Vec::new(),
                     Some(wwd),
@@ -4861,8 +5010,8 @@ pub async fn wiki_create_subpage_inner(
                 drop(session_snapshot);
                 res
             };
-            resolved_keypair.release_if_ephemeral();
             if let Err(err) = create_sub_env_res {
+                resolved_keypair.release_if_ephemeral();
                 rollback_uncommitted_blob(
                     backend.as_ref(),
                     &subpage_blob_addr,
@@ -4880,6 +5029,7 @@ pub async fn wiki_create_subpage_inner(
                 initial_display_purge_epoch,
                 initial_display_guard.as_ref(),
             ) {
+                resolved_keypair.release_if_ephemeral();
                 rollback_uncommitted_blob(
                     backend.as_ref(),
                     &subpage_blob_addr,
@@ -4899,6 +5049,7 @@ pub async fn wiki_create_subpage_inner(
             {
                 Ok(meta) => meta,
                 Err(err) => {
+                    resolved_keypair.release_if_ephemeral();
                     rollback_uncommitted_blob(
                         backend.as_ref(),
                         &subpage_blob_addr,
@@ -4916,6 +5067,8 @@ pub async fn wiki_create_subpage_inner(
                 &op_registry,
                 &crypto_ws_id,
                 &mctx,
+                resolved_keypair.handle(),
+                state.keystore_memory_lock_policy(),
                 now,
                 |manifest| {
                     if manifest.entries.get(&leaf_path) != Some(&parent_blob_name) {
@@ -4959,42 +5112,20 @@ pub async fn wiki_create_subpage_inner(
                 },
             )
             .await;
+            resolved_keypair.release_if_ephemeral();
 
             let manifest_revision = match manifest_rev_res {
                 Ok(rev) => rev,
                 Err(err) => {
-                    // Best-effort compensating rollback of parent blob metadata + subpage blob.
-                    let mut restored_ct = Vec::new();
-                    let seal_restore_ok = parent_pt_handle.with_lock(|pt| {
-                        let Ok(slice) = pt.try_as_slice() else {
-                            return false;
-                        };
-                        rollback_meta_handle.with_lock(|meta| {
-                            parent_dek_handle.with_lock(|key| {
-                                seal_blob_stream(
-                                    &crypto_ws_id,
-                                    &parent_blob_name,
-                                    meta,
-                                    parent_cipher,
-                                    key,
-                                    parent_resource_id.as_str().as_bytes(),
-                                    DEFAULT_CHUNK_SIZE,
-                                    Cursor::new(slice),
-                                    &mut restored_ct,
-                                )
-                                .is_ok()
-                            })
-                        })
-                    });
-                    if seal_restore_ok {
-                        let _ = backend
-                            .put_blob_atomic(
-                                &parent_blob_addr,
-                                BlobStream::from_bytes(restored_ct),
-                                WriteCondition::IfMatch(promoted_parent_blob_meta.version),
-                            )
-                            .await;
-                    }
+                    // Best-effort compensating rollback using pre-sealed rollback ciphertext
+                    // (ZERO plaintext DEK/document held across `.await`).
+                    let _ = backend
+                        .put_blob_atomic(
+                            &parent_blob_addr,
+                            BlobStream::from_bytes(rollback_parent_ct),
+                            WriteCondition::IfMatch(promoted_parent_blob_meta.version),
+                        )
+                        .await;
                     rollback_uncommitted_blob(
                         backend.as_ref(),
                         &subpage_blob_addr,
@@ -5006,9 +5137,6 @@ pub async fn wiki_create_subpage_inner(
                 }
             };
 
-            parent_dek_handle.purge_now();
-            parent_pt_handle.purge_now();
-            rollback_meta_handle.purge_now();
             mctx.purge_now();
 
             // Step E5: Close & purge any stale open Rust document session for the promoted resource
@@ -5280,7 +5408,7 @@ pub async fn wiki_create_subpage(
     state: State<'_, Arc<DesktopAppState>>,
     request: CreateWikiSubpageRequest,
 ) -> Result<CreateWikiPageResponseDto, DesktopError> {
-    wiki_create_subpage_inner(state.inner().as_ref(), request).await
+    Box::pin(wiki_create_subpage_inner(state.inner().as_ref(), request)).await
 }
 
 /// Tauri IPC command: parses an active Markdown document session into a safe zero-XSS AST.

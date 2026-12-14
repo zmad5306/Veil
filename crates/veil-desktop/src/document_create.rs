@@ -43,7 +43,7 @@ use veil_cli::envelope_codec::{
     RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT, manifest_resource_attr_key,
     wrap_dek_with_workspace_key_for_server, wrap_file_dek_for_server,
 };
-use veil_cli::{CapabilityAccessMode, CliError, LocalSession, SecretText};
+use veil_cli::{CapabilityAccessMode, CliError, EpochVerificationMode, LocalSession, SecretText};
 use veil_core::{DeviceId, ResourceId, WorkspaceId, is_workspace_manifest_resource_id};
 use veil_crypto::{
     CipherSuite, DEFAULT_CHUNK_SIZE, DocumentMetadata, EncryptedWorkspaceManifest,
@@ -762,6 +762,16 @@ impl PreparedWorkspaceCreateSession {
             ));
         }
 
+        let backend_res = state.resolve_mounted_storage_backend(&core_ws_id).await;
+        state.verify_workspace_mutation_continuity(
+            active_session_id,
+            initial_switch_epoch,
+            initial_display_purge_epoch,
+            initial_display_guard.as_ref(),
+        )?;
+        state.ensure_fresh_step_up(active_session_id)?;
+        let backend = backend_res?;
+
         let mctx_opt = unlock_manifest_with_mode(
             state,
             &op_registry,
@@ -770,7 +780,18 @@ impl PreparedWorkspaceCreateSession {
             &storage_ws_id,
             &device_id,
             resolved_keypair.handle(),
+            Some(backend.as_ref()),
             Some(CapabilityAccessMode::Editable),
+            EpochVerificationMode::ActiveWrite { require_pq: false },
+            || {
+                state.verify_workspace_mutation_continuity(
+                    active_session_id,
+                    initial_switch_epoch,
+                    initial_display_purge_epoch,
+                    initial_display_guard.as_ref(),
+                )?;
+                state.ensure_fresh_step_up(active_session_id)
+            },
         )
         .await?;
 
@@ -789,18 +810,8 @@ impl PreparedWorkspaceCreateSession {
             ));
         };
 
-        let backend = state.resolve_mounted_storage_backend(&core_ws_id).await?;
-
-        state.verify_workspace_mutation_continuity(
-            active_session_id,
-            initial_switch_epoch,
-            initial_display_purge_epoch,
-            initial_display_guard.as_ref(),
-        )?;
-        state.ensure_fresh_step_up(active_session_id)?;
-
         let use_restricted = params.restricted || !params.additional_recipient_users.is_empty();
-        let (recipients, surviving_collaborators) = if use_restricted {
+        let (recipients, surviving_collaborators, _effective_require_pq) = if use_restricted {
             let empty_tracked = BTreeSet::new();
             let collected = collect_target_device_pubkeys_with_guard(
                 state,
@@ -811,6 +822,8 @@ impl PreparedWorkspaceCreateSession {
                 &device_id,
                 &params.additional_recipient_users,
                 &empty_tracked,
+                mctx.verified_authority.as_ref(),
+                mctx.strict_pq_posture,
                 || {
                     state.verify_workspace_mutation_continuity(
                         active_session_id,
@@ -831,7 +844,7 @@ impl PreparedWorkspaceCreateSession {
             state.ensure_fresh_step_up(active_session_id)?;
             collected
         } else {
-            (Vec::new(), BTreeSet::new())
+            (Vec::new(), BTreeSet::new(), mctx.strict_pq_posture)
         };
 
         Ok(Self {
@@ -885,12 +898,19 @@ impl PreparedWorkspaceCreateSession {
         // session never decrypts manifest entries or leaks path-existence `Conflict`.
         self.verify_continuity(state)?;
         let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
-        let manifest = self.mctx.wkek_handle.with_lock(|key| {
-            encrypted.open(&self.crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
-        })?;
-        let handle = self.op_registry.register_secret(manifest);
-        let cloned = handle.with_lock(|m| m.clone());
-        handle.purge_now();
+        let cloned = self.mctx.with_ephemeral_wkek_key(
+            self.resolved_keypair.handle(),
+            &self.op_registry,
+            state.keystore_memory_lock_policy(),
+            |key| {
+                let manifest =
+                    encrypted.open(&self.crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)?;
+                let handle = self.op_registry.register_secret(manifest);
+                let cloned = handle.with_lock(|m| m.clone());
+                handle.purge_now();
+                Ok(cloned)
+            },
+        )?;
         Ok(cloned)
     }
 
@@ -998,7 +1018,7 @@ impl PreparedWorkspaceCreateSession {
                         self.cipher_suite,
                         1,
                         pk,
-                        false,
+                        self.mctx.strict_pq_posture,
                     )
                 })?;
                 envelopes.push(env);
@@ -1010,20 +1030,26 @@ impl PreparedWorkspaceCreateSession {
                 None,
             ))
         } else {
-            let wwd = dek_buf_handle.with_lock(|dek| {
-                self.mctx.wkek_buf_handle.with_lock(|wkek| {
-                    wrap_dek_with_workspace_key_for_server(
-                        dek,
-                        wkek,
-                        self.core_ws_id.as_str(),
-                        resource_id.as_str(),
-                        self.mctx.manifest_cipher,
-                        self.cipher_suite,
-                        self.mctx.wk_version,
-                        1,
-                    )
-                })
-            })?;
+            let wwd = self.mctx.with_ephemeral_wkek_buf(
+                self.resolved_keypair.handle(),
+                &self.op_registry,
+                state.keystore_memory_lock_policy(),
+                |wkek| {
+                    dek_buf_handle.with_lock(|dek| {
+                        wrap_dek_with_workspace_key_for_server(
+                            dek,
+                            wkek,
+                            self.core_ws_id.as_str(),
+                            resource_id.as_str(),
+                            self.mctx.manifest_cipher,
+                            self.cipher_suite,
+                            self.mctx.wk_version,
+                            1,
+                        )
+                        .map_err(DesktopError::from)
+                    })
+                },
+            )?;
             Ok((
                 Vec::new(),
                 Some(wwd),
@@ -1127,6 +1153,8 @@ impl PreparedWorkspaceCreateSession {
             &self.op_registry,
             &self.crypto_ws_id,
             &self.mctx,
+            self.resolved_keypair.handle(),
+            state.keystore_memory_lock_policy(),
             now,
             |manifest| {
                 if manifest_has_case_insensitive_path(manifest, &input.virtual_path)
@@ -2683,26 +2711,45 @@ mod tests {
         let core_ws_id = WorkspaceId::new(format!("ws_{}", Uuid::new_v4())).unwrap();
         let storage_ws_id = core_ws_id.to_storage_id().unwrap();
         let crypto_ws_id = core_ws_id.to_crypto_id().unwrap();
-        let wkek_buf = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
-        let wkek_key = PayloadKey::from_secret_buffer(wkek_buf.try_clone().unwrap()).unwrap();
-        let wkek_handle = op_registry.register_secret(wkek_key);
-        let wkek_buf_handle = op_registry.register_secret(wkek_buf);
-        let wkek_probe = wkek_handle.clone();
+        let device_id = DeviceId::new("dev_unit_continuity").unwrap();
         let session_probe = session_handle.clone();
+        let test_kp = veil_cli::UnlockedDeviceKeypair::Classical(
+            veil_crypto::ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap(),
+        );
+        let test_kp_handle = op_registry.register_secret(test_kp);
+        let kp_probe = test_kp_handle.clone();
+        let dummy_env = veil_cli::WrappedKeyEnvelopeDto {
+            envelope_id: Uuid::new_v4(),
+            workspace_id: core_ws_id.as_str().to_owned(),
+            resource_id: veil_cli::WORKSPACE_MANIFEST_RESOURCE_ID.to_owned(),
+            recipient_user_id: "usr_unit".to_owned(),
+            recipient_device_id: device_id.as_str().to_owned(),
+            key_version: 1,
+            wrap_algorithm: "x25519-aes256gcm".to_owned(),
+            payload_cipher_suite: "aes-256-gcm".to_owned(),
+            ephemeral_public_key_b64: String::new(),
+            kem_ciphertext_b64: None,
+            nonce_b64: String::new(),
+            wrapped_key_ciphertext_b64: String::new(),
+            integrity_tag_b64: String::new(),
+            aad_context_b64: String::new(),
+            status: "active".to_owned(),
+            created_at: clock.now(),
+            revoked_at: None,
+        };
         let mctx = UnlockedManifestContext {
-            wkek_handle,
-            wkek_buf_handle,
+            core_ws_id: core_ws_id.clone(),
+            device_id: device_id.clone(),
+            manifest_envelope: dummy_env,
             wk_version: 1,
             manifest_addr: BlobAddress::new(
                 storage_ws_id.clone(),
                 BlobId::new(OpaqueBlobName::random().as_str()).unwrap(),
             ),
             manifest_cipher: CipherSuite::Aes256Gcm,
+            strict_pq_posture: false,
+            verified_authority: None,
         };
-        let test_kp = veil_cli::UnlockedDeviceKeypair::Classical(
-            veil_crypto::ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap(),
-        );
-        let test_kp_handle = op_registry.register_secret(test_kp);
         let prepared = PreparedWorkspaceCreateSession {
             op_registry,
             _purge_guard: purge_guard,
@@ -2715,7 +2762,7 @@ mod tests {
             initial_display_purge_epoch,
             initial_display_guard,
             session_handle,
-            device_id: DeviceId::new("dev_unit_continuity").unwrap(),
+            device_id,
             resolved_keypair: ResolvedDeviceKeypair::from_test_handle(test_kp_handle, true),
             mctx,
             backend: Arc::new(InMemoryBlobStore::new()),
@@ -2749,7 +2796,7 @@ mod tests {
             "expected SessionLocked even when the final file failed to read, got: {err:?}"
         );
         assert!(session_probe.is_purged());
-        assert!(wkek_probe.is_purged());
+        assert!(kp_probe.is_purged());
 
         server_handle.abort();
     }

@@ -20,7 +20,11 @@ use sqlx::{PgPool, Row as _};
 use subtle::ConstantTimeEq as _;
 use tokio::sync::RwLock;
 use uuid::Uuid;
-use veil_core::crypto::KeyWrapAlgorithm;
+use veil_core::crypto::{
+    CipherSuite, KeyWrapAlgorithm, RosterDeviceStatus, SigningAlgorithm, WkekWrapPosture,
+    verify_device_roster_transition, verify_wkek_epoch_commitment_transition,
+    verify_workspace_authority_transition,
+};
 use veil_core::storage::BlobId;
 use veil_core::{
     DeviceId, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, ResourceId, UserId,
@@ -55,6 +59,16 @@ use crate::policy::{
     WorkspaceRoleAssignment,
 };
 use crate::secret::{generate_opaque_token, hash_token};
+use crate::signed_rosters::{
+    AccountRootIdentityRecord, AppendDeviceRosterRequest, AppendDeviceRosterResult,
+    AppendWorkspaceAuthorityRequest, AppendWorkspaceAuthorityResult, DeviceRosterStatementRecord,
+    RegisterAccountRootRequest, RegisterAccountRootResult, ResetAccountRootRequest,
+    ResetAccountRootResult, WkekCommitmentSubmission, WkekEpochCommitmentRecord,
+    WorkspaceAuthorityStatementRecord, authority_role_to_workspace_role, ct_eq_32, ct_eq_slice,
+    map_authority_crypto_err, map_roster_crypto_err, map_wkek_crypto_err, pg_bytes_to_array,
+    pg_i64_to_u64, reconcile_genesis_roster_with_devices, reconcile_roster_transition_with_devices,
+    resolve_wkek_commitment_signer_vk, u64_to_pg_i64, verify_wkek_commitment_envelope_binding,
+};
 
 /// Abstract clock source enabling deterministic time-step and TTL testing.
 pub trait Clock: Send + Sync + fmt::Debug {
@@ -695,6 +709,7 @@ impl InMemoryIdentityStore {
         let key_vault = InMemoryKeyVaultStore::with_max_devices_per_user(max_devices_per_user);
         identity.link_key_vault(&key_vault);
         policy.link_key_vault(&key_vault);
+        policy.link_identity(&identity);
         (identity, policy, key_vault)
     }
 
@@ -1438,9 +1453,12 @@ const MIGRATION_0010_SQL: &str =
     include_str!("../migrations/0010_dpop_and_session_device_binding.sql");
 const MIGRATION_0011_SQL: &str =
     include_str!("../migrations/0011_stale_wkek_epoch_enforcement.sql");
+const MIGRATION_0012_SQL: &str =
+    include_str!("../migrations/0012_signed_rosters_and_workspace_authority.sql");
 
 /// Bounded retry cap for TOCTOU fixed-point workspace manifest discovery loops in
-/// `revoke_device_key` and `revoke_all_user_keys` (ADR-005 §3.4.1).
+/// `revoke_device_key`, `revoke_all_user_keys`, `revoke_account_and_all_keys`,
+/// `append_device_roster_statement`, and `reset_account_root_identity` (ADR-005 §3.4.1).
 const MAX_STALE_WKEK_DISCOVERY_RETRIES: usize = 16;
 
 const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
@@ -1471,6 +1489,11 @@ const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
         MIGRATION_0010_SQL,
     ),
     (11, "0011_stale_wkek_epoch_enforcement", MIGRATION_0011_SQL),
+    (
+        12,
+        "0012_signed_rosters_and_workspace_authority",
+        MIGRATION_0012_SQL,
+    ),
 ];
 
 /// Fixed PostgreSQL advisory transaction lock key serializing startup migrations
@@ -3042,6 +3065,16 @@ pub struct AtomicRoleRevocationRequest {
     pub now: DateTime<Utc>,
 }
 
+/// Outcome of an atomic workspace/resource role revocation, including the count of
+/// active workspace manifest envelopes atomically revoked inside the same transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtomicRoleRevocationOutcome {
+    /// `true` iff at least one active role binding was mutated.
+    pub revoked: bool,
+    /// Number of active manifest envelopes atomically revoked under the workspace lock.
+    pub revoked_manifest_envelopes: u64,
+}
+
 #[async_trait]
 pub trait PolicyStore: Send + Sync + fmt::Debug {
     /// Assigns or updates an RBAC role binding (clearing any prior `revoked_at`).
@@ -3101,7 +3134,19 @@ pub trait PolicyStore: Send + Sync + fmt::Debug {
     async fn revoke_role_assignment_atomic(
         &self,
         req: AtomicRoleRevocationRequest,
-    ) -> Result<bool, ServerError>;
+    ) -> Result<bool, ServerError> {
+        Ok(self
+            .revoke_role_assignment_atomic_with_envelope_count(req)
+            .await?
+            .revoked)
+    }
+
+    /// Same atomic role revocation as [`Self::revoke_role_assignment_atomic`], additionally
+    /// returning the count of active manifest envelopes atomically revoked inside the transaction.
+    async fn revoke_role_assignment_atomic_with_envelope_count(
+        &self,
+        req: AtomicRoleRevocationRequest,
+    ) -> Result<AtomicRoleRevocationOutcome, ServerError>;
 
     /// Creates a new validated ABAC rule. Fails with `RULE_ALREADY_EXISTS` on duplicate `rule_id`.
     async fn create_abac_rule(&self, rule: AbacRule) -> Result<AbacRule, ServerError>;
@@ -3136,6 +3181,37 @@ pub trait PolicyStore: Send + Sync + fmt::Debug {
         workspace_id: &WorkspaceId,
         rules: Vec<AbacRule>,
     ) -> Result<Vec<AbacRule>, ServerError>;
+
+    /// Returns `true` iff at least one signed `WorkspaceAuthorityStatement` exists for `workspace_id`.
+    async fn has_workspace_authority(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<bool, ServerError>;
+
+    /// Lists signed `WorkspaceAuthorityStatement` records for `workspace_id` ordered by
+    /// `authority_seq ASC`, optionally returning only statements with `authority_seq > since`.
+    async fn list_workspace_authority_statements(
+        &self,
+        workspace_id: &WorkspaceId,
+        since_authority_seq: Option<u64>,
+    ) -> Result<Vec<WorkspaceAuthorityStatementRecord>, ServerError>;
+
+    /// Atomically verifies and appends a signed `WorkspaceAuthorityStatement` under the
+    /// workspace role lock (`L1`), synchronizes workspace-level `workspace_roles`, revokes
+    /// active envelopes of removed members, and marks the workspace manifest `stale` if any
+    /// member was removed.
+    async fn append_workspace_authority_statement(
+        &self,
+        req: AppendWorkspaceAuthorityRequest,
+    ) -> Result<AppendWorkspaceAuthorityResult, ServerError>;
+
+    /// Returns `true` iff `user_id` appeared as a member in ANY signed
+    /// `WorkspaceAuthorityStatement[1..N]` for `workspace_id` (ADR-005 §3.2.3).
+    async fn user_appeared_in_workspace_authority_history(
+        &self,
+        workspace_id: &WorkspaceId,
+        user_id: &UserId,
+    ) -> Result<bool, ServerError>;
 
     /// Returns the underlying [`InMemoryPolicyStore`] when backed by the in-memory
     /// backend so [`crate::http::AppState`] can wire atomic Level 1 -> Level 2 store parity.
@@ -3443,6 +3519,100 @@ pub trait KeyVaultStore: Send + Sync + fmt::Debug {
         active_only: bool,
     ) -> Result<Vec<WorkspaceWrappedDekRecord>, ServerError>;
 
+    /// Looks up a user's `account_root_identities` record, if initialized.
+    async fn find_account_root_identity(
+        &self,
+        user_id: &UserId,
+    ) -> Result<Option<AccountRootIdentityRecord>, ServerError>;
+
+    /// Atomically registers a user's initial root signing identity (`root_generation = 1`)
+    /// and genesis `DeviceRosterStatement[1, 1]`.
+    async fn register_account_root_identity(
+        &self,
+        req: RegisterAccountRootRequest,
+    ) -> Result<RegisterAccountRootResult, ServerError>;
+
+    /// Atomically verifies and appends a `DeviceRosterStatement`, activates newly approved
+    /// devices, revokes removed devices (with sessions/step-up/envelopes cascade + stale-WKEK
+    /// transition and 16-attempt TOCTOU retry), and enforces ADR-005 §3.3.3 scoped
+    /// `pending_approval` `DPoP` recovery-activation binding strictly on commit.
+    async fn append_device_roster_statement(
+        &self,
+        req: AppendDeviceRosterRequest,
+    ) -> Result<AppendDeviceRosterResult, ServerError>;
+
+    /// Atomically performs admin break-glass root identity reset (`L2 -> L3b -> L4 -> L5`
+    /// with 16-attempt TOCTOU retry): revokes all active & pending devices, sessions,
+    /// step-up assertions, and wrapped envelopes, marks affected manifests `stale`,
+    /// increments `root_generation`, resets `current_roster_seq = 0`, and preserves historical
+    /// roster chains read-only.
+    async fn reset_account_root_identity(
+        &self,
+        req: ResetAccountRootRequest,
+    ) -> Result<ResetAccountRootResult, ServerError>;
+
+    /// Lists persisted `DeviceRosterStatement` records for `user_id` ordered by
+    /// `(root_generation ASC, roster_seq ASC)`, optionally filtered by `root_generation`
+    /// and `roster_seq > since_roster_seq`.
+    async fn list_device_roster_statements(
+        &self,
+        user_id: &UserId,
+        root_generation: Option<u64>,
+        since_roster_seq: Option<u64>,
+    ) -> Result<Vec<DeviceRosterStatementRecord>, ServerError>;
+
+    /// Looks up a `WkekEpochCommitment` for `workspace_id` at `wk_version` (or the workspace
+    /// manifest's current `wk_version` when `wk_version` is `None`).
+    async fn find_wkek_epoch_commitment(
+        &self,
+        workspace_id: &WorkspaceId,
+        wk_version: Option<u32>,
+    ) -> Result<Option<WkekEpochCommitmentRecord>, ServerError>;
+
+    /// Atomically verifies and persists a standalone `WkekEpochCommitment` for the workspace
+    /// manifest's current `wk_version`.
+    async fn store_wkek_epoch_commitment(
+        &self,
+        workspace_id: &WorkspaceId,
+        submission: WkekCommitmentSubmission,
+    ) -> Result<WkekEpochCommitmentRecord, ServerError>;
+
+    /// Atomically creates a new opaque resource, persists its initial wrapped envelopes, and
+    /// optionally verifies and persists an inline `WkekEpochCommitment` (enforcing
+    /// `409 WKEK_COMMITMENT_REQUIRED` when `require_signed_rosters == true` on manifests).
+    async fn create_resource_with_envelopes_and_commitment(
+        &self,
+        resource: OpaqueResourceRecord,
+        envelopes: Vec<WrappedKeyEnvelopeRecord>,
+        commitment: Option<WkekCommitmentSubmission>,
+        require_signed_rosters: bool,
+    ) -> Result<
+        (
+            OpaqueResourceRecord,
+            Vec<WrappedKeyEnvelopeRecord>,
+            Option<WkekEpochCommitmentRecord>,
+        ),
+        ServerError,
+    >;
+
+    /// Atomically rotates a resource's key version and wrapped envelopes, optionally verifying
+    /// and persisting an inline `WkekEpochCommitment` in the same transaction (enforcing
+    /// `409 WKEK_COMMITMENT_REQUIRED` when `require_signed_rosters == true` on manifests).
+    #[allow(clippy::too_many_arguments)]
+    async fn rotate_resource_keys_with_commitment(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: BlobId,
+        new_key_version: u32,
+        expected_current_key_version: Option<u32>,
+        new_envelopes: Vec<WrappedKeyEnvelopeRecord>,
+        strict_pq: bool,
+        commitment: Option<WkekCommitmentSubmission>,
+        require_signed_rosters: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(KeyRotationResult, Option<WkekEpochCommitmentRecord>), ServerError>;
+
     /// Returns the underlying [`InMemoryKeyVaultStore`] when backed by the in-memory
     /// backend so [`crate::http::AppState`] can wire atomic Level 4 -> Level 5 store parity.
     #[doc(hidden)]
@@ -3482,6 +3652,8 @@ struct MemoryPolicyState {
     roles: HashMap<(String, String, String), WorkspaceRoleAssignment>,
     /// Key: `(workspace_id, rule_id)`
     rules: HashMap<(String, Uuid), AbacRule>,
+    /// Key: `workspace_id`, ordered by `authority_seq ASC` (1, 2, ...).
+    authority_statements: HashMap<String, Vec<WorkspaceAuthorityStatementRecord>>,
 }
 
 /// Thread-safe in-memory [`PolicyStore`] for deterministic unit & integration tests.
@@ -3489,6 +3661,7 @@ struct MemoryPolicyState {
 pub struct InMemoryPolicyStore {
     state: Arc<RwLock<MemoryPolicyState>>,
     linked_key_vault: std::sync::RwLock<Option<Weak<RwLock<MemoryKeyVaultState>>>>,
+    linked_identity: std::sync::RwLock<Option<Weak<RwLock<MemoryState>>>>,
 }
 
 impl InMemoryPolicyStore {
@@ -3512,8 +3685,26 @@ impl InMemoryPolicyStore {
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&self.state));
     }
 
+    /// Links this policy store with `identity` using a `Weak` handle so signed workspace
+    /// authority transitions can verify member account existence strictly in
+    /// `Policy -> KeyVault -> Identity` Lock DAG order.
+    pub fn link_identity(&self, identity: &InMemoryIdentityStore) {
+        *self
+            .linked_identity
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&identity.state));
+    }
+
     fn linked_key_vault_state(&self) -> Option<Arc<RwLock<MemoryKeyVaultState>>> {
         self.linked_key_vault
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
+
+    fn linked_identity_state(&self) -> Option<Arc<RwLock<MemoryState>>> {
+        self.linked_identity
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
@@ -3585,6 +3776,17 @@ impl PolicyStore for InMemoryPolicyStore {
         }
 
         let mut guard = self.state.write().await;
+        if req.assignment.resource_id.is_none()
+            && guard
+                .authority_statements
+                .get(req.assignment.workspace_id.as_str())
+                .is_some_and(|stmts| !stmts.is_empty())
+        {
+            return Err(ServerError::Conflict {
+                code: "SIGNED_AUTHORITY_REQUIRED",
+                message: "workspace has a signed authority chain; mutate workspace-level membership via POST /v1/workspaces/{workspace_id}/authority".to_owned(),
+            });
+        }
         if !req.actor_is_global_admin {
             let grantor_key = (
                 req.assignment.workspace_id.as_str().to_owned(),
@@ -3787,10 +3989,10 @@ impl PolicyStore for InMemoryPolicyStore {
         Ok(false)
     }
 
-    async fn revoke_role_assignment_atomic(
+    async fn revoke_role_assignment_atomic_with_envelope_count(
         &self,
         req: AtomicRoleRevocationRequest,
-    ) -> Result<bool, ServerError> {
+    ) -> Result<AtomicRoleRevocationOutcome, ServerError> {
         if req.workspace_only && req.resource_id.is_some() {
             return Err(ServerError::BadRequest {
                 code: "INVALID_REVOKE_SCOPE",
@@ -3809,6 +4011,17 @@ impl PolicyStore for InMemoryPolicyStore {
         }
 
         let mut guard = self.state.write().await;
+        if req.resource_id.is_none()
+            && guard
+                .authority_statements
+                .get(req.workspace_id.as_str())
+                .is_some_and(|stmts| !stmts.is_empty())
+        {
+            return Err(ServerError::Conflict {
+                code: "SIGNED_AUTHORITY_REQUIRED",
+                message: "workspace has a signed authority chain; mutate workspace-level membership via POST /v1/workspaces/{workspace_id}/authority".to_owned(),
+            });
+        }
         if !req.actor_is_global_admin {
             let grantor_key = (
                 req.workspace_id.as_str().to_owned(),
@@ -3949,10 +4162,23 @@ impl PolicyStore for InMemoryPolicyStore {
             }
         };
 
-        // Level 1 (Policy.write) -> Level 2 (KeyVault.write): atomically mark workspace WKEK stale
-        // iff a workspace-level (`resource_id = None`) role binding was actually revoked.
+        // Level 1 (Policy.write) -> Level 2 (KeyVault.write): atomically revoke active manifest
+        // envelopes for the removed member and mark workspace WKEK stale iff a workspace-level
+        // (`resource_id = None`) role binding was actually revoked.
+        let mut revoked_manifest_envelopes = 0u64;
         if revoked_workspace_level && let Some(kv_state) = self.linked_key_vault_state() {
             let mut kv_guard = kv_state.write().await;
+            for env in kv_guard.envelopes.values_mut() {
+                if env.workspace_id == req.workspace_id
+                    && is_workspace_manifest_resource_id(env.resource_id.as_str())
+                    && env.recipient_user_id == req.target_user_id
+                    && env.status == WrappedEnvelopeStatus::Active
+                {
+                    env.status = WrappedEnvelopeStatus::Revoked;
+                    env.revoked_at = Some(req.now);
+                    revoked_manifest_envelopes += 1;
+                }
+            }
             let _ = mark_workspace_manifest_stale_mem(
                 &mut kv_guard,
                 &req.workspace_id,
@@ -3961,7 +4187,10 @@ impl PolicyStore for InMemoryPolicyStore {
             );
         }
 
-        Ok(revoked_any)
+        Ok(AtomicRoleRevocationOutcome {
+            revoked: revoked_any,
+            revoked_manifest_envelopes,
+        })
     }
 
     async fn create_abac_rule(&self, rule: AbacRule) -> Result<AbacRule, ServerError> {
@@ -4080,6 +4309,378 @@ impl PolicyStore for InMemoryPolicyStore {
         sort_rules_deterministically(&mut sorted);
         Ok(sorted)
     }
+
+    async fn has_workspace_authority(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<bool, ServerError> {
+        let guard = self.state.read().await;
+        Ok(guard
+            .authority_statements
+            .get(workspace_id.as_str())
+            .is_some_and(|v| !v.is_empty()))
+    }
+
+    async fn list_workspace_authority_statements(
+        &self,
+        workspace_id: &WorkspaceId,
+        since_authority_seq: Option<u64>,
+    ) -> Result<Vec<WorkspaceAuthorityStatementRecord>, ServerError> {
+        let since = since_authority_seq.unwrap_or(0);
+        let _ = u64_to_pg_i64(since, "since_authority_seq")?;
+        let guard = self.state.read().await;
+        let out = guard
+            .authority_statements
+            .get(workspace_id.as_str())
+            .map(|list| {
+                list.iter()
+                    .filter(|s| s.authority_seq > since)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(out)
+    }
+
+    async fn append_workspace_authority_statement(
+        &self,
+        req: AppendWorkspaceAuthorityRequest,
+    ) -> Result<AppendWorkspaceAuthorityResult, ServerError> {
+        // Strict InMemory Lock DAG: Policy (L1) -> KeyVault (L2/L4/L5) -> Identity (L3b).
+        let mut guard = self.state.write().await;
+        let kv_state = self.linked_key_vault_state().ok_or_else(|| {
+            ServerError::Internal(
+                "append_workspace_authority_statement requires linked InMemoryKeyVaultStore"
+                    .to_owned(),
+            )
+        })?;
+        let mut kv_guard = kv_state.write().await;
+        let id_state = self.linked_identity_state().ok_or_else(|| {
+            ServerError::Internal(
+                "append_workspace_authority_statement requires linked InMemoryIdentityStore"
+                    .to_owned(),
+            )
+        })?;
+        let id_guard = id_state.read().await;
+
+        let caller_acct = id_guard
+            .accounts_by_id
+            .get(req.caller_user_id.as_str())
+            .ok_or_else(|| ServerError::NotFound("caller account not found".to_owned()))?;
+        if caller_acct.status != AccountStatus::Active {
+            return Err(ServerError::AccountInactive {
+                status: caller_acct.status,
+            });
+        }
+
+        let existing_prev = guard
+            .authority_statements
+            .get(req.workspace_id.as_str())
+            .and_then(|v| v.last())
+            .cloned();
+
+        let prev_stmt = match existing_prev.as_ref() {
+            Some(prev_rec) => Some(prev_rec.to_statement()?),
+            None => None,
+        };
+
+        if prev_stmt.is_none() && req.statement.authority_seq != 1 {
+            return Err(ServerError::Conflict {
+                code: "AUTHORITY_SEQUENCE_CONFLICT",
+                message: format!(
+                    "expected genesis authority_seq 1, got {}",
+                    req.statement.authority_seq
+                ),
+            });
+        }
+
+        // Verify caller's active registered root identity matches `signer_root_pk` for ALL
+        // authority_seq >= 1 (blocking post-root-reset revoked RSK authority mutations).
+        let caller_root = kv_guard
+            .account_root_identities
+            .get(req.caller_user_id.as_str())
+            .ok_or_else(|| ServerError::NotFoundCoded {
+                code: "ROOT_IDENTITY_NOT_FOUND",
+                message: "caller must register a root signing identity before updating workspace authority".to_owned(),
+            })?;
+        if !ct_eq_slice(
+            &caller_root.root_signing_pk_ed25519,
+            &req.statement.signer_root_pk,
+        ) {
+            return Err(ServerError::BadRequest {
+                code: "WORKSPACE_AUTHORITY_INVALID",
+                message: "signer_root_pk does not match caller's active registered root identity"
+                    .to_owned(),
+            });
+        }
+
+        if prev_stmt.is_none() {
+            // H-1: Anti-hijack & cross-user enumeration guard on genesis `authority_seq == 1`.
+            let caller_is_existing_owner = guard.roles.values().any(|r| {
+                r.workspace_id == req.workspace_id
+                    && r.resource_id.is_none()
+                    && r.revoked_at.is_none()
+                    && r.user_id == req.caller_user_id
+                    && r.role == WorkspaceRole::Owner
+            });
+            if !caller_is_existing_owner {
+                let has_any_roles = guard
+                    .roles
+                    .values()
+                    .any(|r| r.workspace_id == req.workspace_id);
+                let has_any_abac_rules = guard
+                    .rules
+                    .keys()
+                    .any(|(ws, _)| ws == req.workspace_id.as_str());
+                let has_any_resources = kv_guard
+                    .resources
+                    .keys()
+                    .any(|(ws, _)| ws == req.workspace_id.as_str());
+                if has_any_roles || has_any_abac_rules || has_any_resources {
+                    return Err(ServerError::Forbidden(
+                        "only an existing active workspace owner may initialize genesis workspace authority on a pre-existing workspace"
+                            .to_owned(),
+                    ));
+                }
+                if req.statement.members.len() != 1
+                    || req.statement.members[0].user_id != req.caller_user_id.as_str()
+                    || authority_role_to_workspace_role(req.statement.members[0].role)
+                        != WorkspaceRole::Owner
+                {
+                    return Err(ServerError::Forbidden(
+                        "brand-new self-service genesis workspace authority may only list the caller as Owner; add additional members in a subsequent authority_seq"
+                            .to_owned(),
+                    ));
+                }
+            }
+
+            // ADR-005 §3.2.1 rule 2: genesis_wk_version == 1 for brand-new workspaces,
+            // or `current_key_version + 1` for pre-ADR-005 migrated workspaces.
+            let existing_manifest = find_workspace_manifest_mem(&kv_guard, &req.workspace_id);
+            let has_prior_commitments = kv_guard
+                .wkek_epoch_commitments
+                .keys()
+                .any(|(ws, _)| ws == req.workspace_id.as_str());
+            if has_prior_commitments {
+                return Err(ServerError::BadRequest {
+                    code: "WORKSPACE_AUTHORITY_INVALID",
+                    message: "workspace already has WKEK epoch commitments".to_owned(),
+                });
+            }
+            let expected_genesis_wk_version = match existing_manifest {
+                Some(manifest) => manifest.current_key_version.checked_add(1).ok_or_else(|| {
+                    ServerError::BadRequest {
+                        code: "WORKSPACE_AUTHORITY_INVALID",
+                        message: "workspace manifest key_version overflow".to_owned(),
+                    }
+                })?,
+                None => 1,
+            };
+            if req.statement.genesis_wk_version != expected_genesis_wk_version {
+                return Err(ServerError::BadRequest {
+                    code: "WORKSPACE_AUTHORITY_INVALID",
+                    message: format!(
+                        "expected genesis_wk_version {expected_genesis_wk_version}, got {}",
+                        req.statement.genesis_wk_version
+                    ),
+                });
+            }
+        }
+
+        let computed_hash =
+            verify_workspace_authority_transition(prev_stmt.as_ref(), &req.statement)
+                .map_err(map_authority_crypto_err)?;
+        if !ct_eq_32(&computed_hash, &req.statement_hash) {
+            return Err(ServerError::Internal(
+                "workspace authority statement hash mismatch".to_owned(),
+            ));
+        }
+
+        // H-1: Validate non-caller members atomically with uniform 400 WORKSPACE_AUTHORITY_INVALID
+        // (no 404 account-existence oracle, no unverified dummy-RPK injection).
+        let prev_member_pks: HashMap<&str, &[u8]> = prev_stmt
+            .as_ref()
+            .map(|p| {
+                p.members
+                    .iter()
+                    .map(|m| (m.user_id.as_str(), m.member_root_pk.as_slice()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for member in &req.statement.members {
+            if member.user_id == req.caller_user_id.as_str() {
+                continue;
+            }
+            let is_new_or_rpk_changed = prev_member_pks
+                .get(member.user_id.as_str())
+                .is_none_or(|prev_pk| !ct_eq_slice(prev_pk, &member.member_root_pk));
+            let acct_opt = id_guard.accounts_by_id.get(member.user_id.as_str());
+            if is_new_or_rpk_changed {
+                let is_active = acct_opt.is_some_and(|a| a.status == AccountStatus::Active);
+                let rpk_matches = kv_guard
+                    .account_root_identities
+                    .get(member.user_id.as_str())
+                    .is_some_and(|root| {
+                        ct_eq_slice(&root.root_signing_pk_ed25519, &member.member_root_pk)
+                    });
+                if !is_active || !rpk_matches {
+                    return Err(ServerError::BadRequest {
+                        code: "WORKSPACE_AUTHORITY_INVALID",
+                        message: "one or more workspace authority members are invalid or do not match an active registered root identity"
+                            .to_owned(),
+                    });
+                }
+            } else if acct_opt.is_none() {
+                return Err(ServerError::BadRequest {
+                    code: "WORKSPACE_AUTHORITY_INVALID",
+                    message: "one or more workspace authority members are invalid or do not match an active registered root identity"
+                        .to_owned(),
+                });
+            }
+        }
+
+        let issued_at = DateTime::from_timestamp(req.statement.issued_at, 0).ok_or_else(|| {
+            ServerError::BadRequest {
+                code: "WORKSPACE_AUTHORITY_INVALID",
+                message: "issued_at timestamp out of range".to_owned(),
+            }
+        })?;
+
+        let record = WorkspaceAuthorityStatementRecord {
+            workspace_id: req.workspace_id.clone(),
+            authority_seq: req.statement.authority_seq,
+            genesis_wk_version: req.statement.genesis_wk_version,
+            prev_hash: req.statement.prev_hash,
+            authority_statement_hash: req.statement_hash,
+            signer_user_id: req.caller_user_id.clone(),
+            canonical_payload: req.canonical_payload,
+            signature_algorithm: req.statement.signature_algorithm,
+            signature: *req.statement.signature.as_bytes(),
+            pq_signature: req.statement.pq_signature.clone(),
+            issued_at,
+            recorded_at: req.now,
+        };
+
+        // Determine removed workspace-level members BEFORE updating `workspace_roles`,
+        // then cascade-revoke ALL active roles (workspace + resource-scoped) for removed members (H-2).
+        let new_member_ids: HashSet<&str> = req
+            .statement
+            .members
+            .iter()
+            .map(|m| m.user_id.as_str())
+            .collect();
+        let mut removed_user_id_strings: BTreeSet<String> = BTreeSet::new();
+        for binding in guard.roles.values_mut() {
+            if binding.workspace_id == req.workspace_id
+                && binding.resource_id.is_none()
+                && binding.revoked_at.is_none()
+                && !new_member_ids.contains(binding.user_id.as_str())
+            {
+                binding.revoked_at = Some(req.now);
+                removed_user_id_strings.insert(binding.user_id.as_str().to_owned());
+            }
+        }
+        if !removed_user_id_strings.is_empty() {
+            for binding in guard.roles.values_mut() {
+                if binding.workspace_id == req.workspace_id
+                    && binding.revoked_at.is_none()
+                    && removed_user_id_strings.contains(binding.user_id.as_str())
+                {
+                    binding.revoked_at = Some(req.now);
+                }
+            }
+        }
+
+        // Upsert every active member from the signed authority statement into workspace_roles.
+        for member in &req.statement.members {
+            let member_uid = UserId::new(member.user_id.clone())?;
+            let key = (
+                req.workspace_id.as_str().to_owned(),
+                role_scope_sentinel(None),
+                member.user_id.clone(),
+            );
+            guard.roles.insert(
+                key,
+                WorkspaceRoleAssignment {
+                    workspace_id: req.workspace_id.clone(),
+                    resource_id: None,
+                    user_id: member_uid,
+                    role: authority_role_to_workspace_role(member.role),
+                    granted_by: req.caller_user_id.clone(),
+                    granted_at: req.now,
+                    revoked_at: None,
+                },
+            );
+        }
+
+        guard
+            .authority_statements
+            .entry(req.workspace_id.as_str().to_owned())
+            .or_default()
+            .push(record.clone());
+
+        drop(id_guard);
+
+        // Revoke active envelopes for removed members in this workspace and mark manifest stale.
+        let mut revoked_envelopes = 0u64;
+        let mut wkek_marked_stale = false;
+        if !removed_user_id_strings.is_empty() {
+            for env in kv_guard.envelopes.values_mut() {
+                if env.workspace_id == req.workspace_id
+                    && env.status == WrappedEnvelopeStatus::Active
+                    && removed_user_id_strings.contains(env.recipient_user_id.as_str())
+                {
+                    env.status = WrappedEnvelopeStatus::Revoked;
+                    env.revoked_at = Some(req.now);
+                    revoked_envelopes += 1;
+                }
+            }
+            if mark_workspace_manifest_stale_mem(
+                &mut kv_guard,
+                &req.workspace_id,
+                WKEK_STALE_REASON_MEMBER_ROLE_REVOKED,
+                req.now,
+            ) {
+                wkek_marked_stale = true;
+            }
+        }
+
+        let removed_user_ids = removed_user_id_strings
+            .into_iter()
+            .map(|uid| UserId::new(uid).map_err(ServerError::from))
+            .collect::<Result<Vec<_>, _>>()?;
+        let affected_stale_workspace_ids = if wkek_marked_stale {
+            vec![req.workspace_id]
+        } else {
+            Vec::new()
+        };
+
+        Ok(AppendWorkspaceAuthorityResult {
+            statement: record,
+            removed_user_ids,
+            revoked_envelopes,
+            wkek_marked_stale,
+            affected_stale_workspace_ids,
+        })
+    }
+
+    async fn user_appeared_in_workspace_authority_history(
+        &self,
+        workspace_id: &WorkspaceId,
+        user_id: &UserId,
+    ) -> Result<bool, ServerError> {
+        let guard = self.state.read().await;
+        let Some(stmts) = guard.authority_statements.get(workspace_id.as_str()) else {
+            return Ok(false);
+        };
+        for rec in stmts {
+            let stmt = rec.to_statement()?;
+            if stmt.members.iter().any(|m| m.user_id == user_id.as_str()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -4091,6 +4692,12 @@ struct MemoryKeyVaultState {
     envelopes: HashMap<Uuid, WrappedKeyEnvelopeRecord>,
     /// Key: `wrapped_dek_id`
     workspace_wrapped_deks: HashMap<Uuid, WorkspaceWrappedDekRecord>,
+    /// Key: `user_id`
+    account_root_identities: HashMap<String, AccountRootIdentityRecord>,
+    /// Key: `(user_id, root_generation)`, ordered by `roster_seq ASC` (1, 2, ...).
+    device_roster_statements: HashMap<(String, u64), Vec<DeviceRosterStatementRecord>>,
+    /// Key: `(workspace_id, wk_version)`
+    wkek_epoch_commitments: HashMap<(String, u32), WkekEpochCommitmentRecord>,
 }
 
 /// Thread-safe in-memory [`KeyVaultStore`] enforcing identical uniqueness,
@@ -4195,6 +4802,194 @@ fn mark_workspace_manifest_stale_mem(
         return true;
     }
     false
+}
+
+fn find_workspace_manifest_mem<'a>(
+    state: &'a MemoryKeyVaultState,
+    workspace_id: &WorkspaceId,
+) -> Option<&'a OpaqueResourceRecord> {
+    let ws = workspace_id.as_str();
+    state
+        .resources
+        .get(&(ws.to_owned(), WORKSPACE_MANIFEST_RESOURCE_ID.to_owned()))
+        .or_else(|| {
+            state.resources.get(&(
+                ws.to_owned(),
+                LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID.to_owned(),
+            ))
+        })
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_and_build_wkek_commitment_mem(
+    policy: &MemoryPolicyState,
+    kv: &MemoryKeyVaultState,
+    workspace_id: &WorkspaceId,
+    target_wk_version: u32,
+    active_envelopes: &[WrappedKeyEnvelopeRecord],
+    submission: &WkekCommitmentSubmission,
+) -> Result<WkekEpochCommitmentRecord, ServerError> {
+    let c = &submission.commitment;
+    if c.workspace_id != workspace_id.as_str() {
+        return Err(ServerError::BadRequest {
+            code: "WKEK_COMMITMENT_INVALID",
+            message: "WKEK commitment workspace_id does not match target workspace".to_owned(),
+        });
+    }
+    if c.signer_user_id != submission.caller_user_id.as_str() {
+        return Err(ServerError::Forbidden(
+            "WKEK commitment signer_user_id must match authenticated caller".to_owned(),
+        ));
+    }
+    if c.wk_version != target_wk_version {
+        return Err(ServerError::Conflict {
+            code: "WKEK_COMMITMENT_CONFLICT",
+            message: format!(
+                "WKEK commitment wk_version {} does not match target manifest key_version {target_wk_version}",
+                c.wk_version
+            ),
+        });
+    }
+    if kv
+        .wkek_epoch_commitments
+        .contains_key(&(workspace_id.as_str().to_owned(), c.wk_version))
+    {
+        return Err(ServerError::Conflict {
+            code: "WKEK_COMMITMENT_CONFLICT",
+            message: format!(
+                "a WKEK epoch commitment already exists for workspace `{workspace_id}` wk_version {}",
+                c.wk_version
+            ),
+        });
+    }
+
+    let authority_list = policy
+        .authority_statements
+        .get(workspace_id.as_str())
+        .filter(|list| !list.is_empty())
+        .ok_or_else(|| ServerError::Conflict {
+            code: "SIGNED_AUTHORITY_REQUIRED",
+            message: "workspace must have a signed authority chain before committing WKEK epochs"
+                .to_owned(),
+        })?;
+    let genesis_wk_version = authority_list[0].genesis_wk_version;
+    let authority_rec = authority_list
+        .iter()
+        .find(|s| s.authority_seq == c.authority_seq)
+        .ok_or_else(|| ServerError::BadRequest {
+            code: "WKEK_COMMITMENT_INVALID",
+            message: format!(
+                "referenced workspace authority_seq {} not found",
+                c.authority_seq
+            ),
+        })?;
+    let authority_stmt = authority_rec.to_statement()?;
+    let latest_authority_rec = authority_list.last().ok_or_else(|| ServerError::Conflict {
+        code: "SIGNED_AUTHORITY_REQUIRED",
+        message: "workspace must have a signed authority chain before committing WKEK epochs"
+            .to_owned(),
+    })?;
+    let latest_authority_stmt = latest_authority_rec.to_statement()?;
+    let signer_root = kv.account_root_identities.get(c.signer_user_id.as_str());
+
+    let (signer_roster_at_seq, signer_latest_roster, signer_db_device) = if c.signer_roster_seq >= 1
+    {
+        let roster_at_seq = kv
+            .device_roster_statements
+            .get(&(c.signer_user_id.clone(), c.signer_root_generation))
+            .and_then(|list| list.iter().find(|r| r.roster_seq == c.signer_roster_seq))
+            .map(DeviceRosterStatementRecord::to_statement)
+            .transpose()?;
+        let latest_roster = kv
+            .device_roster_statements
+            .get(&(c.signer_user_id.clone(), c.signer_root_generation))
+            .and_then(|list| list.last())
+            .map(DeviceRosterStatementRecord::to_statement)
+            .transpose()?;
+        let db_dev = c
+            .signer_device_id
+            .as_deref()
+            .and_then(|id| kv.devices.get(id));
+        (roster_at_seq, latest_roster, db_dev)
+    } else {
+        (None, None, None)
+    };
+
+    let signer_vk = resolve_wkek_commitment_signer_vk(
+        c,
+        submission.caller_device_id.as_ref(),
+        &authority_stmt,
+        &authority_rec.authority_statement_hash,
+        &latest_authority_stmt,
+        signer_root,
+        signer_roster_at_seq.as_ref(),
+        signer_latest_roster.as_ref(),
+        signer_db_device,
+    )?;
+
+    let prev_rec = kv
+        .wkek_epoch_commitments
+        .iter()
+        .filter(|((ws, _), _)| ws == workspace_id.as_str())
+        .max_by_key(|((_, ver), _)| *ver)
+        .map(|(_, rec)| rec);
+    let prev_commitment = prev_rec
+        .map(WkekEpochCommitmentRecord::to_commitment)
+        .transpose()?;
+
+    let computed_hash = verify_wkek_epoch_commitment_transition(
+        genesis_wk_version,
+        prev_commitment.as_ref(),
+        c,
+        &signer_vk,
+    )
+    .map_err(map_wkek_crypto_err)?;
+    if !ct_eq_32(&computed_hash, &submission.commitment_hash) {
+        return Err(ServerError::Internal(
+            "WKEK commitment hash mismatch".to_owned(),
+        ));
+    }
+
+    verify_wkek_commitment_envelope_binding(
+        c,
+        active_envelopes,
+        &kv.devices,
+        submission.require_strict_pq,
+    )?;
+
+    let issued_at =
+        DateTime::from_timestamp(c.issued_at, 0).ok_or_else(|| ServerError::BadRequest {
+            code: "WKEK_COMMITMENT_INVALID",
+            message: "issued_at timestamp out of range".to_owned(),
+        })?;
+    let signer_device_id = c
+        .signer_device_id
+        .as_deref()
+        .map(|id| DeviceId::new(id.to_owned()))
+        .transpose()?;
+
+    Ok(WkekEpochCommitmentRecord {
+        workspace_id: workspace_id.clone(),
+        wk_version: c.wk_version,
+        prev_commitment_hash: c.prev_commitment_hash,
+        commitment_hash: submission.commitment_hash,
+        authority_seq: c.authority_seq,
+        authority_statement_hash: c.authority_statement_hash,
+        wkek_key_commitment: c.wkek_key_commitment,
+        recipient_devices_hash: c.recipient_devices_hash,
+        wrap_posture: c.wrap_posture,
+        payload_cipher_suite: c.payload_cipher_suite,
+        signer_user_id: submission.caller_user_id.clone(),
+        signer_root_generation: c.signer_root_generation,
+        signer_roster_seq: c.signer_roster_seq,
+        signer_device_id,
+        canonical_payload: submission.canonical_payload.clone(),
+        signature_algorithm: c.signature_algorithm,
+        signature: *c.signature.as_bytes(),
+        pq_signature: c.pq_signature.clone(),
+        issued_at,
+        recorded_at: submission.now,
+    })
 }
 
 fn other_manifest_alias(resource_id: &str) -> Option<&'static str> {
@@ -4440,10 +5235,24 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
 
     async fn register_device_key(
         &self,
-        record: DevicePublicKeyRecord,
+        mut record: DevicePublicKeyRecord,
     ) -> Result<DevicePublicKeyRecord, ServerError> {
         validate_device_record(&record)?;
         let mut guard = self.state.write().await;
+        // ADR-005 §3.1.3 / #124: Once `account_root_identities` exists for `user_id`,
+        // all new enrollments MUST carry an Ed25519 DPoP key and enter `pending_approval`
+        // atomically under the store write lock (eliminating any TOCTOU with `/v1/identity/root`).
+        if guard
+            .account_root_identities
+            .contains_key(record.user_id.as_str())
+        {
+            if record.public_key_ed25519.is_none() {
+                return Err(ServerError::DpopProofMissing);
+            }
+            if record.status == DeviceKeyStatus::Active {
+                record.status = DeviceKeyStatus::PendingApproval;
+            }
+        }
         // Enforce per-user device quota BEFORE checking duplicate device_id so callers
         // at quota cannot probe whether an arbitrary foreign device_id exists.
         let user_device_count = guard
@@ -4771,47 +5580,14 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         &self,
         envelope: WrappedKeyEnvelopeRecord,
     ) -> Result<WrappedKeyEnvelopeRecord, ServerError> {
-        let mut guard = self.state.write().await;
-        let res_key = (
-            envelope.workspace_id.as_str().to_owned(),
-            envelope.resource_id.as_str().to_owned(),
-        );
-        let (current_version, epoch_status, stale_reason) = {
-            let res = guard
-                .resources
-                .get(&res_key)
-                .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
-            (
-                res.current_key_version,
-                res.wkek_epoch_status,
-                res.wkek_stale_reason.clone(),
-            )
-        };
-        if is_workspace_manifest_resource_id(envelope.resource_id.as_str()) {
-            ensure_wkek_epoch_not_stale(
-                &envelope.workspace_id,
-                epoch_status,
-                stale_reason.as_deref(),
-            )?;
-        }
-
-        ensure_not_team_pool_version_mem(
-            &guard,
-            &envelope.workspace_id,
-            &envelope.resource_id,
-            current_version,
-        )?;
-        if guard.envelopes.contains_key(&envelope.envelope_id) {
-            return Err(ServerError::Conflict {
-                code: "ENVELOPE_ALREADY_EXISTS",
-                message: "envelope_id already exists".to_owned(),
-            });
-        }
-        validate_envelope_for_state(&guard, &envelope, current_version)?;
-        guard
-            .envelopes
-            .insert(envelope.envelope_id, envelope.clone());
-        Ok(envelope)
+        let workspace_id = envelope.workspace_id.clone();
+        let resource_id = envelope.resource_id.clone();
+        let mut stored = self
+            .store_wrapped_envelopes_batch(&workspace_id, &resource_id, vec![envelope], true)
+            .await?;
+        stored.pop().ok_or_else(|| {
+            ServerError::Internal("store_wrapped_envelopes_batch returned empty vec".to_owned())
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4826,292 +5602,21 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         strict_pq: bool,
         now: DateTime<Utc>,
     ) -> Result<KeyRotationResult, ServerError> {
-        let is_manifest = is_workspace_manifest_resource_id(resource_id.as_str());
-
-        // Pre-lock batch validation & deterministic sort by `recipient_device_id ASC`
-        // matching PostgreSQL F6 lock hierarchy parity.
-        let mut seen_devices = HashSet::with_capacity(new_envelopes.len());
-        let mut seen_ids = HashSet::with_capacity(new_envelopes.len());
-        for env in &new_envelopes {
-            if env.workspace_id != *workspace_id
-                || env.resource_id != *resource_id
-                || env.key_version != new_key_version
-            {
-                return Err(ServerError::BadRequest {
-                    code: "ENVELOPE_ROTATION_MISMATCH",
-                    message:
-                        "all rotated envelopes must match target workspace, resource, and key_version"
-                            .to_owned(),
-                });
-            }
-            if !seen_devices.insert(env.recipient_device_id.as_str().to_owned()) {
-                return Err(ServerError::Conflict {
-                    code: "ENVELOPE_VERSION_CONFLICT",
-                    message: "duplicate recipient_device_id in key rotation batch".to_owned(),
-                });
-            }
-            if !seen_ids.insert(env.envelope_id) {
-                return Err(ServerError::Conflict {
-                    code: "ENVELOPE_ALREADY_EXISTS",
-                    message: "envelope_id already exists".to_owned(),
-                });
-            }
-            validate_wrapped_envelope(env)?;
-            if !is_manifest && strict_pq && !env.wrap_algorithm.is_hybrid() {
-                return Err(ServerError::BadRequest {
-                    code: "PQ_HYBRID_KEM_REQUIRED",
-                    message:
-                        "strict Post-Quantum key rotation requires x25519-mlkem768 hybrid wrapped key envelopes"
-                            .to_owned(),
-                });
-            }
-        }
-        let mut new_envelopes = new_envelopes;
-        new_envelopes.sort_by(|a, b| {
-            a.recipient_device_id
-                .as_str()
-                .cmp(b.recipient_device_id.as_str())
-        });
-
-        // Strict total lock order: Policy (L1) -> KeyVault (L2/L3/L4/L5) -> Identity (L3b/L5).
-        let policy_state = if is_manifest {
-            self.linked_policy_state()
-        } else {
-            None
-        };
-        let policy_guard = match policy_state.as_ref() {
-            Some(ps) => Some(ps.read().await),
-            None => None,
-        };
-        let mut guard = self.state.write().await;
-
-        let res_key = (
-            workspace_id.as_str().to_owned(),
-            resource_id.as_str().to_owned(),
-        );
-        let existing_version = guard
-            .resources
-            .get(&res_key)
-            .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?
-            .current_key_version;
-
-        if let Some(expected_current) = expected_current_key_version
-            && expected_current != existing_version
-        {
-            return Err(ServerError::Conflict {
-                code: if is_manifest {
-                    "STALE_WORKSPACE_KEY_VERSION"
-                } else {
-                    "KEY_VERSION_CONFLICT"
-                },
-                message: format!(
-                    "expected current_key_version {expected_current}, but server has {existing_version}"
-                ),
-            });
-        }
-
-        validate_exact_next_key_version(existing_version, new_key_version, is_manifest)?;
-
-        if is_manifest {
-            let policy = policy_guard.as_ref().ok_or_else(|| {
-                ServerError::Internal(
-                    "manifest rotate_resource_keys requires linked InMemoryPolicyStore for atomic roster validation"
-                        .to_owned(),
-                )
-            })?;
-            let id_state = self.linked_identity_state().ok_or_else(|| {
-                ServerError::Internal(
-                    "manifest rotate_resource_keys requires linked InMemoryIdentityStore for atomic account status validation"
-                        .to_owned(),
-                )
-            })?;
-            let id_guard = id_state.read().await;
-
-            // Active workspace-level members (`resource_id = None` and `accounts.status == Active`).
-            let active_member_set: HashSet<&str> = policy
-                .roles
-                .values()
-                .filter(|r| {
-                    r.workspace_id == *workspace_id
-                        && r.resource_id.is_none()
-                        && r.revoked_at.is_none()
-                        && id_guard
-                            .accounts_by_id
-                            .get(r.user_id.as_str())
-                            .is_some_and(|a| a.status == AccountStatus::Active)
-                })
-                .map(|r| r.user_id.as_str())
-                .collect();
-
-            // Check #1: Every submitted recipient must be an active workspace-level member.
-            for env in &new_envelopes {
-                if !active_member_set.contains(env.recipient_user_id.as_str()) {
-                    return Err(ServerError::Conflict {
-                        code: "RECIPIENT_NOT_IN_WORKSPACE",
-                        message: format!(
-                            "recipient `{}` does not hold an active workspace-level role in `{workspace_id}`",
-                            env.recipient_user_id
-                        ),
-                    });
-                }
-            }
-
-            // Collect all eligible active devices across all active workspace members sorted by device_id ASC.
-            let mut required_active_devices: Vec<(String, String, DevicePublicKeyAlgorithm)> =
-                guard
-                    .devices
-                    .values()
-                    .filter(|d| {
-                        d.status == DeviceKeyStatus::Active
-                            && active_member_set.contains(d.user_id.as_str())
-                    })
-                    .map(|d| {
-                        (
-                            d.user_id.as_str().to_owned(),
-                            d.device_id.as_str().to_owned(),
-                            d.algorithm,
-                        )
-                    })
-                    .collect();
-            required_active_devices.sort_by(|a, b| a.1.cmp(&b.1));
-
-            // Check #2: Strict PQ classical device blocker takes precedence over PQ_HYBRID_KEM_REQUIRED
-            // and ROTATION_ROSTER_INCOMPLETE when an active member holds an active x25519 device.
-            if strict_pq {
-                let blocking_classical: Vec<String> = required_active_devices
-                    .iter()
-                    .filter(|(_, _, algo)| *algo == DevicePublicKeyAlgorithm::X25519)
-                    .map(|(uid, did, _)| format!("{uid}/{did}"))
-                    .collect();
-                if !blocking_classical.is_empty() {
-                    return Err(ServerError::Conflict {
-                        code: "CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION",
-                        message: format!(
-                            "cannot complete strict Post-Quantum manifest rotation for workspace `{workspace_id}` while active workspace members hold active classical x25519 devices: {}; revoke or upgrade those devices first",
-                            blocking_classical.join(", ")
-                        ),
-                    });
-                }
-                if new_envelopes
-                    .iter()
-                    .any(|env| !env.wrap_algorithm.is_hybrid())
-                {
-                    return Err(ServerError::BadRequest {
-                        code: "PQ_HYBRID_KEM_REQUIRED",
-                        message:
-                            "strict Post-Quantum key rotation requires x25519-mlkem768 hybrid wrapped key envelopes"
-                                .to_owned(),
-                    });
-                }
-            }
-
-            // Check #3: Verify every submitted envelope (device exists, owner, active, algorithm).
-            for env in &new_envelopes {
-                validate_envelope_for_state(&guard, env, new_key_version)?;
-            }
-
-            // Check #4: 100% active member device coverage.
-            let submitted_devices: HashSet<&str> = new_envelopes
-                .iter()
-                .map(|env| env.recipient_device_id.as_str())
-                .collect();
-            let missing_devices: Vec<String> = required_active_devices
-                .iter()
-                .filter(|(_, did, _)| !submitted_devices.contains(did.as_str()))
-                .map(|(uid, did, _)| format!("{uid}/{did}"))
-                .collect();
-            if !missing_devices.is_empty() {
-                return Err(ServerError::Conflict {
-                    code: "ROTATION_ROSTER_INCOMPLETE",
-                    message: format!(
-                        "manifest rotation for workspace `{workspace_id}` must wrap the new WKEK for 100% of active member devices; missing active devices: {}",
-                        missing_devices.join(", ")
-                    ),
-                });
-            }
-
-            // Check #5: Empty manifest guard.
-            if new_envelopes.is_empty() {
-                return Err(ServerError::BadRequest {
-                    code: "INVALID_WRAPPED_ENVELOPE",
-                    message: "manifest rotation requires at least one wrapped key envelope"
-                        .to_owned(),
-                });
-            }
-            drop(id_guard);
-        } else {
-            for env in &new_envelopes {
-                validate_envelope_for_state(&guard, env, new_key_version)?;
-            }
-        }
-
-        // Phase 2 pre-flight (matching PostgreSQL Phase 2 `pg_insert_envelope_tx` precedence):
-        // Check persisted `envelope_id` collisions strictly AFTER manifest roster completeness
-        // (Check #4) and empty-manifest guard (Check #5), and BEFORE mutating prior envelopes.
-        for env in &new_envelopes {
-            if guard.envelopes.contains_key(&env.envelope_id) {
-                return Err(ServerError::Conflict {
-                    code: "ENVELOPE_ALREADY_EXISTS",
-                    message: "envelope_id already exists".to_owned(),
-                });
-            }
-        }
-
-        let mut revoked_previous_envelopes = 0u64;
-        for env in guard.envelopes.values_mut() {
-            if env.workspace_id == *workspace_id
-                && env.resource_id == *resource_id
-                && env.key_version < new_key_version
-                && env.status == WrappedEnvelopeStatus::Active
-            {
-                env.status = WrappedEnvelopeStatus::Revoked;
-                env.revoked_at = Some(now);
-                revoked_previous_envelopes += 1;
-            }
-        }
-
-        // Cross-mode supersession: revoke any prior active workspace_wrapped_dek rows too.
-        let mut revoked_previous_workspace_wrapped_deks = 0u64;
-        for wwd in guard.workspace_wrapped_deks.values_mut() {
-            if wwd.workspace_id == *workspace_id
-                && wwd.resource_id == *resource_id
-                && wwd.key_version < new_key_version
-                && wwd.status == WrappedEnvelopeStatus::Active
-            {
-                wwd.status = WrappedEnvelopeStatus::Revoked;
-                wwd.revoked_at = Some(now);
-                revoked_previous_workspace_wrapped_deks += 1;
-            }
-        }
-
-        let stored_new_envelopes = u64::try_from(new_envelopes.len()).unwrap_or(u64::MAX);
-        for env in new_envelopes {
-            guard.envelopes.insert(env.envelope_id, env);
-        }
-
-        let updated_resource = {
-            let res = guard
-                .resources
-                .get_mut(&res_key)
-                .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
-            res.current_blob_id = new_blob_id;
-            res.current_key_version = new_key_version;
-            res.updated_at = now;
-            if is_manifest {
-                res.wkek_epoch_status = WkekEpochStatus::Active;
-                res.wkek_stale_reason = None;
-                res.wkek_stale_since = None;
-            }
-            res.clone()
-        };
-
-        Ok(KeyRotationResult {
-            resource: updated_resource,
-            revoked_previous_envelopes,
-            stored_new_envelopes,
-            revoked_previous_workspace_wrapped_deks,
-            workspace_wrapped_dek: None,
-        })
+        let (result, _) = self
+            .rotate_resource_keys_with_commitment(
+                workspace_id,
+                resource_id,
+                new_blob_id,
+                new_key_version,
+                expected_current_key_version,
+                new_envelopes,
+                strict_pq,
+                None,
+                false,
+                now,
+            )
+            .await?;
+        Ok(result)
     }
 
     async fn list_wrapped_envelopes(
@@ -5243,152 +5748,10 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         resource: OpaqueResourceRecord,
         envelopes: Vec<WrappedKeyEnvelopeRecord>,
     ) -> Result<(OpaqueResourceRecord, Vec<WrappedKeyEnvelopeRecord>), ServerError> {
-        if resource.current_key_version == 0 {
-            return Err(ServerError::BadRequest {
-                code: "INVALID_KEY_VERSION",
-                message: "current_key_version must be >= 1".to_owned(),
-            });
-        }
-        let _ = u32_to_pg_i32(resource.current_key_version, "current_key_version")?;
-        if envelopes.is_empty() {
-            return Err(ServerError::BadRequest {
-                code: "INVALID_WRAPPED_ENVELOPE",
-                message: "at least one wrapped key envelope is required".to_owned(),
-            });
-        }
-        validate_classification_tags(&resource.classification_tags)?;
-        validate_opaque_resource_wkek_state(&resource)?;
-
-        let mut seen_devices = HashSet::with_capacity(envelopes.len());
-        let mut seen_ids = HashSet::with_capacity(envelopes.len());
-        for env in &envelopes {
-            if env.workspace_id != resource.workspace_id || env.resource_id != resource.resource_id
-            {
-                return Err(ServerError::BadRequest {
-                    code: "INVALID_WRAPPED_ENVELOPE",
-                    message: "envelope workspace_id and resource_id must match target resource"
-                        .to_owned(),
-                });
-            }
-            if !seen_devices.insert(env.recipient_device_id.as_str().to_owned()) {
-                return Err(ServerError::Conflict {
-                    code: "ENVELOPE_VERSION_CONFLICT",
-                    message: "duplicate recipient_device_id in envelope batch".to_owned(),
-                });
-            }
-            if !seen_ids.insert(env.envelope_id) {
-                return Err(ServerError::Conflict {
-                    code: "ENVELOPE_ALREADY_EXISTS",
-                    message: "envelope_id already exists".to_owned(),
-                });
-            }
-            validate_wrapped_envelope(env)?;
-        }
-        let mut envelopes = envelopes;
-        envelopes.sort_by(|a, b| {
-            a.recipient_device_id
-                .as_str()
-                .cmp(b.recipient_device_id.as_str())
-        });
-
-        let is_manifest = is_workspace_manifest_resource_id(resource.resource_id.as_str());
-        // Strict total lock order: Policy (L1) -> KeyVault (L2/L3/L4/L5) -> Identity (L3b/L5).
-        let policy_state = if is_manifest {
-            self.linked_policy_state()
-        } else {
-            None
-        };
-        let policy_guard = match policy_state.as_ref() {
-            Some(ps) => Some(ps.read().await),
-            None => None,
-        };
-        let mut guard = self.state.write().await;
-        let res_key = (
-            resource.workspace_id.as_str().to_owned(),
-            resource.resource_id.as_str().to_owned(),
-        );
-        if guard.resources.contains_key(&res_key) {
-            return Err(ServerError::Conflict {
-                code: "RESOURCE_ALREADY_EXISTS",
-                message: "opaque resource already exists in this workspace".to_owned(),
-            });
-        }
-        ensure_no_conflicting_manifest_alias_mem(
-            &guard,
-            &resource.workspace_id,
-            &resource.resource_id,
-        )?;
-
-        if is_manifest {
-            let policy = policy_guard.as_ref().ok_or_else(|| {
-                ServerError::Internal(
-                    "manifest create_resource_with_envelopes requires linked InMemoryPolicyStore for atomic membership validation"
-                        .to_owned(),
-                )
-            })?;
-            let id_state = self.linked_identity_state().ok_or_else(|| {
-                ServerError::Internal(
-                    "manifest create_resource_with_envelopes requires linked InMemoryIdentityStore for atomic account status validation"
-                        .to_owned(),
-                )
-            })?;
-            let id_guard = id_state.read().await;
-            let active_role_members: HashSet<&str> = policy
-                .roles
-                .values()
-                .filter(|r| {
-                    r.workspace_id == resource.workspace_id
-                        && r.resource_id.is_none()
-                        && r.revoked_at.is_none()
-                })
-                .map(|r| r.user_id.as_str())
-                .collect();
-            for env in &envelopes {
-                let account = id_guard
-                    .accounts_by_id
-                    .get(env.recipient_user_id.as_str())
-                    .ok_or_else(|| {
-                        ServerError::NotFound("recipient user account not found".to_owned())
-                    })?;
-                if account.status != AccountStatus::Active {
-                    return Err(ServerError::Conflict {
-                        code: "RECIPIENT_ACCOUNT_INACTIVE",
-                        message:
-                            "cannot publish wrapped key envelope for an inactive recipient account"
-                                .to_owned(),
-                    });
-                }
-                if !active_role_members.contains(env.recipient_user_id.as_str()) {
-                    return Err(ServerError::Conflict {
-                        code: "RECIPIENT_NOT_IN_WORKSPACE",
-                        message: format!(
-                            "recipient user `{}` does not hold an active workspace-level role in workspace `{}`",
-                            env.recipient_user_id, resource.workspace_id
-                        ),
-                    });
-                }
-            }
-        }
-
-        // Phase 1 (Level 4 parity): validate devices, ownership, algorithms, and slots.
-        for env in &envelopes {
-            validate_envelope_for_state(&guard, env, resource.current_key_version)?;
-        }
-        // Phase 2 (Level 5 parity): check envelope_id uniqueness before inserting.
-        for env in &envelopes {
-            if guard.envelopes.contains_key(&env.envelope_id) {
-                return Err(ServerError::Conflict {
-                    code: "ENVELOPE_ALREADY_EXISTS",
-                    message: "envelope_id already exists".to_owned(),
-                });
-            }
-        }
-
-        guard.resources.insert(res_key, resource.clone());
-        for env in &envelopes {
-            guard.envelopes.insert(env.envelope_id, env.clone());
-        }
-        Ok((resource, envelopes))
+        let (res, envs, _) = self
+            .create_resource_with_envelopes_and_commitment(resource, envelopes, None, false)
+            .await?;
+        Ok((res, envs))
     }
 
     async fn store_wrapped_envelopes_batch(
@@ -5538,6 +5901,22 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             if enforce_stale_wkek {
                 ensure_wkek_epoch_not_stale(workspace_id, epoch_status, stale_reason.as_deref())?;
             }
+            // ADR-005 §3.2.3: When WkekEpochCommitment[current_version] commits
+            // `wrap_posture == strict_pq_hybrid`, reject any classical wrap on `/share`
+            // even when global `VEIL_REQUIRE_PQ_HYBRID_KEM=false`.
+            if let Some(commitment) = guard
+                .wkek_epoch_commitments
+                .get(&(workspace_id.as_str().to_owned(), current_version))
+                && commitment.wrap_posture == WkekWrapPosture::StrictPqHybrid
+                && envelopes.iter().any(|env| !env.wrap_algorithm.is_hybrid())
+            {
+                return Err(ServerError::BadRequest {
+                    code: "PQ_HYBRID_KEM_REQUIRED",
+                    message: format!(
+                        "workspace `{workspace_id}` WKEK epoch {current_version} commits wrap_posture = `strict_pq_hybrid`; classical wrapping is forbidden"
+                    ),
+                });
+            }
         }
 
         // Phase 1 (Level 4 parity): validate devices, ownership, algorithms, and slots.
@@ -5655,7 +6034,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         let mut guard = self.state.write().await;
         let mut revoked_devices = 0u64;
         for dev in guard.devices.values_mut() {
-            if dev.user_id == *user_id && dev.status == DeviceKeyStatus::Active {
+            if dev.user_id == *user_id && dev.status != DeviceKeyStatus::Revoked {
                 dev.status = DeviceKeyStatus::Revoked;
                 dev.revoked_at = Some(now);
                 revoked_devices += 1;
@@ -5739,7 +6118,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
 
         let mut revoked_devices = 0u64;
         for dev in guard.devices.values_mut() {
-            if dev.user_id == *user_id && dev.status == DeviceKeyStatus::Active {
+            if dev.user_id == *user_id && dev.status != DeviceKeyStatus::Revoked {
                 dev.status = DeviceKeyStatus::Revoked;
                 dev.revoked_at = Some(now);
                 revoked_devices += 1;
@@ -6099,6 +6478,1217 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             .collect();
         sort_workspace_wrapped_deks(&mut out);
         Ok(out)
+    }
+
+    async fn find_account_root_identity(
+        &self,
+        user_id: &UserId,
+    ) -> Result<Option<AccountRootIdentityRecord>, ServerError> {
+        let guard = self.state.read().await;
+        Ok(guard.account_root_identities.get(user_id.as_str()).cloned())
+    }
+
+    async fn register_account_root_identity(
+        &self,
+        req: RegisterAccountRootRequest,
+    ) -> Result<RegisterAccountRootResult, ServerError> {
+        // Strict InMemory Lock DAG: KeyVault (L3b/L4) -> Identity (L3b).
+        let mut guard = self.state.write().await;
+        if let Some(id_state) = self.linked_identity_state() {
+            let id_guard = id_state.read().await;
+            let acct = id_guard
+                .accounts_by_id
+                .get(req.user_id.as_str())
+                .ok_or_else(|| ServerError::NotFound("account not found".to_owned()))?;
+            if acct.status != AccountStatus::Active {
+                return Err(ServerError::AccountInactive {
+                    status: acct.status,
+                });
+            }
+        }
+
+        if guard
+            .account_root_identities
+            .contains_key(req.user_id.as_str())
+        {
+            return Err(ServerError::Conflict {
+                code: "ROOT_IDENTITY_ALREADY_EXISTS",
+                message: "account already has a registered root signing identity".to_owned(),
+            });
+        }
+
+        let computed_hash = verify_device_roster_transition(None, &req.genesis_statement)
+            .map_err(map_roster_crypto_err)?;
+        if !ct_eq_32(&computed_hash, &req.statement_hash) {
+            return Err(ServerError::Internal(
+                "genesis device roster hash mismatch".to_owned(),
+            ));
+        }
+
+        let db_devices: Vec<DevicePublicKeyRecord> = guard
+            .devices
+            .values()
+            .filter(|d| d.user_id == req.user_id)
+            .cloned()
+            .collect();
+        reconcile_genesis_roster_with_devices(&req.user_id, &req.genesis_statement, &db_devices)?;
+
+        let issued_at =
+            DateTime::from_timestamp(req.genesis_statement.issued_at, 0).ok_or_else(|| {
+                ServerError::BadRequest {
+                    code: "DEVICE_ROSTER_INVALID",
+                    message: "issued_at timestamp out of range".to_owned(),
+                }
+            })?;
+
+        let root_identity = AccountRootIdentityRecord {
+            user_id: req.user_id.clone(),
+            root_generation: 1,
+            root_signing_pk_ed25519: req.root_signing_pk_ed25519,
+            signature_algorithm: req.signature_algorithm,
+            pq_signing_pk: req.pq_signing_pk,
+            current_roster_seq: 1,
+            current_roster_hash: Some(req.statement_hash),
+            created_at: req.now,
+            updated_at: req.now,
+        };
+        let genesis_record = DeviceRosterStatementRecord {
+            user_id: req.user_id.clone(),
+            root_generation: 1,
+            roster_seq: 1,
+            prev_hash: req.genesis_statement.prev_hash,
+            statement_hash: req.statement_hash,
+            canonical_payload: req.canonical_payload,
+            signature_algorithm: req.genesis_statement.signature_algorithm,
+            signature: *req.genesis_statement.signature.as_bytes(),
+            pq_signature: req.genesis_statement.pq_signature.clone(),
+            issued_at,
+            recorded_at: req.now,
+        };
+
+        guard
+            .account_root_identities
+            .insert(req.user_id.as_str().to_owned(), root_identity.clone());
+        guard.device_roster_statements.insert(
+            (req.user_id.as_str().to_owned(), 1),
+            vec![genesis_record.clone()],
+        );
+
+        Ok(RegisterAccountRootResult {
+            root_identity,
+            genesis_statement: genesis_record,
+        })
+    }
+
+    async fn append_device_roster_statement(
+        &self,
+        req: AppendDeviceRosterRequest,
+    ) -> Result<AppendDeviceRosterResult, ServerError> {
+        // Strict InMemory Lock DAG: KeyVault (L2/L4/L5) -> Identity (L3b/L5).
+        let mut guard = self.state.write().await;
+
+        let root = guard
+            .account_root_identities
+            .get(req.user_id.as_str())
+            .cloned()
+            .ok_or_else(|| ServerError::NotFoundCoded {
+                code: "ROOT_IDENTITY_NOT_FOUND",
+                message: "account has no registered root signing identity".to_owned(),
+            })?;
+
+        if req.statement.root_generation != root.root_generation {
+            return Err(ServerError::Conflict {
+                code: "ROSTER_SEQUENCE_CONFLICT",
+                message: format!(
+                    "expected root_generation {}, got {}",
+                    root.root_generation, req.statement.root_generation
+                ),
+            });
+        }
+        if !ct_eq_slice(&req.statement.root_pk, &root.root_signing_pk_ed25519) {
+            return Err(ServerError::BadRequest {
+                code: "DEVICE_ROSTER_INVALID",
+                message: "statement root_pk does not match account root identity".to_owned(),
+            });
+        }
+
+        let prev_stmt = if root.current_roster_seq >= 1 {
+            let prev_rec = guard
+                .device_roster_statements
+                .get(&(req.user_id.as_str().to_owned(), root.root_generation))
+                .and_then(|list| list.last())
+                .ok_or_else(|| {
+                    ServerError::Internal("missing previous device roster statement".to_owned())
+                })?;
+            Some(prev_rec.to_statement()?)
+        } else {
+            None
+        };
+
+        let computed_hash = verify_device_roster_transition(prev_stmt.as_ref(), &req.statement)
+            .map_err(map_roster_crypto_err)?;
+        if !ct_eq_32(&computed_hash, &req.statement_hash) {
+            return Err(ServerError::Internal(
+                "device roster statement hash mismatch".to_owned(),
+            ));
+        }
+
+        let db_devices: Vec<DevicePublicKeyRecord> = guard
+            .devices
+            .values()
+            .filter(|d| d.user_id == req.user_id)
+            .cloned()
+            .collect();
+
+        let reconciliation = reconcile_roster_transition_with_devices(
+            &req.user_id,
+            &req.caller_device_id,
+            &req.statement,
+            &db_devices,
+            req.pending_recovery.as_ref(),
+        )?;
+
+        let issued_at = DateTime::from_timestamp(req.statement.issued_at, 0).ok_or_else(|| {
+            ServerError::BadRequest {
+                code: "DEVICE_ROSTER_INVALID",
+                message: "issued_at timestamp out of range".to_owned(),
+            }
+        })?;
+
+        // Validate recovery session binding precondition BEFORE mutating any state!
+        let id_state = self.linked_identity_state();
+        let mut id_guard = match id_state.as_ref() {
+            Some(st) => Some(st.write().await),
+            None => None,
+        };
+        if let Some(id_g) = id_guard.as_ref() {
+            let acct = id_g
+                .accounts_by_id
+                .get(req.user_id.as_str())
+                .ok_or_else(|| ServerError::NotFound("account not found".to_owned()))?;
+            if acct.status != AccountStatus::Active {
+                return Err(ServerError::AccountInactive {
+                    status: acct.status,
+                });
+            }
+            if reconciliation.is_recovery_activation
+                && let Some(ctx) = req.pending_recovery.as_ref()
+            {
+                let sess = id_g
+                    .sessions_by_id
+                    .get(&ctx.session_id)
+                    .ok_or(ServerError::SessionInvalid)?;
+                if sess.user_id != req.user_id || sess.revoked_at.is_some() {
+                    return Err(ServerError::SessionRevoked);
+                }
+                if sess.device_id.is_some() {
+                    return Err(ServerError::DpopSessionDeviceMismatch);
+                }
+            }
+        }
+
+        // Apply device activations (`PendingApproval -> Active`).
+        for dev_id in &reconciliation.newly_activated_device_ids {
+            if let Some(dev) = guard.devices.get_mut(dev_id.as_str()) {
+                dev.status = DeviceKeyStatus::Active;
+            }
+        }
+
+        // Apply device revocations (`Active | PendingApproval -> Revoked`).
+        let revoked_dev_set: HashSet<&str> = reconciliation
+            .newly_revoked_device_ids
+            .iter()
+            .map(DeviceId::as_str)
+            .collect();
+        for dev_id in &reconciliation.newly_revoked_device_ids {
+            if let Some(dev) = guard.devices.get_mut(dev_id.as_str()) {
+                dev.status = DeviceKeyStatus::Revoked;
+                dev.revoked_at = Some(req.now);
+            }
+        }
+
+        // Level 5: cascade-revoke sessions for newly revoked devices + bind recovery session on commit.
+        let mut revoked_sessions = 0u64;
+        let mut session_bound_device_id = None;
+        if let Some(id_g) = id_guard.as_mut() {
+            for dev_id in &reconciliation.newly_revoked_device_ids {
+                revoked_sessions = revoked_sessions.saturating_add(
+                    revoke_device_sessions_in_memory(id_g, Some(&req.user_id), dev_id, req.now),
+                );
+            }
+            if reconciliation.is_recovery_activation
+                && let Some(ctx) = req.pending_recovery.as_ref()
+                && let Some(sess) = id_g.sessions_by_id.get_mut(&ctx.session_id)
+            {
+                sess.device_id = Some(ctx.caller_device_id.clone());
+                session_bound_device_id = Some(ctx.caller_device_id.clone());
+            }
+        }
+        drop(id_guard);
+
+        let mut revoked_envelopes = 0u64;
+        let mut affected_ws_strings: BTreeSet<String> = BTreeSet::new();
+        if !revoked_dev_set.is_empty() {
+            for env in guard.envelopes.values_mut() {
+                if revoked_dev_set.contains(env.recipient_device_id.as_str())
+                    && env.status == WrappedEnvelopeStatus::Active
+                {
+                    env.status = WrappedEnvelopeStatus::Revoked;
+                    env.revoked_at = Some(req.now);
+                    revoked_envelopes += 1;
+                }
+            }
+            for env in guard.envelopes.values() {
+                if revoked_dev_set.contains(env.recipient_device_id.as_str())
+                    && is_workspace_manifest_resource_id(env.resource_id.as_str())
+                    && guard
+                        .resources
+                        .get(&(
+                            env.workspace_id.as_str().to_owned(),
+                            env.resource_id.as_str().to_owned(),
+                        ))
+                        .is_some_and(|r| r.current_key_version == env.key_version)
+                {
+                    affected_ws_strings.insert(env.workspace_id.as_str().to_owned());
+                }
+            }
+        }
+
+        let mut affected_stale_workspace_ids = Vec::with_capacity(affected_ws_strings.len());
+        for ws_str in affected_ws_strings {
+            let ws_id = WorkspaceId::new(ws_str)?;
+            let _ = mark_workspace_manifest_stale_mem(
+                &mut guard,
+                &ws_id,
+                WKEK_STALE_REASON_DEVICE_REVOKED,
+                req.now,
+            );
+            affected_stale_workspace_ids.push(ws_id);
+        }
+
+        let record = DeviceRosterStatementRecord {
+            user_id: req.user_id.clone(),
+            root_generation: req.statement.root_generation,
+            roster_seq: req.statement.roster_seq,
+            prev_hash: req.statement.prev_hash,
+            statement_hash: req.statement_hash,
+            canonical_payload: req.canonical_payload,
+            signature_algorithm: req.statement.signature_algorithm,
+            signature: *req.statement.signature.as_bytes(),
+            pq_signature: req.statement.pq_signature.clone(),
+            issued_at,
+            recorded_at: req.now,
+        };
+        guard
+            .device_roster_statements
+            .entry((
+                req.user_id.as_str().to_owned(),
+                req.statement.root_generation,
+            ))
+            .or_default()
+            .push(record.clone());
+
+        let updated_root = AccountRootIdentityRecord {
+            current_roster_seq: req.statement.roster_seq,
+            current_roster_hash: Some(req.statement_hash),
+            updated_at: req.now,
+            ..root
+        };
+        guard
+            .account_root_identities
+            .insert(req.user_id.as_str().to_owned(), updated_root.clone());
+
+        Ok(AppendDeviceRosterResult {
+            root_identity: updated_root,
+            statement: record,
+            activated_device_ids: reconciliation.newly_activated_device_ids,
+            revoked_device_ids: reconciliation.newly_revoked_device_ids,
+            revoked_sessions,
+            revoked_envelopes,
+            affected_stale_workspace_ids,
+            session_bound_device_id,
+        })
+    }
+
+    async fn reset_account_root_identity(
+        &self,
+        req: ResetAccountRootRequest,
+    ) -> Result<ResetAccountRootResult, ServerError> {
+        // Strict InMemory Lock DAG: KeyVault (L2/L4/L5) -> Identity (L3b/L5).
+        let mut guard = self.state.write().await;
+        let id_state = self.linked_identity_state().ok_or_else(|| {
+            ServerError::Internal(
+                "reset_account_root_identity requires linked InMemoryIdentityStore".to_owned(),
+            )
+        })?;
+        let mut id_guard = id_state.write().await;
+
+        if !id_guard.accounts_by_id.contains_key(req.user_id.as_str()) {
+            return Err(ServerError::NotFound("account not found".to_owned()));
+        }
+        let existing_root = guard
+            .account_root_identities
+            .get(req.user_id.as_str())
+            .cloned()
+            .ok_or_else(|| ServerError::NotFoundCoded {
+                code: "ROOT_IDENTITY_NOT_FOUND",
+                message: "target account does not have a registered root signing identity"
+                    .to_owned(),
+            })?;
+        let next_generation = existing_root
+            .root_generation
+            .checked_add(1)
+            .ok_or_else(|| ServerError::Conflict {
+                code: "ROSTER_SEQUENCE_CONFLICT",
+                message: "root_generation overflow".to_owned(),
+            })?;
+
+        let revoked_sessions =
+            revoke_all_user_sessions_in_memory(&mut id_guard, &req.user_id, req.now);
+        drop(id_guard);
+
+        let mut revoked_devices = 0u64;
+        for dev in guard.devices.values_mut() {
+            if dev.user_id == req.user_id && dev.status != DeviceKeyStatus::Revoked {
+                dev.status = DeviceKeyStatus::Revoked;
+                dev.revoked_at = Some(req.now);
+                revoked_devices += 1;
+            }
+        }
+        let mut revoked_envelopes = 0u64;
+        for env in guard.envelopes.values_mut() {
+            if env.recipient_user_id == req.user_id && env.status == WrappedEnvelopeStatus::Active {
+                env.status = WrappedEnvelopeStatus::Revoked;
+                env.revoked_at = Some(req.now);
+                revoked_envelopes += 1;
+            }
+        }
+
+        let affected_ws_strings: BTreeSet<String> = guard
+            .envelopes
+            .values()
+            .filter(|env| {
+                env.recipient_user_id == req.user_id
+                    && is_workspace_manifest_resource_id(env.resource_id.as_str())
+                    && guard
+                        .resources
+                        .get(&(
+                            env.workspace_id.as_str().to_owned(),
+                            env.resource_id.as_str().to_owned(),
+                        ))
+                        .is_some_and(|r| r.current_key_version == env.key_version)
+            })
+            .map(|env| env.workspace_id.as_str().to_owned())
+            .collect();
+
+        let mut affected_stale_workspace_ids = Vec::with_capacity(affected_ws_strings.len());
+        for ws_str in affected_ws_strings {
+            let ws_id = WorkspaceId::new(ws_str)?;
+            let _ = mark_workspace_manifest_stale_mem(
+                &mut guard,
+                &ws_id,
+                WKEK_STALE_REASON_ACCOUNT_REVOKED,
+                req.now,
+            );
+            affected_stale_workspace_ids.push(ws_id);
+        }
+
+        let updated_root = AccountRootIdentityRecord {
+            user_id: req.user_id.clone(),
+            root_generation: next_generation,
+            root_signing_pk_ed25519: req.new_root_signing_pk_ed25519,
+            signature_algorithm: req.signature_algorithm,
+            pq_signing_pk: req.new_pq_signing_pk,
+            current_roster_seq: 0,
+            current_roster_hash: None,
+            created_at: existing_root.created_at,
+            updated_at: req.now,
+        };
+        guard
+            .account_root_identities
+            .insert(req.user_id.as_str().to_owned(), updated_root.clone());
+
+        Ok(ResetAccountRootResult {
+            root_identity: updated_root,
+            revoked_devices,
+            revoked_sessions,
+            revoked_envelopes,
+            affected_stale_workspace_ids,
+        })
+    }
+
+    async fn list_device_roster_statements(
+        &self,
+        user_id: &UserId,
+        root_generation: Option<u64>,
+        since_roster_seq: Option<u64>,
+    ) -> Result<Vec<DeviceRosterStatementRecord>, ServerError> {
+        if let Some(g) = root_generation {
+            let _ = u64_to_pg_i64(g, "root_generation")?;
+        }
+        let since = since_roster_seq.unwrap_or(0);
+        let _ = u64_to_pg_i64(since, "since_roster_seq")?;
+        let guard = self.state.read().await;
+        let mut out = Vec::new();
+        for ((uid, root_gen), stmts) in &guard.device_roster_statements {
+            if uid != user_id.as_str() {
+                continue;
+            }
+            if root_generation.is_some_and(|expected| *root_gen != expected) {
+                continue;
+            }
+            for stmt in stmts {
+                if stmt.roster_seq > since {
+                    out.push(stmt.clone());
+                }
+            }
+        }
+        out.sort_by_key(|s| (s.root_generation, s.roster_seq));
+        Ok(out)
+    }
+
+    async fn find_wkek_epoch_commitment(
+        &self,
+        workspace_id: &WorkspaceId,
+        wk_version: Option<u32>,
+    ) -> Result<Option<WkekEpochCommitmentRecord>, ServerError> {
+        let guard = self.state.read().await;
+        let target_ver = match wk_version {
+            Some(v) => v,
+            None => match find_workspace_manifest_mem(&guard, workspace_id) {
+                Some(m) => m.current_key_version,
+                None => return Ok(None),
+            },
+        };
+        let _ = u32_to_pg_i32(target_ver, "wk_version")?;
+        Ok(guard
+            .wkek_epoch_commitments
+            .get(&(workspace_id.as_str().to_owned(), target_ver))
+            .cloned())
+    }
+
+    async fn store_wkek_epoch_commitment(
+        &self,
+        workspace_id: &WorkspaceId,
+        submission: WkekCommitmentSubmission,
+    ) -> Result<WkekEpochCommitmentRecord, ServerError> {
+        // Strict InMemory Lock DAG: Policy (L1) -> KeyVault (L2/L4/L5) -> Identity (L3b).
+        let policy_state = self.linked_policy_state().ok_or_else(|| {
+            ServerError::Internal(
+                "store_wkek_epoch_commitment requires linked InMemoryPolicyStore".to_owned(),
+            )
+        })?;
+        let id_state = self.linked_identity_state().ok_or_else(|| {
+            ServerError::Internal(
+                "store_wkek_epoch_commitment requires linked InMemoryIdentityStore".to_owned(),
+            )
+        })?;
+        let policy_guard = policy_state.read().await;
+        let mut guard = self.state.write().await;
+        let id_guard = id_state.read().await;
+
+        let caller_acct = id_guard
+            .accounts_by_id
+            .get(submission.caller_user_id.as_str())
+            .ok_or_else(|| ServerError::NotFound("caller account not found".to_owned()))?;
+        if caller_acct.status != AccountStatus::Active {
+            return Err(ServerError::AccountInactive {
+                status: caller_acct.status,
+            });
+        }
+
+        let manifest = find_workspace_manifest_mem(&guard, workspace_id)
+            .ok_or_else(|| ServerError::NotFound("workspace manifest not found".to_owned()))?
+            .clone();
+        ensure_wkek_epoch_not_stale(
+            workspace_id,
+            manifest.wkek_epoch_status,
+            manifest.wkek_stale_reason.as_deref(),
+        )?;
+
+        if submission.commitment.wrap_posture.is_strict_pq_hybrid() {
+            let has_classical_envelope = guard.envelopes.values().any(|e| {
+                e.workspace_id == *workspace_id
+                    && e.resource_id == manifest.resource_id
+                    && e.key_version == manifest.current_key_version
+                    && !e.wrap_algorithm.is_hybrid()
+            });
+            if has_classical_envelope {
+                return Err(ServerError::BadRequest {
+                    code: "PQ_HYBRID_KEM_REQUIRED",
+                    message: "cannot publish strict_pq_hybrid WKEK commitment for an epoch containing classical x25519 envelopes (active or revoked); rotate WKEK with hybrid envelopes first"
+                        .to_owned(),
+                });
+            }
+        }
+
+        let active_envelopes: Vec<WrappedKeyEnvelopeRecord> = guard
+            .envelopes
+            .values()
+            .filter(|e| {
+                e.workspace_id == *workspace_id
+                    && e.resource_id == manifest.resource_id
+                    && e.key_version == manifest.current_key_version
+                    && e.status == WrappedEnvelopeStatus::Active
+            })
+            .cloned()
+            .collect();
+
+        let active_member_set: HashSet<&str> = policy_guard
+            .roles
+            .values()
+            .filter(|r| {
+                r.workspace_id == *workspace_id
+                    && r.resource_id.is_none()
+                    && r.revoked_at.is_none()
+                    && id_guard
+                        .accounts_by_id
+                        .get(r.user_id.as_str())
+                        .is_some_and(|a| a.status == AccountStatus::Active)
+            })
+            .map(|r| r.user_id.as_str())
+            .collect();
+        for env in &active_envelopes {
+            if !active_member_set.contains(env.recipient_user_id.as_str()) {
+                return Err(ServerError::Conflict {
+                    code: "WKEK_COMMITMENT_CONFLICT",
+                    message: format!(
+                        "active manifest envelope recipient `{}` is not an active workspace member",
+                        env.recipient_user_id
+                    ),
+                });
+            }
+            let dev = guard
+                .devices
+                .get(env.recipient_device_id.as_str())
+                .ok_or_else(|| ServerError::Conflict {
+                    code: "WKEK_COMMITMENT_CONFLICT",
+                    message: format!(
+                        "active manifest envelope recipient device `{}` not found",
+                        env.recipient_device_id
+                    ),
+                })?;
+            if dev.user_id != env.recipient_user_id || dev.status != DeviceKeyStatus::Active {
+                return Err(ServerError::Conflict {
+                    code: "WKEK_COMMITMENT_CONFLICT",
+                    message: format!(
+                        "active manifest envelope recipient device `{}` is not an active device of `{}`",
+                        env.recipient_device_id, env.recipient_user_id
+                    ),
+                });
+            }
+        }
+        drop(id_guard);
+
+        let record = verify_and_build_wkek_commitment_mem(
+            &policy_guard,
+            &guard,
+            workspace_id,
+            manifest.current_key_version,
+            &active_envelopes,
+            &submission,
+        )?;
+        guard.wkek_epoch_commitments.insert(
+            (workspace_id.as_str().to_owned(), record.wk_version),
+            record.clone(),
+        );
+        Ok(record)
+    }
+
+    async fn create_resource_with_envelopes_and_commitment(
+        &self,
+        resource: OpaqueResourceRecord,
+        envelopes: Vec<WrappedKeyEnvelopeRecord>,
+        commitment: Option<WkekCommitmentSubmission>,
+        require_signed_rosters: bool,
+    ) -> Result<
+        (
+            OpaqueResourceRecord,
+            Vec<WrappedKeyEnvelopeRecord>,
+            Option<WkekEpochCommitmentRecord>,
+        ),
+        ServerError,
+    > {
+        if resource.current_key_version == 0 {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_KEY_VERSION",
+                message: "current_key_version must be >= 1".to_owned(),
+            });
+        }
+        let _ = u32_to_pg_i32(resource.current_key_version, "current_key_version")?;
+        if envelopes.is_empty() {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_WRAPPED_ENVELOPE",
+                message: "at least one wrapped key envelope is required".to_owned(),
+            });
+        }
+        validate_classification_tags(&resource.classification_tags)?;
+        validate_opaque_resource_wkek_state(&resource)?;
+
+        let is_manifest = is_workspace_manifest_resource_id(resource.resource_id.as_str());
+        if !is_manifest && commitment.is_some() {
+            return Err(ServerError::BadRequest {
+                code: "WKEK_COMMITMENT_INVALID",
+                message: "wkek_commitment is only permitted on workspace manifest resources"
+                    .to_owned(),
+            });
+        }
+
+        let mut seen_devices = HashSet::with_capacity(envelopes.len());
+        let mut seen_ids = HashSet::with_capacity(envelopes.len());
+        for env in &envelopes {
+            if env.workspace_id != resource.workspace_id || env.resource_id != resource.resource_id
+            {
+                return Err(ServerError::BadRequest {
+                    code: "INVALID_WRAPPED_ENVELOPE",
+                    message: "envelope workspace_id and resource_id must match target resource"
+                        .to_owned(),
+                });
+            }
+            if !seen_devices.insert(env.recipient_device_id.as_str().to_owned()) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_VERSION_CONFLICT",
+                    message: "duplicate recipient_device_id in envelope batch".to_owned(),
+                });
+            }
+            if !seen_ids.insert(env.envelope_id) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_ALREADY_EXISTS",
+                    message: "envelope_id already exists".to_owned(),
+                });
+            }
+            validate_wrapped_envelope(env)?;
+        }
+        let mut envelopes = envelopes;
+        envelopes.sort_by(|a, b| {
+            a.recipient_device_id
+                .as_str()
+                .cmp(b.recipient_device_id.as_str())
+        });
+
+        // Strict total lock order: Policy (L1) -> KeyVault (L2/L3/L4/L5) -> Identity (L3b/L5).
+        let policy_state = if is_manifest {
+            self.linked_policy_state()
+        } else {
+            None
+        };
+        let policy_guard = match policy_state.as_ref() {
+            Some(ps) => Some(ps.read().await),
+            None => None,
+        };
+        let mut guard = self.state.write().await;
+        let res_key = (
+            resource.workspace_id.as_str().to_owned(),
+            resource.resource_id.as_str().to_owned(),
+        );
+        if guard.resources.contains_key(&res_key) {
+            return Err(ServerError::Conflict {
+                code: "RESOURCE_ALREADY_EXISTS",
+                message: "opaque resource already exists in this workspace".to_owned(),
+            });
+        }
+        ensure_no_conflicting_manifest_alias_mem(
+            &guard,
+            &resource.workspace_id,
+            &resource.resource_id,
+        )?;
+
+        if is_manifest {
+            let policy = policy_guard.as_ref().ok_or_else(|| {
+                ServerError::Internal(
+                    "manifest create_resource_with_envelopes requires linked InMemoryPolicyStore for atomic membership validation"
+                        .to_owned(),
+                )
+            })?;
+            let id_state = self.linked_identity_state().ok_or_else(|| {
+                ServerError::Internal(
+                    "manifest create_resource_with_envelopes requires linked InMemoryIdentityStore for atomic account status validation"
+                        .to_owned(),
+                )
+            })?;
+            let id_guard = id_state.read().await;
+            let active_role_members: HashSet<&str> = policy
+                .roles
+                .values()
+                .filter(|r| {
+                    r.workspace_id == resource.workspace_id
+                        && r.resource_id.is_none()
+                        && r.revoked_at.is_none()
+                })
+                .map(|r| r.user_id.as_str())
+                .collect();
+            for env in &envelopes {
+                let account = id_guard
+                    .accounts_by_id
+                    .get(env.recipient_user_id.as_str())
+                    .ok_or_else(|| {
+                        ServerError::NotFound("recipient user account not found".to_owned())
+                    })?;
+                if account.status != AccountStatus::Active {
+                    return Err(ServerError::Conflict {
+                        code: "RECIPIENT_ACCOUNT_INACTIVE",
+                        message:
+                            "cannot publish wrapped key envelope for an inactive recipient account"
+                                .to_owned(),
+                    });
+                }
+                if !active_role_members.contains(env.recipient_user_id.as_str()) {
+                    return Err(ServerError::Conflict {
+                        code: "RECIPIENT_NOT_IN_WORKSPACE",
+                        message: format!(
+                            "recipient user `{}` does not hold an active workspace-level role in workspace `{}`",
+                            env.recipient_user_id, resource.workspace_id
+                        ),
+                    });
+                }
+            }
+            drop(id_guard);
+        }
+
+        // Phase 1 (Level 4 parity): validate devices, ownership, algorithms, and slots.
+        for env in &envelopes {
+            validate_envelope_for_state(&guard, env, resource.current_key_version)?;
+        }
+        // Phase 2 (Level 5 parity): check envelope_id uniqueness before inserting.
+        for env in &envelopes {
+            if guard.envelopes.contains_key(&env.envelope_id) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_ALREADY_EXISTS",
+                    message: "envelope_id already exists".to_owned(),
+                });
+            }
+        }
+
+        let persisted_commitment = if is_manifest {
+            let policy = policy_guard.as_ref().ok_or_else(|| {
+                ServerError::Internal("missing policy guard for manifest commitment".to_owned())
+            })?;
+            if let Some(sub) = commitment.as_ref() {
+                Some(verify_and_build_wkek_commitment_mem(
+                    policy,
+                    &guard,
+                    &resource.workspace_id,
+                    resource.current_key_version,
+                    &envelopes,
+                    sub,
+                )?)
+            } else if require_signed_rosters {
+                if policy
+                    .authority_statements
+                    .get(resource.workspace_id.as_str())
+                    .is_none_or(Vec::is_empty)
+                {
+                    return Err(ServerError::Conflict {
+                        code: "SIGNED_AUTHORITY_REQUIRED",
+                        message: "VEIL_REQUIRE_SIGNED_ROSTERS=true requires a genesis WorkspaceAuthorityStatement before creating the workspace manifest".to_owned(),
+                    });
+                }
+                return Err(ServerError::Conflict {
+                    code: "WKEK_COMMITMENT_REQUIRED",
+                    message: "VEIL_REQUIRE_SIGNED_ROSTERS=true requires a signed wkek_commitment on workspace manifest creation".to_owned(),
+                });
+            } else {
+                // H-3: Per-workspace one-way WKEK commitment ratchet even when VEIL_REQUIRE_SIGNED_ROSTERS=false.
+                let has_any_commitment = guard
+                    .wkek_epoch_commitments
+                    .keys()
+                    .any(|(ws, _)| ws == resource.workspace_id.as_str());
+                let authority_requires_commitment = policy
+                    .authority_statements
+                    .get(resource.workspace_id.as_str())
+                    .and_then(|list| list.first())
+                    .is_some_and(|genesis| {
+                        resource.current_key_version >= genesis.genesis_wk_version
+                    });
+                if has_any_commitment || authority_requires_commitment {
+                    return Err(ServerError::Conflict {
+                        code: "WKEK_COMMITMENT_REQUIRED",
+                        message: "workspace already participates in signed authority / WKEK epoch commitments; a signed wkek_commitment is required on manifest creation".to_owned(),
+                    });
+                }
+                None
+            }
+        } else {
+            None
+        };
+
+        guard.resources.insert(res_key, resource.clone());
+        for env in &envelopes {
+            guard.envelopes.insert(env.envelope_id, env.clone());
+        }
+        if let Some(rec) = persisted_commitment.as_ref() {
+            guard.wkek_epoch_commitments.insert(
+                (resource.workspace_id.as_str().to_owned(), rec.wk_version),
+                rec.clone(),
+            );
+        }
+        Ok((resource, envelopes, persisted_commitment))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rotate_resource_keys_with_commitment(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: BlobId,
+        new_key_version: u32,
+        expected_current_key_version: Option<u32>,
+        new_envelopes: Vec<WrappedKeyEnvelopeRecord>,
+        strict_pq: bool,
+        commitment: Option<WkekCommitmentSubmission>,
+        require_signed_rosters: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(KeyRotationResult, Option<WkekEpochCommitmentRecord>), ServerError> {
+        let is_manifest = is_workspace_manifest_resource_id(resource_id.as_str());
+        if !is_manifest && commitment.is_some() {
+            return Err(ServerError::BadRequest {
+                code: "WKEK_COMMITMENT_INVALID",
+                message: "wkek_commitment is only permitted on workspace manifest rotations"
+                    .to_owned(),
+            });
+        }
+
+        // Pre-lock batch validation & deterministic sort by `recipient_device_id ASC`
+        // matching PostgreSQL F6 lock hierarchy parity.
+        let mut seen_devices = HashSet::with_capacity(new_envelopes.len());
+        let mut seen_ids = HashSet::with_capacity(new_envelopes.len());
+        for env in &new_envelopes {
+            if env.workspace_id != *workspace_id
+                || env.resource_id != *resource_id
+                || env.key_version != new_key_version
+            {
+                return Err(ServerError::BadRequest {
+                    code: "ENVELOPE_ROTATION_MISMATCH",
+                    message:
+                        "all rotated envelopes must match target workspace, resource, and key_version"
+                            .to_owned(),
+                });
+            }
+            if !seen_devices.insert(env.recipient_device_id.as_str().to_owned()) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_VERSION_CONFLICT",
+                    message: "duplicate recipient_device_id in key rotation batch".to_owned(),
+                });
+            }
+            if !seen_ids.insert(env.envelope_id) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_ALREADY_EXISTS",
+                    message: "envelope_id already exists".to_owned(),
+                });
+            }
+            validate_wrapped_envelope(env)?;
+            if !is_manifest && strict_pq && !env.wrap_algorithm.is_hybrid() {
+                return Err(ServerError::BadRequest {
+                    code: "PQ_HYBRID_KEM_REQUIRED",
+                    message:
+                        "strict Post-Quantum key rotation requires x25519-mlkem768 hybrid wrapped key envelopes"
+                            .to_owned(),
+                });
+            }
+        }
+        let mut new_envelopes = new_envelopes;
+        new_envelopes.sort_by(|a, b| {
+            a.recipient_device_id
+                .as_str()
+                .cmp(b.recipient_device_id.as_str())
+        });
+
+        // Strict total lock order: Policy (L1) -> KeyVault (L2/L3/L4/L5) -> Identity (L3b/L5).
+        let policy_state = if is_manifest {
+            self.linked_policy_state()
+        } else {
+            None
+        };
+        let policy_guard = match policy_state.as_ref() {
+            Some(ps) => Some(ps.read().await),
+            None => None,
+        };
+        let mut guard = self.state.write().await;
+
+        let res_key = (
+            workspace_id.as_str().to_owned(),
+            resource_id.as_str().to_owned(),
+        );
+        let existing_version = guard
+            .resources
+            .get(&res_key)
+            .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?
+            .current_key_version;
+
+        if let Some(expected_current) = expected_current_key_version
+            && expected_current != existing_version
+        {
+            return Err(ServerError::Conflict {
+                code: if is_manifest {
+                    "STALE_WORKSPACE_KEY_VERSION"
+                } else {
+                    "KEY_VERSION_CONFLICT"
+                },
+                message: format!(
+                    "expected current_key_version {expected_current}, but server has {existing_version}"
+                ),
+            });
+        }
+
+        validate_exact_next_key_version(existing_version, new_key_version, is_manifest)?;
+
+        if is_manifest {
+            let policy = policy_guard.as_ref().ok_or_else(|| {
+                ServerError::Internal(
+                    "manifest rotate_resource_keys requires linked InMemoryPolicyStore for atomic roster validation"
+                        .to_owned(),
+                )
+            })?;
+            let id_state = self.linked_identity_state().ok_or_else(|| {
+                ServerError::Internal(
+                    "manifest rotate_resource_keys requires linked InMemoryIdentityStore for atomic account status validation"
+                        .to_owned(),
+                )
+            })?;
+            let id_guard = id_state.read().await;
+
+            // Active workspace-level members (`resource_id = None` and `accounts.status == Active`).
+            let active_member_set: HashSet<&str> = policy
+                .roles
+                .values()
+                .filter(|r| {
+                    r.workspace_id == *workspace_id
+                        && r.resource_id.is_none()
+                        && r.revoked_at.is_none()
+                        && id_guard
+                            .accounts_by_id
+                            .get(r.user_id.as_str())
+                            .is_some_and(|a| a.status == AccountStatus::Active)
+                })
+                .map(|r| r.user_id.as_str())
+                .collect();
+
+            // Check #1: Every submitted recipient must be an active workspace-level member.
+            for env in &new_envelopes {
+                if !active_member_set.contains(env.recipient_user_id.as_str()) {
+                    return Err(ServerError::Conflict {
+                        code: "RECIPIENT_NOT_IN_WORKSPACE",
+                        message: format!(
+                            "recipient `{}` does not hold an active workspace-level role in `{workspace_id}`",
+                            env.recipient_user_id
+                        ),
+                    });
+                }
+            }
+
+            // Collect all eligible active devices across all active workspace members sorted by device_id ASC.
+            let mut required_active_devices: Vec<(String, String, DevicePublicKeyAlgorithm)> =
+                guard
+                    .devices
+                    .values()
+                    .filter(|d| {
+                        d.status == DeviceKeyStatus::Active
+                            && active_member_set.contains(d.user_id.as_str())
+                    })
+                    .map(|d| {
+                        (
+                            d.user_id.as_str().to_owned(),
+                            d.device_id.as_str().to_owned(),
+                            d.algorithm,
+                        )
+                    })
+                    .collect();
+            required_active_devices.sort_by(|a, b| a.1.cmp(&b.1));
+
+            // Check #2: Strict PQ classical device blocker takes precedence over PQ_HYBRID_KEM_REQUIRED
+            // and ROTATION_ROSTER_INCOMPLETE when an active member holds an active x25519 device.
+            if strict_pq {
+                let blocking_classical: Vec<String> = required_active_devices
+                    .iter()
+                    .filter(|(_, _, algo)| *algo == DevicePublicKeyAlgorithm::X25519)
+                    .map(|(uid, did, _)| format!("{uid}/{did}"))
+                    .collect();
+                if !blocking_classical.is_empty() {
+                    return Err(ServerError::Conflict {
+                        code: "CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION",
+                        message: format!(
+                            "cannot complete strict Post-Quantum manifest rotation for workspace `{workspace_id}` while active workspace members hold active classical x25519 devices: {}; revoke or upgrade those devices first",
+                            blocking_classical.join(", ")
+                        ),
+                    });
+                }
+                if new_envelopes
+                    .iter()
+                    .any(|env| !env.wrap_algorithm.is_hybrid())
+                {
+                    return Err(ServerError::BadRequest {
+                        code: "PQ_HYBRID_KEM_REQUIRED",
+                        message:
+                            "strict Post-Quantum key rotation requires x25519-mlkem768 hybrid wrapped key envelopes"
+                                .to_owned(),
+                    });
+                }
+            }
+
+            // Check #3: Verify every submitted envelope (device exists, owner, active, algorithm).
+            for env in &new_envelopes {
+                validate_envelope_for_state(&guard, env, new_key_version)?;
+            }
+
+            // Check #4: 100% active member device coverage.
+            let submitted_devices: HashSet<&str> = new_envelopes
+                .iter()
+                .map(|env| env.recipient_device_id.as_str())
+                .collect();
+            let missing_devices: Vec<String> = required_active_devices
+                .iter()
+                .filter(|(_, did, _)| !submitted_devices.contains(did.as_str()))
+                .map(|(uid, did, _)| format!("{uid}/{did}"))
+                .collect();
+            if !missing_devices.is_empty() {
+                return Err(ServerError::Conflict {
+                    code: "ROTATION_ROSTER_INCOMPLETE",
+                    message: format!(
+                        "manifest rotation for workspace `{workspace_id}` must wrap the new WKEK for 100% of active member devices; missing active devices: {}",
+                        missing_devices.join(", ")
+                    ),
+                });
+            }
+
+            // Check #5: Empty manifest guard.
+            if new_envelopes.is_empty() {
+                return Err(ServerError::BadRequest {
+                    code: "INVALID_WRAPPED_ENVELOPE",
+                    message: "manifest rotation requires at least one wrapped key envelope"
+                        .to_owned(),
+                });
+            }
+            drop(id_guard);
+        } else {
+            for env in &new_envelopes {
+                validate_envelope_for_state(&guard, env, new_key_version)?;
+            }
+        }
+
+        // Phase 2 pre-flight (matching PostgreSQL Phase 2 `pg_insert_envelope_tx` precedence):
+        for env in &new_envelopes {
+            if guard.envelopes.contains_key(&env.envelope_id) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_ALREADY_EXISTS",
+                    message: "envelope_id already exists".to_owned(),
+                });
+            }
+        }
+
+        let persisted_commitment = if is_manifest {
+            let policy = policy_guard.as_ref().ok_or_else(|| {
+                ServerError::Internal("missing policy guard for manifest commitment".to_owned())
+            })?;
+            if let Some(sub) = commitment.as_ref() {
+                Some(verify_and_build_wkek_commitment_mem(
+                    policy,
+                    &guard,
+                    workspace_id,
+                    new_key_version,
+                    &new_envelopes,
+                    sub,
+                )?)
+            } else if require_signed_rosters {
+                if policy
+                    .authority_statements
+                    .get(workspace_id.as_str())
+                    .is_none_or(Vec::is_empty)
+                {
+                    return Err(ServerError::Conflict {
+                        code: "SIGNED_AUTHORITY_REQUIRED",
+                        message: "VEIL_REQUIRE_SIGNED_ROSTERS=true requires a WorkspaceAuthorityStatement before rotating the workspace manifest".to_owned(),
+                    });
+                }
+                return Err(ServerError::Conflict {
+                    code: "WKEK_COMMITMENT_REQUIRED",
+                    message: "VEIL_REQUIRE_SIGNED_ROSTERS=true requires a signed wkek_commitment on workspace manifest rotation".to_owned(),
+                });
+            } else {
+                // H-3: Per-workspace one-way WKEK commitment ratchet even when VEIL_REQUIRE_SIGNED_ROSTERS=false.
+                let has_any_commitment = guard
+                    .wkek_epoch_commitments
+                    .keys()
+                    .any(|(ws, _)| ws == workspace_id.as_str());
+                let authority_requires_commitment = policy
+                    .authority_statements
+                    .get(workspace_id.as_str())
+                    .and_then(|list| list.first())
+                    .is_some_and(|genesis| new_key_version >= genesis.genesis_wk_version);
+                if has_any_commitment || authority_requires_commitment {
+                    return Err(ServerError::Conflict {
+                        code: "WKEK_COMMITMENT_REQUIRED",
+                        message: "workspace already participates in signed authority / WKEK epoch commitments; a signed wkek_commitment is required on manifest rotation".to_owned(),
+                    });
+                }
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut revoked_previous_envelopes = 0u64;
+        for env in guard.envelopes.values_mut() {
+            if env.workspace_id == *workspace_id
+                && env.resource_id == *resource_id
+                && env.key_version < new_key_version
+                && env.status == WrappedEnvelopeStatus::Active
+            {
+                env.status = WrappedEnvelopeStatus::Revoked;
+                env.revoked_at = Some(now);
+                revoked_previous_envelopes += 1;
+            }
+        }
+
+        let mut revoked_previous_workspace_wrapped_deks = 0u64;
+        for wwd in guard.workspace_wrapped_deks.values_mut() {
+            if wwd.workspace_id == *workspace_id
+                && wwd.resource_id == *resource_id
+                && wwd.key_version < new_key_version
+                && wwd.status == WrappedEnvelopeStatus::Active
+            {
+                wwd.status = WrappedEnvelopeStatus::Revoked;
+                wwd.revoked_at = Some(now);
+                revoked_previous_workspace_wrapped_deks += 1;
+            }
+        }
+
+        let stored_new_envelopes = u64::try_from(new_envelopes.len()).unwrap_or(u64::MAX);
+        for env in new_envelopes {
+            guard.envelopes.insert(env.envelope_id, env);
+        }
+        if let Some(rec) = persisted_commitment.as_ref() {
+            guard.wkek_epoch_commitments.insert(
+                (workspace_id.as_str().to_owned(), rec.wk_version),
+                rec.clone(),
+            );
+        }
+
+        let updated_resource = {
+            let res = guard
+                .resources
+                .get_mut(&res_key)
+                .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
+            res.current_blob_id = new_blob_id;
+            res.current_key_version = new_key_version;
+            res.updated_at = now;
+            if is_manifest {
+                res.wkek_epoch_status = WkekEpochStatus::Active;
+                res.wkek_stale_reason = None;
+                res.wkek_stale_since = None;
+            }
+            res.clone()
+        };
+
+        Ok((
+            KeyRotationResult {
+                resource: updated_resource,
+                revoked_previous_envelopes,
+                stored_new_envelopes,
+                revoked_previous_workspace_wrapped_deks,
+                workspace_wrapped_dek: None,
+            },
+            persisted_commitment,
+        ))
     }
 }
 
@@ -6741,6 +8331,22 @@ impl PolicyStore for PostgresPolicyStore {
             .await
             .map_err(|e| map_sqlx_err("acquire workspace role advisory lock", &e))?;
 
+        if req.assignment.resource_id.is_none() {
+            let has_authority: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM workspace_authority_statements WHERE workspace_id = $1)",
+            )
+            .bind(req.assignment.workspace_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("check workspace authority lockout", &e))?;
+            if has_authority {
+                return Err(ServerError::Conflict {
+                    code: "SIGNED_AUTHORITY_REQUIRED",
+                    message: "workspace has a signed authority chain; mutate workspace-level membership via POST /v1/workspaces/{workspace_id}/authority".to_owned(),
+                });
+            }
+        }
+
         let resource_sentinel = role_scope_sentinel(req.assignment.resource_id.as_ref());
 
         if !req.actor_is_global_admin {
@@ -7034,10 +8640,10 @@ impl PolicyStore for PostgresPolicyStore {
         Ok(affected > 0)
     }
 
-    async fn revoke_role_assignment_atomic(
+    async fn revoke_role_assignment_atomic_with_envelope_count(
         &self,
         req: AtomicRoleRevocationRequest,
-    ) -> Result<bool, ServerError> {
+    ) -> Result<AtomicRoleRevocationOutcome, ServerError> {
         if req.workspace_only && req.resource_id.is_some() {
             return Err(ServerError::BadRequest {
                 code: "INVALID_REVOKE_SCOPE",
@@ -7066,6 +8672,22 @@ impl PolicyStore for PostgresPolicyStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| map_sqlx_err("acquire workspace role advisory lock", &e))?;
+
+        if req.resource_id.is_none() {
+            let has_authority: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM workspace_authority_statements WHERE workspace_id = $1)",
+            )
+            .bind(req.workspace_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("check workspace authority lockout", &e))?;
+            if has_authority {
+                return Err(ServerError::Conflict {
+                    code: "SIGNED_AUTHORITY_REQUIRED",
+                    message: "workspace has a signed authority chain; mutate workspace-level membership via POST /v1/workspaces/{workspace_id}/authority".to_owned(),
+                });
+            }
+        }
 
         if !req.actor_is_global_admin {
             let grantor_row = sqlx::query(
@@ -7234,12 +8856,39 @@ impl PolicyStore for PostgresPolicyStore {
             (rows_affected, false)
         };
 
-        // ADR-005 §3.4.1: Level 1 (workspace_role_lock) -> Level 2 (manifest FOR UPDATE).
-        // Mark the workspace manifest stale atomically iff a workspace-level (`resource_id = ''`)
-        // role row was actually revoked.
+        // ADR-005 §3.4.1: Level 1 (workspace_role_lock) -> Level 2 (manifest FOR UPDATE)
+        // -> Level 5 (wrapped_key_envelopes ORDER BY envelope_id ASC FOR UPDATE).
+        // Atomically revoke active manifest envelopes for the departed member and mark the
+        // workspace manifest stale iff a workspace-level (`resource_id = ''`) role row was
+        // actually revoked.
+        let mut revoked_manifest_envelopes = 0u64;
         if revoked_workspace_level {
             let ws_ids = [req.workspace_id.as_str().to_owned()];
             pg_lock_workspace_manifests_for_update_tx(&mut tx, &ws_ids).await?;
+            revoked_manifest_envelopes = sqlx::query(
+                "WITH locked AS MATERIALIZED ( \
+                     SELECT envelope_id FROM wrapped_key_envelopes \
+                     WHERE workspace_id = $1 \
+                       AND resource_id IN ($2, $3) \
+                       AND recipient_user_id = $4 \
+                       AND status = 'active' \
+                     ORDER BY envelope_id ASC \
+                     FOR UPDATE \
+                 ) \
+                 UPDATE wrapped_key_envelopes e \
+                 SET status = 'revoked', revoked_at = $5 \
+                 FROM locked \
+                 WHERE e.envelope_id = locked.envelope_id AND e.status = 'active'",
+            )
+            .bind(req.workspace_id.as_str())
+            .bind(WORKSPACE_MANIFEST_RESOURCE_ID)
+            .bind(LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID)
+            .bind(req.target_user_id.as_str())
+            .bind(req.now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("revoke removed member manifest envelopes", &e))?
+            .rows_affected();
             pg_mark_workspace_manifests_stale_tx(
                 &mut tx,
                 &ws_ids,
@@ -7252,7 +8901,10 @@ impl PolicyStore for PostgresPolicyStore {
         tx.commit()
             .await
             .map_err(|e| map_sqlx_err("commit revoke_role_assignment_atomic tx", &e))?;
-        Ok(affected > 0)
+        Ok(AtomicRoleRevocationOutcome {
+            revoked: affected > 0,
+            revoked_manifest_envelopes,
+        })
     }
 
     async fn create_abac_rule(&self, rule: AbacRule) -> Result<AbacRule, ServerError> {
@@ -7457,6 +9109,889 @@ impl PolicyStore for PostgresPolicyStore {
         sort_rules_deterministically(&mut inserted);
         Ok(inserted)
     }
+
+    async fn has_workspace_authority(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<bool, ServerError> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM workspace_authority_statements WHERE workspace_id = $1)",
+        )
+        .bind(workspace_id.as_str())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("has_workspace_authority", &e))?;
+        Ok(exists)
+    }
+
+    async fn list_workspace_authority_statements(
+        &self,
+        workspace_id: &WorkspaceId,
+        since_authority_seq: Option<u64>,
+    ) -> Result<Vec<WorkspaceAuthorityStatementRecord>, ServerError> {
+        let since_i64 = u64_to_pg_i64(since_authority_seq.unwrap_or(0), "since_authority_seq")?;
+        let rows = sqlx::query(
+            "SELECT workspace_id, authority_seq, genesis_wk_version, prev_hash, \
+                    authority_statement_hash, signer_user_id, canonical_payload, \
+                    signature_algorithm, signature, pq_signature, issued_at, recorded_at \
+             FROM workspace_authority_statements \
+             WHERE workspace_id = $1 AND authority_seq > $2 \
+             ORDER BY authority_seq ASC",
+        )
+        .bind(workspace_id.as_str())
+        .bind(since_i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list_workspace_authority_statements", &e))?;
+
+        rows.iter()
+            .map(parse_workspace_authority_statement_row)
+            .collect()
+    }
+
+    async fn append_workspace_authority_statement(
+        &self,
+        req: AppendWorkspaceAuthorityRequest,
+    ) -> Result<AppendWorkspaceAuthorityResult, ServerError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin append_workspace_authority_statement tx", &e))?;
+
+        // ADR-005 §3.4.1 Level 1: Serialize workspace role & authority mutations.
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(workspace_role_lock_key(&req.workspace_id))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                map_sqlx_err(
+                    "acquire workspace role advisory lock for authority append",
+                    &e,
+                )
+            })?;
+
+        // ADR-005 §3.4.1 Level 2: Lock workspace manifest FOR UPDATE (strictly before L3b/L5).
+        let ws_ids = [req.workspace_id.as_str().to_owned()];
+        pg_lock_workspace_manifests_for_update_tx(&mut tx, &ws_ids).await?;
+
+        // ADR-005 §3.4.1 Level 3b: Lock caller + all member accounts in `user_id ASC` order FOR SHARE.
+        let mut account_lock_set = BTreeSet::new();
+        account_lock_set.insert(req.caller_user_id.as_str().to_owned());
+        for member in &req.statement.members {
+            account_lock_set.insert(member.user_id.clone());
+        }
+        let account_lock_ids: Vec<String> = account_lock_set.into_iter().collect();
+        let account_rows = sqlx::query(
+            "SELECT user_id, status FROM accounts \
+             WHERE user_id = ANY($1) \
+             ORDER BY user_id ASC \
+             FOR SHARE",
+        )
+        .bind(&account_lock_ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("lock accounts FOR SHARE for authority append", &e))?;
+
+        let mut account_statuses: HashMap<String, AccountStatus> =
+            HashMap::with_capacity(account_rows.len());
+        for row in account_rows {
+            let uid: String = row
+                .try_get("user_id")
+                .map_err(|e| map_sqlx_err("read locked account user_id", &e))?;
+            let raw_status: String = row
+                .try_get("status")
+                .map_err(|e| map_sqlx_err("read locked account status", &e))?;
+            account_statuses.insert(uid, AccountStatus::from_db_str(&raw_status)?);
+        }
+        let caller_status = account_statuses
+            .get(req.caller_user_id.as_str())
+            .copied()
+            .ok_or_else(|| ServerError::NotFound("caller account not found".to_owned()))?;
+        if caller_status != AccountStatus::Active {
+            return Err(ServerError::AccountInactive {
+                status: caller_status,
+            });
+        }
+
+        let prev_row = sqlx::query(
+            "SELECT workspace_id, authority_seq, genesis_wk_version, prev_hash, \
+                    authority_statement_hash, signer_user_id, canonical_payload, \
+                    signature_algorithm, signature, pq_signature, issued_at, recorded_at \
+             FROM workspace_authority_statements \
+             WHERE workspace_id = $1 \
+             ORDER BY authority_seq DESC \
+             LIMIT 1",
+        )
+        .bind(req.workspace_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("fetch latest workspace_authority_statement", &e))?;
+
+        let prev_stmt = match prev_row.as_ref() {
+            Some(row) => Some(parse_workspace_authority_statement_row(row)?.to_statement()?),
+            None => None,
+        };
+
+        if prev_stmt.is_none() && req.statement.authority_seq != 1 {
+            return Err(ServerError::Conflict {
+                code: "AUTHORITY_SEQUENCE_CONFLICT",
+                message: format!(
+                    "expected genesis authority_seq 1, got {}",
+                    req.statement.authority_seq
+                ),
+            });
+        }
+
+        // Verify caller's active registered root identity matches `signer_root_pk` for ALL
+        // authority_seq >= 1 (plain non-locking SELECT under L1 + L3b accounts FOR SHARE; zero deadlock risk).
+        let caller_root_row = sqlx::query(
+            "SELECT root_signing_pk_ed25519 FROM account_root_identities WHERE user_id = $1",
+        )
+        .bind(req.caller_user_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("fetch caller account_root_identities", &e))?
+        .ok_or_else(|| ServerError::NotFoundCoded {
+            code: "ROOT_IDENTITY_NOT_FOUND",
+            message:
+                "caller must register a root signing identity before updating workspace authority"
+                    .to_owned(),
+        })?;
+        let caller_root_pk_vec: Vec<u8> = caller_root_row
+            .try_get("root_signing_pk_ed25519")
+            .map_err(|e| map_sqlx_err("read caller root_signing_pk_ed25519", &e))?;
+        let caller_root_pk = pg_bytes_to_array::<ED25519_PUBLIC_KEY_LEN>(
+            &caller_root_pk_vec,
+            "root_signing_pk_ed25519",
+        )?;
+        if !ct_eq_slice(&caller_root_pk, &req.statement.signer_root_pk) {
+            return Err(ServerError::BadRequest {
+                code: "WORKSPACE_AUTHORITY_INVALID",
+                message: "signer_root_pk does not match caller's active registered root identity"
+                    .to_owned(),
+            });
+        }
+
+        if prev_stmt.is_none() {
+            // H-1: Anti-hijack & cross-user enumeration guard on genesis `authority_seq == 1`.
+            let caller_is_existing_owner: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                   SELECT 1 FROM workspace_roles \
+                   WHERE workspace_id = $1 AND resource_id = '' AND user_id = $2 \
+                     AND role = 'owner' AND revoked_at IS NULL \
+                 )",
+            )
+            .bind(req.workspace_id.as_str())
+            .bind(req.caller_user_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| {
+                map_sqlx_err("check existing workspace owner for genesis authority", &e)
+            })?;
+            if !caller_is_existing_owner {
+                let has_existing_workspace_state: bool = sqlx::query_scalar(
+                    "SELECT \
+                       EXISTS (SELECT 1 FROM workspace_roles WHERE workspace_id = $1) \
+                       OR EXISTS (SELECT 1 FROM abac_policies WHERE workspace_id = $1) \
+                       OR EXISTS (SELECT 1 FROM opaque_resources WHERE workspace_id = $1)",
+                )
+                .bind(req.workspace_id.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| {
+                    map_sqlx_err(
+                        "check pre-existing workspace state for genesis authority",
+                        &e,
+                    )
+                })?;
+                if has_existing_workspace_state {
+                    return Err(ServerError::Forbidden(
+                        "only an existing active workspace owner may initialize genesis workspace authority on a pre-existing workspace"
+                            .to_owned(),
+                    ));
+                }
+                if req.statement.members.len() != 1
+                    || req.statement.members[0].user_id != req.caller_user_id.as_str()
+                    || authority_role_to_workspace_role(req.statement.members[0].role)
+                        != WorkspaceRole::Owner
+                {
+                    return Err(ServerError::Forbidden(
+                        "brand-new self-service genesis workspace authority may only list the caller as Owner; add additional members in a subsequent authority_seq"
+                            .to_owned(),
+                    ));
+                }
+            }
+
+            let has_prior_commitments: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM workspace_wkek_epoch_commitments WHERE workspace_id = $1)",
+            )
+            .bind(req.workspace_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("check prior wkek commitments", &e))?;
+            if has_prior_commitments {
+                return Err(ServerError::BadRequest {
+                    code: "WORKSPACE_AUTHORITY_INVALID",
+                    message: "workspace already has WKEK epoch commitments".to_owned(),
+                });
+            }
+
+            let manifest_ver_row = sqlx::query(
+                "SELECT current_key_version FROM opaque_resources \
+                 WHERE workspace_id = $1 AND resource_id IN ($2, $3) \
+                 ORDER BY CASE WHEN resource_id = $2 THEN 0 ELSE 1 END \
+                 LIMIT 1",
+            )
+            .bind(req.workspace_id.as_str())
+            .bind(WORKSPACE_MANIFEST_RESOURCE_ID)
+            .bind(LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| {
+                map_sqlx_err(
+                    "fetch manifest current_key_version for genesis authority",
+                    &e,
+                )
+            })?;
+
+            let expected_genesis_wk_version = match manifest_ver_row {
+                Some(row) => {
+                    let current_ver = pg_i32_to_u32(
+                        row.try_get("current_key_version")
+                            .map_err(|e| map_sqlx_err("read manifest current_key_version", &e))?,
+                        "current_key_version",
+                    )?;
+                    current_ver
+                        .checked_add(1)
+                        .ok_or_else(|| ServerError::BadRequest {
+                            code: "WORKSPACE_AUTHORITY_INVALID",
+                            message: "workspace manifest key_version overflow".to_owned(),
+                        })?
+                }
+                None => 1,
+            };
+            if req.statement.genesis_wk_version != expected_genesis_wk_version {
+                return Err(ServerError::BadRequest {
+                    code: "WORKSPACE_AUTHORITY_INVALID",
+                    message: format!(
+                        "expected genesis_wk_version {expected_genesis_wk_version}, got {}",
+                        req.statement.genesis_wk_version
+                    ),
+                });
+            }
+        }
+
+        let computed_hash =
+            verify_workspace_authority_transition(prev_stmt.as_ref(), &req.statement)
+                .map_err(map_authority_crypto_err)?;
+        if !ct_eq_32(&computed_hash, &req.statement_hash) {
+            return Err(ServerError::Internal(
+                "workspace authority statement hash mismatch".to_owned(),
+            ));
+        }
+
+        // H-1: Validate non-caller members atomically with uniform 400 WORKSPACE_AUTHORITY_INVALID
+        // (plain non-locking SELECT under L1 + L3b accounts FOR SHARE; no 404 oracle, no dummy RPK).
+        let prev_member_pks: HashMap<&str, &[u8]> = prev_stmt
+            .as_ref()
+            .map(|p| {
+                p.members
+                    .iter()
+                    .map(|m| (m.user_id.as_str(), m.member_root_pk.as_slice()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let non_caller_check_ids: Vec<String> = req
+            .statement
+            .members
+            .iter()
+            .filter(|m| {
+                m.user_id != req.caller_user_id.as_str()
+                    && prev_member_pks
+                        .get(m.user_id.as_str())
+                        .is_none_or(|prev_pk| !ct_eq_slice(prev_pk, &m.member_root_pk))
+            })
+            .map(|m| m.user_id.clone())
+            .collect();
+        let mut member_root_pks: HashMap<String, [u8; ED25519_PUBLIC_KEY_LEN]> = HashMap::new();
+        if !non_caller_check_ids.is_empty() {
+            let root_rows = sqlx::query(
+                "SELECT user_id, root_signing_pk_ed25519 \
+                 FROM account_root_identities \
+                 WHERE user_id = ANY($1)",
+            )
+            .bind(&non_caller_check_ids)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("fetch member account_root_identities", &e))?;
+            for row in root_rows {
+                let uid: String = row
+                    .try_get("user_id")
+                    .map_err(|e| map_sqlx_err("read member root user_id", &e))?;
+                let pk_vec: Vec<u8> = row
+                    .try_get("root_signing_pk_ed25519")
+                    .map_err(|e| map_sqlx_err("read member root_signing_pk_ed25519", &e))?;
+                let pk = pg_bytes_to_array::<ED25519_PUBLIC_KEY_LEN>(
+                    &pk_vec,
+                    "root_signing_pk_ed25519",
+                )?;
+                member_root_pks.insert(uid, pk);
+            }
+        }
+        for member in &req.statement.members {
+            if member.user_id == req.caller_user_id.as_str() {
+                continue;
+            }
+            let is_new_or_rpk_changed = prev_member_pks
+                .get(member.user_id.as_str())
+                .is_none_or(|prev_pk| !ct_eq_slice(prev_pk, &member.member_root_pk));
+            let acct_status = account_statuses.get(member.user_id.as_str()).copied();
+            if is_new_or_rpk_changed {
+                let is_active = acct_status == Some(AccountStatus::Active);
+                let rpk_matches = member_root_pks
+                    .get(member.user_id.as_str())
+                    .is_some_and(|root_pk| ct_eq_slice(root_pk, &member.member_root_pk));
+                if !is_active || !rpk_matches {
+                    return Err(ServerError::BadRequest {
+                        code: "WORKSPACE_AUTHORITY_INVALID",
+                        message: "one or more workspace authority members are invalid or do not match an active registered root identity"
+                            .to_owned(),
+                    });
+                }
+            } else if acct_status.is_none() {
+                return Err(ServerError::BadRequest {
+                    code: "WORKSPACE_AUTHORITY_INVALID",
+                    message: "one or more workspace authority members are invalid or do not match an active registered root identity"
+                        .to_owned(),
+                });
+            }
+        }
+
+        let issued_at = DateTime::from_timestamp(req.statement.issued_at, 0).ok_or_else(|| {
+            ServerError::BadRequest {
+                code: "WORKSPACE_AUTHORITY_INVALID",
+                message: "issued_at timestamp out of range".to_owned(),
+            }
+        })?;
+        let seq_i64 = u64_to_pg_i64(req.statement.authority_seq, "authority_seq")?;
+        let genesis_wk_i32 = u32_to_pg_i32(req.statement.genesis_wk_version, "genesis_wk_version")?;
+        let sig_bytes = *req.statement.signature.as_bytes();
+
+        let inserted_row = sqlx::query(
+            "INSERT INTO workspace_authority_statements \
+             (workspace_id, authority_seq, genesis_wk_version, prev_hash, \
+              authority_statement_hash, signer_user_id, canonical_payload, \
+              signature_algorithm, signature, pq_signature, issued_at, recorded_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+             RETURNING workspace_id, authority_seq, genesis_wk_version, prev_hash, \
+                       authority_statement_hash, signer_user_id, canonical_payload, \
+                       signature_algorithm, signature, pq_signature, issued_at, recorded_at",
+        )
+        .bind(req.workspace_id.as_str())
+        .bind(seq_i64)
+        .bind(genesis_wk_i32)
+        .bind(req.statement.prev_hash.as_slice())
+        .bind(req.statement_hash.as_slice())
+        .bind(req.caller_user_id.as_str())
+        .bind(&req.canonical_payload)
+        .bind(req.statement.signature_algorithm.as_str())
+        .bind(sig_bytes.as_slice())
+        .bind(req.statement.pq_signature.as_deref())
+        .bind(issued_at)
+        .bind(req.now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| {
+            if is_unique_violation(&err) {
+                ServerError::Conflict {
+                    code: "AUTHORITY_SEQUENCE_CONFLICT",
+                    message: "workspace authority sequence or statement hash already exists"
+                        .to_owned(),
+                }
+            } else {
+                map_sqlx_err("insert workspace_authority_statements", &err)
+            }
+        })?;
+        let record = parse_workspace_authority_statement_row(&inserted_row)?;
+
+        // Sync active workspace-level `workspace_roles` (`resource_id = ''`) atomically, and
+        // full-cascade revoke ALL active resource-scoped roles for removed members (H-2).
+        let new_member_ids: Vec<String> = req
+            .statement
+            .members
+            .iter()
+            .map(|m| m.user_id.clone())
+            .collect();
+        let removed_rows = sqlx::query(
+            "UPDATE workspace_roles \
+             SET revoked_at = $3 \
+             WHERE workspace_id = $1 AND resource_id = '' AND revoked_at IS NULL \
+               AND NOT (user_id = ANY($2)) \
+             RETURNING user_id",
+        )
+        .bind(req.workspace_id.as_str())
+        .bind(&new_member_ids)
+        .bind(req.now)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("revoke removed workspace_roles", &e))?;
+
+        let mut removed_user_id_strings: BTreeSet<String> = BTreeSet::new();
+        for row in removed_rows {
+            let uid: String = row
+                .try_get("user_id")
+                .map_err(|e| map_sqlx_err("read removed user_id", &e))?;
+            removed_user_id_strings.insert(uid);
+        }
+        if !removed_user_id_strings.is_empty() {
+            let removed_vec: Vec<String> = removed_user_id_strings.iter().cloned().collect();
+            sqlx::query(
+                "UPDATE workspace_roles \
+                 SET revoked_at = $3 \
+                 WHERE workspace_id = $1 AND user_id = ANY($2) AND revoked_at IS NULL",
+            )
+            .bind(req.workspace_id.as_str())
+            .bind(&removed_vec)
+            .bind(req.now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("cascade revoke resource-scoped workspace_roles", &e))?;
+        }
+
+        for member in &req.statement.members {
+            let role = authority_role_to_workspace_role(member.role);
+            sqlx::query(
+                "INSERT INTO workspace_roles \
+                 (workspace_id, resource_id, user_id, role, granted_by, granted_at, revoked_at) \
+                 VALUES ($1, '', $2, $3, $4, $5, NULL) \
+                 ON CONFLICT (workspace_id, resource_id, user_id) DO UPDATE SET \
+                   role = EXCLUDED.role, \
+                   granted_by = EXCLUDED.granted_by, \
+                   granted_at = EXCLUDED.granted_at, \
+                   revoked_at = NULL",
+            )
+            .bind(req.workspace_id.as_str())
+            .bind(&member.user_id)
+            .bind(role.as_db_str())
+            .bind(req.caller_user_id.as_str())
+            .bind(req.now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("upsert synced workspace_roles", &e))?;
+        }
+
+        // Level 5: If any member was removed, revoke their active envelopes in this workspace
+        // (`ORDER BY envelope_id ASC FOR UPDATE`) and mark the already-locked L2 manifest stale.
+        let mut revoked_envelopes = 0u64;
+        let mut wkek_marked_stale = false;
+        if !removed_user_id_strings.is_empty() {
+            let removed_vec: Vec<String> = removed_user_id_strings.iter().cloned().collect();
+            revoked_envelopes = sqlx::query(
+                "WITH locked AS MATERIALIZED ( \
+                     SELECT envelope_id FROM wrapped_key_envelopes \
+                     WHERE workspace_id = $1 AND recipient_user_id = ANY($2) AND status = 'active' \
+                     ORDER BY envelope_id ASC \
+                     FOR UPDATE \
+                 ) \
+                 UPDATE wrapped_key_envelopes e \
+                 SET status = 'revoked', revoked_at = $3 \
+                 FROM locked \
+                 WHERE e.envelope_id = locked.envelope_id AND e.status = 'active'",
+            )
+            .bind(req.workspace_id.as_str())
+            .bind(&removed_vec)
+            .bind(req.now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("revoke removed member envelopes", &e))?
+            .rows_affected();
+
+            let manifest_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                   SELECT 1 FROM opaque_resources \
+                   WHERE workspace_id = $1 AND resource_id IN ($2, $3) \
+                 )",
+            )
+            .bind(req.workspace_id.as_str())
+            .bind(WORKSPACE_MANIFEST_RESOURCE_ID)
+            .bind(LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("check manifest existence for stale mark", &e))?;
+            if manifest_exists {
+                pg_mark_workspace_manifests_stale_tx(
+                    &mut tx,
+                    &ws_ids,
+                    WKEK_STALE_REASON_MEMBER_ROLE_REVOKED,
+                    req.now,
+                )
+                .await?;
+                wkek_marked_stale = true;
+            }
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit append_workspace_authority_statement tx", &e))?;
+
+        let removed_user_ids = removed_user_id_strings
+            .into_iter()
+            .map(|uid| UserId::new(uid).map_err(ServerError::from))
+            .collect::<Result<Vec<_>, _>>()?;
+        let affected_stale_workspace_ids = if wkek_marked_stale {
+            vec![req.workspace_id]
+        } else {
+            Vec::new()
+        };
+
+        Ok(AppendWorkspaceAuthorityResult {
+            statement: record,
+            removed_user_ids,
+            revoked_envelopes,
+            wkek_marked_stale,
+            affected_stale_workspace_ids,
+        })
+    }
+
+    async fn user_appeared_in_workspace_authority_history(
+        &self,
+        workspace_id: &WorkspaceId,
+        user_id: &UserId,
+    ) -> Result<bool, ServerError> {
+        let records = self
+            .list_workspace_authority_statements(workspace_id, None)
+            .await?;
+        for rec in records {
+            let stmt = rec.to_statement()?;
+            if stmt.members.iter().any(|m| m.user_id == user_id.as_str()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn parse_account_root_identity_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<AccountRootIdentityRecord, ServerError> {
+    let raw_uid: String = row
+        .try_get("user_id")
+        .map_err(|e| map_sqlx_err("read account_root_identities.user_id", &e))?;
+    let raw_gen: i64 = row
+        .try_get("root_generation")
+        .map_err(|e| map_sqlx_err("read account_root_identities.root_generation", &e))?;
+    let pk_vec: Vec<u8> = row
+        .try_get("root_signing_pk_ed25519")
+        .map_err(|e| map_sqlx_err("read account_root_identities.root_signing_pk_ed25519", &e))?;
+    let raw_alg: String = row
+        .try_get("signature_algorithm")
+        .map_err(|e| map_sqlx_err("read account_root_identities.signature_algorithm", &e))?;
+    let pq_signing_pk: Option<Vec<u8>> = row
+        .try_get("pq_signing_pk")
+        .map_err(|e| map_sqlx_err("read account_root_identities.pq_signing_pk", &e))?;
+    let raw_seq: i64 = row
+        .try_get("current_roster_seq")
+        .map_err(|e| map_sqlx_err("read account_root_identities.current_roster_seq", &e))?;
+    let raw_hash: Option<Vec<u8>> = row
+        .try_get("current_roster_hash")
+        .map_err(|e| map_sqlx_err("read account_root_identities.current_roster_hash", &e))?;
+    let created_at: DateTime<Utc> = row
+        .try_get("created_at")
+        .map_err(|e| map_sqlx_err("read account_root_identities.created_at", &e))?;
+    let updated_at: DateTime<Utc> = row
+        .try_get("updated_at")
+        .map_err(|e| map_sqlx_err("read account_root_identities.updated_at", &e))?;
+
+    let signature_algorithm = SigningAlgorithm::from_str_name(&raw_alg).map_err(|err| {
+        ServerError::Internal(format!(
+            "invalid signature_algorithm in account_root_identities: {err}"
+        ))
+    })?;
+    let current_roster_hash = raw_hash
+        .as_deref()
+        .map(|b| pg_bytes_to_array::<32>(b, "current_roster_hash"))
+        .transpose()?;
+
+    Ok(AccountRootIdentityRecord {
+        user_id: UserId::new(raw_uid)?,
+        root_generation: pg_i64_to_u64(raw_gen, "root_generation")?,
+        root_signing_pk_ed25519: pg_bytes_to_array::<ED25519_PUBLIC_KEY_LEN>(
+            &pk_vec,
+            "root_signing_pk_ed25519",
+        )?,
+        signature_algorithm,
+        pq_signing_pk,
+        current_roster_seq: pg_i64_to_u64(raw_seq, "current_roster_seq")?,
+        current_roster_hash,
+        created_at,
+        updated_at,
+    })
+}
+
+fn parse_device_roster_statement_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<DeviceRosterStatementRecord, ServerError> {
+    let raw_uid: String = row
+        .try_get("user_id")
+        .map_err(|e| map_sqlx_err("read device_roster_statements.user_id", &e))?;
+    let raw_gen: i64 = row
+        .try_get("root_generation")
+        .map_err(|e| map_sqlx_err("read device_roster_statements.root_generation", &e))?;
+    let raw_seq: i64 = row
+        .try_get("roster_seq")
+        .map_err(|e| map_sqlx_err("read device_roster_statements.roster_seq", &e))?;
+    let prev_hash_vec: Vec<u8> = row
+        .try_get("prev_hash")
+        .map_err(|e| map_sqlx_err("read device_roster_statements.prev_hash", &e))?;
+    let stmt_hash_vec: Vec<u8> = row
+        .try_get("statement_hash")
+        .map_err(|e| map_sqlx_err("read device_roster_statements.statement_hash", &e))?;
+    let canonical_payload: Vec<u8> = row
+        .try_get("canonical_payload")
+        .map_err(|e| map_sqlx_err("read device_roster_statements.canonical_payload", &e))?;
+    let raw_alg: String = row
+        .try_get("signature_algorithm")
+        .map_err(|e| map_sqlx_err("read device_roster_statements.signature_algorithm", &e))?;
+    let sig_vec: Vec<u8> = row
+        .try_get("signature")
+        .map_err(|e| map_sqlx_err("read device_roster_statements.signature", &e))?;
+    let pq_signature: Option<Vec<u8>> = row
+        .try_get("pq_signature")
+        .map_err(|e| map_sqlx_err("read device_roster_statements.pq_signature", &e))?;
+    let issued_at: DateTime<Utc> = row
+        .try_get("issued_at")
+        .map_err(|e| map_sqlx_err("read device_roster_statements.issued_at", &e))?;
+    let recorded_at: DateTime<Utc> = row
+        .try_get("recorded_at")
+        .map_err(|e| map_sqlx_err("read device_roster_statements.recorded_at", &e))?;
+
+    let signature_algorithm = SigningAlgorithm::from_str_name(&raw_alg).map_err(|err| {
+        ServerError::Internal(format!(
+            "invalid signature_algorithm in device_roster_statements: {err}"
+        ))
+    })?;
+
+    Ok(DeviceRosterStatementRecord {
+        user_id: UserId::new(raw_uid)?,
+        root_generation: pg_i64_to_u64(raw_gen, "root_generation")?,
+        roster_seq: pg_i64_to_u64(raw_seq, "roster_seq")?,
+        prev_hash: pg_bytes_to_array::<32>(&prev_hash_vec, "prev_hash")?,
+        statement_hash: pg_bytes_to_array::<32>(&stmt_hash_vec, "statement_hash")?,
+        canonical_payload,
+        signature_algorithm,
+        signature: pg_bytes_to_array::<64>(&sig_vec, "signature")?,
+        pq_signature,
+        issued_at,
+        recorded_at,
+    })
+}
+
+fn parse_workspace_authority_statement_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<WorkspaceAuthorityStatementRecord, ServerError> {
+    let raw_ws: String = row
+        .try_get("workspace_id")
+        .map_err(|e| map_sqlx_err("read workspace_authority_statements.workspace_id", &e))?;
+    let raw_seq: i64 = row
+        .try_get("authority_seq")
+        .map_err(|e| map_sqlx_err("read workspace_authority_statements.authority_seq", &e))?;
+    let raw_genesis_wk: i32 = row
+        .try_get("genesis_wk_version")
+        .map_err(|e| map_sqlx_err("read workspace_authority_statements.genesis_wk_version", &e))?;
+    let prev_hash_vec: Vec<u8> = row
+        .try_get("prev_hash")
+        .map_err(|e| map_sqlx_err("read workspace_authority_statements.prev_hash", &e))?;
+    let stmt_hash_vec: Vec<u8> = row.try_get("authority_statement_hash").map_err(|e| {
+        map_sqlx_err(
+            "read workspace_authority_statements.authority_statement_hash",
+            &e,
+        )
+    })?;
+    let raw_signer: String = row
+        .try_get("signer_user_id")
+        .map_err(|e| map_sqlx_err("read workspace_authority_statements.signer_user_id", &e))?;
+    let canonical_payload: Vec<u8> = row
+        .try_get("canonical_payload")
+        .map_err(|e| map_sqlx_err("read workspace_authority_statements.canonical_payload", &e))?;
+    let raw_alg: String = row.try_get("signature_algorithm").map_err(|e| {
+        map_sqlx_err(
+            "read workspace_authority_statements.signature_algorithm",
+            &e,
+        )
+    })?;
+    let sig_vec: Vec<u8> = row
+        .try_get("signature")
+        .map_err(|e| map_sqlx_err("read workspace_authority_statements.signature", &e))?;
+    let pq_signature: Option<Vec<u8>> = row
+        .try_get("pq_signature")
+        .map_err(|e| map_sqlx_err("read workspace_authority_statements.pq_signature", &e))?;
+    let issued_at: DateTime<Utc> = row
+        .try_get("issued_at")
+        .map_err(|e| map_sqlx_err("read workspace_authority_statements.issued_at", &e))?;
+    let recorded_at: DateTime<Utc> = row
+        .try_get("recorded_at")
+        .map_err(|e| map_sqlx_err("read workspace_authority_statements.recorded_at", &e))?;
+
+    let signature_algorithm = SigningAlgorithm::from_str_name(&raw_alg).map_err(|err| {
+        ServerError::Internal(format!(
+            "invalid signature_algorithm in workspace_authority_statements: {err}"
+        ))
+    })?;
+
+    Ok(WorkspaceAuthorityStatementRecord {
+        workspace_id: WorkspaceId::new(raw_ws)?,
+        authority_seq: pg_i64_to_u64(raw_seq, "authority_seq")?,
+        genesis_wk_version: pg_i32_to_u32(raw_genesis_wk, "genesis_wk_version")?,
+        prev_hash: pg_bytes_to_array::<32>(&prev_hash_vec, "prev_hash")?,
+        authority_statement_hash: pg_bytes_to_array::<32>(
+            &stmt_hash_vec,
+            "authority_statement_hash",
+        )?,
+        signer_user_id: UserId::new(raw_signer)?,
+        canonical_payload,
+        signature_algorithm,
+        signature: pg_bytes_to_array::<64>(&sig_vec, "signature")?,
+        pq_signature,
+        issued_at,
+        recorded_at,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_wkek_epoch_commitment_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<WkekEpochCommitmentRecord, ServerError> {
+    let raw_ws: String = row
+        .try_get("workspace_id")
+        .map_err(|e| map_sqlx_err("read workspace_wkek_epoch_commitments.workspace_id", &e))?;
+    let raw_wk_ver: i32 = row
+        .try_get("wk_version")
+        .map_err(|e| map_sqlx_err("read workspace_wkek_epoch_commitments.wk_version", &e))?;
+    let prev_hash_vec: Vec<u8> = row.try_get("prev_commitment_hash").map_err(|e| {
+        map_sqlx_err(
+            "read workspace_wkek_epoch_commitments.prev_commitment_hash",
+            &e,
+        )
+    })?;
+    let hash_vec: Vec<u8> = row
+        .try_get("commitment_hash")
+        .map_err(|e| map_sqlx_err("read workspace_wkek_epoch_commitments.commitment_hash", &e))?;
+    let raw_auth_seq: i64 = row
+        .try_get("authority_seq")
+        .map_err(|e| map_sqlx_err("read workspace_wkek_epoch_commitments.authority_seq", &e))?;
+    let auth_hash_vec: Vec<u8> = row.try_get("authority_statement_hash").map_err(|e| {
+        map_sqlx_err(
+            "read workspace_wkek_epoch_commitments.authority_statement_hash",
+            &e,
+        )
+    })?;
+    let key_comm_vec: Vec<u8> = row.try_get("wkek_key_commitment").map_err(|e| {
+        map_sqlx_err(
+            "read workspace_wkek_epoch_commitments.wkek_key_commitment",
+            &e,
+        )
+    })?;
+    let recip_hash_vec: Vec<u8> = row.try_get("recipient_devices_hash").map_err(|e| {
+        map_sqlx_err(
+            "read workspace_wkek_epoch_commitments.recipient_devices_hash",
+            &e,
+        )
+    })?;
+    let raw_posture: String = row
+        .try_get("wrap_posture")
+        .map_err(|e| map_sqlx_err("read workspace_wkek_epoch_commitments.wrap_posture", &e))?;
+    let raw_suite: String = row.try_get("payload_cipher_suite").map_err(|e| {
+        map_sqlx_err(
+            "read workspace_wkek_epoch_commitments.payload_cipher_suite",
+            &e,
+        )
+    })?;
+    let raw_signer: String = row
+        .try_get("signer_user_id")
+        .map_err(|e| map_sqlx_err("read workspace_wkek_epoch_commitments.signer_user_id", &e))?;
+    let raw_signer_gen: i64 = row.try_get("signer_root_generation").map_err(|e| {
+        map_sqlx_err(
+            "read workspace_wkek_epoch_commitments.signer_root_generation",
+            &e,
+        )
+    })?;
+    let raw_signer_seq: i64 = row.try_get("signer_roster_seq").map_err(|e| {
+        map_sqlx_err(
+            "read workspace_wkek_epoch_commitments.signer_roster_seq",
+            &e,
+        )
+    })?;
+    let raw_signer_dev: Option<String> = row
+        .try_get("signer_device_id")
+        .map_err(|e| map_sqlx_err("read workspace_wkek_epoch_commitments.signer_device_id", &e))?;
+    let canonical_payload: Vec<u8> = row.try_get("canonical_payload").map_err(|e| {
+        map_sqlx_err(
+            "read workspace_wkek_epoch_commitments.canonical_payload",
+            &e,
+        )
+    })?;
+    let raw_alg: String = row.try_get("signature_algorithm").map_err(|e| {
+        map_sqlx_err(
+            "read workspace_wkek_epoch_commitments.signature_algorithm",
+            &e,
+        )
+    })?;
+    let sig_vec: Vec<u8> = row
+        .try_get("signature")
+        .map_err(|e| map_sqlx_err("read workspace_wkek_epoch_commitments.signature", &e))?;
+    let pq_signature: Option<Vec<u8>> = row
+        .try_get("pq_signature")
+        .map_err(|e| map_sqlx_err("read workspace_wkek_epoch_commitments.pq_signature", &e))?;
+    let issued_at: DateTime<Utc> = row
+        .try_get("issued_at")
+        .map_err(|e| map_sqlx_err("read workspace_wkek_epoch_commitments.issued_at", &e))?;
+    let recorded_at: DateTime<Utc> = row
+        .try_get("recorded_at")
+        .map_err(|e| map_sqlx_err("read workspace_wkek_epoch_commitments.recorded_at", &e))?;
+
+    let wrap_posture = WkekWrapPosture::from_str_name(&raw_posture).map_err(|err| {
+        ServerError::Internal(format!(
+            "invalid wrap_posture in workspace_wkek_epoch_commitments: {err}"
+        ))
+    })?;
+    let payload_cipher_suite = CipherSuite::from_str_name(&raw_suite).ok_or_else(|| {
+        ServerError::Internal(format!(
+            "invalid payload_cipher_suite in workspace_wkek_epoch_commitments: `{raw_suite}`"
+        ))
+    })?;
+    let signature_algorithm = SigningAlgorithm::from_str_name(&raw_alg).map_err(|err| {
+        ServerError::Internal(format!(
+            "invalid signature_algorithm in workspace_wkek_epoch_commitments: {err}"
+        ))
+    })?;
+    let signer_device_id = raw_signer_dev.map(DeviceId::new).transpose()?;
+
+    Ok(WkekEpochCommitmentRecord {
+        workspace_id: WorkspaceId::new(raw_ws)?,
+        wk_version: pg_i32_to_u32(raw_wk_ver, "wk_version")?,
+        prev_commitment_hash: pg_bytes_to_array::<32>(&prev_hash_vec, "prev_commitment_hash")?,
+        commitment_hash: pg_bytes_to_array::<32>(&hash_vec, "commitment_hash")?,
+        authority_seq: pg_i64_to_u64(raw_auth_seq, "authority_seq")?,
+        authority_statement_hash: pg_bytes_to_array::<32>(
+            &auth_hash_vec,
+            "authority_statement_hash",
+        )?,
+        wkek_key_commitment: pg_bytes_to_array::<32>(&key_comm_vec, "wkek_key_commitment")?,
+        recipient_devices_hash: pg_bytes_to_array::<32>(&recip_hash_vec, "recipient_devices_hash")?,
+        wrap_posture,
+        payload_cipher_suite,
+        signer_user_id: UserId::new(raw_signer)?,
+        signer_root_generation: pg_i64_to_u64(raw_signer_gen, "signer_root_generation")?,
+        signer_roster_seq: pg_i64_to_u64(raw_signer_seq, "signer_roster_seq")?,
+        signer_device_id,
+        canonical_payload,
+        signature_algorithm,
+        signature: pg_bytes_to_array::<64>(&sig_vec, "signature")?,
+        pq_signature,
+        issued_at,
+        recorded_at,
+    })
 }
 
 fn is_unique_violation(err: &sqlx::Error) -> bool {
@@ -7592,15 +10127,42 @@ async fn pg_insert_envelope_tx(
     parse_wrapped_envelope_row(&row)
 }
 
+/// ADR-005 §3.4.1 Level 3b helper: lock accounts in deterministic `user_id ASC` order `FOR SHARE`
+/// strictly before acquiring Level 4 `device_public_keys` locks so subsequent Level 5 FK inserts
+/// referencing `accounts(user_id)` never invert the Global Lock Hierarchy (`L4 -> L3b`).
+async fn pg_lock_accounts_for_share_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_ids: &[String],
+    context: &'static str,
+) -> Result<(), ServerError> {
+    if user_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "SELECT 1 \
+         FROM accounts \
+         WHERE user_id = ANY($1) \
+         ORDER BY user_id ASC \
+         FOR SHARE",
+    )
+    .bind(user_ids)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err(context, &e))?;
+    Ok(())
+}
+
 /// Level 3b manifest recipient verification (ADR-005 §3.4.1, H-2):
 /// Must be called strictly AFTER Level 1 (`workspace_role_lock_key`) and Level 2 (manifest lock)
 /// and strictly BEFORE Level 4 (`device_public_keys FOR SHARE`). Locks all unique recipient
-/// `accounts` rows in deterministic `user_id ASC` order (`FOR SHARE`), verifying each account
-/// exists with `status = 'active'` and holds an active workspace-level role (`resource_id = ''`).
+/// `accounts` rows (plus optional commitment `caller_user_id`) in deterministic `user_id ASC`
+/// order (`FOR SHARE`), verifying each recipient account exists with `status = 'active'` and
+/// holds an active workspace-level role (`resource_id = ''`).
 async fn pg_verify_manifest_recipients_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     workspace_id: &WorkspaceId,
     envelopes: &[WrappedKeyEnvelopeRecord],
+    extra_lock_user_id: Option<&UserId>,
 ) -> Result<(), ServerError> {
     let recipient_user_ids: Vec<String> = envelopes
         .iter()
@@ -7608,7 +10170,12 @@ async fn pg_verify_manifest_recipients_tx(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    if recipient_user_ids.is_empty() {
+    let mut lock_user_id_set: BTreeSet<String> = recipient_user_ids.iter().cloned().collect();
+    if let Some(extra_uid) = extra_lock_user_id {
+        lock_user_id_set.insert(extra_uid.as_str().to_owned());
+    }
+    let lock_user_ids: Vec<String> = lock_user_id_set.into_iter().collect();
+    if lock_user_ids.is_empty() {
         return Ok(());
     }
 
@@ -7619,7 +10186,7 @@ async fn pg_verify_manifest_recipients_tx(
          ORDER BY user_id ASC \
          FOR SHARE",
     )
-    .bind(&recipient_user_ids)
+    .bind(&lock_user_ids)
     .fetch_all(&mut **tx)
     .await
     .map_err(|e| {
@@ -7628,6 +10195,10 @@ async fn pg_verify_manifest_recipients_tx(
             &e,
         )
     })?;
+
+    if recipient_user_ids.is_empty() {
+        return Ok(());
+    }
 
     let mut account_statuses = HashMap::with_capacity(account_rows.len());
     for row in account_rows {
@@ -7952,6 +10523,344 @@ where
     Ok(out)
 }
 
+async fn pg_discover_devices_manifest_workspaces<'e, E>(
+    executor: E,
+    device_ids: &[String],
+) -> Result<BTreeSet<String>, ServerError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    if device_ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let rows = sqlx::query(
+        "SELECT DISTINCT r.workspace_id \
+         FROM wrapped_key_envelopes e \
+         JOIN opaque_resources r \
+           ON r.workspace_id = e.workspace_id \
+          AND r.resource_id = e.resource_id \
+         WHERE e.recipient_device_id = ANY($1) \
+           AND r.resource_id IN ($2, $3) \
+           AND e.key_version = r.current_key_version \
+         ORDER BY r.workspace_id ASC",
+    )
+    .bind(device_ids)
+    .bind(WORKSPACE_MANIFEST_RESOURCE_ID)
+    .bind(LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID)
+    .fetch_all(executor)
+    .await
+    .map_err(|e| map_sqlx_err("discover devices affected manifest workspaces", &e))?;
+
+    let mut out = BTreeSet::new();
+    for row in rows {
+        let ws: String = row
+            .try_get("workspace_id")
+            .map_err(|e| map_sqlx_err("read discovered workspace_id", &e))?;
+        out.insert(ws);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn pg_verify_and_insert_wkek_commitment_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: &WorkspaceId,
+    target_wk_version: u32,
+    active_envelopes: &[WrappedKeyEnvelopeRecord],
+    locked_devices_by_id: &HashMap<String, DevicePublicKeyRecord>,
+    submission: &WkekCommitmentSubmission,
+) -> Result<WkekEpochCommitmentRecord, ServerError> {
+    let c = &submission.commitment;
+    if c.workspace_id != workspace_id.as_str() {
+        return Err(ServerError::BadRequest {
+            code: "WKEK_COMMITMENT_INVALID",
+            message: "WKEK commitment workspace_id does not match target workspace".to_owned(),
+        });
+    }
+    if c.signer_user_id != submission.caller_user_id.as_str() {
+        return Err(ServerError::Forbidden(
+            "WKEK commitment signer_user_id must match authenticated caller".to_owned(),
+        ));
+    }
+    if c.wk_version != target_wk_version {
+        return Err(ServerError::Conflict {
+            code: "WKEK_COMMITMENT_CONFLICT",
+            message: format!(
+                "WKEK commitment wk_version {} does not match target manifest key_version {target_wk_version}",
+                c.wk_version
+            ),
+        });
+    }
+
+    let target_wk_i32 = u32_to_pg_i32(c.wk_version, "wk_version")?;
+    let already_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+           SELECT 1 FROM workspace_wkek_epoch_commitments \
+           WHERE workspace_id = $1 AND wk_version = $2 \
+         )",
+    )
+    .bind(workspace_id.as_str())
+    .bind(target_wk_i32)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("check existing wkek epoch commitment", &e))?;
+    if already_exists {
+        return Err(ServerError::Conflict {
+            code: "WKEK_COMMITMENT_CONFLICT",
+            message: format!(
+                "a WKEK epoch commitment already exists for workspace `{workspace_id}` wk_version {}",
+                c.wk_version
+            ),
+        });
+    }
+
+    let genesis_auth_row = sqlx::query(
+        "SELECT genesis_wk_version FROM workspace_authority_statements \
+         WHERE workspace_id = $1 AND authority_seq = 1",
+    )
+    .bind(workspace_id.as_str())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("fetch genesis workspace authority statement", &e))?
+    .ok_or_else(|| ServerError::Conflict {
+        code: "SIGNED_AUTHORITY_REQUIRED",
+        message: "workspace must have a signed authority chain before committing WKEK epochs"
+            .to_owned(),
+    })?;
+    let genesis_wk_version = pg_i32_to_u32(
+        genesis_auth_row
+            .try_get("genesis_wk_version")
+            .map_err(|e| map_sqlx_err("read genesis_wk_version", &e))?,
+        "genesis_wk_version",
+    )?;
+
+    let auth_seq_i64 = u64_to_pg_i64(c.authority_seq, "authority_seq")?;
+    let auth_row = sqlx::query(
+        "SELECT workspace_id, authority_seq, genesis_wk_version, prev_hash, \
+                authority_statement_hash, signer_user_id, canonical_payload, \
+                signature_algorithm, signature, pq_signature, issued_at, recorded_at \
+         FROM workspace_authority_statements \
+         WHERE workspace_id = $1 AND authority_seq = $2",
+    )
+    .bind(workspace_id.as_str())
+    .bind(auth_seq_i64)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("fetch referenced workspace authority statement", &e))?
+    .ok_or_else(|| ServerError::BadRequest {
+        code: "WKEK_COMMITMENT_INVALID",
+        message: format!(
+            "referenced workspace authority_seq {} not found",
+            c.authority_seq
+        ),
+    })?;
+    let authority_rec = parse_workspace_authority_statement_row(&auth_row)?;
+    let authority_stmt = authority_rec.to_statement()?;
+
+    let latest_auth_row = sqlx::query(
+        "SELECT workspace_id, authority_seq, genesis_wk_version, prev_hash, \
+                authority_statement_hash, signer_user_id, canonical_payload, \
+                signature_algorithm, signature, pq_signature, issued_at, recorded_at \
+         FROM workspace_authority_statements \
+         WHERE workspace_id = $1 \
+         ORDER BY authority_seq DESC \
+         LIMIT 1",
+    )
+    .bind(workspace_id.as_str())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("fetch latest workspace authority statement", &e))?
+    .ok_or_else(|| ServerError::Conflict {
+        code: "SIGNED_AUTHORITY_REQUIRED",
+        message: "workspace must have a signed authority chain before committing WKEK epochs"
+            .to_owned(),
+    })?;
+    let latest_authority_stmt =
+        parse_workspace_authority_statement_row(&latest_auth_row)?.to_statement()?;
+
+    // Non-locking SELECT of signer's active root identity (zero new row locks, zero 40P01 risk).
+    let signer_root_row = sqlx::query(
+        "SELECT user_id, root_generation, root_signing_pk_ed25519, signature_algorithm, \
+                pq_signing_pk, current_roster_seq, current_roster_hash, created_at, updated_at \
+         FROM account_root_identities \
+         WHERE user_id = $1",
+    )
+    .bind(&c.signer_user_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("fetch signer account_root_identities", &e))?;
+    let signer_root = signer_root_row
+        .as_ref()
+        .map(parse_account_root_identity_row)
+        .transpose()?;
+
+    let (signer_roster_at_seq, signer_latest_roster, signer_db_device) = if c.signer_roster_seq >= 1
+    {
+        let signer_gen_i64 = u64_to_pg_i64(c.signer_root_generation, "signer_root_generation")?;
+        let signer_seq_i64 = u64_to_pg_i64(c.signer_roster_seq, "signer_roster_seq")?;
+
+        let roster_row = sqlx::query(
+            "SELECT user_id, root_generation, roster_seq, prev_hash, statement_hash, \
+                    canonical_payload, signature_algorithm, signature, pq_signature, \
+                    issued_at, recorded_at \
+             FROM device_roster_statements \
+             WHERE user_id = $1 AND root_generation = $2 AND roster_seq = $3",
+        )
+        .bind(&c.signer_user_id)
+        .bind(signer_gen_i64)
+        .bind(signer_seq_i64)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| map_sqlx_err("fetch signer device roster at seq", &e))?;
+        let roster_at_seq = match roster_row.as_ref() {
+            Some(row) => Some(parse_device_roster_statement_row(row)?.to_statement()?),
+            None => None,
+        };
+
+        let latest_row = sqlx::query(
+            "SELECT user_id, root_generation, roster_seq, prev_hash, statement_hash, \
+                    canonical_payload, signature_algorithm, signature, pq_signature, \
+                    issued_at, recorded_at \
+             FROM device_roster_statements \
+             WHERE user_id = $1 AND root_generation = $2 \
+             ORDER BY roster_seq DESC \
+             LIMIT 1",
+        )
+        .bind(&c.signer_user_id)
+        .bind(signer_gen_i64)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| map_sqlx_err("fetch signer latest device roster", &e))?;
+        let latest_roster = match latest_row.as_ref() {
+            Some(row) => Some(parse_device_roster_statement_row(row)?.to_statement()?),
+            None => None,
+        };
+
+        let db_dev = c
+            .signer_device_id
+            .as_deref()
+            .and_then(|id| locked_devices_by_id.get(id));
+        (roster_at_seq, latest_roster, db_dev)
+    } else {
+        (None, None, None)
+    };
+
+    let signer_vk = resolve_wkek_commitment_signer_vk(
+        c,
+        submission.caller_device_id.as_ref(),
+        &authority_stmt,
+        &authority_rec.authority_statement_hash,
+        &latest_authority_stmt,
+        signer_root.as_ref(),
+        signer_roster_at_seq.as_ref(),
+        signer_latest_roster.as_ref(),
+        signer_db_device,
+    )?;
+
+    let prev_row = sqlx::query(
+        "SELECT workspace_id, wk_version, prev_commitment_hash, commitment_hash, \
+                authority_seq, authority_statement_hash, wkek_key_commitment, \
+                recipient_devices_hash, wrap_posture, payload_cipher_suite, \
+                signer_user_id, signer_root_generation, signer_roster_seq, signer_device_id, \
+                canonical_payload, signature_algorithm, signature, pq_signature, \
+                issued_at, recorded_at \
+         FROM workspace_wkek_epoch_commitments \
+         WHERE workspace_id = $1 \
+         ORDER BY wk_version DESC \
+         LIMIT 1",
+    )
+    .bind(workspace_id.as_str())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("fetch previous wkek epoch commitment", &e))?;
+    let prev_commitment = match prev_row.as_ref() {
+        Some(row) => Some(parse_wkek_epoch_commitment_row(row)?.to_commitment()?),
+        None => None,
+    };
+
+    let computed_hash = verify_wkek_epoch_commitment_transition(
+        genesis_wk_version,
+        prev_commitment.as_ref(),
+        c,
+        &signer_vk,
+    )
+    .map_err(map_wkek_crypto_err)?;
+    if !ct_eq_32(&computed_hash, &submission.commitment_hash) {
+        return Err(ServerError::Internal(
+            "WKEK commitment hash mismatch".to_owned(),
+        ));
+    }
+
+    verify_wkek_commitment_envelope_binding(
+        c,
+        active_envelopes,
+        locked_devices_by_id,
+        submission.require_strict_pq,
+    )?;
+
+    let issued_at =
+        DateTime::from_timestamp(c.issued_at, 0).ok_or_else(|| ServerError::BadRequest {
+            code: "WKEK_COMMITMENT_INVALID",
+            message: "issued_at timestamp out of range".to_owned(),
+        })?;
+    let signer_gen_i64 = u64_to_pg_i64(c.signer_root_generation, "signer_root_generation")?;
+    let signer_seq_i64 = u64_to_pg_i64(c.signer_roster_seq, "signer_roster_seq")?;
+    let signer_dev_opt = c.signer_device_id.as_deref();
+    let sig_bytes = *c.signature.as_bytes();
+
+    let inserted = sqlx::query(
+        "INSERT INTO workspace_wkek_epoch_commitments \
+         (workspace_id, wk_version, prev_commitment_hash, commitment_hash, \
+          authority_seq, authority_statement_hash, wkek_key_commitment, \
+          recipient_devices_hash, wrap_posture, payload_cipher_suite, \
+          signer_user_id, signer_root_generation, signer_roster_seq, signer_device_id, \
+          canonical_payload, signature_algorithm, signature, pq_signature, \
+          issued_at, recorded_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) \
+         RETURNING workspace_id, wk_version, prev_commitment_hash, commitment_hash, \
+                   authority_seq, authority_statement_hash, wkek_key_commitment, \
+                   recipient_devices_hash, wrap_posture, payload_cipher_suite, \
+                   signer_user_id, signer_root_generation, signer_roster_seq, signer_device_id, \
+                   canonical_payload, signature_algorithm, signature, pq_signature, \
+                   issued_at, recorded_at",
+    )
+    .bind(workspace_id.as_str())
+    .bind(target_wk_i32)
+    .bind(c.prev_commitment_hash.as_slice())
+    .bind(submission.commitment_hash.as_slice())
+    .bind(auth_seq_i64)
+    .bind(c.authority_statement_hash.as_slice())
+    .bind(c.wkek_key_commitment.as_slice())
+    .bind(c.recipient_devices_hash.as_slice())
+    .bind(c.wrap_posture.as_str())
+    .bind(c.payload_cipher_suite.as_str())
+    .bind(submission.caller_user_id.as_str())
+    .bind(signer_gen_i64)
+    .bind(signer_seq_i64)
+    .bind(signer_dev_opt)
+    .bind(&submission.canonical_payload)
+    .bind(c.signature_algorithm.as_str())
+    .bind(sig_bytes.as_slice())
+    .bind(c.pq_signature.as_deref())
+    .bind(issued_at)
+    .bind(submission.now)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|err| {
+        if is_unique_violation(&err) {
+            ServerError::Conflict {
+                code: "WKEK_COMMITMENT_CONFLICT",
+                message: "a WKEK epoch commitment already exists for this workspace and version"
+                    .to_owned(),
+            }
+        } else {
+            map_sqlx_err("insert workspace_wkek_epoch_commitments", &err)
+        }
+    })?;
+
+    parse_wkek_epoch_commitment_row(&inserted)
+}
+
 async fn pg_ensure_wkek_pq_hybrid_only_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     workspace_id: &WorkspaceId,
@@ -8063,7 +10972,7 @@ async fn pg_ensure_not_team_pool_version_tx(
 impl KeyVaultStore for PostgresKeyVaultStore {
     async fn register_device_key(
         &self,
-        record: DevicePublicKeyRecord,
+        mut record: DevicePublicKeyRecord,
     ) -> Result<DevicePublicKeyRecord, ServerError> {
         validate_device_record(&record)?;
 
@@ -8073,12 +10982,31 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             .await
             .map_err(|e| map_sqlx_err("begin register_device_key tx", &e))?;
 
-        // Serialize per-user device quota checks against the owning account row.
+        // Serialize per-user device quota and root-identity status checks against the owning account row.
         sqlx::query("SELECT 1 FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE")
             .bind(record.user_id.as_str())
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| map_sqlx_err("lock account for register_device_key", &e))?;
+
+        // ADR-005 §3.1.3 / #124: Once `account_root_identities` exists for `user_id`,
+        // all new enrollments MUST carry an Ed25519 DPoP key and enter `pending_approval`
+        // atomically under the Level 3b `accounts` lock.
+        let has_root: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM account_root_identities WHERE user_id = $1)",
+        )
+        .bind(record.user_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("check account_root_identities for register_device_key", &e))?;
+        if has_root {
+            if record.public_key_ed25519.is_none() {
+                return Err(ServerError::DpopProofMissing);
+            }
+            if record.status == DeviceKeyStatus::Active {
+                record.status = DeviceKeyStatus::PendingApproval;
+            }
+        }
 
         // Enforce per-user device quota BEFORE checking duplicate device_id so callers
         // at quota cannot probe whether an arbitrary foreign device_id exists.
@@ -8680,84 +11608,14 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         &self,
         envelope: WrappedKeyEnvelopeRecord,
     ) -> Result<WrappedKeyEnvelopeRecord, ServerError> {
-        validate_wrapped_envelope(&envelope)?;
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| map_sqlx_err("begin store_wrapped_envelope tx", &e))?;
-
-        let res_row = sqlx::query(
-            "SELECT current_key_version, wkek_epoch_status, wkek_stale_reason \
-             FROM opaque_resources \
-             WHERE workspace_id = $1 AND resource_id = $2 FOR SHARE",
-        )
-        .bind(envelope.workspace_id.as_str())
-        .bind(envelope.resource_id.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| map_sqlx_err("check opaque_resource for envelope", &e))?
-        .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
-
-        let current_ver = pg_i32_to_u32(
-            res_row
-                .try_get("current_key_version")
-                .map_err(|e| map_sqlx_err("read resource current_key_version", &e))?,
-            "current_key_version",
-        )?;
-        if is_workspace_manifest_resource_id(envelope.resource_id.as_str()) {
-            let raw_epoch_status: String = res_row
-                .try_get("wkek_epoch_status")
-                .map_err(|e| map_sqlx_err("read resource wkek_epoch_status", &e))?;
-            let stale_reason: Option<String> = res_row
-                .try_get("wkek_stale_reason")
-                .map_err(|e| map_sqlx_err("read resource wkek_stale_reason", &e))?;
-            ensure_wkek_epoch_not_stale(
-                &envelope.workspace_id,
-                WkekEpochStatus::from_db_str(&raw_epoch_status)?,
-                stale_reason.as_deref(),
-            )?;
-        }
-        pg_ensure_not_team_pool_version_tx(
-            &mut tx,
-            &envelope.workspace_id,
-            &envelope.resource_id,
-            current_ver,
-        )
-        .await?;
-
-        if envelope.key_version < current_ver {
-            return Err(ServerError::Conflict {
-                code: "KEY_VERSION_ROLLBACK",
-                message: format!(
-                    "envelope key_version {} is older than current resource key_version {current_ver}",
-                    envelope.key_version
-                ),
-            });
-        }
-        if envelope.key_version > current_ver {
-            return Err(ServerError::Conflict {
-                code: "KEY_VERSION_MISMATCH",
-                message: format!(
-                    "envelope key_version {} does not match current resource key_version {current_ver}; use rotate_resource_keys to advance versions",
-                    envelope.key_version
-                ),
-            });
-        }
-
-        pg_verify_active_device_tx(
-            &mut tx,
-            &envelope.recipient_user_id,
-            &envelope.recipient_device_id,
-            envelope.wrap_algorithm,
-        )
-        .await?;
-
-        let stored = pg_insert_envelope_tx(&mut tx, &envelope).await?;
-        tx.commit()
-            .await
-            .map_err(|e| map_sqlx_err("commit store_wrapped_envelope tx", &e))?;
-        Ok(stored)
+        let workspace_id = envelope.workspace_id.clone();
+        let resource_id = envelope.resource_id.clone();
+        let mut stored = self
+            .store_wrapped_envelopes_batch(&workspace_id, &resource_id, vec![envelope], true)
+            .await?;
+        stored.pop().ok_or_else(|| {
+            ServerError::Internal("store_wrapped_envelopes_batch returned empty vec".to_owned())
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8772,421 +11630,21 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         strict_pq: bool,
         now: DateTime<Utc>,
     ) -> Result<KeyRotationResult, ServerError> {
-        let is_manifest = is_workspace_manifest_resource_id(resource_id.as_str());
-
-        let mut seen_devices = HashSet::with_capacity(new_envelopes.len());
-        let mut seen_ids = HashSet::with_capacity(new_envelopes.len());
-        for env in &new_envelopes {
-            if env.workspace_id != *workspace_id
-                || env.resource_id != *resource_id
-                || env.key_version != new_key_version
-            {
-                return Err(ServerError::BadRequest {
-                    code: "ENVELOPE_ROTATION_MISMATCH",
-                    message:
-                        "all rotated envelopes must match target workspace, resource, and key_version"
-                            .to_owned(),
-                });
-            }
-            if !seen_devices.insert(env.recipient_device_id.as_str().to_owned()) {
-                return Err(ServerError::Conflict {
-                    code: "ENVELOPE_VERSION_CONFLICT",
-                    message: "duplicate recipient_device_id in key rotation batch".to_owned(),
-                });
-            }
-            if !seen_ids.insert(env.envelope_id) {
-                return Err(ServerError::Conflict {
-                    code: "ENVELOPE_ALREADY_EXISTS",
-                    message: "envelope_id already exists".to_owned(),
-                });
-            }
-            validate_wrapped_envelope(env)?;
-            if !is_manifest && strict_pq && !env.wrap_algorithm.is_hybrid() {
-                return Err(ServerError::BadRequest {
-                    code: "PQ_HYBRID_KEM_REQUIRED",
-                    message:
-                        "strict Post-Quantum key rotation requires x25519-mlkem768 hybrid wrapped key envelopes"
-                            .to_owned(),
-                });
-            }
-        }
-        let mut new_envelopes = new_envelopes;
-        new_envelopes.sort_by(|a, b| {
-            a.recipient_device_id
-                .as_str()
-                .cmp(b.recipient_device_id.as_str())
-        });
-
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| map_sqlx_err("begin rotate_resource_keys tx", &e))?;
-
-        // Level 1 (manifest only): serialize against workspace role grants/revocations.
-        if is_manifest {
-            sqlx::query("SELECT pg_advisory_xact_lock($1)")
-                .bind(workspace_role_lock_key(workspace_id))
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| {
-                    map_sqlx_err(
-                        "acquire workspace role advisory lock for manifest rotation",
-                        &e,
-                    )
-                })?;
-        }
-
-        // Level 2/3: lock opaque resource row exclusively.
-        let res_row = sqlx::query(
-            "SELECT current_key_version FROM opaque_resources \
-             WHERE workspace_id = $1 AND resource_id = $2 FOR UPDATE",
-        )
-        .bind(workspace_id.as_str())
-        .bind(resource_id.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| map_sqlx_err("lock opaque_resources for rotation", &e))?
-        .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
-
-        let current_ver = pg_i32_to_u32(
-            res_row
-                .try_get("current_key_version")
-                .map_err(|e| map_sqlx_err("read current_key_version", &e))?,
-            "current_key_version",
-        )?;
-        if let Some(expected_current) = expected_current_key_version
-            && expected_current != current_ver
-        {
-            return Err(ServerError::Conflict {
-                code: if is_manifest {
-                    "STALE_WORKSPACE_KEY_VERSION"
-                } else {
-                    "KEY_VERSION_CONFLICT"
-                },
-                message: format!(
-                    "expected current_key_version {expected_current}, but server has {current_ver}"
-                ),
-            });
-        }
-        validate_exact_next_key_version(current_ver, new_key_version, is_manifest)?;
-        let ver_i32 = u32_to_pg_i32(new_key_version, "new_key_version")?;
-
-        // Level 3b + Level 4 (STRICTLY AFTER Level 2 manifest lock and STRICTLY BEFORE any Level 5 mutation!):
-        if is_manifest {
-            // Query workspace-level role members (L1 advisory lock already serializes workspace_roles).
-            let role_rows = sqlx::query(
-                "SELECT DISTINCT user_id \
-                 FROM workspace_roles \
-                 WHERE workspace_id = $1 \
-                   AND resource_id = '' \
-                   AND revoked_at IS NULL \
-                 ORDER BY user_id ASC",
+        let (result, _) = self
+            .rotate_resource_keys_with_commitment(
+                workspace_id,
+                resource_id,
+                new_blob_id,
+                new_key_version,
+                expected_current_key_version,
+                new_envelopes,
+                strict_pq,
+                None,
+                false,
+                now,
             )
-            .bind(workspace_id.as_str())
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| map_sqlx_err("query workspace role members for manifest rotation", &e))?;
-
-            let mut role_member_ids = BTreeSet::new();
-            for row in role_rows {
-                let uid: String = row
-                    .try_get("user_id")
-                    .map_err(|e| map_sqlx_err("read workspace role user_id", &e))?;
-                role_member_ids.insert(uid);
-            }
-
-            // Level 3b (ADR-005 §3.4.1, H-1): Lock all workspace role members AND all submitted
-            // recipient accounts in deterministic `user_id ASC` order (`FOR SHARE`). This
-            // serializes concurrent `register_device_key` (`accounts FOR NO KEY UPDATE`) and
-            // `set_account_status` / `revoke_account_and_all_keys` (`accounts FOR UPDATE`),
-            // preventing phantom classical/PQ device enrollment and suspended-account WKEK issuance.
-            let mut account_lock_set = role_member_ids.clone();
-            for env in &new_envelopes {
-                account_lock_set.insert(env.recipient_user_id.as_str().to_owned());
-            }
-            let account_lock_ids: Vec<String> = account_lock_set.into_iter().collect();
-            let account_rows = if account_lock_ids.is_empty() {
-                Vec::new()
-            } else {
-                sqlx::query(
-                    "SELECT user_id, status \
-                     FROM accounts \
-                     WHERE user_id = ANY($1) \
-                     ORDER BY user_id ASC \
-                     FOR SHARE",
-                )
-                .bind(&account_lock_ids)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| map_sqlx_err("lock accounts FOR SHARE for manifest rotation", &e))?
-            };
-
-            let mut active_accounts = HashSet::with_capacity(account_rows.len());
-            for row in account_rows {
-                let uid: String = row
-                    .try_get("user_id")
-                    .map_err(|e| map_sqlx_err("read locked account user_id", &e))?;
-                let raw_status: String = row
-                    .try_get("status")
-                    .map_err(|e| map_sqlx_err("read locked account status", &e))?;
-                if AccountStatus::from_db_str(&raw_status)? == AccountStatus::Active {
-                    active_accounts.insert(uid);
-                }
-            }
-
-            let active_member_user_ids: Vec<String> = role_member_ids
-                .into_iter()
-                .filter(|uid| active_accounts.contains(uid))
-                .collect();
-            let active_member_set: HashSet<&str> =
-                active_member_user_ids.iter().map(String::as_str).collect();
-
-            // Check #1: Every submitted recipient must be an active workspace-level member.
-            for env in &new_envelopes {
-                if !active_member_set.contains(env.recipient_user_id.as_str()) {
-                    return Err(ServerError::Conflict {
-                        code: "RECIPIENT_NOT_IN_WORKSPACE",
-                        message: format!(
-                            "recipient `{}` does not hold an active workspace-level role in `{workspace_id}`",
-                            env.recipient_user_id
-                        ),
-                    });
-                }
-            }
-
-            // Single unified sorted Level 4 lock (`ORDER BY device_id ASC FOR SHARE`) covering
-            // both all active devices of active members AND all submitted recipient devices.
-            let submitted_device_ids: Vec<String> = new_envelopes
-                .iter()
-                .map(|env| env.recipient_device_id.as_str().to_owned())
-                .collect();
-            let device_rows = sqlx::query(
-                "SELECT device_id, user_id, status, algorithm \
-                 FROM device_public_keys \
-                 WHERE (user_id = ANY($1) AND status = 'active') \
-                    OR device_id = ANY($2) \
-                 ORDER BY device_id ASC \
-                 FOR SHARE",
-            )
-            .bind(&active_member_user_ids)
-            .bind(&submitted_device_ids)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| map_sqlx_err("lock device_public_keys for manifest rotation", &e))?;
-
-            let mut locked_devices: HashMap<
-                String,
-                (String, DeviceKeyStatus, DevicePublicKeyAlgorithm),
-            > = HashMap::with_capacity(device_rows.len());
-            let mut required_active_devices: Vec<(String, String, DevicePublicKeyAlgorithm)> =
-                Vec::new();
-            for row in device_rows {
-                let did: String = row
-                    .try_get("device_id")
-                    .map_err(|e| map_sqlx_err("read device_id", &e))?;
-                let uid: String = row
-                    .try_get("user_id")
-                    .map_err(|e| map_sqlx_err("read device user_id", &e))?;
-                let raw_status: String = row
-                    .try_get("status")
-                    .map_err(|e| map_sqlx_err("read device status", &e))?;
-                let raw_algo: String = row
-                    .try_get("algorithm")
-                    .map_err(|e| map_sqlx_err("read device algorithm", &e))?;
-                let status = DeviceKeyStatus::from_db_str(&raw_status)?;
-                let algo = DevicePublicKeyAlgorithm::from_db_str(&raw_algo)?;
-                if status == DeviceKeyStatus::Active && active_member_set.contains(uid.as_str()) {
-                    required_active_devices.push((uid.clone(), did.clone(), algo));
-                }
-                locked_devices.insert(did, (uid, status, algo));
-            }
-
-            // Check #2: Strict PQ classical device blocker takes precedence over PQ_HYBRID_KEM_REQUIRED
-            // and ROTATION_ROSTER_INCOMPLETE when an active member holds an active x25519 device.
-            if strict_pq {
-                let blocking_classical: Vec<String> = required_active_devices
-                    .iter()
-                    .filter(|(_, _, algo)| *algo == DevicePublicKeyAlgorithm::X25519)
-                    .map(|(uid, did, _)| format!("{uid}/{did}"))
-                    .collect();
-                if !blocking_classical.is_empty() {
-                    return Err(ServerError::Conflict {
-                        code: "CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION",
-                        message: format!(
-                            "cannot complete strict Post-Quantum manifest rotation for workspace `{workspace_id}` while active workspace members hold active classical x25519 devices: {}; revoke or upgrade those devices first",
-                            blocking_classical.join(", ")
-                        ),
-                    });
-                }
-                if new_envelopes
-                    .iter()
-                    .any(|env| !env.wrap_algorithm.is_hybrid())
-                {
-                    return Err(ServerError::BadRequest {
-                        code: "PQ_HYBRID_KEM_REQUIRED",
-                        message:
-                            "strict Post-Quantum key rotation requires x25519-mlkem768 hybrid wrapped key envelopes"
-                                .to_owned(),
-                    });
-                }
-            }
-
-            // Check #3: Verify every submitted envelope against locked Level 4 devices.
-            for env in &new_envelopes {
-                let (owner, status, dev_algo) = locked_devices
-                    .get(env.recipient_device_id.as_str())
-                    .ok_or_else(|| {
-                        ServerError::NotFound("recipient device key not found".to_owned())
-                    })?;
-                if owner != env.recipient_user_id.as_str() {
-                    return Err(ServerError::Conflict {
-                        code: "DEVICE_OWNERSHIP_MISMATCH",
-                        message: "recipient_device_id does not belong to recipient_user_id"
-                            .to_owned(),
-                    });
-                }
-                if *status != DeviceKeyStatus::Active {
-                    return Err(ServerError::Conflict {
-                        code: "DEVICE_KEY_REVOKED",
-                        message: "cannot store wrapped key envelope for a revoked device"
-                            .to_owned(),
-                    });
-                }
-                validate_envelope_device_algorithm_compatibility(*dev_algo, env.wrap_algorithm)?;
-            }
-
-            // Check #4: 100% active member device coverage.
-            let submitted_devices: HashSet<&str> = new_envelopes
-                .iter()
-                .map(|env| env.recipient_device_id.as_str())
-                .collect();
-            let missing_devices: Vec<String> = required_active_devices
-                .iter()
-                .filter(|(_, did, _)| !submitted_devices.contains(did.as_str()))
-                .map(|(uid, did, _)| format!("{uid}/{did}"))
-                .collect();
-            if !missing_devices.is_empty() {
-                return Err(ServerError::Conflict {
-                    code: "ROTATION_ROSTER_INCOMPLETE",
-                    message: format!(
-                        "manifest rotation for workspace `{workspace_id}` must wrap the new WKEK for 100% of active member devices; missing active devices: {}",
-                        missing_devices.join(", ")
-                    ),
-                });
-            }
-
-            // Check #5: Empty manifest guard.
-            if new_envelopes.is_empty() {
-                return Err(ServerError::BadRequest {
-                    code: "INVALID_WRAPPED_ENVELOPE",
-                    message: "manifest rotation requires at least one wrapped key envelope"
-                        .to_owned(),
-                });
-            }
-        } else {
-            // Non-manifest Phase 1 (Level 4, strictly `recipient_device_id ASC`, BEFORE Level 5):
-            for env in &new_envelopes {
-                pg_verify_active_device_tx(
-                    &mut tx,
-                    &env.recipient_user_id,
-                    &env.recipient_device_id,
-                    env.wrap_algorithm,
-                )
-                .await?;
-            }
-        }
-
-        // Phase 2 (Level 5, strictly AFTER all Level 4 locks are held):
-        let revoked_previous_envelopes = sqlx::query(
-            "WITH locked AS MATERIALIZED ( \
-                 SELECT envelope_id FROM wrapped_key_envelopes \
-                 WHERE workspace_id = $1 AND resource_id = $2 AND key_version < $3 AND status = 'active' \
-                 ORDER BY envelope_id ASC \
-                 FOR UPDATE \
-             ) \
-             UPDATE wrapped_key_envelopes e \
-             SET status = 'revoked', revoked_at = $4 \
-             FROM locked \
-             WHERE e.envelope_id = locked.envelope_id AND e.status = 'active'",
-        )
-        .bind(workspace_id.as_str())
-        .bind(resource_id.as_str())
-        .bind(ver_i32)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| map_sqlx_err("revoke prior version envelopes", &e))?
-        .rows_affected();
-
-        let revoked_previous_workspace_wrapped_deks = sqlx::query(
-            "UPDATE workspace_wrapped_deks SET status = 'revoked', revoked_at = $4 \
-             WHERE workspace_id = $1 AND resource_id = $2 AND key_version < $3 AND status = 'active'",
-        )
-        .bind(workspace_id.as_str())
-        .bind(resource_id.as_str())
-        .bind(ver_i32)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| map_sqlx_err("revoke prior version workspace_wrapped_deks", &e))?
-        .rows_affected();
-
-        for env in &new_envelopes {
-            let _ = pg_insert_envelope_tx(&mut tx, env).await?;
-        }
-
-        let updated_row = if is_manifest {
-            sqlx::query(
-                "UPDATE opaque_resources \
-                 SET current_blob_id = $3, current_key_version = $4, updated_at = $5, \
-                     wkek_epoch_status = 'active', wkek_stale_reason = NULL, wkek_stale_since = NULL \
-                 WHERE workspace_id = $1 AND resource_id = $2 \
-                 RETURNING workspace_id, resource_id, current_blob_id, current_key_version, \
-                           classification_tags_json::text AS classification_tags_json, \
-                           created_by, created_at, updated_at, \
-                           wkek_epoch_status, wkek_stale_reason, wkek_stale_since",
-            )
-            .bind(workspace_id.as_str())
-            .bind(resource_id.as_str())
-            .bind(new_blob_id.as_str())
-            .bind(ver_i32)
-            .bind(now)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| map_sqlx_err("advance manifest opaque_resource key_version", &e))?
-        } else {
-            sqlx::query(
-                "UPDATE opaque_resources \
-                 SET current_blob_id = $3, current_key_version = $4, updated_at = $5 \
-                 WHERE workspace_id = $1 AND resource_id = $2 \
-                 RETURNING workspace_id, resource_id, current_blob_id, current_key_version, \
-                           classification_tags_json::text AS classification_tags_json, \
-                           created_by, created_at, updated_at, \
-                           wkek_epoch_status, wkek_stale_reason, wkek_stale_since",
-            )
-            .bind(workspace_id.as_str())
-            .bind(resource_id.as_str())
-            .bind(new_blob_id.as_str())
-            .bind(ver_i32)
-            .bind(now)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| map_sqlx_err("advance opaque_resource key_version", &e))?
-        };
-
-        let stored_new_envelopes = u64::try_from(new_envelopes.len()).unwrap_or(u64::MAX);
-        tx.commit()
-            .await
-            .map_err(|e| map_sqlx_err("commit rotate_resource_keys tx", &e))?;
-
-        Ok(KeyRotationResult {
-            resource: parse_opaque_resource_row(&updated_row)?,
-            revoked_previous_envelopes,
-            stored_new_envelopes,
-            revoked_previous_workspace_wrapped_deks,
-            workspace_wrapped_dek: None,
-        })
+            .await?;
+        Ok(result)
     }
 
     async fn list_wrapped_envelopes(
@@ -9360,148 +11818,10 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         resource: OpaqueResourceRecord,
         envelopes: Vec<WrappedKeyEnvelopeRecord>,
     ) -> Result<(OpaqueResourceRecord, Vec<WrappedKeyEnvelopeRecord>), ServerError> {
-        if resource.current_key_version == 0 {
-            return Err(ServerError::BadRequest {
-                code: "INVALID_KEY_VERSION",
-                message: "current_key_version must be >= 1".to_owned(),
-            });
-        }
-        if envelopes.is_empty() {
-            return Err(ServerError::BadRequest {
-                code: "INVALID_WRAPPED_ENVELOPE",
-                message: "at least one wrapped key envelope is required".to_owned(),
-            });
-        }
-        validate_classification_tags(&resource.classification_tags)?;
-        validate_opaque_resource_wkek_state(&resource)?;
-        let mut seen_devices = HashSet::with_capacity(envelopes.len());
-        let mut seen_ids = HashSet::with_capacity(envelopes.len());
-        for env in &envelopes {
-            if env.workspace_id != resource.workspace_id || env.resource_id != resource.resource_id
-            {
-                return Err(ServerError::BadRequest {
-                    code: "INVALID_WRAPPED_ENVELOPE",
-                    message: "envelope workspace_id and resource_id must match target resource"
-                        .to_owned(),
-                });
-            }
-            if env.key_version != resource.current_key_version {
-                return Err(ServerError::Conflict {
-                    code: "KEY_VERSION_MISMATCH",
-                    message: format!(
-                        "envelope key_version {} does not match resource key_version {}",
-                        env.key_version, resource.current_key_version
-                    ),
-                });
-            }
-            if !seen_devices.insert(env.recipient_device_id.as_str().to_owned()) {
-                return Err(ServerError::Conflict {
-                    code: "ENVELOPE_VERSION_CONFLICT",
-                    message: "duplicate recipient_device_id in envelope batch".to_owned(),
-                });
-            }
-            if !seen_ids.insert(env.envelope_id) {
-                return Err(ServerError::Conflict {
-                    code: "ENVELOPE_ALREADY_EXISTS",
-                    message: "envelope_id already exists".to_owned(),
-                });
-            }
-            validate_wrapped_envelope(env)?;
-        }
-        let mut envelopes = envelopes;
-        envelopes.sort_by(|a, b| {
-            a.recipient_device_id
-                .as_str()
-                .cmp(b.recipient_device_id.as_str())
-        });
-
-        let tags_json = serde_json::to_string(&resource.classification_tags)
-            .map_err(|e| ServerError::Internal(format!("serialize classification tags: {e}")))?;
-        let ver_i32 = u32_to_pg_i32(resource.current_key_version, "current_key_version")?;
-
-        let is_manifest = is_workspace_manifest_resource_id(resource.resource_id.as_str());
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| map_sqlx_err("begin create_resource_with_envelopes tx", &e))?;
-
-        if is_manifest {
-            // Level 1 (ADR-005 §3.4.1, H-2): serialize workspace_roles before Level 2 manifest creation.
-            sqlx::query("SELECT pg_advisory_xact_lock($1)")
-                .bind(workspace_role_lock_key(&resource.workspace_id))
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| {
-                    map_sqlx_err(
-                        "acquire workspace role advisory lock for manifest creation",
-                        &e,
-                    )
-                })?;
-        }
-
-        pg_ensure_no_conflicting_manifest_alias_tx(
-            &mut tx,
-            &resource.workspace_id,
-            &resource.resource_id,
-        )
-        .await?;
-
-        let row = sqlx::query(
-            "INSERT INTO opaque_resources \
-             (workspace_id, resource_id, current_blob_id, current_key_version, \
-              classification_tags_json, created_by, created_at, updated_at, \
-              wkek_epoch_status, wkek_stale_reason, wkek_stale_since) \
-             VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11) \
-             RETURNING workspace_id, resource_id, current_blob_id, current_key_version, \
-                       classification_tags_json::text AS classification_tags_json, \
-                       created_by, created_at, updated_at, \
-                       wkek_epoch_status, wkek_stale_reason, wkek_stale_since",
-        )
-        .bind(resource.workspace_id.as_str())
-        .bind(resource.resource_id.as_str())
-        .bind(resource.current_blob_id.as_str())
-        .bind(ver_i32)
-        .bind(&tags_json)
-        .bind(resource.created_by.as_str())
-        .bind(resource.created_at)
-        .bind(resource.updated_at)
-        .bind(resource.wkek_epoch_status.as_db_str())
-        .bind(resource.wkek_stale_reason.as_deref())
-        .bind(resource.wkek_stale_since)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|err| {
-            map_opaque_resource_insert_err("create_resource_with_envelopes insert resource", &err)
-        })?;
-        let created_resource = parse_opaque_resource_row(&row)?;
-
-        if is_manifest {
-            // Level 3b (strictly after Level 2 manifest insert, strictly before Level 4 devices).
-            pg_verify_manifest_recipients_tx(&mut tx, &resource.workspace_id, &envelopes).await?;
-        }
-
-        // Phase 1 (Level 4, strictly `recipient_device_id ASC`, BEFORE any Level 5 insert):
-        for env in &envelopes {
-            pg_verify_active_device_tx(
-                &mut tx,
-                &env.recipient_user_id,
-                &env.recipient_device_id,
-                env.wrap_algorithm,
-            )
+        let (res, envs, _) = self
+            .create_resource_with_envelopes_and_commitment(resource, envelopes, None, false)
             .await?;
-        }
-
-        // Phase 2 (Level 5, strictly AFTER all Level 4 locks are held):
-        let mut persisted_envelopes = Vec::with_capacity(envelopes.len());
-        for env in &envelopes {
-            persisted_envelopes.push(pg_insert_envelope_tx(&mut tx, env).await?);
-        }
-
-        tx.commit()
-            .await
-            .map_err(|e| map_sqlx_err("commit create_resource_with_envelopes tx", &e))?;
-        Ok((created_resource, persisted_envelopes))
+        Ok((res, envs))
     }
 
     async fn store_wrapped_envelopes_batch(
@@ -9619,7 +11939,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
 
         if is_manifest {
             // Level 3b (strictly after Level 2 manifest lock, strictly before Level 4 devices).
-            pg_verify_manifest_recipients_tx(&mut tx, workspace_id, &envelopes).await?;
+            pg_verify_manifest_recipients_tx(&mut tx, workspace_id, &envelopes, None).await?;
             if enforce_stale_wkek {
                 ensure_wkek_epoch_not_stale(
                     workspace_id,
@@ -9627,6 +11947,43 @@ impl KeyVaultStore for PostgresKeyVaultStore {
                     stale_reason.as_deref(),
                 )?;
             }
+            // ADR-005 §3.2.3: When WkekEpochCommitment[current_ver] commits
+            // `wrap_posture == 'strict_pq_hybrid'`, reject any classical wrap on `/share`
+            // even when global `VEIL_REQUIRE_PQ_HYBRID_KEM=false`.
+            let current_ver_i32 = u32_to_pg_i32(current_ver, "current_key_version")?;
+            let maybe_posture: Option<String> = sqlx::query_scalar(
+                "SELECT wrap_posture FROM workspace_wkek_epoch_commitments \
+                 WHERE workspace_id = $1 AND wk_version = $2",
+            )
+            .bind(workspace_id.as_str())
+            .bind(current_ver_i32)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("check wkek commitment wrap_posture on share", &e))?;
+            if maybe_posture.as_deref() == Some(WkekWrapPosture::StrictPqHybrid.as_str())
+                && envelopes.iter().any(|env| !env.wrap_algorithm.is_hybrid())
+            {
+                return Err(ServerError::BadRequest {
+                    code: "PQ_HYBRID_KEM_REQUIRED",
+                    message: format!(
+                        "workspace `{workspace_id}` WKEK epoch {current_ver} commits wrap_posture = `strict_pq_hybrid`; classical wrapping is forbidden"
+                    ),
+                });
+            }
+        } else {
+            // Level 3b (strictly after Level 3 doc lock, strictly before Level 4 devices).
+            let recipient_account_ids: Vec<String> = envelopes
+                .iter()
+                .map(|env| env.recipient_user_id.as_str().to_owned())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            pg_lock_accounts_for_share_tx(
+                &mut tx,
+                &recipient_account_ids,
+                "lock recipient accounts FOR SHARE for non-manifest share batch",
+            )
+            .await?;
         }
 
         // Phase 1 (Level 4, strictly `recipient_device_id ASC`, BEFORE any Level 5 insert):
@@ -9842,7 +12199,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
 
             let revoked_devices = sqlx::query(
                 "UPDATE device_public_keys SET status = 'revoked', revoked_at = $2 \
-                 WHERE user_id = $1 AND status = 'active'",
+                 WHERE user_id = $1 AND status != 'revoked'",
             )
             .bind(user_id.as_str())
             .bind(now)
@@ -9952,19 +12309,21 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             let lock_vec: Vec<String> = locked_ws_ids.iter().cloned().collect();
             pg_lock_workspace_manifests_for_update_tx(&mut tx, &lock_vec).await?;
 
-            // ADR-005 §3.4.1 Level 3b (M-2): Lock owning account FOR UPDATE and transition
-            // `accounts.status = 'revoked'` atomically in the same transaction as sessions,
-            // step-up assertions, device keys, envelopes, and stale-WKEK marking.
-            let existing = sqlx::query("SELECT status FROM accounts WHERE user_id = $1 FOR UPDATE")
-                .bind(user_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| {
-                    map_sqlx_err(
-                        "lock account FOR UPDATE for revoke_account_and_all_keys",
-                        &e,
-                    )
-                })?;
+            // ADR-005 §3.4.1 Level 3b (M-2): Lock owning account FOR NO KEY UPDATE and transition
+            // non-key columns (`status`, `updated_at`, `status_changed_at`) atomically in the same
+            // transaction as sessions, step-up assertions, device keys, envelopes, and stale-WKEK
+            // marking (avoids conflicting with PostgreSQL implicit FK `FOR KEY SHARE`).
+            let existing =
+                sqlx::query("SELECT status FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE")
+                    .bind(user_id.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        map_sqlx_err(
+                            "lock account FOR NO KEY UPDATE for revoke_account_and_all_keys",
+                            &e,
+                        )
+                    })?;
             if existing.is_none() {
                 return Err(ServerError::NotFound("account not found".to_owned()));
             }
@@ -9992,7 +12351,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
 
             let revoked_devices = sqlx::query(
                 "UPDATE device_public_keys SET status = 'revoked', revoked_at = $2 \
-                 WHERE user_id = $1 AND status = 'active'",
+                 WHERE user_id = $1 AND status != 'revoked'",
             )
             .bind(user_id.as_str())
             .bind(now)
@@ -10042,7 +12401,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             .map_err(|e| map_sqlx_err("revoke all user envelopes", &e))?
             .rows_affected();
 
-            // TOCTOU fixed-point re-query (holding Level 3b account FOR UPDATE + Level 4 all devices revoked).
+            // TOCTOU fixed-point re-query (holding Level 3b account FOR NO KEY UPDATE + Level 4 all devices revoked).
             let discovered_now = pg_discover_user_manifest_workspaces(&mut *tx, user_id).await?;
             let missing: Vec<String> = discovered_now.difference(&locked_ws_ids).cloned().collect();
             if !missing.is_empty() {
@@ -10493,6 +12852,1857 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .map_err(|e| map_sqlx_err("list_workspace_wrapped_deks", &e))?;
 
         rows.iter().map(parse_workspace_wrapped_dek_row).collect()
+    }
+
+    async fn find_account_root_identity(
+        &self,
+        user_id: &UserId,
+    ) -> Result<Option<AccountRootIdentityRecord>, ServerError> {
+        let row = sqlx::query(
+            "SELECT user_id, root_generation, root_signing_pk_ed25519, signature_algorithm, \
+                    pq_signing_pk, current_roster_seq, current_roster_hash, created_at, updated_at \
+             FROM account_root_identities \
+             WHERE user_id = $1",
+        )
+        .bind(user_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("find_account_root_identity", &e))?;
+
+        row.as_ref()
+            .map(parse_account_root_identity_row)
+            .transpose()
+    }
+
+    async fn register_account_root_identity(
+        &self,
+        req: RegisterAccountRootRequest,
+    ) -> Result<RegisterAccountRootResult, ServerError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin register_account_root_identity tx", &e))?;
+
+        // ADR-005 §3.4.1 Level 3b: Lock owning account FOR NO KEY UPDATE (mutually excludes
+        // register_device_key/roster/reset without conflicting with implicit FK FOR KEY SHARE).
+        let acct_row =
+            sqlx::query("SELECT status FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE")
+                .bind(req.user_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| {
+                    map_sqlx_err(
+                        "lock account FOR NO KEY UPDATE for register_account_root",
+                        &e,
+                    )
+                })?
+                .ok_or_else(|| ServerError::NotFound("account not found".to_owned()))?;
+        let raw_status: String = acct_row
+            .try_get("status")
+            .map_err(|e| map_sqlx_err("read account status", &e))?;
+        let status = AccountStatus::from_db_str(&raw_status)?;
+        if status != AccountStatus::Active {
+            return Err(ServerError::AccountInactive { status });
+        }
+
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM account_root_identities WHERE user_id = $1)",
+        )
+        .bind(req.user_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("check existing account_root_identities", &e))?;
+        if exists {
+            return Err(ServerError::Conflict {
+                code: "ROOT_IDENTITY_ALREADY_EXISTS",
+                message: "account already has a registered root signing identity".to_owned(),
+            });
+        }
+
+        let computed_hash = verify_device_roster_transition(None, &req.genesis_statement)
+            .map_err(map_roster_crypto_err)?;
+        if !ct_eq_32(&computed_hash, &req.statement_hash) {
+            return Err(ServerError::Internal(
+                "genesis device roster hash mismatch".to_owned(),
+            ));
+        }
+
+        // ADR-005 §3.4.1 Level 4: Lock all user device rows in deterministic `device_id ASC` order.
+        let dev_rows = sqlx::query(
+            "SELECT device_id, user_id, public_key_x25519, public_key_mlkem768, public_key_ed25519, \
+                    algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at \
+             FROM device_public_keys \
+             WHERE user_id = $1 \
+             ORDER BY device_id ASC \
+             FOR UPDATE",
+        )
+        .bind(req.user_id.as_str())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("lock user devices for register_account_root", &e))?;
+        let db_devices: Vec<DevicePublicKeyRecord> = dev_rows
+            .iter()
+            .map(parse_device_key_row)
+            .collect::<Result<_, _>>()?;
+
+        reconcile_genesis_roster_with_devices(&req.user_id, &req.genesis_statement, &db_devices)?;
+
+        let issued_at =
+            DateTime::from_timestamp(req.genesis_statement.issued_at, 0).ok_or_else(|| {
+                ServerError::BadRequest {
+                    code: "DEVICE_ROSTER_INVALID",
+                    message: "issued_at timestamp out of range".to_owned(),
+                }
+            })?;
+        let sig_bytes = *req.genesis_statement.signature.as_bytes();
+
+        let root_row = sqlx::query(
+            "INSERT INTO account_root_identities \
+             (user_id, root_generation, root_signing_pk_ed25519, signature_algorithm, \
+              pq_signing_pk, current_roster_seq, current_roster_hash, created_at, updated_at) \
+             VALUES ($1, 1, $2, $3, $4, 1, $5, $6, $6) \
+             RETURNING user_id, root_generation, root_signing_pk_ed25519, signature_algorithm, \
+                       pq_signing_pk, current_roster_seq, current_roster_hash, created_at, updated_at",
+        )
+        .bind(req.user_id.as_str())
+        .bind(req.root_signing_pk_ed25519.as_slice())
+        .bind(req.signature_algorithm.as_str())
+        .bind(req.pq_signing_pk.as_deref())
+        .bind(req.statement_hash.as_slice())
+        .bind(req.now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| {
+            if is_unique_violation(&err) {
+                ServerError::Conflict {
+                    code: "ROOT_IDENTITY_ALREADY_EXISTS",
+                    message: "account already has a registered root signing identity".to_owned(),
+                }
+            } else {
+                map_sqlx_err("insert account_root_identities", &err)
+            }
+        })?;
+        let root_identity = parse_account_root_identity_row(&root_row)?;
+
+        let stmt_row = sqlx::query(
+            "INSERT INTO device_roster_statements \
+             (user_id, root_generation, roster_seq, prev_hash, statement_hash, \
+              canonical_payload, signature_algorithm, signature, pq_signature, issued_at, recorded_at) \
+             VALUES ($1, 1, 1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             RETURNING user_id, root_generation, roster_seq, prev_hash, statement_hash, \
+                       canonical_payload, signature_algorithm, signature, pq_signature, issued_at, recorded_at",
+        )
+        .bind(req.user_id.as_str())
+        .bind(req.genesis_statement.prev_hash.as_slice())
+        .bind(req.statement_hash.as_slice())
+        .bind(&req.canonical_payload)
+        .bind(req.genesis_statement.signature_algorithm.as_str())
+        .bind(sig_bytes.as_slice())
+        .bind(req.genesis_statement.pq_signature.as_deref())
+        .bind(issued_at)
+        .bind(req.now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("insert genesis device_roster_statements", &e))?;
+        let genesis_statement = parse_device_roster_statement_row(&stmt_row)?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit register_account_root_identity tx", &e))?;
+
+        Ok(RegisterAccountRootResult {
+            root_identity,
+            genesis_statement,
+        })
+    }
+
+    async fn append_device_roster_statement(
+        &self,
+        req: AppendDeviceRosterRequest,
+    ) -> Result<AppendDeviceRosterResult, ServerError> {
+        let candidate_revoked_ids: Vec<String> = req
+            .statement
+            .entries
+            .iter()
+            .filter(|e| e.status == RosterDeviceStatus::Revoked)
+            .map(|e| e.device_id.clone())
+            .collect();
+        let mut locked_ws_ids =
+            pg_discover_devices_manifest_workspaces(&self.pool, &candidate_revoked_ids).await?;
+
+        for _attempt in 0..MAX_STALE_WKEK_DISCOVERY_RETRIES {
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|e| map_sqlx_err("begin append_device_roster_statement tx", &e))?;
+
+            // ADR-005 §3.4.1 Level 2: Lock candidate workspace manifests in `workspace_id ASC`.
+            let lock_vec: Vec<String> = locked_ws_ids.iter().cloned().collect();
+            pg_lock_workspace_manifests_for_update_tx(&mut tx, &lock_vec).await?;
+
+            // ADR-005 §3.4.1 Level 3b: Lock owning account FOR NO KEY UPDATE + account_root_identities FOR UPDATE.
+            let acct_row =
+                sqlx::query("SELECT status FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE")
+                    .bind(req.user_id.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        map_sqlx_err("lock account FOR NO KEY UPDATE for roster append", &e)
+                    })?
+                    .ok_or_else(|| ServerError::NotFound("account not found".to_owned()))?;
+            let raw_acct_status: String = acct_row
+                .try_get("status")
+                .map_err(|e| map_sqlx_err("read account status", &e))?;
+            let acct_status = AccountStatus::from_db_str(&raw_acct_status)?;
+            if acct_status != AccountStatus::Active {
+                return Err(ServerError::AccountInactive {
+                    status: acct_status,
+                });
+            }
+
+            let root_row = sqlx::query(
+                "SELECT user_id, root_generation, root_signing_pk_ed25519, signature_algorithm, \
+                        pq_signing_pk, current_roster_seq, current_roster_hash, created_at, updated_at \
+                 FROM account_root_identities \
+                 WHERE user_id = $1 \
+                 FOR UPDATE",
+            )
+            .bind(req.user_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("lock account_root_identities FOR UPDATE", &e))?
+            .ok_or_else(|| ServerError::NotFoundCoded {
+                code: "ROOT_IDENTITY_NOT_FOUND",
+                message: "account has no registered root signing identity".to_owned(),
+            })?;
+            let root = parse_account_root_identity_row(&root_row)?;
+
+            if req.statement.root_generation != root.root_generation {
+                return Err(ServerError::Conflict {
+                    code: "ROSTER_SEQUENCE_CONFLICT",
+                    message: format!(
+                        "expected root_generation {}, got {}",
+                        root.root_generation, req.statement.root_generation
+                    ),
+                });
+            }
+            if !ct_eq_slice(&req.statement.root_pk, &root.root_signing_pk_ed25519) {
+                return Err(ServerError::BadRequest {
+                    code: "DEVICE_ROSTER_INVALID",
+                    message: "statement root_pk does not match account root identity".to_owned(),
+                });
+            }
+
+            let prev_stmt = if root.current_roster_seq >= 1 {
+                let gen_i64 = u64_to_pg_i64(root.root_generation, "root_generation")?;
+                let seq_i64 = u64_to_pg_i64(root.current_roster_seq, "current_roster_seq")?;
+                let prev_row = sqlx::query(
+                    "SELECT user_id, root_generation, roster_seq, prev_hash, statement_hash, \
+                            canonical_payload, signature_algorithm, signature, pq_signature, \
+                            issued_at, recorded_at \
+                     FROM device_roster_statements \
+                     WHERE user_id = $1 AND root_generation = $2 AND roster_seq = $3",
+                )
+                .bind(req.user_id.as_str())
+                .bind(gen_i64)
+                .bind(seq_i64)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("fetch previous device_roster_statement", &e))?
+                .ok_or_else(|| {
+                    ServerError::Internal("missing previous device roster statement".to_owned())
+                })?;
+                Some(parse_device_roster_statement_row(&prev_row)?.to_statement()?)
+            } else {
+                None
+            };
+
+            let computed_hash = verify_device_roster_transition(prev_stmt.as_ref(), &req.statement)
+                .map_err(map_roster_crypto_err)?;
+            if !ct_eq_32(&computed_hash, &req.statement_hash) {
+                return Err(ServerError::Internal(
+                    "device roster statement hash mismatch".to_owned(),
+                ));
+            }
+
+            // ADR-005 §3.4.1 Level 4: Lock ALL user devices in deterministic `device_id ASC` order.
+            let dev_rows = sqlx::query(
+                "SELECT device_id, user_id, public_key_x25519, public_key_mlkem768, public_key_ed25519, \
+                        algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at \
+                 FROM device_public_keys \
+                 WHERE user_id = $1 \
+                 ORDER BY device_id ASC \
+                 FOR UPDATE",
+            )
+            .bind(req.user_id.as_str())
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("lock user devices for roster append", &e))?;
+            let db_devices: Vec<DevicePublicKeyRecord> = dev_rows
+                .iter()
+                .map(parse_device_key_row)
+                .collect::<Result<_, _>>()?;
+
+            let reconciliation = reconcile_roster_transition_with_devices(
+                &req.user_id,
+                &req.caller_device_id,
+                &req.statement,
+                &db_devices,
+                req.pending_recovery.as_ref(),
+            )?;
+
+            // Activate newly approved devices (`pending_approval -> active`).
+            if !reconciliation.newly_activated_device_ids.is_empty() {
+                let act_ids: Vec<String> = reconciliation
+                    .newly_activated_device_ids
+                    .iter()
+                    .map(|d| d.as_str().to_owned())
+                    .collect();
+                sqlx::query(
+                    "UPDATE device_public_keys SET status = 'active' \
+                     WHERE user_id = $1 AND device_id = ANY($2) AND status = 'pending_approval'",
+                )
+                .bind(req.user_id.as_str())
+                .bind(&act_ids)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("activate approved devices", &e))?;
+            }
+
+            // Revoke newly revoked devices (`active | pending_approval -> revoked`).
+            let rev_ids: Vec<String> = reconciliation
+                .newly_revoked_device_ids
+                .iter()
+                .map(|d| d.as_str().to_owned())
+                .collect();
+            let mut revoked_sessions = 0u64;
+            let mut revoked_envelopes = 0u64;
+            if !rev_ids.is_empty() {
+                sqlx::query(
+                    "UPDATE device_public_keys SET status = 'revoked', revoked_at = $3 \
+                     WHERE user_id = $1 AND device_id = ANY($2) AND status != 'revoked'",
+                )
+                .bind(req.user_id.as_str())
+                .bind(&rev_ids)
+                .bind(req.now)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("revoke roster devices", &e))?;
+
+                // ADR-005 §3.4.1 Level 5: sessions -> step_up_assertions -> wrapped_key_envelopes.
+                let revoked_session_rows = sqlx::query(
+                    "UPDATE sessions SET revoked_at = $3 \
+                     WHERE user_id = $1 AND device_id = ANY($2) AND revoked_at IS NULL \
+                     RETURNING session_id",
+                )
+                .bind(req.user_id.as_str())
+                .bind(&rev_ids)
+                .bind(req.now)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("revoke sessions for roster-revoked devices", &e))?;
+                revoked_sessions = u64::try_from(revoked_session_rows.len()).unwrap_or(u64::MAX);
+
+                if !revoked_session_rows.is_empty() {
+                    let sids: Vec<Uuid> = revoked_session_rows
+                        .iter()
+                        .map(|r| {
+                            r.try_get::<Uuid, _>("session_id")
+                                .map_err(|e| map_sqlx_err("read revoked session_id", &e))
+                        })
+                        .collect::<Result<_, _>>()?;
+                    sqlx::query(
+                        "UPDATE step_up_assertions SET revoked_at = $2 \
+                         WHERE session_id = ANY($1) AND revoked_at IS NULL",
+                    )
+                    .bind(&sids)
+                    .bind(req.now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        map_sqlx_err("revoke step_up_assertions for revoked sessions", &e)
+                    })?;
+                }
+
+                revoked_envelopes = sqlx::query(
+                    "WITH locked AS MATERIALIZED ( \
+                         SELECT envelope_id FROM wrapped_key_envelopes \
+                         WHERE recipient_device_id = ANY($1) AND status = 'active' \
+                         ORDER BY envelope_id ASC \
+                         FOR UPDATE \
+                     ) \
+                     UPDATE wrapped_key_envelopes e \
+                     SET status = 'revoked', revoked_at = $2 \
+                     FROM locked \
+                     WHERE e.envelope_id = locked.envelope_id AND e.status = 'active'",
+                )
+                .bind(&rev_ids)
+                .bind(req.now)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("revoke envelopes for roster-revoked devices", &e))?
+                .rows_affected();
+            }
+
+            // ADR-005 §3.3.3: Bind `sessions.device_id` strictly at Level 5 on recovery commit!
+            let mut session_bound_device_id = None;
+            if reconciliation.is_recovery_activation
+                && let Some(ctx) = req.pending_recovery.as_ref()
+            {
+                let bound_rows = sqlx::query(
+                    "UPDATE sessions SET device_id = $3 \
+                     WHERE session_id = $1 AND user_id = $2 \
+                       AND device_id IS NULL AND revoked_at IS NULL",
+                )
+                .bind(ctx.session_id)
+                .bind(req.user_id.as_str())
+                .bind(ctx.caller_device_id.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("bind recovery session device on roster commit", &e))?
+                .rows_affected();
+                if bound_rows == 0 {
+                    let sess_row = sqlx::query(
+                        "SELECT user_id, revoked_at FROM sessions WHERE session_id = $1",
+                    )
+                    .bind(ctx.session_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| map_sqlx_err("inspect recovery session after 0-row bind", &e))?;
+                    let Some(row) = sess_row else {
+                        return Err(ServerError::SessionInvalid);
+                    };
+                    let sess_uid: String = row
+                        .try_get("user_id")
+                        .map_err(|e| map_sqlx_err("read recovery session user_id", &e))?;
+                    let sess_revoked_at: Option<DateTime<Utc>> = row
+                        .try_get("revoked_at")
+                        .map_err(|e| map_sqlx_err("read recovery session revoked_at", &e))?;
+                    if sess_uid != req.user_id.as_str() || sess_revoked_at.is_some() {
+                        return Err(ServerError::SessionRevoked);
+                    }
+                    return Err(ServerError::DpopSessionDeviceMismatch);
+                }
+                session_bound_device_id = Some(ctx.caller_device_id.clone());
+            }
+
+            // TOCTOU fixed-point re-query for any newly revoked devices.
+            let affected_vec = if rev_ids.is_empty() {
+                Vec::new()
+            } else {
+                let discovered_now =
+                    pg_discover_devices_manifest_workspaces(&mut *tx, &rev_ids).await?;
+                let missing: Vec<String> =
+                    discovered_now.difference(&locked_ws_ids).cloned().collect();
+                if !missing.is_empty() {
+                    tx.rollback().await.map_err(|e| {
+                        map_sqlx_err("rollback append_device_roster_statement retry tx", &e)
+                    })?;
+                    locked_ws_ids.extend(missing);
+                    continue;
+                }
+                let affected: Vec<String> = discovered_now.into_iter().collect();
+                pg_mark_workspace_manifests_stale_tx(
+                    &mut tx,
+                    &affected,
+                    WKEK_STALE_REASON_DEVICE_REVOKED,
+                    req.now,
+                )
+                .await?;
+                affected
+            };
+
+            let issued_at =
+                DateTime::from_timestamp(req.statement.issued_at, 0).ok_or_else(|| {
+                    ServerError::BadRequest {
+                        code: "DEVICE_ROSTER_INVALID",
+                        message: "issued_at timestamp out of range".to_owned(),
+                    }
+                })?;
+            let gen_i64 = u64_to_pg_i64(req.statement.root_generation, "root_generation")?;
+            let seq_i64 = u64_to_pg_i64(req.statement.roster_seq, "roster_seq")?;
+            let sig_bytes = *req.statement.signature.as_bytes();
+
+            let stmt_row = sqlx::query(
+                "INSERT INTO device_roster_statements \
+                 (user_id, root_generation, roster_seq, prev_hash, statement_hash, \
+                  canonical_payload, signature_algorithm, signature, pq_signature, issued_at, recorded_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+                 RETURNING user_id, root_generation, roster_seq, prev_hash, statement_hash, \
+                           canonical_payload, signature_algorithm, signature, pq_signature, issued_at, recorded_at",
+            )
+            .bind(req.user_id.as_str())
+            .bind(gen_i64)
+            .bind(seq_i64)
+            .bind(req.statement.prev_hash.as_slice())
+            .bind(req.statement_hash.as_slice())
+            .bind(&req.canonical_payload)
+            .bind(req.statement.signature_algorithm.as_str())
+            .bind(sig_bytes.as_slice())
+            .bind(req.statement.pq_signature.as_deref())
+            .bind(issued_at)
+            .bind(req.now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|err| {
+                if is_unique_violation(&err) {
+                    ServerError::Conflict {
+                        code: "ROSTER_SEQUENCE_CONFLICT",
+                        message: "device roster sequence or statement hash already exists"
+                            .to_owned(),
+                    }
+                } else {
+                    map_sqlx_err("insert device_roster_statements", &err)
+                }
+            })?;
+            let statement_rec = parse_device_roster_statement_row(&stmt_row)?;
+
+            let updated_root_row = sqlx::query(
+                "UPDATE account_root_identities \
+                 SET current_roster_seq = $2, current_roster_hash = $3, updated_at = $4 \
+                 WHERE user_id = $1 \
+                 RETURNING user_id, root_generation, root_signing_pk_ed25519, signature_algorithm, \
+                           pq_signing_pk, current_roster_seq, current_roster_hash, created_at, updated_at",
+            )
+            .bind(req.user_id.as_str())
+            .bind(seq_i64)
+            .bind(req.statement_hash.as_slice())
+            .bind(req.now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("update account_root_identities head", &e))?;
+            let updated_root = parse_account_root_identity_row(&updated_root_row)?;
+
+            tx.commit()
+                .await
+                .map_err(|e| map_sqlx_err("commit append_device_roster_statement tx", &e))?;
+
+            let affected_stale_workspace_ids = affected_vec
+                .into_iter()
+                .map(|ws| WorkspaceId::new(ws).map_err(ServerError::from))
+                .collect::<Result<Vec<_>, _>>()?;
+
+            return Ok(AppendDeviceRosterResult {
+                root_identity: updated_root,
+                statement: statement_rec,
+                activated_device_ids: reconciliation.newly_activated_device_ids,
+                revoked_device_ids: reconciliation.newly_revoked_device_ids,
+                revoked_sessions,
+                revoked_envelopes,
+                affected_stale_workspace_ids,
+                session_bound_device_id,
+            });
+        }
+
+        Err(ServerError::Conflict {
+            code: "CONCURRENT_WORKSPACE_CHURN",
+            message: "device roster update exceeded retry limit due to concurrent workspace manifest updates; retry".to_owned(),
+        })
+    }
+
+    async fn reset_account_root_identity(
+        &self,
+        req: ResetAccountRootRequest,
+    ) -> Result<ResetAccountRootResult, ServerError> {
+        let mut locked_ws_ids =
+            pg_discover_user_manifest_workspaces(&self.pool, &req.user_id).await?;
+
+        for _attempt in 0..MAX_STALE_WKEK_DISCOVERY_RETRIES {
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|e| map_sqlx_err("begin reset_account_root_identity tx", &e))?;
+
+            // ADR-005 §3.4.1 Level 2: Lock candidate workspace manifests in `workspace_id ASC`.
+            let lock_vec: Vec<String> = locked_ws_ids.iter().cloned().collect();
+            pg_lock_workspace_manifests_for_update_tx(&mut tx, &lock_vec).await?;
+
+            // ADR-005 §3.4.1 Level 3b: Lock accounts FOR NO KEY UPDATE -> account_root_identities FOR UPDATE.
+            let existing_acct =
+                sqlx::query("SELECT 1 FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE")
+                    .bind(req.user_id.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        map_sqlx_err("lock account FOR NO KEY UPDATE for reset_account_root", &e)
+                    })?;
+            if existing_acct.is_none() {
+                return Err(ServerError::NotFound("account not found".to_owned()));
+            }
+
+            let existing_root_row = sqlx::query(
+                "SELECT user_id, root_generation, root_signing_pk_ed25519, signature_algorithm, \
+                        pq_signing_pk, current_roster_seq, current_roster_hash, created_at, updated_at \
+                 FROM account_root_identities \
+                 WHERE user_id = $1 \
+                 FOR UPDATE",
+            )
+            .bind(req.user_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("lock account_root_identities for reset", &e))?
+            .ok_or_else(|| ServerError::NotFoundCoded {
+                code: "ROOT_IDENTITY_NOT_FOUND",
+                message: "target account does not have a registered root signing identity"
+                    .to_owned(),
+            })?;
+            let existing_root = parse_account_root_identity_row(&existing_root_row)?;
+            let next_generation =
+                existing_root
+                    .root_generation
+                    .checked_add(1)
+                    .ok_or_else(|| ServerError::Conflict {
+                        code: "ROSTER_SEQUENCE_CONFLICT",
+                        message: "root_generation overflow".to_owned(),
+                    })?;
+            let next_gen_i64 = u64_to_pg_i64(next_generation, "root_generation")?;
+
+            // ADR-005 §3.4.1 Level 4: Lock ALL user devices in `device_id ASC` order & revoke active + pending.
+            sqlx::query(
+                "SELECT device_id FROM device_public_keys \
+                 WHERE user_id = $1 \
+                 ORDER BY device_id ASC \
+                 FOR UPDATE",
+            )
+            .bind(req.user_id.as_str())
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("lock user devices in sorted order for root reset", &e))?;
+
+            let revoked_devices = sqlx::query(
+                "UPDATE device_public_keys SET status = 'revoked', revoked_at = $2 \
+                 WHERE user_id = $1 AND status != 'revoked'",
+            )
+            .bind(req.user_id.as_str())
+            .bind(req.now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("revoke all user devices for root reset", &e))?
+            .rows_affected();
+
+            // ADR-005 §3.4.1 Level 5: sessions -> step_up_assertions -> wrapped_key_envelopes.
+            let revoked_sessions = sqlx::query(
+                "UPDATE sessions SET revoked_at = $2 \
+                 WHERE user_id = $1 AND revoked_at IS NULL",
+            )
+            .bind(req.user_id.as_str())
+            .bind(req.now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("revoke all user sessions for root reset", &e))?
+            .rows_affected();
+
+            sqlx::query(
+                "UPDATE step_up_assertions SET revoked_at = $2 \
+                 WHERE user_id = $1 AND revoked_at IS NULL",
+            )
+            .bind(req.user_id.as_str())
+            .bind(req.now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("revoke all user step_up_assertions for root reset", &e))?;
+
+            let revoked_envelopes = sqlx::query(
+                "WITH locked AS MATERIALIZED ( \
+                     SELECT envelope_id FROM wrapped_key_envelopes \
+                     WHERE recipient_user_id = $1 AND status = 'active' \
+                     ORDER BY envelope_id ASC \
+                     FOR UPDATE \
+                 ) \
+                 UPDATE wrapped_key_envelopes e \
+                 SET status = 'revoked', revoked_at = $2 \
+                 FROM locked \
+                 WHERE e.envelope_id = locked.envelope_id AND e.status = 'active'",
+            )
+            .bind(req.user_id.as_str())
+            .bind(req.now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("revoke all user envelopes for root reset", &e))?
+            .rows_affected();
+
+            // TOCTOU fixed-point re-query while holding L3b account FOR NO KEY UPDATE + L4 all devices revoked.
+            let discovered_now =
+                pg_discover_user_manifest_workspaces(&mut *tx, &req.user_id).await?;
+            let missing: Vec<String> = discovered_now.difference(&locked_ws_ids).cloned().collect();
+            if !missing.is_empty() {
+                tx.rollback().await.map_err(|e| {
+                    map_sqlx_err("rollback reset_account_root_identity retry tx", &e)
+                })?;
+                locked_ws_ids.extend(missing);
+                continue;
+            }
+
+            let affected_vec: Vec<String> = discovered_now.into_iter().collect();
+            pg_mark_workspace_manifests_stale_tx(
+                &mut tx,
+                &affected_vec,
+                WKEK_STALE_REASON_ACCOUNT_REVOKED,
+                req.now,
+            )
+            .await?;
+
+            // Increment root_generation, reset current_roster_seq = 0, preserve historical chains read-only!
+            let updated_root_row = sqlx::query(
+                "UPDATE account_root_identities \
+                 SET root_generation = $2, \
+                     root_signing_pk_ed25519 = $3, \
+                     signature_algorithm = $4, \
+                     pq_signing_pk = $5, \
+                     current_roster_seq = 0, \
+                     current_roster_hash = NULL, \
+                     updated_at = $6 \
+                 WHERE user_id = $1 \
+                 RETURNING user_id, root_generation, root_signing_pk_ed25519, signature_algorithm, \
+                           pq_signing_pk, current_roster_seq, current_roster_hash, created_at, updated_at",
+            )
+            .bind(req.user_id.as_str())
+            .bind(next_gen_i64)
+            .bind(req.new_root_signing_pk_ed25519.as_slice())
+            .bind(req.signature_algorithm.as_str())
+            .bind(req.new_pq_signing_pk.as_deref())
+            .bind(req.now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("update account_root_identities on reset", &e))?;
+            let updated_root = parse_account_root_identity_row(&updated_root_row)?;
+
+            tx.commit()
+                .await
+                .map_err(|e| map_sqlx_err("commit reset_account_root_identity tx", &e))?;
+
+            let affected_stale_workspace_ids = affected_vec
+                .into_iter()
+                .map(|ws| WorkspaceId::new(ws).map_err(ServerError::from))
+                .collect::<Result<Vec<_>, _>>()?;
+
+            return Ok(ResetAccountRootResult {
+                root_identity: updated_root,
+                revoked_devices,
+                revoked_sessions,
+                revoked_envelopes,
+                affected_stale_workspace_ids,
+            });
+        }
+
+        Err(ServerError::Conflict {
+            code: "CONCURRENT_WORKSPACE_CHURN",
+            message: "root identity reset exceeded retry limit due to concurrent workspace manifest updates; retry".to_owned(),
+        })
+    }
+
+    async fn list_device_roster_statements(
+        &self,
+        user_id: &UserId,
+        root_generation: Option<u64>,
+        since_roster_seq: Option<u64>,
+    ) -> Result<Vec<DeviceRosterStatementRecord>, ServerError> {
+        let gen_opt = root_generation
+            .map(|g| u64_to_pg_i64(g, "root_generation"))
+            .transpose()?;
+        let since_i64 = u64_to_pg_i64(since_roster_seq.unwrap_or(0), "since_roster_seq")?;
+        let rows = sqlx::query(
+            "SELECT user_id, root_generation, roster_seq, prev_hash, statement_hash, \
+                    canonical_payload, signature_algorithm, signature, pq_signature, \
+                    issued_at, recorded_at \
+             FROM device_roster_statements \
+             WHERE user_id = $1 \
+               AND ($2::bigint IS NULL OR root_generation = $2) \
+               AND roster_seq > $3 \
+             ORDER BY root_generation ASC, roster_seq ASC",
+        )
+        .bind(user_id.as_str())
+        .bind(gen_opt)
+        .bind(since_i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list_device_roster_statements", &e))?;
+
+        rows.iter().map(parse_device_roster_statement_row).collect()
+    }
+
+    async fn find_wkek_epoch_commitment(
+        &self,
+        workspace_id: &WorkspaceId,
+        wk_version: Option<u32>,
+    ) -> Result<Option<WkekEpochCommitmentRecord>, ServerError> {
+        let target_ver = match wk_version {
+            Some(v) => v,
+            None => match self.find_workspace_current_wk_version(workspace_id).await? {
+                Some(v) => v,
+                None => return Ok(None),
+            },
+        };
+        let ver_i32 = u32_to_pg_i32(target_ver, "wk_version")?;
+        let row = sqlx::query(
+            "SELECT workspace_id, wk_version, prev_commitment_hash, commitment_hash, \
+                    authority_seq, authority_statement_hash, wkek_key_commitment, \
+                    recipient_devices_hash, wrap_posture, payload_cipher_suite, \
+                    signer_user_id, signer_root_generation, signer_roster_seq, signer_device_id, \
+                    canonical_payload, signature_algorithm, signature, pq_signature, \
+                    issued_at, recorded_at \
+             FROM workspace_wkek_epoch_commitments \
+             WHERE workspace_id = $1 AND wk_version = $2",
+        )
+        .bind(workspace_id.as_str())
+        .bind(ver_i32)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("find_wkek_epoch_commitment", &e))?;
+
+        row.as_ref()
+            .map(parse_wkek_epoch_commitment_row)
+            .transpose()
+    }
+
+    async fn store_wkek_epoch_commitment(
+        &self,
+        workspace_id: &WorkspaceId,
+        submission: WkekCommitmentSubmission,
+    ) -> Result<WkekEpochCommitmentRecord, ServerError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin store_wkek_epoch_commitment tx", &e))?;
+
+        // ADR-005 §3.4.1 Level 1: Workspace advisory lock.
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(workspace_role_lock_key(workspace_id))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("acquire workspace advisory lock for wkek commitment", &e))?;
+
+        // Level 2: Lock workspace manifest FOR UPDATE.
+        let manifest_row = sqlx::query(
+            "SELECT resource_id, current_key_version, wkek_epoch_status, wkek_stale_reason \
+             FROM opaque_resources \
+             WHERE workspace_id = $1 AND resource_id IN ($2, $3) \
+             ORDER BY CASE WHEN resource_id = $2 THEN 0 ELSE 1 END \
+             LIMIT 1 \
+             FOR UPDATE",
+        )
+        .bind(workspace_id.as_str())
+        .bind(WORKSPACE_MANIFEST_RESOURCE_ID)
+        .bind(LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("lock workspace manifest for wkek commitment", &e))?
+        .ok_or_else(|| ServerError::NotFound("workspace manifest not found".to_owned()))?;
+        let manifest_res_id: String = manifest_row
+            .try_get("resource_id")
+            .map_err(|e| map_sqlx_err("read manifest resource_id", &e))?;
+        let current_wk_ver = pg_i32_to_u32(
+            manifest_row
+                .try_get("current_key_version")
+                .map_err(|e| map_sqlx_err("read manifest current_key_version", &e))?,
+            "current_key_version",
+        )?;
+        let raw_epoch_status: String = manifest_row
+            .try_get("wkek_epoch_status")
+            .map_err(|e| map_sqlx_err("read manifest wkek_epoch_status", &e))?;
+        let stale_reason: Option<String> = manifest_row
+            .try_get("wkek_stale_reason")
+            .map_err(|e| map_sqlx_err("read manifest wkek_stale_reason", &e))?;
+        ensure_wkek_epoch_not_stale(
+            workspace_id,
+            WkekEpochStatus::from_db_str(&raw_epoch_status)?,
+            stale_reason.as_deref(),
+        )?;
+        let ver_i32 = u32_to_pg_i32(current_wk_ver, "current_key_version")?;
+
+        // H-4: When committing `strict_pq_hybrid`, reject if ANY envelope (active OR revoked)
+        // at `(workspace_id, manifest_res_id, current_wk_ver)` used a classical wrap algorithm
+        // (preventing HNDL-tainted WKEK epochs from being certified strict_pq_hybrid).
+        if submission.commitment.wrap_posture.is_strict_pq_hybrid() {
+            let alg_rows = sqlx::query(
+                "SELECT DISTINCT wrap_algorithm \
+                 FROM wrapped_key_envelopes \
+                 WHERE workspace_id = $1 AND resource_id = $2 AND key_version = $3",
+            )
+            .bind(workspace_id.as_str())
+            .bind(&manifest_res_id)
+            .bind(ver_i32)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("inspect all envelope algorithms for wkek commitment", &e))?;
+            for row in &alg_rows {
+                let raw_alg: String = row
+                    .try_get("wrap_algorithm")
+                    .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.wrap_algorithm", &e))?;
+                if !parse_wrap_algorithm(&raw_alg)?.is_hybrid() {
+                    return Err(ServerError::BadRequest {
+                        code: "PQ_HYBRID_KEM_REQUIRED",
+                        message: "cannot publish strict_pq_hybrid WKEK commitment for an epoch containing classical x25519 envelopes (active or revoked); rotate WKEK with hybrid envelopes first"
+                            .to_owned(),
+                    });
+                }
+            }
+        }
+
+        // Fetch active manifest envelopes at current_wk_ver (read-only snapshot under L1 + L2).
+        let env_rows = sqlx::query(
+            "SELECT envelope_id, workspace_id, resource_id, recipient_user_id, recipient_device_id, \
+                    key_version, wrap_algorithm, payload_cipher_suite, ephemeral_public_key, kem_ciphertext, \
+                    nonce, wrapped_key_ciphertext, integrity_tag, aad_context, status, created_at, revoked_at \
+             FROM wrapped_key_envelopes \
+             WHERE workspace_id = $1 AND resource_id = $2 AND key_version = $3 AND status = 'active' \
+             ORDER BY recipient_device_id ASC",
+        )
+        .bind(workspace_id.as_str())
+        .bind(&manifest_res_id)
+        .bind(ver_i32)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("load active manifest envelopes for wkek commitment", &e))?;
+        let active_envelopes: Vec<WrappedKeyEnvelopeRecord> = env_rows
+            .iter()
+            .map(parse_wrapped_envelope_row)
+            .collect::<Result<_, _>>()?;
+
+        // ADR-005 §3.4.1 Level 3b (strictly after Level 2 manifest lock, strictly before Level 4
+        // device_public_keys): lock caller + all active manifest envelope recipient accounts in
+        // sorted `user_id ASC` order `FOR SHARE` and verify Active status.
+        let mut account_lock_set = BTreeSet::new();
+        account_lock_set.insert(submission.caller_user_id.as_str().to_owned());
+        for env in &active_envelopes {
+            account_lock_set.insert(env.recipient_user_id.as_str().to_owned());
+        }
+        let account_lock_ids: Vec<String> = account_lock_set.into_iter().collect();
+        let account_rows = sqlx::query(
+            "SELECT user_id, status \
+             FROM accounts \
+             WHERE user_id = ANY($1) \
+             ORDER BY user_id ASC \
+             FOR SHARE",
+        )
+        .bind(&account_lock_ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("lock accounts FOR SHARE for wkek commitment", &e))?;
+        let mut account_statuses: HashMap<String, AccountStatus> =
+            HashMap::with_capacity(account_rows.len());
+        for row in &account_rows {
+            let uid: String = row
+                .try_get("user_id")
+                .map_err(|e| map_sqlx_err("read locked account user_id", &e))?;
+            let raw_status: String = row
+                .try_get("status")
+                .map_err(|e| map_sqlx_err("read locked account status", &e))?;
+            account_statuses.insert(uid, AccountStatus::from_db_str(&raw_status)?);
+        }
+        let caller_status = account_statuses
+            .get(submission.caller_user_id.as_str())
+            .copied()
+            .ok_or_else(|| ServerError::NotFound("caller account not found".to_owned()))?;
+        if caller_status != AccountStatus::Active {
+            return Err(ServerError::AccountInactive {
+                status: caller_status,
+            });
+        }
+
+        let role_rows = sqlx::query(
+            "SELECT DISTINCT user_id \
+             FROM workspace_roles \
+             WHERE workspace_id = $1 AND resource_id = '' AND revoked_at IS NULL",
+        )
+        .bind(workspace_id.as_str())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("load active workspace members for wkek commitment", &e))?;
+        let mut active_member_set: HashSet<String> = HashSet::with_capacity(role_rows.len());
+        for row in &role_rows {
+            let uid: String = row
+                .try_get("user_id")
+                .map_err(|e| map_sqlx_err("read active workspace member user_id", &e))?;
+            if account_statuses.get(uid.as_str()) == Some(&AccountStatus::Active) {
+                active_member_set.insert(uid);
+            }
+        }
+
+        // Level 4: Lock all recipient devices + optional signer_device_id in `device_id ASC` order FOR SHARE.
+        let mut dev_id_set = BTreeSet::new();
+        for env in &active_envelopes {
+            dev_id_set.insert(env.recipient_device_id.as_str().to_owned());
+        }
+        if let Some(signer_dev) = submission.commitment.signer_device_id.as_ref() {
+            dev_id_set.insert(signer_dev.clone());
+        }
+        let dev_ids: Vec<String> = dev_id_set.into_iter().collect();
+        let dev_rows = if dev_ids.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query(
+                "SELECT device_id, user_id, public_key_x25519, public_key_mlkem768, public_key_ed25519, \
+                        algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at \
+                 FROM device_public_keys \
+                 WHERE device_id = ANY($1) \
+                 ORDER BY device_id ASC \
+                 FOR SHARE",
+            )
+            .bind(&dev_ids)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("lock device_public_keys for wkek commitment", &e))?
+        };
+        let mut locked_devices = HashMap::with_capacity(dev_rows.len());
+        for row in &dev_rows {
+            let rec = parse_device_key_row(row)?;
+            locked_devices.insert(rec.device_id.as_str().to_owned(), rec);
+        }
+
+        // H-4: Verify every active envelope targets an active device of an active workspace member.
+        for env in &active_envelopes {
+            if !active_member_set.contains(env.recipient_user_id.as_str()) {
+                return Err(ServerError::Conflict {
+                    code: "WKEK_COMMITMENT_CONFLICT",
+                    message: format!(
+                        "active manifest envelope recipient `{}` is not an active workspace member",
+                        env.recipient_user_id
+                    ),
+                });
+            }
+            let dev = locked_devices
+                .get(env.recipient_device_id.as_str())
+                .ok_or_else(|| ServerError::Conflict {
+                    code: "WKEK_COMMITMENT_CONFLICT",
+                    message: format!(
+                        "active manifest envelope recipient device `{}` not found",
+                        env.recipient_device_id
+                    ),
+                })?;
+            if dev.user_id != env.recipient_user_id || dev.status != DeviceKeyStatus::Active {
+                return Err(ServerError::Conflict {
+                    code: "WKEK_COMMITMENT_CONFLICT",
+                    message: format!(
+                        "active manifest envelope recipient device `{}` is not an active device of `{}`",
+                        env.recipient_device_id, env.recipient_user_id
+                    ),
+                });
+            }
+        }
+
+        let persisted = pg_verify_and_insert_wkek_commitment_tx(
+            &mut tx,
+            workspace_id,
+            current_wk_ver,
+            &active_envelopes,
+            &locked_devices,
+            &submission,
+        )
+        .await?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit store_wkek_epoch_commitment tx", &e))?;
+        Ok(persisted)
+    }
+
+    async fn create_resource_with_envelopes_and_commitment(
+        &self,
+        resource: OpaqueResourceRecord,
+        envelopes: Vec<WrappedKeyEnvelopeRecord>,
+        commitment: Option<WkekCommitmentSubmission>,
+        require_signed_rosters: bool,
+    ) -> Result<
+        (
+            OpaqueResourceRecord,
+            Vec<WrappedKeyEnvelopeRecord>,
+            Option<WkekEpochCommitmentRecord>,
+        ),
+        ServerError,
+    > {
+        if resource.current_key_version == 0 {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_KEY_VERSION",
+                message: "current_key_version must be >= 1".to_owned(),
+            });
+        }
+        if envelopes.is_empty() {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_WRAPPED_ENVELOPE",
+                message: "at least one wrapped key envelope is required".to_owned(),
+            });
+        }
+        validate_classification_tags(&resource.classification_tags)?;
+        validate_opaque_resource_wkek_state(&resource)?;
+
+        let is_manifest = is_workspace_manifest_resource_id(resource.resource_id.as_str());
+        if !is_manifest && commitment.is_some() {
+            return Err(ServerError::BadRequest {
+                code: "WKEK_COMMITMENT_INVALID",
+                message: "wkek_commitment is only permitted on workspace manifest resources"
+                    .to_owned(),
+            });
+        }
+
+        let mut seen_devices = HashSet::with_capacity(envelopes.len());
+        let mut seen_ids = HashSet::with_capacity(envelopes.len());
+        for env in &envelopes {
+            if env.workspace_id != resource.workspace_id || env.resource_id != resource.resource_id
+            {
+                return Err(ServerError::BadRequest {
+                    code: "INVALID_WRAPPED_ENVELOPE",
+                    message: "envelope workspace_id and resource_id must match target resource"
+                        .to_owned(),
+                });
+            }
+            if env.key_version != resource.current_key_version {
+                return Err(ServerError::Conflict {
+                    code: "KEY_VERSION_MISMATCH",
+                    message: format!(
+                        "envelope key_version {} does not match resource key_version {}",
+                        env.key_version, resource.current_key_version
+                    ),
+                });
+            }
+            if !seen_devices.insert(env.recipient_device_id.as_str().to_owned()) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_VERSION_CONFLICT",
+                    message: "duplicate recipient_device_id in envelope batch".to_owned(),
+                });
+            }
+            if !seen_ids.insert(env.envelope_id) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_ALREADY_EXISTS",
+                    message: "envelope_id already exists".to_owned(),
+                });
+            }
+            validate_wrapped_envelope(env)?;
+        }
+        let mut envelopes = envelopes;
+        envelopes.sort_by(|a, b| {
+            a.recipient_device_id
+                .as_str()
+                .cmp(b.recipient_device_id.as_str())
+        });
+
+        let tags_json = serde_json::to_string(&resource.classification_tags)
+            .map_err(|e| ServerError::Internal(format!("serialize classification tags: {e}")))?;
+        let ver_i32 = u32_to_pg_i32(resource.current_key_version, "current_key_version")?;
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin create_resource_with_envelopes tx", &e))?;
+
+        if is_manifest {
+            // Level 1 (ADR-005 §3.4.1, H-2): serialize workspace_roles before Level 2 manifest creation.
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(workspace_role_lock_key(&resource.workspace_id))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    map_sqlx_err(
+                        "acquire workspace role advisory lock for manifest creation",
+                        &e,
+                    )
+                })?;
+        }
+
+        pg_ensure_no_conflicting_manifest_alias_tx(
+            &mut tx,
+            &resource.workspace_id,
+            &resource.resource_id,
+        )
+        .await?;
+
+        let row = sqlx::query(
+            "INSERT INTO opaque_resources \
+             (workspace_id, resource_id, current_blob_id, current_key_version, \
+              classification_tags_json, created_by, created_at, updated_at, \
+              wkek_epoch_status, wkek_stale_reason, wkek_stale_since) \
+             VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11) \
+             RETURNING workspace_id, resource_id, current_blob_id, current_key_version, \
+                       classification_tags_json::text AS classification_tags_json, \
+                       created_by, created_at, updated_at, \
+                       wkek_epoch_status, wkek_stale_reason, wkek_stale_since",
+        )
+        .bind(resource.workspace_id.as_str())
+        .bind(resource.resource_id.as_str())
+        .bind(resource.current_blob_id.as_str())
+        .bind(ver_i32)
+        .bind(&tags_json)
+        .bind(resource.created_by.as_str())
+        .bind(resource.created_at)
+        .bind(resource.updated_at)
+        .bind(resource.wkek_epoch_status.as_db_str())
+        .bind(resource.wkek_stale_reason.as_deref())
+        .bind(resource.wkek_stale_since)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| {
+            map_opaque_resource_insert_err("create_resource_with_envelopes insert resource", &err)
+        })?;
+        let created_resource = parse_opaque_resource_row(&row)?;
+
+        if is_manifest {
+            // Level 3b (strictly after Level 2 manifest insert, strictly before Level 4 devices):
+            // lock all envelope recipients + optional commitment caller_user_id in sorted `user_id ASC` order.
+            pg_verify_manifest_recipients_tx(
+                &mut tx,
+                &resource.workspace_id,
+                &envelopes,
+                commitment.as_ref().map(|sub| &sub.caller_user_id),
+            )
+            .await?;
+        } else {
+            // Level 3b (strictly after Level 3 doc insert, strictly before Level 4 devices).
+            let recipient_account_ids: Vec<String> = envelopes
+                .iter()
+                .map(|env| env.recipient_user_id.as_str().to_owned())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            pg_lock_accounts_for_share_tx(
+                &mut tx,
+                &recipient_account_ids,
+                "lock recipient accounts FOR SHARE for non-manifest create",
+            )
+            .await?;
+        }
+
+        // Phase 1 (Level 4, strictly `device_id ASC`, BEFORE any Level 5 insert):
+        let mut locked_devices = HashMap::new();
+        if is_manifest && commitment.is_some() {
+            let mut dev_id_set = BTreeSet::new();
+            for env in &envelopes {
+                dev_id_set.insert(env.recipient_device_id.as_str().to_owned());
+            }
+            if let Some(sub) = commitment.as_ref()
+                && let Some(signer_dev) = sub.commitment.signer_device_id.as_ref()
+            {
+                dev_id_set.insert(signer_dev.clone());
+            }
+            let dev_ids: Vec<String> = dev_id_set.into_iter().collect();
+            let dev_rows = sqlx::query(
+                "SELECT device_id, user_id, public_key_x25519, public_key_mlkem768, public_key_ed25519, \
+                        algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at \
+                 FROM device_public_keys \
+                 WHERE device_id = ANY($1) \
+                 ORDER BY device_id ASC \
+                 FOR SHARE",
+            )
+            .bind(&dev_ids)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("lock device_public_keys for manifest create", &e))?;
+            for r in &dev_rows {
+                let rec = parse_device_key_row(r)?;
+                locked_devices.insert(rec.device_id.as_str().to_owned(), rec);
+            }
+            for env in &envelopes {
+                let dev = locked_devices
+                    .get(env.recipient_device_id.as_str())
+                    .ok_or_else(|| {
+                        ServerError::NotFound("recipient device key not found".to_owned())
+                    })?;
+                if dev.user_id != env.recipient_user_id {
+                    return Err(ServerError::Conflict {
+                        code: "DEVICE_OWNERSHIP_MISMATCH",
+                        message: "recipient_device_id does not belong to recipient_user_id"
+                            .to_owned(),
+                    });
+                }
+                if dev.status != DeviceKeyStatus::Active {
+                    return Err(ServerError::Conflict {
+                        code: "DEVICE_KEY_REVOKED",
+                        message: "cannot store wrapped key envelope for a revoked device"
+                            .to_owned(),
+                    });
+                }
+                validate_envelope_device_algorithm_compatibility(
+                    dev.algorithm,
+                    env.wrap_algorithm,
+                )?;
+            }
+        } else {
+            for env in &envelopes {
+                pg_verify_active_device_tx(
+                    &mut tx,
+                    &env.recipient_user_id,
+                    &env.recipient_device_id,
+                    env.wrap_algorithm,
+                )
+                .await?;
+            }
+        }
+
+        // Phase 2 (Level 5, strictly AFTER all Level 4 locks are held):
+        let mut persisted_envelopes = Vec::with_capacity(envelopes.len());
+        for env in &envelopes {
+            persisted_envelopes.push(pg_insert_envelope_tx(&mut tx, env).await?);
+        }
+
+        let persisted_commitment = if is_manifest {
+            if let Some(sub) = commitment.as_ref() {
+                Some(
+                    pg_verify_and_insert_wkek_commitment_tx(
+                        &mut tx,
+                        &resource.workspace_id,
+                        created_resource.current_key_version,
+                        &persisted_envelopes,
+                        &locked_devices,
+                        sub,
+                    )
+                    .await?,
+                )
+            } else if require_signed_rosters {
+                let has_auth: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM workspace_authority_statements WHERE workspace_id = $1)",
+                )
+                .bind(resource.workspace_id.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("check workspace authority on manifest create", &e))?;
+                if !has_auth {
+                    return Err(ServerError::Conflict {
+                        code: "SIGNED_AUTHORITY_REQUIRED",
+                        message: "VEIL_REQUIRE_SIGNED_ROSTERS=true requires a genesis WorkspaceAuthorityStatement before creating the workspace manifest".to_owned(),
+                    });
+                }
+                return Err(ServerError::Conflict {
+                    code: "WKEK_COMMITMENT_REQUIRED",
+                    message: "VEIL_REQUIRE_SIGNED_ROSTERS=true requires a signed wkek_commitment on workspace manifest creation".to_owned(),
+                });
+            } else {
+                // H-3: Per-workspace one-way WKEK commitment ratchet even when VEIL_REQUIRE_SIGNED_ROSTERS=false.
+                let target_ver_i32 =
+                    u32_to_pg_i32(created_resource.current_key_version, "current_key_version")?;
+                let ratchet_triggered: bool = sqlx::query_scalar(
+                    "SELECT \
+                       EXISTS (SELECT 1 FROM workspace_wkek_epoch_commitments WHERE workspace_id = $1) \
+                       OR EXISTS ( \
+                         SELECT 1 FROM workspace_authority_statements \
+                         WHERE workspace_id = $1 AND authority_seq = 1 AND $2 >= genesis_wk_version \
+                       )",
+                )
+                .bind(resource.workspace_id.as_str())
+                .bind(target_ver_i32)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("check wkek commitment ratchet on manifest create", &e))?;
+                if ratchet_triggered {
+                    return Err(ServerError::Conflict {
+                        code: "WKEK_COMMITMENT_REQUIRED",
+                        message: "workspace already participates in signed authority / WKEK epoch commitments; a signed wkek_commitment is required on manifest creation".to_owned(),
+                    });
+                }
+                None
+            }
+        } else {
+            None
+        };
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit create_resource_with_envelopes tx", &e))?;
+        Ok((created_resource, persisted_envelopes, persisted_commitment))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rotate_resource_keys_with_commitment(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: BlobId,
+        new_key_version: u32,
+        expected_current_key_version: Option<u32>,
+        new_envelopes: Vec<WrappedKeyEnvelopeRecord>,
+        strict_pq: bool,
+        commitment: Option<WkekCommitmentSubmission>,
+        require_signed_rosters: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(KeyRotationResult, Option<WkekEpochCommitmentRecord>), ServerError> {
+        let is_manifest = is_workspace_manifest_resource_id(resource_id.as_str());
+        if !is_manifest && commitment.is_some() {
+            return Err(ServerError::BadRequest {
+                code: "WKEK_COMMITMENT_INVALID",
+                message: "wkek_commitment is only permitted on workspace manifest rotations"
+                    .to_owned(),
+            });
+        }
+
+        let mut seen_devices = HashSet::with_capacity(new_envelopes.len());
+        let mut seen_ids = HashSet::with_capacity(new_envelopes.len());
+        for env in &new_envelopes {
+            if env.workspace_id != *workspace_id
+                || env.resource_id != *resource_id
+                || env.key_version != new_key_version
+            {
+                return Err(ServerError::BadRequest {
+                    code: "ENVELOPE_ROTATION_MISMATCH",
+                    message:
+                        "all rotated envelopes must match target workspace, resource, and key_version"
+                            .to_owned(),
+                });
+            }
+            if !seen_devices.insert(env.recipient_device_id.as_str().to_owned()) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_VERSION_CONFLICT",
+                    message: "duplicate recipient_device_id in key rotation batch".to_owned(),
+                });
+            }
+            if !seen_ids.insert(env.envelope_id) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_ALREADY_EXISTS",
+                    message: "envelope_id already exists".to_owned(),
+                });
+            }
+            validate_wrapped_envelope(env)?;
+            if !is_manifest && strict_pq && !env.wrap_algorithm.is_hybrid() {
+                return Err(ServerError::BadRequest {
+                    code: "PQ_HYBRID_KEM_REQUIRED",
+                    message:
+                        "strict Post-Quantum key rotation requires x25519-mlkem768 hybrid wrapped key envelopes"
+                            .to_owned(),
+                });
+            }
+        }
+        let mut new_envelopes = new_envelopes;
+        new_envelopes.sort_by(|a, b| {
+            a.recipient_device_id
+                .as_str()
+                .cmp(b.recipient_device_id.as_str())
+        });
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin rotate_resource_keys tx", &e))?;
+
+        // Level 1 (manifest only): serialize against workspace role grants/revocations.
+        if is_manifest {
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(workspace_role_lock_key(workspace_id))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    map_sqlx_err(
+                        "acquire workspace role advisory lock for manifest rotation",
+                        &e,
+                    )
+                })?;
+        }
+
+        // Level 2/3: lock opaque resource row exclusively.
+        let res_row = sqlx::query(
+            "SELECT current_key_version FROM opaque_resources \
+             WHERE workspace_id = $1 AND resource_id = $2 FOR UPDATE",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("lock opaque_resources for rotation", &e))?
+        .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
+
+        let current_ver = pg_i32_to_u32(
+            res_row
+                .try_get("current_key_version")
+                .map_err(|e| map_sqlx_err("read current_key_version", &e))?,
+            "current_key_version",
+        )?;
+        if let Some(expected_current) = expected_current_key_version
+            && expected_current != current_ver
+        {
+            return Err(ServerError::Conflict {
+                code: if is_manifest {
+                    "STALE_WORKSPACE_KEY_VERSION"
+                } else {
+                    "KEY_VERSION_CONFLICT"
+                },
+                message: format!(
+                    "expected current_key_version {expected_current}, but server has {current_ver}"
+                ),
+            });
+        }
+        validate_exact_next_key_version(current_ver, new_key_version, is_manifest)?;
+        let ver_i32 = u32_to_pg_i32(new_key_version, "new_key_version")?;
+
+        let mut locked_device_records: HashMap<String, DevicePublicKeyRecord> = HashMap::new();
+
+        // Level 3b + Level 4 (STRICTLY AFTER Level 2 manifest lock and STRICTLY BEFORE any Level 5 mutation!):
+        if is_manifest {
+            let role_rows = sqlx::query(
+                "SELECT DISTINCT user_id \
+                 FROM workspace_roles \
+                 WHERE workspace_id = $1 \
+                   AND resource_id = '' \
+                   AND revoked_at IS NULL \
+                 ORDER BY user_id ASC",
+            )
+            .bind(workspace_id.as_str())
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("query workspace role members for manifest rotation", &e))?;
+
+            let mut role_member_ids = BTreeSet::new();
+            for row in role_rows {
+                let uid: String = row
+                    .try_get("user_id")
+                    .map_err(|e| map_sqlx_err("read workspace role user_id", &e))?;
+                role_member_ids.insert(uid);
+            }
+
+            let mut account_lock_set = role_member_ids.clone();
+            for env in &new_envelopes {
+                account_lock_set.insert(env.recipient_user_id.as_str().to_owned());
+            }
+            if let Some(sub) = commitment.as_ref() {
+                account_lock_set.insert(sub.caller_user_id.as_str().to_owned());
+            }
+            let account_lock_ids: Vec<String> = account_lock_set.into_iter().collect();
+            let account_rows = if account_lock_ids.is_empty() {
+                Vec::new()
+            } else {
+                sqlx::query(
+                    "SELECT user_id, status \
+                     FROM accounts \
+                     WHERE user_id = ANY($1) \
+                     ORDER BY user_id ASC \
+                     FOR SHARE",
+                )
+                .bind(&account_lock_ids)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("lock accounts FOR SHARE for manifest rotation", &e))?
+            };
+
+            let mut active_accounts = HashSet::with_capacity(account_rows.len());
+            for row in account_rows {
+                let uid: String = row
+                    .try_get("user_id")
+                    .map_err(|e| map_sqlx_err("read locked account user_id", &e))?;
+                let raw_status: String = row
+                    .try_get("status")
+                    .map_err(|e| map_sqlx_err("read locked account status", &e))?;
+                if AccountStatus::from_db_str(&raw_status)? == AccountStatus::Active {
+                    active_accounts.insert(uid);
+                }
+            }
+
+            let active_member_user_ids: Vec<String> = role_member_ids
+                .into_iter()
+                .filter(|uid| active_accounts.contains(uid))
+                .collect();
+            let active_member_set: HashSet<&str> =
+                active_member_user_ids.iter().map(String::as_str).collect();
+
+            for env in &new_envelopes {
+                if !active_member_set.contains(env.recipient_user_id.as_str()) {
+                    return Err(ServerError::Conflict {
+                        code: "RECIPIENT_NOT_IN_WORKSPACE",
+                        message: format!(
+                            "recipient `{}` does not hold an active workspace-level role in `{workspace_id}`",
+                            env.recipient_user_id
+                        ),
+                    });
+                }
+            }
+
+            let mut submitted_device_ids: Vec<String> = new_envelopes
+                .iter()
+                .map(|env| env.recipient_device_id.as_str().to_owned())
+                .collect();
+            if let Some(sub) = commitment.as_ref()
+                && let Some(signer_dev) = sub.commitment.signer_device_id.as_ref()
+            {
+                submitted_device_ids.push(signer_dev.clone());
+            }
+            let device_rows = sqlx::query(
+                "SELECT device_id, user_id, public_key_x25519, public_key_mlkem768, public_key_ed25519, \
+                        algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at \
+                 FROM device_public_keys \
+                 WHERE (user_id = ANY($1) AND status = 'active') \
+                    OR device_id = ANY($2) \
+                 ORDER BY device_id ASC \
+                 FOR SHARE",
+            )
+            .bind(&active_member_user_ids)
+            .bind(&submitted_device_ids)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("lock device_public_keys for manifest rotation", &e))?;
+
+            let mut required_active_devices: Vec<(String, String, DevicePublicKeyAlgorithm)> =
+                Vec::new();
+            for row in &device_rows {
+                let rec = parse_device_key_row(row)?;
+                if rec.status == DeviceKeyStatus::Active
+                    && active_member_set.contains(rec.user_id.as_str())
+                {
+                    required_active_devices.push((
+                        rec.user_id.as_str().to_owned(),
+                        rec.device_id.as_str().to_owned(),
+                        rec.algorithm,
+                    ));
+                }
+                locked_device_records.insert(rec.device_id.as_str().to_owned(), rec);
+            }
+
+            if strict_pq {
+                let blocking_classical: Vec<String> = required_active_devices
+                    .iter()
+                    .filter(|(_, _, algo)| *algo == DevicePublicKeyAlgorithm::X25519)
+                    .map(|(uid, did, _)| format!("{uid}/{did}"))
+                    .collect();
+                if !blocking_classical.is_empty() {
+                    return Err(ServerError::Conflict {
+                        code: "CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION",
+                        message: format!(
+                            "cannot complete strict Post-Quantum manifest rotation for workspace `{workspace_id}` while active workspace members hold active classical x25519 devices: {}; revoke or upgrade those devices first",
+                            blocking_classical.join(", ")
+                        ),
+                    });
+                }
+                if new_envelopes
+                    .iter()
+                    .any(|env| !env.wrap_algorithm.is_hybrid())
+                {
+                    return Err(ServerError::BadRequest {
+                        code: "PQ_HYBRID_KEM_REQUIRED",
+                        message:
+                            "strict Post-Quantum key rotation requires x25519-mlkem768 hybrid wrapped key envelopes"
+                                .to_owned(),
+                    });
+                }
+            }
+
+            for env in &new_envelopes {
+                let rec = locked_device_records
+                    .get(env.recipient_device_id.as_str())
+                    .ok_or_else(|| {
+                        ServerError::NotFound("recipient device key not found".to_owned())
+                    })?;
+                if rec.user_id != env.recipient_user_id {
+                    return Err(ServerError::Conflict {
+                        code: "DEVICE_OWNERSHIP_MISMATCH",
+                        message: "recipient_device_id does not belong to recipient_user_id"
+                            .to_owned(),
+                    });
+                }
+                if rec.status != DeviceKeyStatus::Active {
+                    return Err(ServerError::Conflict {
+                        code: "DEVICE_KEY_REVOKED",
+                        message: "cannot store wrapped key envelope for a revoked device"
+                            .to_owned(),
+                    });
+                }
+                validate_envelope_device_algorithm_compatibility(
+                    rec.algorithm,
+                    env.wrap_algorithm,
+                )?;
+            }
+
+            let submitted_devices: HashSet<&str> = new_envelopes
+                .iter()
+                .map(|env| env.recipient_device_id.as_str())
+                .collect();
+            let missing_devices: Vec<String> = required_active_devices
+                .iter()
+                .filter(|(_, did, _)| !submitted_devices.contains(did.as_str()))
+                .map(|(uid, did, _)| format!("{uid}/{did}"))
+                .collect();
+            if !missing_devices.is_empty() {
+                return Err(ServerError::Conflict {
+                    code: "ROTATION_ROSTER_INCOMPLETE",
+                    message: format!(
+                        "manifest rotation for workspace `{workspace_id}` must wrap the new WKEK for 100% of active member devices; missing active devices: {}",
+                        missing_devices.join(", ")
+                    ),
+                });
+            }
+
+            if new_envelopes.is_empty() {
+                return Err(ServerError::BadRequest {
+                    code: "INVALID_WRAPPED_ENVELOPE",
+                    message: "manifest rotation requires at least one wrapped key envelope"
+                        .to_owned(),
+                });
+            }
+        } else {
+            // Level 3b (strictly after Level 3 doc lock, strictly before Level 4 devices).
+            let recipient_account_ids: Vec<String> = new_envelopes
+                .iter()
+                .map(|env| env.recipient_user_id.as_str().to_owned())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            pg_lock_accounts_for_share_tx(
+                &mut tx,
+                &recipient_account_ids,
+                "lock recipient accounts FOR SHARE for non-manifest rotation",
+            )
+            .await?;
+            for env in &new_envelopes {
+                pg_verify_active_device_tx(
+                    &mut tx,
+                    &env.recipient_user_id,
+                    &env.recipient_device_id,
+                    env.wrap_algorithm,
+                )
+                .await?;
+            }
+        }
+
+        // Phase 2 (Level 5, strictly AFTER all Level 4 locks are held):
+        let revoked_previous_envelopes = sqlx::query(
+            "WITH locked AS MATERIALIZED ( \
+                 SELECT envelope_id FROM wrapped_key_envelopes \
+                 WHERE workspace_id = $1 AND resource_id = $2 AND key_version < $3 AND status = 'active' \
+                 ORDER BY envelope_id ASC \
+                 FOR UPDATE \
+             ) \
+             UPDATE wrapped_key_envelopes e \
+             SET status = 'revoked', revoked_at = $4 \
+             FROM locked \
+             WHERE e.envelope_id = locked.envelope_id AND e.status = 'active'",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(ver_i32)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("revoke prior version envelopes", &e))?
+        .rows_affected();
+
+        let revoked_previous_workspace_wrapped_deks = sqlx::query(
+            "UPDATE workspace_wrapped_deks SET status = 'revoked', revoked_at = $4 \
+             WHERE workspace_id = $1 AND resource_id = $2 AND key_version < $3 AND status = 'active'",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(ver_i32)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("revoke prior version workspace_wrapped_deks", &e))?
+        .rows_affected();
+
+        let mut persisted_new_envelopes = Vec::with_capacity(new_envelopes.len());
+        for env in &new_envelopes {
+            persisted_new_envelopes.push(pg_insert_envelope_tx(&mut tx, env).await?);
+        }
+
+        let persisted_commitment = if is_manifest {
+            if let Some(sub) = commitment.as_ref() {
+                Some(
+                    pg_verify_and_insert_wkek_commitment_tx(
+                        &mut tx,
+                        workspace_id,
+                        new_key_version,
+                        &persisted_new_envelopes,
+                        &locked_device_records,
+                        sub,
+                    )
+                    .await?,
+                )
+            } else if require_signed_rosters {
+                let has_auth: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM workspace_authority_statements WHERE workspace_id = $1)",
+                )
+                .bind(workspace_id.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("check workspace authority on manifest rotate", &e))?;
+                if !has_auth {
+                    return Err(ServerError::Conflict {
+                        code: "SIGNED_AUTHORITY_REQUIRED",
+                        message: "VEIL_REQUIRE_SIGNED_ROSTERS=true requires a WorkspaceAuthorityStatement before rotating the workspace manifest".to_owned(),
+                    });
+                }
+                return Err(ServerError::Conflict {
+                    code: "WKEK_COMMITMENT_REQUIRED",
+                    message: "VEIL_REQUIRE_SIGNED_ROSTERS=true requires a signed wkek_commitment on workspace manifest rotation".to_owned(),
+                });
+            } else {
+                // H-3: Per-workspace one-way WKEK commitment ratchet even when VEIL_REQUIRE_SIGNED_ROSTERS=false.
+                let ratchet_triggered: bool = sqlx::query_scalar(
+                    "SELECT \
+                       EXISTS (SELECT 1 FROM workspace_wkek_epoch_commitments WHERE workspace_id = $1) \
+                       OR EXISTS ( \
+                         SELECT 1 FROM workspace_authority_statements \
+                         WHERE workspace_id = $1 AND authority_seq = 1 AND $2 >= genesis_wk_version \
+                       )",
+                )
+                .bind(workspace_id.as_str())
+                .bind(ver_i32)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("check wkek commitment ratchet on manifest rotate", &e))?;
+                if ratchet_triggered {
+                    return Err(ServerError::Conflict {
+                        code: "WKEK_COMMITMENT_REQUIRED",
+                        message: "workspace already participates in signed authority / WKEK epoch commitments; a signed wkek_commitment is required on manifest rotation".to_owned(),
+                    });
+                }
+                None
+            }
+        } else {
+            None
+        };
+
+        let updated_row = if is_manifest {
+            sqlx::query(
+                "UPDATE opaque_resources \
+                 SET current_blob_id = $3, current_key_version = $4, updated_at = $5, \
+                     wkek_epoch_status = 'active', wkek_stale_reason = NULL, wkek_stale_since = NULL \
+                 WHERE workspace_id = $1 AND resource_id = $2 \
+                 RETURNING workspace_id, resource_id, current_blob_id, current_key_version, \
+                           classification_tags_json::text AS classification_tags_json, \
+                           created_by, created_at, updated_at, \
+                           wkek_epoch_status, wkek_stale_reason, wkek_stale_since",
+            )
+            .bind(workspace_id.as_str())
+            .bind(resource_id.as_str())
+            .bind(new_blob_id.as_str())
+            .bind(ver_i32)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("advance manifest opaque_resource key_version", &e))?
+        } else {
+            sqlx::query(
+                "UPDATE opaque_resources \
+                 SET current_blob_id = $3, current_key_version = $4, updated_at = $5 \
+                 WHERE workspace_id = $1 AND resource_id = $2 \
+                 RETURNING workspace_id, resource_id, current_blob_id, current_key_version, \
+                           classification_tags_json::text AS classification_tags_json, \
+                           created_by, created_at, updated_at, \
+                           wkek_epoch_status, wkek_stale_reason, wkek_stale_since",
+            )
+            .bind(workspace_id.as_str())
+            .bind(resource_id.as_str())
+            .bind(new_blob_id.as_str())
+            .bind(ver_i32)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("advance opaque_resource key_version", &e))?
+        };
+
+        let stored_new_envelopes = u64::try_from(persisted_new_envelopes.len()).unwrap_or(u64::MAX);
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit rotate_resource_keys tx", &e))?;
+
+        Ok((
+            KeyRotationResult {
+                resource: parse_opaque_resource_row(&updated_row)?,
+                revoked_previous_envelopes,
+                stored_new_envelopes,
+                revoked_previous_workspace_wrapped_deks,
+                workspace_wrapped_dek: None,
+            },
+            persisted_commitment,
+        ))
     }
 }
 
@@ -11132,7 +15342,7 @@ mod tests {
 
     #[test]
     fn migration_0004_adds_hardware_isolation_posture_with_zero_plaintext_columns() {
-        assert_eq!(EMBEDDED_MIGRATIONS.len(), 11);
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 12);
         assert_eq!(EMBEDDED_MIGRATIONS[3].0, 4);
         assert_eq!(EMBEDDED_MIGRATIONS[3].1, "0004_device_hardware_isolation");
 
@@ -11319,7 +15529,7 @@ mod tests {
 
     #[test]
     fn migration_0008_adds_totp_enrollment_generation_and_bounds() {
-        assert_eq!(EMBEDDED_MIGRATIONS.len(), 11);
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 12);
         assert_eq!(EMBEDDED_MIGRATIONS[7].0, 8);
         assert_eq!(
             EMBEDDED_MIGRATIONS[7].1,
@@ -11393,7 +15603,7 @@ mod tests {
 
     #[test]
     fn migration_0010_adds_dpop_keys_session_binding_and_nonce_cache() {
-        assert_eq!(EMBEDDED_MIGRATIONS.len(), 11);
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 12);
         assert_eq!(EMBEDDED_MIGRATIONS[9].0, 10);
         assert_eq!(
             EMBEDDED_MIGRATIONS[9].1,
@@ -11458,7 +15668,7 @@ mod tests {
 
     #[test]
     fn migration_0011_adds_wkek_epoch_status_and_partial_stale_index() {
-        assert_eq!(EMBEDDED_MIGRATIONS.len(), 11);
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 12);
         assert_eq!(EMBEDDED_MIGRATIONS[10].0, 11);
         assert_eq!(
             EMBEDDED_MIGRATIONS[10].1,
@@ -11518,6 +15728,73 @@ mod tests {
             assert!(
                 !sql_without_comments.contains(forbidden_col),
                 "migration 0011 must never contain column `{forbidden_col}`"
+            );
+        }
+    }
+
+    #[test]
+    fn migration_0012_adds_signed_rosters_workspace_authority_and_wkek_commitments() {
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 12);
+        assert_eq!(EMBEDDED_MIGRATIONS[11].0, 12);
+        assert_eq!(
+            EMBEDDED_MIGRATIONS[11].1,
+            "0012_signed_rosters_and_workspace_authority"
+        );
+
+        let statements = split_sql_statements(MIGRATION_0012_SQL);
+        assert_eq!(statements.len(), 10);
+        assert!(
+            statements[..6]
+                .iter()
+                .all(|stmt| stmt.starts_with("ALTER TABLE device_public_keys"))
+        );
+        assert!(statements[6].starts_with("CREATE TABLE IF NOT EXISTS account_root_identities"));
+        assert!(statements[7].starts_with("CREATE TABLE IF NOT EXISTS device_roster_statements"));
+        assert!(
+            statements[8].starts_with("CREATE TABLE IF NOT EXISTS workspace_authority_statements")
+        );
+        assert!(
+            statements[9]
+                .starts_with("CREATE TABLE IF NOT EXISTS workspace_wkek_epoch_commitments")
+        );
+
+        let sql_without_comments: String = MIGRATION_0012_SQL
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_ascii_lowercase();
+
+        assert!(!sql_without_comments.contains("do $$"));
+        assert!(!sql_without_comments.contains("$$"));
+        assert!(sql_without_comments.contains("'pending_approval'"));
+        assert!(sql_without_comments.contains("octet_length(pq_signing_pk) = 1952"));
+        assert!(sql_without_comments.contains("octet_length(pq_signature) = 3309"));
+        assert!(sql_without_comments.contains("genesis_wk_version"));
+        assert!(
+            sql_without_comments.contains("signer_device_id is null and signer_roster_seq = 0")
+        );
+        assert!(
+            sql_without_comments
+                .contains("signer_device_id is not null and signer_roster_seq >= 1")
+        );
+        assert!(sql_without_comments.contains("on delete restrict"));
+
+        for forbidden_col in [
+            "filename",
+            "file_name",
+            "document_content",
+            "plaintext",
+            "raw_key",
+            "unwrapped_key",
+            "symmetric_key",
+            "secret_seed",
+            "signing_key",
+            "private_key",
+        ] {
+            assert!(
+                !sql_without_comments.contains(forbidden_col),
+                "migration 0012 must never contain column `{forbidden_col}`"
             );
         }
     }

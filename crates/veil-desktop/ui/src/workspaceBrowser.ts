@@ -188,6 +188,8 @@ export interface WorkspaceTreeDto {
   wkek_stale_reason?: string | null;
   wkek_stale_since?: string | null;
   caller_can_rotate_wkek?: boolean;
+  authority_seq?: number | null;
+  security_alert_code?: string | null;
 }
 
 export interface BrowseWorkspaceRequest {

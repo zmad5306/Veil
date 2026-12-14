@@ -69,7 +69,47 @@ pub enum CliError {
     Core(#[from] CoreError),
 }
 
+/// Canonical machine-readable security error code: peer or account root public key mismatch.
+pub const ERR_IDENTITY_KEY_MISMATCH: &str = "IDENTITY_KEY_MISMATCH";
+
+/// Canonical machine-readable security error code: device roster sequence rollback detected.
+pub const ERR_DEVICE_ROSTER_ROLLBACK: &str = "DEVICE_ROSTER_ROLLBACK";
+
+/// Canonical machine-readable security error code: conflicting device roster hash at same sequence.
+pub const ERR_DEVICE_ROSTER_EQUIVOCATION: &str = "DEVICE_ROSTER_EQUIVOCATION";
+
+/// Canonical machine-readable security error code: missing, invalid, or mismatched device roster.
+pub const ERR_DEVICE_ROSTER_UNVERIFIED: &str = "DEVICE_ROSTER_UNVERIFIED";
+
+/// Canonical machine-readable security error code: invalid or rolled-back workspace authority chain.
+pub const ERR_WORKSPACE_AUTHORITY_INVALID: &str = "WORKSPACE_AUTHORITY_INVALID";
+
+/// Canonical machine-readable security error code: invalid, forged, or revoked-signer WKEK commitment.
+pub const ERR_WKEK_COMMITMENT_INVALID: &str = "WKEK_COMMITMENT_INVALID";
+
+/// Canonical machine-readable security error code: workspace requires signed authority mutations.
+pub const ERR_SIGNED_AUTHORITY_REQUIRED: &str = "SIGNED_AUTHORITY_REQUIRED";
+
+/// Canonical machine-readable security error code: strict post-quantum hybrid KEM wrapping required.
+pub const ERR_PQ_HYBRID_KEM_REQUIRED: &str = "PQ_HYBRID_KEM_REQUIRED";
+
+/// Canonical machine-readable security error code: operator confirmation required to rotate a
+/// stale WKEK epoch signed by a now-revoked device.
+pub const ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED: &str =
+    "WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED";
+
+/// Canonical machine-readable security error code: Epic #124 pairing SAS/digest mismatch.
+pub const ERR_DEVICE_PAIRING_SAS_MISMATCH: &str = "DEVICE_PAIRING_SAS_MISMATCH";
+
 impl CliError {
+    /// Constructs a local fail-closed security verification error carrying a stable machine-readable
+    /// `code` prefix inside [`CliError::CapabilityDenied`] (preserving `is_definitive_server_rejection() == false`
+    /// and exhaustive enum matching in downstream crates such as `veil-desktop`).
+    #[must_use]
+    pub fn security_code(code: &'static str, message: impl core::fmt::Display) -> Self {
+        Self::CapabilityDenied(format!("{code}: {message}"))
+    }
+
     /// Returns the server error code if this error originated from an Orchestration Server response.
     #[must_use]
     pub fn server_code(&self) -> Option<&str> {
@@ -77,6 +117,34 @@ impl CliError {
             Self::Server { code, .. } => Some(code.as_str()),
             _ => None,
         }
+    }
+
+    /// Returns the stable machine-readable error code for either a structured `veil-server` error
+    /// or a local client security verification error constructed via [`Self::security_code`].
+    #[must_use]
+    pub fn error_code(&self) -> Option<&str> {
+        match self {
+            Self::Server { code, .. } => Some(code.as_str()),
+            Self::CapabilityDenied(msg) => {
+                let (prefix, _) = msg.split_once(": ")?;
+                if !prefix.is_empty()
+                    && prefix
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    Some(prefix)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when [`Self::error_code`] equals `expected`.
+    #[must_use]
+    pub fn has_error_code(&self, expected: &str) -> bool {
+        self.error_code() == Some(expected)
     }
 
     /// Returns the HTTP status code if this error originated from an Orchestration Server response.
