@@ -34,8 +34,8 @@ use tokio::net::TcpListener;
 use totp_rs::{Algorithm, Secret, TOTP};
 use uuid::Uuid;
 use veil_cli::envelope_codec::{
-    WORKSPACE_MANIFEST_RESOURCE_ID, unwrap_dek_with_workspace_key_from_server,
-    unwrap_workspace_key_from_server,
+    WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
+    unwrap_dek_with_workspace_key_from_server, unwrap_workspace_key_from_server,
 };
 use veil_cli::{
     Cli, CliClock, EncryptedDeviceKeystore, KEYSTORE_FORMAT_VERSION_V3, ScriptedSecretInput,
@@ -44,26 +44,27 @@ use veil_cli::{
 };
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
-    DEFAULT_CHUNK_SIZE, KdfParams, MemoryLockPolicy, OpaqueBlobName, PayloadKey, PurgeRegistry,
-    SealedBlob,
+    DEFAULT_CHUNK_SIZE, EncryptedWorkspaceManifest, KdfParams, MemoryLockPolicy, OpaqueBlobName,
+    PayloadKey, PurgeRegistry, SealedBlob,
 };
 use veil_desktop::{
-    CreateOfficeDocumentRequest, CreateWikiPageRequest, DesktopAppState, DesktopError,
-    DesktopRuntimeConfig, DisplayProtectionConfig, DisplayProtectionEnforcement,
-    DisplayProtectionManager, DraftEditorKind, EditableDocumentContent, EditableDocumentFormat,
-    EditorApplyEditRequest, EditorEditOperation, EditorIoOpenRequest, EditorIoService,
-    EditorRuntimeManager, EditorSaveDocumentRequest, ForceOverwriteDocumentSessionRequest,
-    ListRecoverableDraftsRequest, LoginRequest, LokBridgeConfig, LokBridgeManager, LokEventSink,
-    LokOpenDocumentRequest, LokPostKeyRequest, LokWorkerLaunchMode, NoopLokEventSink,
-    OfficeDocumentFormat, OpenDocumentSessionRequest, ParseActiveWikiDocumentRequest,
-    ReloadDocumentSessionRequest, RenameWorkspaceItemRequest, RevokeAccountDeviceRequest,
-    RotateWorkspaceWkekRequest, SaveDocumentAsCopyRequest, SaveDocumentDraftRequest,
-    SessionLifecycleStatus, ShareDocumentWithUserRequest, StorageBackendConfig, UnlockVaultRequest,
-    UploadWorkspaceFilesRequest, VerifyTotpRequest, WorkspaceItemKind,
-    create_office_document_inner, force_overwrite_document_session_inner,
-    list_recoverable_drafts_inner, reload_document_session_inner, rename_workspace_item_inner,
-    revoke_account_device_inner, rotate_workspace_wkek_inner, save_document_as_copy_inner,
-    save_document_draft_inner, upload_workspace_files_from_paths_inner, wiki_create_page_inner,
+    CreateOfficeDocumentRequest, CreateWikiPageRequest, CreateWorkspaceFolderRequest,
+    DesktopAppState, DesktopError, DesktopRuntimeConfig, DisplayProtectionConfig,
+    DisplayProtectionEnforcement, DisplayProtectionManager, DraftEditorKind,
+    EditableDocumentContent, EditableDocumentFormat, EditorApplyEditRequest, EditorEditOperation,
+    EditorIoOpenRequest, EditorIoService, EditorRuntimeManager, EditorSaveDocumentRequest,
+    ForceOverwriteDocumentSessionRequest, ListRecoverableDraftsRequest, LoginRequest,
+    LokBridgeConfig, LokBridgeManager, LokEventSink, LokOpenDocumentRequest, LokPostKeyRequest,
+    LokWorkerLaunchMode, NoopLokEventSink, OfficeDocumentFormat, OpenDocumentSessionRequest,
+    ParseActiveWikiDocumentRequest, ReloadDocumentSessionRequest, RenameWorkspaceItemRequest,
+    RevokeAccountDeviceRequest, RotateWorkspaceWkekRequest, SaveDocumentAsCopyRequest,
+    SaveDocumentDraftRequest, SessionLifecycleStatus, ShareDocumentWithUserRequest,
+    StorageBackendConfig, UnlockVaultRequest, UploadWorkspaceFilesRequest, VerifyTotpRequest,
+    WorkspaceItemKind, create_office_document_inner, create_workspace_folder_inner,
+    force_overwrite_document_session_inner, list_recoverable_drafts_inner,
+    reload_document_session_inner, rename_workspace_item_inner, revoke_account_device_inner,
+    rotate_workspace_wkek_inner, save_document_as_copy_inner, save_document_draft_inner,
+    upload_workspace_files_from_paths_inner, wiki_create_page_inner,
     wiki_parse_active_document_inner,
 };
 use veil_lok_worker::LokKeyEventType;
@@ -4237,6 +4238,7 @@ async fn e2e_reload_watermarked_document_updates_claim_and_label_for_basic_and_l
         .await;
     fail_auth_me.store(true, Ordering::SeqCst);
 
+    let pre_reload_claim_id = esc_lok.document.claim_id;
     let esc_err = reload_document_session_inner(
         &esc_stack.state,
         &esc_stack.editor,
@@ -4255,16 +4257,40 @@ async fn e2e_reload_watermarked_document_updates_claim_and_label_for_basic_and_l
         matches!(esc_err, DesktopError::Server { status: 500, .. }),
         "mandatory watermark escalation with /v1/auth/me 500 must fail closed, got: {esc_err:?}"
     );
+    // H-3: Because `#44` watermark pre-verification now runs strictly BEFORE Phase 2A commit,
+    // a transient `/v1/auth/me` 500 aborts cleanly pre-commit without destroying the live LOK
+    // worker or mutating `ActiveDocumentSession`, and retrying once `/v1/auth/me` recovers succeeds.
     assert!(
-        !esc_stack.lok.is_document_active(esc_doc_id),
-        "watermark failure on reload MUST reap LOK worker deterministically with ZERO manual kill"
+        esc_stack.lok.is_document_active(esc_doc_id),
+        "H-3: transient /v1/auth/me 500 must abort pre-commit without killing LOK worker"
     );
-    assert!(
-        esc_stack
-            .state
-            .document_session_summary(esc_doc_id)
-            .is_err(),
-        "watermark failure on reload MUST close and purge ActiveDocumentSession"
+    let (_, intact_summary) = esc_stack
+        .state
+        .document_session_summary(esc_doc_id)
+        .unwrap();
+    assert_eq!(intact_summary.claim_id, pre_reload_claim_id);
+    assert!(!intact_summary.watermark_required);
+
+    // Recover `/v1/auth/me` and verify retry succeeds cleanly with escalated watermark policy.
+    fail_auth_me.store(false, Ordering::SeqCst);
+    let esc_recovered = reload_document_session_inner(
+        &esc_stack.state,
+        &esc_stack.editor,
+        &esc_stack.editor_io,
+        &esc_stack.lok,
+        &NoopLokEventSink,
+        ReloadDocumentSessionRequest {
+            document_session_id: esc_doc_id,
+            expected_session_id: Some(esc_sid),
+            device_id: Some(alice.device_id.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(esc_recovered.document.watermark_required);
+    assert_eq!(
+        esc_recovered.document.watermark_label.as_deref(),
+        Some("ESCALATED-WM")
     );
 }
 
@@ -4489,21 +4515,6 @@ async fn e2e_server_403_dpop_totp_account_codes_preserved_verbatim_across_all_th
         .await
         .unwrap_err()
         .ipc_code(),
-        reload_document_session_inner(
-            &proxy_stack.state,
-            &proxy_stack.editor,
-            &proxy_stack.editor_io,
-            &proxy_stack.lok,
-            &NoopLokEventSink,
-            ReloadDocumentSessionRequest {
-                document_session_id: doc.document.document_session_id,
-                expected_session_id: Some(proxy_sid),
-                device_id: Some(alice.device_id.clone()),
-            },
-        )
-        .await
-        .unwrap_err()
-        .ipc_code(),
         force_overwrite_document_session_inner(
             &proxy_stack.state,
             &proxy_stack.editor,
@@ -4522,9 +4533,30 @@ async fn e2e_server_403_dpop_totp_account_codes_preserved_verbatim_across_all_th
         .await
         .unwrap_err()
         .ipc_code(),
+        reload_document_session_inner(
+            &proxy_stack.state,
+            &proxy_stack.editor,
+            &proxy_stack.editor_io,
+            &proxy_stack.lok,
+            &NoopLokEventSink,
+            ReloadDocumentSessionRequest {
+                document_session_id: doc.document.document_session_id,
+                expected_session_id: Some(proxy_sid),
+                device_id: Some(alice.device_id.clone()),
+            },
+        )
+        .await
+        .unwrap_err()
+        .ipc_code(),
     ] {
         assert_eq!(actual, "capability_denied");
     }
+    assert!(
+        !proxy_stack
+            .editor
+            .is_session_open(doc.document.document_session_id),
+        "M-4: reload capability_denied must close open editor session"
+    );
 }
 
 // ===========================================================================
@@ -4944,4 +4976,1090 @@ async fn e2e_restricted_share_only_collaborator_force_overwrite_and_remote_renam
         .unwrap();
     assert_eq!(synced_buf.virtual_path, "/NotesRenamed.md");
     assert_eq!(synced_buf.original_filename, "NotesRenamed.md");
+}
+
+// ===========================================================================
+// 9. Round-1 E2E: Branch A Overwrite (Wiki + Mock-LOK) & Wiki Landing-Page Conflict Copies
+// ===========================================================================
+
+#[tokio::test]
+async fn e2e_round1_branch_a_wiki_and_mock_lok_plus_wiki_landing_page_copies() {
+    let h = ConflictE2eHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+    let alice = h
+        .provision_user(
+            "alice_r1_ba",
+            "alice_r1_ba@veil.test",
+            "AliceR1BaPw!2026",
+            "dev_alice_r1_ba_v3",
+            "AliceR1BaKs!2026",
+        )
+        .await;
+    let bob = h
+        .provision_user(
+            "bob_r1_ba",
+            "bob_r1_ba@veil.test",
+            "BobR1BaPw!2026",
+            "dev_bob_r1_ba_v3",
+            "BobR1BaKs!2026",
+        )
+        .await;
+
+    let ws_id = h
+        .create_workspace(&mut admin, &alice, "Round1 Branch A Wiki+LOK")
+        .await;
+    h.grant_workspace_member(&alice, &ws_id, &bob, "editor")
+        .await;
+
+    let alice_stack = h.build_desktop_stack(&alice.config_dir);
+    let bob_stack = h.build_desktop_stack(&bob.config_dir);
+    let alice_sid = h.login_desktop(&alice_stack.state, &alice, true).await;
+    let bob_sid = h.login_desktop(&bob_stack.state, &bob, true).await;
+
+    // --- 9A. Branch A (`key_rotation`) overwrite on Markdown Wiki ---
+    h.refresh_step_up(&alice_stack.state, &alice).await;
+    let wiki_created = wiki_create_page_inner(
+        &alice_stack.state,
+        CreateWikiPageRequest {
+            workspace_id: ws_id.clone(),
+            virtual_path: "/Arch.md".to_owned(),
+            initial_content: SecretText::new("# Arch v1\n"),
+            passphrase: None,
+            device_id: Some(alice.device_id.clone()),
+            expected_session_id: Some(alice_sid),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let alice_wiki = alice_stack
+        .editor_io
+        .open_editable_document(
+            &alice_stack.state,
+            &alice_stack.editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: wiki_created.resource_id.clone(),
+                device_id: Some(alice.device_id.clone()),
+                passphrase: None,
+                expected_session_id: Some(alice_sid),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let bob_wiki = bob_stack
+        .editor_io
+        .open_editable_document(
+            &bob_stack.state,
+            &bob_stack.editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: wiki_created.resource_id.clone(),
+                device_id: Some(bob.device_id.clone()),
+                passphrase: None,
+                expected_session_id: Some(bob_sid),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Save a local draft for Alice so we verify Branch A overwrite clears `.vdraft`.
+    let _ = save_document_draft_inner(
+        &alice_stack.state,
+        &alice_stack.editor,
+        &alice_stack.lok,
+        SaveDocumentDraftRequest {
+            document_session_id: alice_wiki.document.document_session_id,
+            expected_session_id: Some(alice_sid),
+            editor_kind: Some(DraftEditorKind::MarkdownWiki),
+            markdown_content: Some(SecretText::new("# Arch v2 Alice Branch A\n")),
+            force: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Bob performs a key-rotating save (`key_version` 1 -> 2, new opaque blob).
+    let _ = bob_stack
+        .editor
+        .apply_edit(
+            &bob_stack.state,
+            EditorApplyEditRequest {
+                document_session_id: bob_wiki.document.document_session_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "# Arch v2 Bob Rotated\n".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+    h.refresh_step_up(&bob_stack.state, &bob).await;
+    let bob_wiki_rot = bob_stack
+        .editor_io
+        .save_document(
+            &bob_stack.state,
+            &bob_stack.editor,
+            EditorSaveDocumentRequest {
+                document_session_id: bob_wiki.document.document_session_id,
+                passphrase: None,
+                device_id: Some(bob.device_id.clone()),
+                expected_session_id: Some(bob_sid),
+                rotate_key: true,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_wiki_rot.key_version, 2);
+
+    // Alice force-overwrites via Branch A (`key_version` 2 -> 3) with `markdown_content`.
+    h.refresh_step_up(&alice_stack.state, &alice).await;
+    let alice_wiki_ow = force_overwrite_document_session_inner(
+        &alice_stack.state,
+        &alice_stack.editor,
+        &alice_stack.editor_io,
+        &alice_stack.lok,
+        ForceOverwriteDocumentSessionRequest {
+            document_session_id: alice_wiki.document.document_session_id,
+            confirm_overwrite: true,
+            expected_session_id: Some(alice_sid),
+            device_id: Some(alice.device_id.clone()),
+            markdown_content: Some(SecretText::new("# Arch v3 Alice Branch A Winner\n")),
+            cipher_suite: None,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(alice_wiki_ow.overwrite_branch, "key_rotation");
+    assert!(alice_wiki_ow.rotated);
+    assert_eq!(alice_wiki_ow.key_version, 3);
+    assert!(alice_wiki_ow.draft_deleted);
+    assert!(alice_wiki_ow.manifest_revision.is_some());
+
+    // Bob reloads and verifies Alice's rotated Markdown content.
+    let bob_wiki_reloaded = reload_document_session_inner(
+        &bob_stack.state,
+        &bob_stack.editor,
+        &bob_stack.editor_io,
+        &bob_stack.lok,
+        &NoopLokEventSink,
+        ReloadDocumentSessionRequest {
+            document_session_id: bob_wiki.document.document_session_id,
+            expected_session_id: Some(bob_sid),
+            device_id: Some(bob.device_id.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(bob_wiki_reloaded.document.key_version, 3);
+    assert_eq!(
+        bob_wiki_reloaded.editor_buffer.as_ref().unwrap().content,
+        EditableDocumentContent::Markdown {
+            text: "# Arch v3 Alice Branch A Winner\n".to_owned(),
+        }
+    );
+
+    // --- 9B. Branch A (`key_rotation`) overwrite on Mock-LOK Office `.docx` ---
+    h.refresh_step_up(&alice_stack.state, &alice).await;
+    let docx_created = create_office_document_inner(
+        &alice_stack.state,
+        CreateOfficeDocumentRequest {
+            workspace_id: ws_id.clone(),
+            folder_path: "/".to_owned(),
+            title: "Plan".to_owned(),
+            format: OfficeDocumentFormat::Docx,
+            passphrase: None,
+            device_id: Some(alice.device_id.clone()),
+            expected_session_id: Some(alice_sid),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let alice_lok = alice_stack
+        .lok
+        .open_document(
+            &alice_stack.state,
+            &alice_stack.editor_io,
+            &NoopLokEventSink,
+            LokOpenDocumentRequest {
+                document_session_id: None,
+                workspace_id: Some(ws_id.clone()),
+                resource_id: Some(docx_created.resource_id.clone()),
+                device_id: Some(alice.device_id.clone()),
+                passphrase: None,
+                expected_session_id: Some(alice_sid),
+                close_previous_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let bob_lok = bob_stack
+        .lok
+        .open_document(
+            &bob_stack.state,
+            &bob_stack.editor_io,
+            &NoopLokEventSink,
+            LokOpenDocumentRequest {
+                document_session_id: None,
+                workspace_id: Some(ws_id.clone()),
+                resource_id: Some(docx_created.resource_id.clone()),
+                device_id: Some(bob.device_id.clone()),
+                passphrase: None,
+                expected_session_id: Some(bob_sid),
+                close_previous_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Bob types & rotates key (`key_version` 1 -> 2).
+    let _ = bob_stack
+        .lok
+        .post_key(
+            &bob_stack.state,
+            &NoopLokEventSink,
+            LokPostKeyRequest {
+                document_session_id: bob_lok.document.document_session_id,
+                expected_session_id: Some(bob_sid),
+                event_type: LokKeyEventType::KeyInput,
+                char_code: i32::from(b'B'),
+                key_code: 0,
+            },
+        )
+        .await
+        .unwrap();
+    h.refresh_step_up(&bob_stack.state, &bob).await;
+    let bob_lok_rot = bob_stack
+        .lok
+        .save_document(
+            &bob_stack.state,
+            &bob_stack.editor_io,
+            EditorSaveDocumentRequest {
+                document_session_id: bob_lok.document.document_session_id,
+                passphrase: None,
+                device_id: Some(bob.device_id.clone()),
+                expected_session_id: Some(bob_sid),
+                rotate_key: true,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_lok_rot.key_version, 2);
+
+    // Alice types & force-overwrites via Branch A (`key_version` 2 -> 3).
+    let _ = alice_stack
+        .lok
+        .post_key(
+            &alice_stack.state,
+            &NoopLokEventSink,
+            LokPostKeyRequest {
+                document_session_id: alice_lok.document.document_session_id,
+                expected_session_id: Some(alice_sid),
+                event_type: LokKeyEventType::KeyInput,
+                char_code: i32::from(b'A'),
+                key_code: 0,
+            },
+        )
+        .await
+        .unwrap();
+    h.refresh_step_up(&alice_stack.state, &alice).await;
+    let alice_lok_ow = force_overwrite_document_session_inner(
+        &alice_stack.state,
+        &alice_stack.editor,
+        &alice_stack.editor_io,
+        &alice_stack.lok,
+        ForceOverwriteDocumentSessionRequest {
+            document_session_id: alice_lok.document.document_session_id,
+            confirm_overwrite: true,
+            expected_session_id: Some(alice_sid),
+            device_id: Some(alice.device_id.clone()),
+            markdown_content: None,
+            cipher_suite: None,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(alice_lok_ow.overwrite_branch, "key_rotation");
+    assert!(alice_lok_ow.rotated);
+    assert_eq!(alice_lok_ow.key_version, 3);
+    assert_eq!(
+        alice_stack
+            .lok
+            .is_document_dirty(alice_lok.document.document_session_id),
+        Some(false)
+    );
+
+    // Bob reloads Mock-LOK and receives Alice's rotated blob (`key_version == 3`) cleanly.
+    let bob_lok_reloaded = reload_document_session_inner(
+        &bob_stack.state,
+        &bob_stack.editor,
+        &bob_stack.editor_io,
+        &bob_stack.lok,
+        &NoopLokEventSink,
+        ReloadDocumentSessionRequest {
+            document_session_id: bob_lok.document.document_session_id,
+            expected_session_id: Some(bob_sid),
+            device_id: Some(bob.device_id.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(bob_lok_reloaded.document.key_version, 3);
+    assert_eq!(bob_lok_reloaded.editor_kind, DraftEditorKind::RichOffice);
+    assert!(!bob_lok_reloaded.dirty);
+
+    // --- 9C. Wiki landing-page conflict copies (`/Docs/index.md` & `/Section.md`) ---
+    h.refresh_step_up(&alice_stack.state, &alice).await;
+    let _ = create_workspace_folder_inner(
+        &alice_stack.state,
+        CreateWorkspaceFolderRequest {
+            workspace_id: ws_id.clone(),
+            parent_folder_path: "/".to_owned(),
+            folder_name: "Docs".to_owned(),
+            device_id: Some(alice.device_id.clone()),
+            expected_session_id: Some(alice_sid),
+        },
+    )
+    .await
+    .unwrap();
+
+    for (landing_path, expected_prefix, body) in [
+        (
+            "/Docs/index.md",
+            "/Docs/index (Conflict Copy ",
+            "# Docs Landing Conflict Copy\n",
+        ),
+        (
+            "/Section.md",
+            "/Section (Conflict Copy ",
+            "# Section Landing Conflict Copy\n",
+        ),
+    ] {
+        h.refresh_step_up(&alice_stack.state, &alice).await;
+        let created = wiki_create_page_inner(
+            &alice_stack.state,
+            CreateWikiPageRequest {
+                workspace_id: ws_id.clone(),
+                virtual_path: landing_path.to_owned(),
+                initial_content: SecretText::new("# Baseline\n"),
+                passphrase: None,
+                device_id: Some(alice.device_id.clone()),
+                expected_session_id: Some(alice_sid),
+                cipher_suite: None,
+                restricted: false,
+                additional_recipient_users: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let opened = alice_stack
+            .editor_io
+            .open_editable_document(
+                &alice_stack.state,
+                &alice_stack.editor,
+                EditorIoOpenRequest {
+                    workspace_id: ws_id.clone(),
+                    resource_id: created.resource_id.clone(),
+                    device_id: Some(alice.device_id.clone()),
+                    passphrase: None,
+                    expected_session_id: Some(alice_sid),
+                    close_previous_editor_sessions: true,
+                },
+            )
+            .await
+            .unwrap();
+
+        h.refresh_step_up(&alice_stack.state, &alice).await;
+        let copy = save_document_as_copy_inner(
+            &alice_stack.state,
+            &alice_stack.editor,
+            &alice_stack.lok,
+            SaveDocumentAsCopyRequest {
+                document_session_id: opened.document.document_session_id,
+                expected_session_id: Some(alice_sid),
+                device_id: Some(alice.device_id.clone()),
+                markdown_content: Some(SecretText::new(body)),
+                cipher_suite: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            copy.virtual_path.starts_with(expected_prefix)
+                && Path::new(&copy.virtual_path)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md")),
+            "unexpected landing-page copy path: {}",
+            copy.virtual_path
+        );
+
+        let reopened_copy = alice_stack
+            .editor_io
+            .open_editable_document(
+                &alice_stack.state,
+                &alice_stack.editor,
+                EditorIoOpenRequest {
+                    workspace_id: ws_id.clone(),
+                    resource_id: copy.resource_id.clone(),
+                    device_id: Some(alice.device_id.clone()),
+                    passphrase: None,
+                    expected_session_id: Some(alice_sid),
+                    close_previous_editor_sessions: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened_copy.buffer.content,
+            EditableDocumentContent::Markdown {
+                text: body.to_owned(),
+            }
+        );
+    }
+}
+
+// ===========================================================================
+// 10. Round-1 E2E: H-1 Manifest-Deleted Branch B, M-2 Office Format Transition,
+//     M-3 Watermark Escalation, M-4 Reload Manifest Deletion & Revocation Teardown,
+//     and M-5 Restricted Stale WKEK Fail-Closed
+// ===========================================================================
+
+#[tokio::test]
+async fn e2e_round1_manifest_deletion_revocation_format_transition_watermark_escalation_and_restricted_stale_wkek()
+ {
+    let h = ConflictE2eHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+    let alice = h
+        .provision_user(
+            "alice_r1_sec",
+            "alice_r1_sec@veil.test",
+            "AliceR1SecPw!2026",
+            "dev_alice_r1_sec_v3",
+            "AliceR1SecKs!2026",
+        )
+        .await;
+    let bob = h
+        .provision_user(
+            "bob_r1_sec",
+            "bob_r1_sec@veil.test",
+            "BobR1SecPw!2026",
+            "dev_bob_r1_sec_v3",
+            "BobR1SecKs!2026",
+        )
+        .await;
+
+    let ws_id = h
+        .create_workspace(&mut admin, &alice, "Round1 Security Invariants")
+        .await;
+    h.grant_workspace_member(&alice, &ws_id, &bob, "editor")
+        .await;
+
+    let alice_stack = h.build_desktop_stack(&alice.config_dir);
+    let bob_stack = h.build_desktop_stack(&bob.config_dir);
+    let alice_sid = h.login_desktop(&alice_stack.state, &alice, true).await;
+    let bob_sid = h.login_desktop(&bob_stack.state, &bob, true).await;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+
+    // --- 10A. H-1 & M-4: Remove entry from WorkspaceManifest ONLY while blob & server resource
+    //          remain reachable at the same key_version -> Branch B overwrite MUST fail closed
+    //          with Conflict preserving `.vdraft`, AND reload MUST propagate Conflict. ---
+    let gone_file = tmp_dir.path().join("ManifestGone.txt");
+    fs::write(&gone_file, b"Initial content\n").unwrap();
+    h.refresh_step_up(&alice_stack.state, &alice).await;
+    let up_gone = upload_workspace_files_from_paths_inner(
+        &alice_stack.state,
+        UploadWorkspaceFilesRequest {
+            workspace_id: ws_id.clone(),
+            folder_path: "/".to_owned(),
+            passphrase: None,
+            device_id: Some(alice.device_id.clone()),
+            expected_session_id: Some(alice_sid),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+        vec![gone_file],
+    )
+    .await
+    .unwrap();
+    let gone_res_id = up_gone.uploaded[0].resource_id.clone();
+
+    let alice_gone = alice_stack
+        .editor_io
+        .open_editable_document(
+            &alice_stack.state,
+            &alice_stack.editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: gone_res_id.clone(),
+                device_id: Some(alice.device_id.clone()),
+                passphrase: None,
+                expected_session_id: Some(alice_sid),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = alice_stack
+        .editor
+        .apply_edit(
+            &alice_stack.state,
+            EditorApplyEditRequest {
+                document_session_id: alice_gone.document.document_session_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "Alice unsaved local edits\n".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+    let _ = save_document_draft_inner(
+        &alice_stack.state,
+        &alice_stack.editor,
+        &alice_stack.lok,
+        SaveDocumentDraftRequest {
+            document_session_id: alice_gone.document.document_session_id,
+            expected_session_id: Some(alice_sid),
+            editor_kind: Some(DraftEditorKind::Basic),
+            markdown_content: None,
+            force: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Mutate encrypted WorkspaceManifest directly to remove `/ManifestGone.txt` while leaving
+    // its server resource + blind-storage `.vblob` untouched at the same `key_version`.
+    {
+        let store = SessionStore::new(bob.config_dir.clone());
+        let sess = store.load_for_server(&h.server_url).unwrap();
+        let dev_id = DeviceId::new(&bob.device_id).unwrap();
+        let ks = EncryptedDeviceKeystore::load(&store.device_keystore_path(&dev_id)).unwrap();
+        let reg = PurgeRegistry::new();
+        let kp_handle = reg.register_secret(
+            ks.unlock(&SecretText::new(bob.passphrase.clone()), &reg)
+                .unwrap(),
+        );
+        let api = VeilApiClient::new(&h.server_url)
+            .unwrap()
+            .with_clock(h.cli_clock())
+            .with_dpop_signer(dev_id.clone(), kp_handle.clone());
+        let core_ws_id = WorkspaceId::new(&ws_id).unwrap();
+        let crypto_ws_id = veil_crypto::WorkspaceId::parse(&ws_id).unwrap();
+        let storage_ws_id = core_ws_id.to_storage_id().unwrap();
+        let manifest_res = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap();
+        let manifest_ret = ephemeral_retrieve_verified(
+            &api,
+            &store,
+            &sess,
+            None,
+            &core_ws_id,
+            &manifest_res,
+            &dev_id,
+            None,
+            h.clock.now(),
+        )
+        .await
+        .unwrap();
+        let manifest_env = manifest_ret
+            .envelopes
+            .iter()
+            .find(|e| {
+                e.recipient_device_id == dev_id.as_str()
+                    && e.key_version == manifest_ret.current_key_version
+            })
+            .unwrap();
+        let (wkek_buf, manifest_cipher) = kp_handle.with_lock(|kp| {
+            unwrap_workspace_key_from_server(
+                manifest_env,
+                kp,
+                core_ws_id.as_str(),
+                dev_id.as_str(),
+                manifest_ret.current_key_version,
+                MemoryLockPolicy::NoLock,
+            )
+            .unwrap()
+        });
+        let wkek_key = PayloadKey::from_secret_buffer(wkek_buf).unwrap();
+        let manifest_addr = BlobAddress::new(
+            storage_ws_id.clone(),
+            BlobId::new(&manifest_ret.current_blob_id).unwrap(),
+        );
+        let backend =
+            NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(h.sync_root.path()))
+                .unwrap();
+        backend.mount_workspace(&storage_ws_id).await.unwrap();
+        let (raw_bytes, meta) = backend
+            .get_blob(&manifest_addr)
+            .await
+            .unwrap()
+            .into_bytes_bounded(4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let mut manifest = EncryptedWorkspaceManifest::from_bytes(&raw_bytes)
+            .unwrap()
+            .open(&crypto_ws_id, &wkek_key, WORKSPACE_MANIFEST_AAD_CONTEXT)
+            .unwrap();
+        manifest.entries.remove("/ManifestGone.txt");
+        manifest.custom_attributes.remove("res:/ManifestGone.txt");
+        let effective_ts = h.clock.now().max(manifest.created_at);
+        manifest.bump_revision(effective_ts).unwrap();
+        let sealed_wire = EncryptedWorkspaceManifest::seal(
+            &crypto_ws_id,
+            &manifest,
+            manifest_cipher,
+            &wkek_key,
+            WORKSPACE_MANIFEST_AAD_CONTEXT,
+        )
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+        backend
+            .put_blob_atomic(
+                &manifest_addr,
+                BlobStream::from_bytes(sealed_wire),
+                WriteCondition::IfMatch(meta.version),
+            )
+            .await
+            .unwrap();
+    }
+
+    // H-1: Branch B force-overwrite MUST fail closed with Conflict and MUST preserve `.vdraft`.
+    h.refresh_step_up(&alice_stack.state, &alice).await;
+    let branch_b_deleted_err = force_overwrite_document_session_inner(
+        &alice_stack.state,
+        &alice_stack.editor,
+        &alice_stack.editor_io,
+        &alice_stack.lok,
+        ForceOverwriteDocumentSessionRequest {
+            document_session_id: alice_gone.document.document_session_id,
+            confirm_overwrite: true,
+            expected_session_id: Some(alice_sid),
+            device_id: Some(alice.device_id.clone()),
+            markdown_content: None,
+            cipher_suite: None,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(branch_b_deleted_err, DesktopError::Conflict(_)),
+        "H-1: Branch B overwrite of manifest-deleted doc must fail closed with Conflict, got {branch_b_deleted_err:?}"
+    );
+    let drafts_still_present = list_recoverable_drafts_inner(
+        &alice_stack.state,
+        &ListRecoverableDraftsRequest {
+            workspace_id: Some(ws_id.clone()),
+            resource_id: Some(gone_res_id.clone()),
+            device_id: Some(alice.device_id.clone()),
+            expected_session_id: Some(alice_sid),
+        },
+    )
+    .unwrap();
+    assert!(
+        drafts_still_present
+            .drafts
+            .iter()
+            .any(|d| d.resource_id == gone_res_id),
+        "H-1: failed Branch B overwrite must preserve local .vdraft"
+    );
+
+    // M-4 (manifest deletion): reload_document_session MUST propagate Conflict instead of
+    // silently reloading the unindexed blob.
+    let reload_deleted_err = reload_document_session_inner(
+        &alice_stack.state,
+        &alice_stack.editor,
+        &alice_stack.editor_io,
+        &alice_stack.lok,
+        &NoopLokEventSink,
+        ReloadDocumentSessionRequest {
+            document_session_id: alice_gone.document.document_session_id,
+            expected_session_id: Some(alice_sid),
+            device_id: Some(alice.device_id.clone()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(reload_deleted_err, DesktopError::Conflict(_)),
+        "M-4: reload of manifest-deleted doc must propagate Conflict, got {reload_deleted_err:?}"
+    );
+
+    // --- 10B. M-2: Basic `.txt -> .docx` remote format transition MUST fail closed pre-commit ---
+    let fmt_file = tmp_dir.path().join("Convert.txt");
+    fs::write(&fmt_file, b"Plain text v1\n").unwrap();
+    h.refresh_step_up(&alice_stack.state, &alice).await;
+    let up_fmt = upload_workspace_files_from_paths_inner(
+        &alice_stack.state,
+        UploadWorkspaceFilesRequest {
+            workspace_id: ws_id.clone(),
+            folder_path: "/".to_owned(),
+            passphrase: None,
+            device_id: Some(alice.device_id.clone()),
+            expected_session_id: Some(alice_sid),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+        vec![fmt_file],
+    )
+    .await
+    .unwrap();
+    let fmt_res_id = up_fmt.uploaded[0].resource_id.clone();
+
+    let alice_fmt = alice_stack
+        .editor_io
+        .open_editable_document(
+            &alice_stack.state,
+            &alice_stack.editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: fmt_res_id.clone(),
+                device_id: Some(alice.device_id.clone()),
+                passphrase: None,
+                expected_session_id: Some(alice_sid),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = alice_stack
+        .editor
+        .apply_edit(
+            &alice_stack.state,
+            EditorApplyEditRequest {
+                document_session_id: alice_fmt.document.document_session_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "Alice dirty text preserved\n".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+
+    h.refresh_step_up(&bob_stack.state, &bob).await;
+    let _ = rename_workspace_item_inner(
+        &bob_stack.state,
+        RenameWorkspaceItemRequest {
+            workspace_id: ws_id.clone(),
+            item_kind: WorkspaceItemKind::File,
+            current_path: "/Convert.txt".to_owned(),
+            new_name: "Convert.docx".to_owned(),
+            device_id: Some(bob.device_id.clone()),
+            expected_session_id: Some(bob_sid),
+        },
+    )
+    .await
+    .unwrap();
+
+    let fmt_err = reload_document_session_inner(
+        &alice_stack.state,
+        &alice_stack.editor,
+        &alice_stack.editor_io,
+        &alice_stack.lok,
+        &NoopLokEventSink,
+        ReloadDocumentSessionRequest {
+            document_session_id: alice_fmt.document.document_session_id,
+            expected_session_id: Some(alice_sid),
+            device_id: Some(alice.device_id.clone()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(fmt_err, DesktopError::InvalidInput(_)),
+        "M-2: .txt -> .docx transition must fail closed with InvalidInput, got {fmt_err:?}"
+    );
+    // Open dirty session remains intact because failure happened pre-commit!
+    let intact_buf = alice_stack
+        .editor
+        .get_buffer_for_session(
+            &alice_stack.state,
+            alice_fmt.document.document_session_id,
+            Some(alice_sid),
+        )
+        .unwrap();
+    assert_eq!(
+        intact_buf.content,
+        EditableDocumentContent::Txt {
+            text: "Alice dirty text preserved\n".to_owned(),
+        }
+    );
+
+    // --- 10C. M-4 (Confirmed Access Revocation): reload_document_session MUST tear down
+    //          the open editable session & editor on confirmed CapabilityDenied! ---
+    let rev_file = tmp_dir.path().join("RevokedAccess.txt");
+    fs::write(&rev_file, b"Shared doc\n").unwrap();
+    h.refresh_step_up(&alice_stack.state, &alice).await;
+    let up_rev = upload_workspace_files_from_paths_inner(
+        &alice_stack.state,
+        UploadWorkspaceFilesRequest {
+            workspace_id: ws_id.clone(),
+            folder_path: "/".to_owned(),
+            passphrase: None,
+            device_id: Some(alice.device_id.clone()),
+            expected_session_id: Some(alice_sid),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+        vec![rev_file],
+    )
+    .await
+    .unwrap();
+    let rev_res_id = up_rev.uploaded[0].resource_id.clone();
+
+    let bob_rev = bob_stack
+        .editor_io
+        .open_editable_document(
+            &bob_stack.state,
+            &bob_stack.editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: rev_res_id.clone(),
+                device_id: Some(bob.device_id.clone()),
+                passphrase: None,
+                expected_session_id: Some(bob_sid),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let bob_rev_doc_id = bob_rev.document.document_session_id;
+    assert!(bob_stack.editor.is_session_open(bob_rev_doc_id));
+
+    // Install ABAC Deny rule for this resource to simulate confirmed access revocation.
+    let deny_rule = AbacRule {
+        rule_id: Uuid::new_v4(),
+        workspace_id: WorkspaceId::new(&ws_id).unwrap(),
+        resource_id: Some(ResourceId::new(&rev_res_id).unwrap()),
+        effect: AbacEffect::Deny,
+        priority: 200,
+        condition: AbacCondition::Always,
+        capabilities: None,
+        enabled: true,
+        created_by: UserId::new(&alice.user_id).unwrap(),
+        created_at: h.clock.now(),
+        updated_at: h.clock.now(),
+    };
+    h.policy_store.create_abac_rule(deny_rule).await.unwrap();
+
+    let rev_err = reload_document_session_inner(
+        &bob_stack.state,
+        &bob_stack.editor,
+        &bob_stack.editor_io,
+        &bob_stack.lok,
+        &NoopLokEventSink,
+        ReloadDocumentSessionRequest {
+            document_session_id: bob_rev_doc_id,
+            expected_session_id: Some(bob_sid),
+            device_id: Some(bob.device_id.clone()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(rev_err, DesktopError::CapabilityDenied(_)),
+        "M-4: expected CapabilityDenied on revoked reload, got {rev_err:?}"
+    );
+    assert!(
+        !bob_stack.editor.is_session_open(bob_rev_doc_id),
+        "M-4: confirmed revocation on reload MUST close open editor session"
+    );
+    assert!(
+        bob_stack
+            .state
+            .document_session_summary(bob_rev_doc_id)
+            .is_err(),
+        "M-4: confirmed revocation on reload MUST close ActiveDocumentSession"
+    );
+
+    // --- 10D. M-3: Watermark escalation (`false -> true`) fails force_overwrite closed ---
+    let wm_file = tmp_dir.path().join("Escalate.txt");
+    fs::write(&wm_file, b"Before watermark rule\n").unwrap();
+    h.refresh_step_up(&alice_stack.state, &alice).await;
+    let up_wm = upload_workspace_files_from_paths_inner(
+        &alice_stack.state,
+        UploadWorkspaceFilesRequest {
+            workspace_id: ws_id.clone(),
+            folder_path: "/".to_owned(),
+            passphrase: None,
+            device_id: Some(alice.device_id.clone()),
+            expected_session_id: Some(alice_sid),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+        vec![wm_file],
+    )
+    .await
+    .unwrap();
+    let wm_res_id = up_wm.uploaded[0].resource_id.clone();
+
+    let alice_wm = alice_stack
+        .editor_io
+        .open_editable_document(
+            &alice_stack.state,
+            &alice_stack.editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: wm_res_id.clone(),
+                device_id: Some(alice.device_id.clone()),
+                passphrase: None,
+                expected_session_id: Some(alice_sid),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!alice_wm.document.watermark_required);
+
+    // Escalate workspace ABAC policy to require mandatory watermarks while tab is open.
+    let _wm_rule = h
+        .install_workspace_watermark_rule(&ws_id, &alice.user_id, "CONFIDENTIAL-R1")
+        .await;
+
+    h.refresh_step_up(&alice_stack.state, &alice).await;
+    let wm_ow_err = force_overwrite_document_session_inner(
+        &alice_stack.state,
+        &alice_stack.editor,
+        &alice_stack.editor_io,
+        &alice_stack.lok,
+        ForceOverwriteDocumentSessionRequest {
+            document_session_id: alice_wm.document.document_session_id,
+            confirm_overwrite: true,
+            expected_session_id: Some(alice_sid),
+            device_id: Some(alice.device_id.clone()),
+            markdown_content: None,
+            cipher_suite: None,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(wm_ow_err, DesktopError::SecurityPolicyViolation(_)),
+        "M-3: watermark escalation during force_overwrite must fail closed with SecurityPolicyViolation, got {wm_ow_err:?}"
+    );
+
+    // --- 10E. M-5: Restricted document copy MUST fail closed with `409 WKEK_EPOCH_STALE`
+    //          when workspace WKEK epoch is stale (because copy re-seals WorkspaceManifest) ---
+    let rest_file = tmp_dir.path().join("RestrictedStale.txt");
+    fs::write(&rest_file, b"Restricted secret\n").unwrap();
+    h.refresh_step_up(&alice_stack.state, &alice).await;
+    let up_rest = upload_workspace_files_from_paths_inner(
+        &alice_stack.state,
+        UploadWorkspaceFilesRequest {
+            workspace_id: ws_id.clone(),
+            folder_path: "/".to_owned(),
+            passphrase: None,
+            device_id: Some(alice.device_id.clone()),
+            expected_session_id: Some(alice_sid),
+            cipher_suite: None,
+            restricted: true,
+            additional_recipient_users: Vec::new(),
+        },
+        vec![rest_file],
+    )
+    .await
+    .unwrap();
+    let rest_res_id = up_rest.uploaded[0].resource_id.clone();
+
+    let alice_rest = alice_stack
+        .editor_io
+        .open_editable_document(
+            &alice_stack.state,
+            &alice_stack.editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: rest_res_id,
+                device_id: Some(alice.device_id.clone()),
+                passphrase: None,
+                expected_session_id: Some(alice_sid),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = alice_stack
+        .state
+        .watermark_state()
+        .build_document_watermark_spec(
+            &alice_stack.state,
+            veil_desktop::GetDocumentWatermarkSpecRequest {
+                document_session_id: alice_rest.document.document_session_id,
+                force_refresh: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Enroll a secondary device for Bob, rotate WKEK onto it, and revoke it to trigger
+    // `WKEK_EPOCH_STALE` on the workspace.
+    h.enroll_extra_device(&bob, "dev_bob_r1_sec_stale_extra", "BobExtraKs!2026")
+        .await;
+    h.refresh_step_up(&alice_stack.state, &alice).await;
+    let _ = rotate_workspace_wkek_inner(
+        &alice_stack.state,
+        RotateWorkspaceWkekRequest {
+            workspace_id: ws_id.clone(),
+            expected_session_id: Some(alice_sid),
+            device_id: Some(alice.device_id.clone()),
+            require_pq: true,
+        },
+    )
+    .await
+    .unwrap();
+    h.refresh_step_up(&bob_stack.state, &bob).await;
+    let _ = revoke_account_device_inner(
+        &bob_stack.state,
+        RevokeAccountDeviceRequest {
+            device_id: "dev_bob_r1_sec_stale_extra".to_owned(),
+            expected_session_id: Some(bob_sid),
+        },
+    )
+    .await
+    .unwrap();
+
+    let blobs_before_stale_rest = h.list_all_vblobs();
+    h.refresh_step_up(&alice_stack.state, &alice).await;
+    let stale_copy_err = save_document_as_copy_inner(
+        &alice_stack.state,
+        &alice_stack.editor,
+        &alice_stack.lok,
+        SaveDocumentAsCopyRequest {
+            document_session_id: alice_rest.document.document_session_id,
+            expected_session_id: Some(alice_sid),
+            device_id: Some(alice.device_id.clone()),
+            markdown_content: None,
+            cipher_suite: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        stale_copy_err.ipc_code(),
+        "WKEK_EPOCH_STALE",
+        "M-5: restricted save_document_as_copy must fail closed with WKEK_EPOCH_STALE, got {stale_copy_err:?}"
+    );
+    assert_eq!(
+        h.list_all_vblobs(),
+        blobs_before_stale_rest,
+        "M-5: stale WKEK rejection on restricted copy must not stage any orphan .vblob"
+    );
 }

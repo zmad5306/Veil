@@ -1393,6 +1393,14 @@ pub(crate) struct EditableSaveSnapshot {
     pub(crate) initial_switch_epoch: u64,
 }
 
+/// Updated capability-claim metadata propagated alongside an atomic overwrite commit (`M-3`).
+pub(crate) struct SavedDocumentClaimUpdate {
+    pub(crate) claim_id: Uuid,
+    pub(crate) server_key_id: String,
+    pub(crate) watermark_required: bool,
+    pub(crate) watermark_label: Option<String>,
+}
+
 /// Updated metadata and swap-pinned plaintext committed back into [`ActiveDocumentSession`]
 /// after an atomic storage save or key rotation completes.
 pub(crate) struct SavedDocumentCommit {
@@ -1407,6 +1415,7 @@ pub(crate) struct SavedDocumentCommit {
     pub(crate) plaintext_bytes: u64,
     pub(crate) plaintext_sha256: String,
     pub(crate) claim_expires_at: DateTime<Utc>,
+    pub(crate) claim_update: Option<SavedDocumentClaimUpdate>,
 }
 
 /// Updated metadata, capability claim, and swap-pinned plaintext committed back into
@@ -7526,6 +7535,12 @@ impl DesktopAppState {
         doc.summary.plaintext_sha256 = commit.plaintext_sha256;
         doc.summary.modified_at = commit.metadata.modified_at;
         doc.summary.claim_expires_at = commit.claim_expires_at;
+        if let Some(claim_update) = commit.claim_update {
+            doc.summary.claim_id = claim_update.claim_id;
+            doc.summary.server_key_id = claim_update.server_key_id;
+            doc.summary.watermark_required = claim_update.watermark_required;
+            doc.summary.watermark_label = claim_update.watermark_label;
+        }
 
         // Immediately scrub superseded metadata & plaintext before replacing handles.
         doc._metadata_handle.purge_now();
@@ -10389,6 +10404,7 @@ mod tests {
                 plaintext_bytes: 13,
                 plaintext_sha256: "11".repeat(32),
                 claim_expires_at: base + chrono::Duration::seconds(300),
+                claim_update: None,
             };
             let err = state
                 .commit_saved_document_state(sid, doc_id, switch_epoch, commit)
@@ -10480,6 +10496,7 @@ mod tests {
                 plaintext_bytes: 13,
                 plaintext_sha256: "22".repeat(32),
                 claim_expires_at: base + chrono::Duration::seconds(commit_claim_offset),
+                claim_update: None,
             };
             let err = state
                 .commit_saved_document_state(sid, doc_id, switch_epoch, commit)
@@ -10515,6 +10532,7 @@ mod tests {
             plaintext_bytes: 13,
             plaintext_sha256: "33".repeat(32),
             claim_expires_at: base + chrono::Duration::seconds(300),
+            claim_update: None,
         }
     }
 

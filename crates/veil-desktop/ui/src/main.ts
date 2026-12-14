@@ -74,6 +74,7 @@ import {
   classifyReloadSessionResponse,
   OVERWRITE_CONFLICT_RACED_MESSAGE,
   OverwriteConflictConfirmModalController,
+  RELOAD_MOUNT_FAILED_RECOVERY_MESSAGE,
   resolveAutosaveEditorKind,
   shouldAttachMarkdownContent,
 } from "./conflictResolution";
@@ -1110,7 +1111,8 @@ async function executeRestoreTabDraft(docId: string): Promise<void> {
     !sess.session_id ||
     isDisplayProtectionBlocked() ||
     inFlightDraftRestores.has(docId) ||
-    inFlightDraftDiscards.has(docId)
+    inFlightDraftDiscards.has(docId) ||
+    inFlightConflictResolutions.has(docId)
   ) {
     return;
   }
@@ -1211,6 +1213,7 @@ async function handleDiscardTabDraft(docId: string): Promise<void> {
     recovery.busy ||
     inFlightDraftRestores.has(docId) ||
     inFlightDraftDiscards.has(docId) ||
+    inFlightConflictResolutions.has(docId) ||
     !sess ||
     sess.status !== "authenticated" ||
     !sess.session_id ||
@@ -1220,8 +1223,17 @@ async function handleDiscardTabDraft(docId: string): Promise<void> {
   }
   const expectedSessionId = sess.session_id;
   const discardTeardownGen = globalTeardownGeneration;
+  const entryBeforeDiscard = openTabEntries.get(docId);
+  const hadConflictBeforeDiscard = Boolean(
+    entryBeforeDiscard &&
+      entryBeforeDiscard.kind !== "viewer" &&
+      entryBeforeDiscard.controller.hasConflict(),
+  );
   inFlightDraftDiscards.add(docId);
   draftAutosave.markCleanAndClear(docId, { clearLocalDraftFlag: false });
+  if (hadConflictBeforeDiscard) {
+    draftAutosave.setConflictPaused(docId, true);
+  }
   recovery.busy = true;
   recovery.error = null;
   renderTabRecoveryBanner(docId);
@@ -1244,13 +1256,18 @@ async function handleDiscardTabDraft(docId: string): Promise<void> {
     draftAutosave.markCleanAndClear(docId, { clearLocalDraftFlag: true });
     tabWorkspace.updateTabMeta(docId, { hasLocalDraft: false });
     const entry = openTabEntries.get(docId);
+    const hasActiveConflict = Boolean(
+      entry && entry.kind !== "viewer" && entry.controller.hasConflict(),
+    );
     const stillDirty =
       entry && entry.kind !== "viewer"
         ? entry.kind === "editor"
           ? entry.controller.isDirty()
           : entry.controller.isDocumentDirty()
         : false;
-    if (stillDirty) {
+    if (hasActiveConflict) {
+      draftAutosave.setConflictPaused(docId, true);
+    } else if (stillDirty) {
       draftAutosave.notifyContentEdited(docId);
     }
     showToast("Local draft discarded.", "info");
@@ -1396,12 +1413,13 @@ async function handleConflictSaveAsCopy(docId: string): Promise<void> {
     openTabEntries.get(entry.docId) === entry;
 
   inFlightConflictResolutions.add(docId);
+  let releasedInFlight = false;
   setTabConflictError(entry, null, false);
   setTabConflictActionBusy(entry, true);
 
   try {
     if (entry.kind === "wiki") {
-      await entry.controller.flushPendingEdit().catch(() => {});
+      await entry.controller.flushPendingEdit();
       if (!isContinuityValid()) {
         return;
       }
@@ -1433,6 +1451,12 @@ async function handleConflictSaveAsCopy(docId: string): Promise<void> {
 
     clearTabConflict(entry, `Saved copy as ‘${copy.filename}’.`);
     draftAutosave.setConflictPaused(docId, false);
+    // Release the in-flight guard immediately once the conflict is resolved (`M-7`)
+    // so Save/Conflict buttons and `inFlightConflictResolutions` stay in sync while
+    // refreshing the workspace tree and opening the copy.
+    inFlightConflictResolutions.delete(docId);
+    setTabConflictActionBusy(entry, false);
+    releasedInFlight = true;
     showToast(`Saved copy as ‘${copy.filename}’`, "success");
     try {
       await workspaceBrowser.refreshWorkspaceTreeAfterKeyRefresh(
@@ -1446,7 +1470,7 @@ async function handleConflictSaveAsCopy(docId: string): Promise<void> {
       ) {
         return;
       }
-      await handleOpenDocument(
+      const opened = await handleOpenDocument(
         copy.workspace_id,
         copy.resource_id,
         deviceId,
@@ -1456,6 +1480,16 @@ async function handleConflictSaveAsCopy(docId: string): Promise<void> {
           filename: copy.filename,
         },
       );
+      if (
+        !opened &&
+        actionTeardownGen === globalTeardownGeneration &&
+        !isDisplayProtectionBlocked()
+      ) {
+        showToast(
+          `Saved copy as ‘${copy.filename}’, but unable to open it automatically.`,
+          "warning",
+        );
+      }
     } catch (postCopyErr) {
       if (actionTeardownGen !== globalTeardownGeneration) {
         return;
@@ -1499,9 +1533,11 @@ async function handleConflictSaveAsCopy(docId: string): Promise<void> {
     }
     setTabConflictError(entry, formatIpcError(err), false);
   } finally {
-    inFlightConflictResolutions.delete(docId);
-    if (openTabEntries.get(entry.docId) === entry) {
-      setTabConflictActionBusy(entry, false);
+    if (!releasedInFlight) {
+      inFlightConflictResolutions.delete(docId);
+      if (openTabEntries.get(entry.docId) === entry) {
+        setTabConflictActionBusy(entry, false);
+      }
     }
   }
 }
@@ -1536,6 +1572,7 @@ async function handleConflictReloadLatest(docId: string): Promise<void> {
     openTabEntries.get(entry.docId) === entry;
 
   inFlightConflictResolutions.add(docId);
+  let releasedInFlight = false;
   setTabConflictError(entry, null, false);
   setTabConflictActionBusy(entry, true);
 
@@ -1575,8 +1612,28 @@ async function handleConflictReloadLatest(docId: string): Promise<void> {
       return;
     }
     if (!wmGate.ok) {
+      // H-3: Rust reload already committed and may have deleted `.vdraft`; reconcile
+      // draft state and fail-close/scrub the active editor surface immediately.
+      if (resp.draft_deleted) {
+        draftAutosave.markCleanAndClear(reloadedDocId, {
+          clearLocalDraftFlag: true,
+        });
+        clearTabRecoveryState(reloadedDocId);
+        tabWorkspace.updateTabMeta(reloadedDocId, {
+          dirty: false,
+          hasLocalDraft: false,
+        });
+        void workspaceBrowser.refreshRecoverableDrafts();
+      }
+      if (entry.kind === "editor") {
+        entry.controller.lockViewportFailClosed(reloadedDocId, wmGate.reason);
+        renderEditorTabWrapper(entry);
+      } else if (entry.kind === "wiki") {
+        entry.controller.lockFailClosed(reloadedDocId, wmGate.reason);
+      } else if (entry.kind === "lok") {
+        entry.controller.lockViewportFailClosed(reloadedDocId, wmGate.reason);
+      }
       setBanner(null, wmGate.reason);
-      setTabConflictError(entry, wmGate.reason, false);
       render();
       return;
     }
@@ -1637,6 +1694,31 @@ async function handleConflictReloadLatest(docId: string): Promise<void> {
       return;
     }
     if (!applied) {
+      if (entry.kind === "lok" && entry.controller.isSessionMountFailed()) {
+        // H-4: Rust reload already committed the remote bytes and deleted `.vdraft`;
+        // reconcile clean/draft state while keeping the reload-only recovery bar active.
+        registerAutosaveForTab(reloadedDoc, entry, false, resp.editor_kind);
+        draftAutosave.markCleanAndClear(reloadedDocId, {
+          clearLocalDraftFlag: true,
+        });
+        draftAutosave.setConflictPaused(reloadedDocId, true);
+        clearTabRecoveryState(reloadedDocId);
+        tabWorkspace.updateTabMeta(reloadedDocId, {
+          dirty: false,
+          hasLocalDraft: false,
+          filename: reloadedDoc.original_filename,
+          virtualPath: reloadedDoc.virtual_path,
+          mimeHint: reloadedDoc.mime_hint,
+          iconKind: deriveTabIconKind(
+            reloadedDoc.original_filename,
+            reloadedDoc.mime_hint,
+          ),
+        });
+        refreshTabHeaderAndStatus(reloadedDocId);
+        void workspaceBrowser.refreshRecoverableDrafts();
+        showToast(RELOAD_MOUNT_FAILED_RECOVERY_MESSAGE, "warning");
+        return;
+      }
       if (entry.controller.hasConflict()) {
         const reloadErrMsg =
           "Unable to load the latest saved version into the editor. Please try again.";
@@ -1668,6 +1750,11 @@ async function handleConflictReloadLatest(docId: string): Promise<void> {
       ),
     });
     refreshTabHeaderAndStatus(reloadedDocId);
+    // Release the in-flight guard immediately once local state is reconciled (`M-7`)
+    // before awaiting `refreshSnapshot`.
+    inFlightConflictResolutions.delete(docId);
+    setTabConflictActionBusy(entry, false);
+    releasedInFlight = true;
     void workspaceBrowser.refreshRecoverableDrafts();
     showToast("Reloaded latest saved version", "success");
     await refreshSnapshot(new Set([reloadedDocId]));
@@ -1692,10 +1779,15 @@ async function handleConflictReloadLatest(docId: string): Promise<void> {
       void workspaceBrowser.refreshRecoverableDrafts();
     }
     setTabConflictError(entry, formatIpcError(err), false);
+    // H-3: Trigger snapshot refresh so any post-commit Rust abort or confirmed access
+    // revocation deterministically cleans up a closed tab via `cleanupClosedTabLocally`.
+    void refreshSnapshot();
   } finally {
-    inFlightConflictResolutions.delete(docId);
-    if (openTabEntries.get(entry.docId) === entry) {
-      setTabConflictActionBusy(entry, false);
+    if (!releasedInFlight) {
+      inFlightConflictResolutions.delete(docId);
+      if (openTabEntries.get(entry.docId) === entry) {
+        setTabConflictActionBusy(entry, false);
+      }
     }
   }
 }
@@ -1789,7 +1881,7 @@ async function executeForceOverwrite(
   let jitTracked = false;
   try {
     if (entry.kind === "wiki") {
-      await entry.controller.flushPendingEdit().catch(() => {});
+      await entry.controller.flushPendingEdit();
       if (!isContinuityValid()) {
         return;
       }

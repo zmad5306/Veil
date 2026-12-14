@@ -5143,6 +5143,26 @@ pub(crate) fn sync_and_capture_wiki_draft(
     markdown_content: Option<SecretText>,
     registry: &PurgeRegistry,
 ) -> Result<EditorDraftSnapshot, DesktopError> {
+    sync_and_capture_wiki_draft_inner(
+        state,
+        editor,
+        document_session_id,
+        expected_session_id,
+        markdown_content,
+        registry,
+        false,
+    )
+}
+
+fn sync_and_capture_wiki_draft_inner(
+    state: &DesktopAppState,
+    editor: &EditorRuntimeManager,
+    document_session_id: Uuid,
+    expected_session_id: Option<Uuid>,
+    markdown_content: Option<SecretText>,
+    registry: &PurgeRegistry,
+    reject_pdf_magic: bool,
+) -> Result<EditorDraftSnapshot, DesktopError> {
     state.ensure_sandbox_allowed()?;
     state.ensure_display_capture_protection_for_document_access()?;
 
@@ -5160,12 +5180,17 @@ pub(crate) fn sync_and_capture_wiki_draft(
             let raw = st.expose_secret();
             if raw.len() > max_bytes {
                 return Err(DesktopError::InvalidInput(format!(
-                    "markdown draft content exceeds maximum editable size of {max_bytes} bytes"
+                    "markdown content exceeds maximum editable size of {max_bytes} bytes"
                 )));
             }
             if raw.as_bytes().contains(&0) {
                 return Err(DesktopError::InvalidInput(
-                    "markdown draft content must not contain NUL bytes".to_owned(),
+                    "markdown content must not contain NUL bytes".to_owned(),
+                ));
+            }
+            if reject_pdf_magic && raw.as_bytes().starts_with(b"%PDF-") {
+                return Err(DesktopError::InvalidInput(
+                    "markdown content must not contain disguised PDF bytes".to_owned(),
                 ));
             }
             Ok::<Zeroizing<String>, DesktopError>(Zeroizing::new(raw.to_owned()))
@@ -5228,51 +5253,14 @@ pub(crate) fn validate_and_capture_wiki_markdown_content(
     markdown_content: Option<SecretText>,
     registry: &PurgeRegistry,
 ) -> Result<EditorDraftSnapshot, DesktopError> {
-    state.ensure_sandbox_allowed()?;
-    state.ensure_display_capture_protection_for_document_access()?;
-
-    let validated_md = if let Some(secret_text) = markdown_content {
-        let secret_handle = registry.register_secret(secret_text);
-        if editor.session_format(document_session_id) != Some(EditableDocumentFormat::Markdown) {
-            secret_handle.purge_now();
-            return Err(DesktopError::InvalidInput(
-                "markdown_content is only permitted for active editable Markdown Wiki sessions"
-                    .to_owned(),
-            ));
-        }
-        let max_bytes = editor.config().max_document_bytes;
-        let checked = secret_handle.with_lock(|st| {
-            let raw = st.expose_secret();
-            if raw.len() > max_bytes {
-                return Err(DesktopError::InvalidInput(format!(
-                    "markdown content exceeds maximum editable size of {max_bytes} bytes"
-                )));
-            }
-            if raw.as_bytes().contains(&0) {
-                return Err(DesktopError::InvalidInput(
-                    "markdown content must not contain NUL bytes".to_owned(),
-                ));
-            }
-            if raw.as_bytes().starts_with(b"%PDF-") {
-                return Err(DesktopError::InvalidInput(
-                    "markdown content must not contain disguised PDF bytes".to_owned(),
-                ));
-            }
-            Ok::<SecretText, DesktopError>(SecretText::new(raw.to_owned()))
-        });
-        secret_handle.purge_now();
-        Some(checked?)
-    } else {
-        None
-    };
-
-    sync_and_capture_wiki_draft(
+    sync_and_capture_wiki_draft_inner(
         state,
         editor,
         document_session_id,
         expected_session_id,
-        validated_md,
+        markdown_content,
         registry,
+        true,
     )
 }
 

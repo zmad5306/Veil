@@ -92,10 +92,12 @@ use crate::markdown_wiki::validate_and_capture_wiki_markdown_content;
 use crate::sandbox_posture::SandboxPostureManager;
 use crate::state::{
     DesktopAppState, MAX_DOCUMENT_BLOB_BYTES as READ_MAX_DOCUMENT_BLOB_BYTES,
-    MAX_MANIFEST_BLOB_BYTES, ReloadedDocumentCommit, SavedDocumentCommit,
+    MAX_MANIFEST_BLOB_BYTES, ReloadedDocumentCommit, SavedDocumentClaimUpdate, SavedDocumentCommit,
     map_dpop_missing_to_vault_locked,
 };
-use crate::watermark::{GetDocumentWatermarkSpecRequest, WatermarkSpecDto};
+use crate::watermark::{
+    CandidateWatermarkClaim, GetDocumentWatermarkSpecRequest, WatermarkSpecDto,
+};
 
 /// Wire magic prefix for authenticated in-memory pipe header frames.
 const MEMORY_PIPE_MAGIC: [u8; 4] = *b"VMEM";
@@ -2406,6 +2408,7 @@ impl EditorIoService {
                                     plaintext_bytes: plaintext_len_u64,
                                     plaintext_sha256: plaintext_sha256.clone(),
                                     claim_expires_at: retrieved.capability_claim.claims.expires_at,
+                                    claim_update: None,
                                 },
                             );
                             if let Some((editor, saved_editor_revision)) = editor_sync {
@@ -2573,6 +2576,7 @@ impl EditorIoService {
                     plaintext_bytes: plaintext_len_u64,
                     plaintext_sha256: plaintext_sha256.clone(),
                     claim_expires_at: retrieved.capability_claim.claims.expires_at,
+                    claim_update: None,
                 },
             )?;
 
@@ -4211,14 +4215,17 @@ fn truncate_utf8_prefix(input: &str, max_bytes: usize) -> &str {
     &input[..end]
 }
 
-/// Builds a deterministic, UTF-8-safe, `<= MAX_DOCUMENT_SEGMENT_BYTES (200)` conflict copy
-/// filename `<stem> (Conflict Copy YYYY-MM-DD HH-MM)[-<N>].<ext>` and validates it against
+/// Builds a deterministic, UTF-8-safe, `<= max_leaf_bytes` (capped at
+/// `MAX_DOCUMENT_SEGMENT_BYTES (200)`) conflict copy filename
+/// `<stem> (Conflict Copy YYYY-MM-DD HH-MM)[-<N>].<ext>` and validates it against
 /// Veil's filename/Bidi/Windows-reserved/manifest-reserved rules.
-pub(crate) fn build_conflict_copy_filename(
+pub(crate) fn build_conflict_copy_filename_bounded(
     original_filename: &str,
     now: DateTime<Utc>,
     suffix_index: u32,
+    max_leaf_bytes: usize,
 ) -> Result<String, DesktopError> {
+    let effective_max_bytes = MAX_DOCUMENT_SEGMENT_BYTES.min(max_leaf_bytes);
     let ts = now.format("%Y-%m-%d %H-%M");
     let suffix = if suffix_index <= 1 {
         format!(" (Conflict Copy {ts})")
@@ -4227,17 +4234,18 @@ pub(crate) fn build_conflict_copy_filename(
     };
 
     let (raw_stem, raw_ext) = split_filename_stem_and_ext(original_filename.trim());
-    let ext = if raw_ext.len() + suffix.len() < MAX_DOCUMENT_SEGMENT_BYTES {
+    let ext = if raw_ext.len().saturating_add(suffix.len()) < effective_max_bytes {
         raw_ext
     } else {
         ""
     };
-    let max_stem_bytes = MAX_DOCUMENT_SEGMENT_BYTES
+    let max_stem_bytes = effective_max_bytes
         .checked_sub(suffix.len().saturating_add(ext.len()))
         .filter(|&n| n > 0)
         .ok_or_else(|| {
             DesktopError::InvalidInput(
-                "conflict copy suffix exceeds maximum allowed filename segment length".to_owned(),
+                "conflict copy path exceeds maximum allowed virtual path or segment length"
+                    .to_owned(),
             )
         })?;
 
@@ -4246,47 +4254,108 @@ pub(crate) fn build_conflict_copy_filename(
 
     if !truncated_stem.is_empty() {
         let candidate = format!("{truncated_stem}{suffix}{ext}");
-        if let Ok(valid) = validate_document_filename(&candidate) {
+        if candidate.len() <= effective_max_bytes
+            && let Ok(valid) = validate_document_filename(&candidate)
+        {
             return Ok(valid);
         }
     }
 
     let fallback_stem = truncate_utf8_prefix("Document", max_stem_bytes);
     let fallback_candidate = format!("{fallback_stem}{suffix}{ext}");
-    if let Ok(valid) = validate_document_filename(&fallback_candidate) {
+    if fallback_candidate.len() <= effective_max_bytes
+        && let Ok(valid) = validate_document_filename(&fallback_candidate)
+    {
         return Ok(valid);
     }
 
     if !ext.is_empty() {
-        let max_stem_no_ext = MAX_DOCUMENT_SEGMENT_BYTES
+        let max_stem_no_ext = effective_max_bytes
             .checked_sub(suffix.len())
             .filter(|&n| n > 0)
             .ok_or_else(|| {
                 DesktopError::InvalidInput(
-                    "conflict copy suffix exceeds maximum allowed filename segment length"
+                    "conflict copy path exceeds maximum allowed virtual path or segment length"
                         .to_owned(),
                 )
             })?;
         let fallback_stem_no_ext = truncate_utf8_prefix("Document", max_stem_no_ext);
-        return validate_document_filename(&format!("{fallback_stem_no_ext}{suffix}"));
+        let fallback_no_ext = format!("{fallback_stem_no_ext}{suffix}");
+        if fallback_no_ext.len() > effective_max_bytes {
+            return Err(DesktopError::InvalidInput(
+                "conflict copy path exceeds maximum allowed virtual path or segment length"
+                    .to_owned(),
+            ));
+        }
+        return validate_document_filename(&fallback_no_ext);
     }
 
+    if fallback_candidate.len() > effective_max_bytes {
+        return Err(DesktopError::InvalidInput(
+            "conflict copy path exceeds maximum allowed virtual path or segment length".to_owned(),
+        ));
+    }
     validate_document_filename(&fallback_candidate)
 }
 
+/// Builds a deterministic, UTF-8-safe, `<= MAX_DOCUMENT_SEGMENT_BYTES (200)` conflict copy
+/// filename `<stem> (Conflict Copy YYYY-MM-DD HH-MM)[-<N>].<ext>` and validates it against
+/// Veil's filename/Bidi/Windows-reserved/manifest-reserved rules.
+#[cfg(test)]
+pub(crate) fn build_conflict_copy_filename(
+    original_filename: &str,
+    now: DateTime<Utc>,
+    suffix_index: u32,
+) -> Result<String, DesktopError> {
+    build_conflict_copy_filename_bounded(
+        original_filename,
+        now,
+        suffix_index,
+        MAX_DOCUMENT_SEGMENT_BYTES,
+    )
+}
+
 /// Selects a unique non-colliding sibling virtual path in the same parent folder as
-/// `original_virtual_path`, enforcing full normalization, depth limits, Unicode Bidi /
-/// Windows reserved-name rules, and case-insensitive + file-prefix collision checks.
+/// `original_virtual_path`, enforcing full normalization, depth limits, `MAX_VIRTUAL_PATH_BYTES`,
+/// Unicode Bidi / Windows reserved-name rules, and case-insensitive + file-prefix collision checks.
 pub(crate) fn select_non_colliding_conflict_copy_path(
     manifest: &WorkspaceManifest,
     original_virtual_path: &str,
     now: DateTime<Utc>,
 ) -> Result<(String, String), DesktopError> {
     let (parent_folder, leaf_filename) = split_virtual_path_parent_and_leaf(original_virtual_path)?;
+    let normalized_parent = normalize_target_folder_path(&parent_folder)?;
+    let parent_prefix_len = if normalized_parent == "/" {
+        1
+    } else {
+        normalized_parent.len().saturating_add(1)
+    };
+    let max_leaf_bytes = MAX_DOCUMENT_SEGMENT_BYTES
+        .min(veil_crypto::MAX_VIRTUAL_PATH_BYTES.saturating_sub(parent_prefix_len));
+    // Pre-verify that even the worst-case CAS retry suffix fits within `MAX_VIRTUAL_PATH_BYTES`
+    // so manifest CAS retries after server registration can never overflow and orphan a resource.
+    let _ = build_conflict_copy_filename_bounded(
+        &leaf_filename,
+        now,
+        MAX_CONFLICT_COPY_SUFFIX_ATTEMPTS,
+        max_leaf_bytes,
+    )?;
+
     for suffix_index in 1..=MAX_CONFLICT_COPY_SUFFIX_ATTEMPTS {
-        let candidate_filename = build_conflict_copy_filename(&leaf_filename, now, suffix_index)?;
+        let candidate_filename = build_conflict_copy_filename_bounded(
+            &leaf_filename,
+            now,
+            suffix_index,
+            max_leaf_bytes,
+        )?;
         let (_folder, validated_filename, candidate_path) =
-            join_folder_and_filename(&parent_folder, &candidate_filename)?;
+            join_folder_and_filename(&normalized_parent, &candidate_filename)?;
+        if candidate_path.len() > veil_crypto::MAX_VIRTUAL_PATH_BYTES {
+            return Err(DesktopError::InvalidInput(format!(
+                "conflict copy virtual path exceeds maximum allowed length of {} bytes",
+                veil_crypto::MAX_VIRTUAL_PATH_BYTES
+            )));
+        }
         if !manifest_has_case_insensitive_path(manifest, &candidate_path)
             && !manifest_has_file_prefix_collision(manifest, &candidate_path)
         {
@@ -4577,8 +4646,10 @@ pub async fn save_document_as_copy_inner(
         ));
     };
 
-    // Fail closed immediately on stale WKEK epoch for team-pool copies BEFORE staging any blob.
-    if !preserve_restricted && manifest_env.is_wkek_stale {
+    // Fail closed immediately on stale WKEK epoch BEFORE staging any blob (including restricted
+    // copies, because `save_document_as_copy` always mutates and re-seals `WorkspaceManifest`
+    // under the workspace WKEK — `M-5`).
+    if manifest_env.is_wkek_stale {
         return Err(DesktopError::Server {
             status: 409,
             code: "WKEK_EPOCH_STALE".to_owned(),
@@ -4949,7 +5020,9 @@ pub async fn save_document_as_copy_inner(
     }
 
     // Server registration committed; DO NOT roll back staged blob on any subsequent failure.
-    continuity.verify_editable_with_step_up(state)?;
+    // Use `verify_session_and_display` (not TOTP step-up) so mid-CAS step-up expiry cannot
+    // orphan an already-committed server resource.
+    continuity.verify_session_and_display(state)?;
 
     // .await #7: Append conflict copy into encrypted `WorkspaceManifest` with zero-await CAS retry.
     let mut final_virtual_path = initial_virtual_path;
@@ -4964,7 +5037,7 @@ pub async fn save_document_as_copy_inner(
         &manifest_env,
         lock_policy,
         now,
-        || continuity.verify_editable_with_step_up(state),
+        || continuity.verify_session_and_display(state),
         |manifest| {
             let (chosen_path, chosen_name) =
                 if !manifest_has_case_insensitive_path(manifest, &final_virtual_path)
@@ -4994,7 +5067,7 @@ pub async fn save_document_as_copy_inner(
     )
     .await?;
 
-    continuity.verify_editable_with_step_up(state)?;
+    continuity.verify_session_and_display(state)?;
 
     tracing::info!(
         original_document_session_id = %doc_id,
@@ -5094,18 +5167,18 @@ pub async fn reload_document_session_inner(
             "document session is simultaneously active in multiple editors".to_owned(),
         ));
     }
-    let initial_editor_kind = if is_lok {
-        DraftEditorKind::RichOffice
-    } else if let Some(fmt) = editor_format_opt {
-        match fmt {
-            EditableDocumentFormat::Markdown => DraftEditorKind::MarkdownWiki,
-            EditableDocumentFormat::Txt
-            | EditableDocumentFormat::Docx
-            | EditableDocumentFormat::Xlsx
-            | EditableDocumentFormat::Pptx => DraftEditorKind::Basic,
-        }
-    } else {
+    if !is_lok && editor_format_opt.is_none() {
         return Err(DesktopError::DocumentSessionNotFound(doc_id));
+    }
+
+    let teardown_editable_session = |reason: &str| {
+        if is_lok {
+            let _ = lok_bridge.force_kill_document(doc_id, reason);
+            let _ = editor_io.close_channel(doc_id);
+        } else {
+            let _ = editor.close_session(doc_id);
+        }
+        let _ = state.close_document_session(doc_id);
     };
 
     // Borrow ONLY RAM-cached unlocked vault (zero inline passphrase).
@@ -5154,13 +5227,25 @@ pub async fn reload_document_session_inner(
         res
     };
     continuity.verify_session_and_display(state)?;
-    let retrieved = retrieve_res.map_err(|err| {
-        map_retrieve_server_error(
-            err,
-            "editable capability denied by server while reloading document",
-        )
-    })?;
+    let retrieved = match retrieve_res {
+        Ok(r) => r,
+        Err(err) => {
+            let mapped = map_retrieve_server_error(
+                err,
+                "editable capability denied by server while reloading document",
+            );
+            // Tear down the open editable session & worker on confirmed revocation or 404 (`M-4`).
+            if matches!(
+                mapped,
+                DesktopError::CapabilityDenied(_) | DesktopError::Server { status: 404, .. }
+            ) {
+                teardown_editable_session("live_reload_access_revoked");
+            }
+            return Err(mapped);
+        }
+    };
     if retrieved.capability_claim.claims.access_mode != CapabilityAccessMode::Editable {
+        teardown_editable_session("live_reload_access_revoked");
         return Err(DesktopError::CapabilityDenied(
             "verified server capability claim is view_only; editable reload is forbidden"
                 .to_owned(),
@@ -5260,7 +5345,10 @@ pub async fn reload_document_session_inner(
         let (mut doc_meta, plaintext) = open_res?;
 
         // Reconcile authoritative live `(virtual_path, original_filename)` from manifest if available.
-        // Parse manifest wire format strictly BEFORE unwrapping WKEK.
+        // Parse manifest wire format strictly BEFORE unwrapping WKEK. When the manifest decrypts
+        // cleanly, propagate `resolve_live_manifest_path_in_manifest` `Conflict` errors fail-closed
+        // so remotely deleted workspace documents are never silently reloaded (`M-4`).
+        let mut manifest_path_err: Option<DesktopError> = None;
         if let (Some(m_env), Some(m_bytes)) = (manifest_env.as_ref(), manifest_bytes.as_deref())
             && let Ok(enc) = EncryptedWorkspaceManifest::from_bytes(m_bytes)
             && let Ok((wkek_buf_handle, wkek_key_handle, _)) = unwrap_wkek_sync(
@@ -5276,7 +5364,7 @@ pub async fn reload_document_session_inner(
                 .with_lock(|key| enc.open(&crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT))
             {
                 let mh = op_registry.register_secret(manifest);
-                if let Ok(live_path) = mh.with_lock(|m| {
+                match mh.with_lock(|m| {
                     resolve_live_manifest_path_in_manifest(
                         m,
                         &live_blob_name,
@@ -5284,15 +5372,24 @@ pub async fn reload_document_session_inner(
                         Some(doc_meta.virtual_path.as_str()),
                     )
                 }) {
-                    leaf_filename_from_virtual_path(&live_path)
-                        .clone_into(&mut doc_meta.original_filename);
-                    doc_meta.virtual_path = live_path;
+                    Ok(live_path) => {
+                        leaf_filename_from_virtual_path(&live_path)
+                            .clone_into(&mut doc_meta.original_filename);
+                        doc_meta.virtual_path = live_path;
+                    }
+                    Err(err) => {
+                        manifest_path_err = Some(err);
+                    }
                 }
                 mh.purge_now();
             }
             wkek_key_handle.purge_now();
             wkek_buf_handle.purge_now();
             scrub_stack_frame();
+        }
+        if let Some(err) = manifest_path_err {
+            drop(plaintext);
+            return Err(err);
         }
 
         let (pt_len_u64, pt_sha256, reload_buf) = {
@@ -5321,25 +5418,32 @@ pub async fn reload_document_session_inner(
 
     // Phase 1: Strictly pre-validate format compatibility & payload integrity BEFORE mutating
     // `ActiveDocumentSession`, `WatermarkState`, or the live editor/LOK worker so corrupt or
-    // incompatible remote payloads leave the user's open dirty session 100% intact.
+    // incompatible remote payloads leave the user's open dirty session 100% intact (`M-2`).
+    let is_office_ooxml = |fmt: EditableDocumentFormat| {
+        matches!(
+            fmt,
+            EditableDocumentFormat::Docx
+                | EditableDocumentFormat::Xlsx
+                | EditableDocumentFormat::Pptx
+        )
+    };
     let editor_kind = if is_lok {
         reload_buf_handle.with_lock(|buf| {
             lok_bridge.validate_live_reload_bytes_for_session(doc_id, live_format, buf)
         })?;
         DraftEditorKind::RichOffice
     } else {
-        if initial_editor_kind == DraftEditorKind::MarkdownWiki
-            && matches!(
-                live_format,
-                EditableDocumentFormat::Docx
-                    | EditableDocumentFormat::Xlsx
-                    | EditableDocumentFormat::Pptx
-            )
-        {
-            return Err(DesktopError::InvalidInput(
-                "document format changed remotely; close and reopen the document to reload"
-                    .to_owned(),
-            ));
+        if let Some(initial_format) = editor_format_opt {
+            let initial_is_office = is_office_ooxml(initial_format);
+            let live_is_office = is_office_ooxml(live_format);
+            if initial_is_office != live_is_office
+                || (initial_is_office && initial_format != live_format)
+            {
+                return Err(DesktopError::InvalidInput(
+                    "document format changed remotely; close and reopen the document to reload"
+                        .to_owned(),
+                ));
+            }
         }
         reload_buf_handle
             .with_lock(|buf| editor.prevalidate_live_reload_buffer(live_format, buf))?;
@@ -5352,24 +5456,34 @@ pub async fn reload_document_session_inner(
         }
     };
 
+    // Phase 1B (`H-3`): Pre-verify `#44` watermark attestation against the NEW capability claim
+    // STRICTLY BEFORE Phase 2A (`commit_reloaded_document_state`) so transient `/v1/auth/me`
+    // outages or mandatory-watermark verification errors abort cleanly pre-commit without
+    // destroying `ActiveDocumentSession` or the LOK worker.
+    continuity.verify_session_and_display(state)?;
+    let claim = &retrieved.capability_claim.claims;
+    let candidate_watermark_claim = CandidateWatermarkClaim {
+        claim_id: claim.claim_id,
+        access_mode: claim.access_mode,
+        watermark_required: claim.watermark_required,
+        watermark_label: claim.watermark_label.clone(),
+        claim_expires_at: claim.expires_at,
+    };
+    let prepared_watermark = state
+        .watermark_state()
+        .prepare_document_watermark_spec_for_claim(state, doc_id, &candidate_watermark_claim, true)
+        .await?;
+    continuity.verify_session_and_display(state)?;
+
     // Unified idempotent post-commit teardown helper: guarantees ZERO zombie `ActiveLokSession`
     // and ZERO Basic/Wiki split-brain if any post-commit watermark/swap/continuity step fails.
     let abort_post_commit_reload = |reason: &str| {
         reload_buf_handle.purge_now();
-        if is_lok {
-            let _ = lok_bridge.force_kill_document(doc_id, reason);
-            let _ = editor_io.close_channel(doc_id);
-        } else {
-            let _ = editor.close_session(doc_id);
-        }
-        let _ = state.close_document_session(doc_id);
+        teardown_editable_session(reason);
     };
 
-    // Phase 2A: Commit `ActiveDocumentSession` FIRST so the new `claim_id`, `watermark_required`,
-    // `watermark_label`, `claim_expires_at`, and healed metadata are authoritative before `#44`
-    // watermark verification runs.
-    continuity.verify_session_and_display(state)?;
-    let claim = &retrieved.capability_claim.claims;
+    // Phase 2A: Commit `ActiveDocumentSession` atomically with the new `claim_id`,
+    // `watermark_required`, `watermark_label`, `claim_expires_at`, and healed metadata.
     let reload_commit = ReloadedDocumentCommit {
         opaque_blob_id: retrieved.current_blob_id.clone(),
         blob_version: live_blob_meta.version,
@@ -5413,19 +5527,11 @@ pub async fn reload_document_session_inner(
         }
     };
 
-    // Phase 2B: Build & verify `#44` watermark spec against the NEW committed claim
-    // (`force_refresh: true` resets `anchored_at`, refreshes server time / client IP, and fails
-    // closed on mandatory watermark escalation) strictly BEFORE swapping LOK / Basic / Wiki.
+    // Phase 2B: Synchronously commit the pre-verified `#44` watermark attestation bound to the
+    // newly committed `claim_id` strictly BEFORE swapping LOK / Basic / Wiki.
     let watermark_spec = match state
         .watermark_state()
-        .build_document_watermark_spec(
-            state,
-            GetDocumentWatermarkSpecRequest {
-                document_session_id: doc_id,
-                force_refresh: true,
-            },
-        )
-        .await
+        .commit_prepared_document_watermark(state, prepared_watermark)
     {
         Ok(spec) => spec,
         Err(err) => {
@@ -5733,6 +5839,36 @@ pub async fn force_overwrite_document_session_inner(
         ));
     }
 
+    // M-3: Fail closed before staging if remote watermark policy escalated or changed its label
+    // while the tab was open; if mandatory watermark remains active, pre-verify `#44` attestation
+    // for the fresh `claim_id` so committing the new claim keeps `WatermarkState` synchronized.
+    let overwrite_claim = &retrieved.capability_claim.claims;
+    if (overwrite_claim.watermark_required && !save_ctx.summary.watermark_required)
+        || overwrite_claim.watermark_label != save_ctx.summary.watermark_label
+    {
+        return Err(DesktopError::SecurityPolicyViolation(
+            "watermark policy changed remotely; reload or reopen the document before overwriting"
+                .to_owned(),
+        ));
+    }
+    let mut prepared_overwrite_watermark = if overwrite_claim.watermark_required {
+        let candidate = CandidateWatermarkClaim {
+            claim_id: overwrite_claim.claim_id,
+            access_mode: overwrite_claim.access_mode,
+            watermark_required: overwrite_claim.watermark_required,
+            watermark_label: overwrite_claim.watermark_label.clone(),
+            claim_expires_at: overwrite_claim.expires_at,
+        };
+        let prepared = state
+            .watermark_state()
+            .prepare_document_watermark_spec_for_claim(state, doc_id, &candidate, false)
+            .await?;
+        continuity.verify_editable_with_step_up(state)?;
+        Some(prepared)
+    } else {
+        None
+    };
+
     let is_workspace_wrapped = retrieved.workspace_wrapped_dek.is_some();
     if is_workspace_wrapped && retrieved.is_wkek_stale() {
         return Err(DesktopError::Server {
@@ -5963,7 +6099,7 @@ pub async fn force_overwrite_document_session_inner(
                 .save_policy()
                 .should_rotate(false, updated_doc_version);
 
-        let branch_b_ciphertext = if use_branch_a {
+        let branch_b_ciphertext = if use_branch_a || manifest_missing_err.is_some() {
             None
         } else {
             let mut sealed_ct = Vec::new();
@@ -6012,6 +6148,12 @@ pub async fn force_overwrite_document_session_inner(
         )
     };
 
+    // H-1: Fail closed strictly BEFORE Branch A/B dispatch if the document was deleted from
+    // `WorkspaceManifest` (preserving `manifest_env == None` for share-only restricted users).
+    if let Some(err) = manifest_missing_err {
+        return Err(err);
+    }
+
     // Execute Branch A (Key Rotation) or Branch B (In-Place IfMatch) with ZERO DEK/WKEK across `.await`.
     let (
         committed_blob_name,
@@ -6028,8 +6170,17 @@ pub async fn force_overwrite_document_session_inner(
         // -------------------------------------------------------------------
         // Branch A: Fresh DEK + OpaqueBlobName::random() + POST /v1/keys/rotate CAS
         // -------------------------------------------------------------------
-        if let Some(err) = manifest_missing_err {
-            return Err(err);
+        // M-5: Branch A updates and re-seals `WorkspaceManifest` whenever `manifest_env` is
+        // present (including restricted docs). Fail closed BEFORE staging if WKEK is stale.
+        if manifest_env.as_ref().is_some_and(|m| m.is_wkek_stale) {
+            return Err(DesktopError::Server {
+                status: 409,
+                code: "WKEK_EPOCH_STALE".to_owned(),
+                message:
+                    "workspace encryption keys are stale and must be refreshed before overwriting"
+                        .to_owned(),
+                retry_after_seconds: None,
+            });
         }
         let new_key_version = remote_key_version.checked_add(1).ok_or_else(|| {
             DesktopError::InvalidInput("resource key_version overflow during overwrite".to_owned())
@@ -6475,8 +6626,72 @@ pub async fn force_overwrite_document_session_inner(
             .await
             {
                 Ok(rev) => rev,
-                Err(err) => {
-                    // Server rotation already committed; clear stale `.vdraft` before returning.
+                Err(manifest_err) => {
+                    // Server rotation already committed; synchronize local `ActiveDocumentSession`
+                    // and editor/LOK saved state to the rotated blob + key_version and clear stale
+                    // `.vdraft` before returning `Err` (matching `editor_io.rs:2389-2419`).
+                    if let Ok(next_plaintext) = plaintext_handle.with_lock(|pt| pt.try_clone()) {
+                        let next_meta = save_ctx.metadata_handle.with_lock(|m| m.clone());
+                        if state
+                            .commit_saved_document_state_with_continuity(
+                                active_session_id,
+                                doc_id,
+                                initial_switch_epoch,
+                                Some(initial_display_purge_epoch),
+                                continuity.initial_display_guard.as_ref(),
+                                SavedDocumentCommit {
+                                    opaque_blob_id: new_blob_name.as_str().to_owned(),
+                                    blob_version: committed_meta.version.clone(),
+                                    key_version: rotate_resp.current_key_version,
+                                    cipher_suite: new_cipher.as_str().to_owned(),
+                                    is_workspace_wrapped,
+                                    wrapped_wk_version: committed_wk_version,
+                                    metadata: next_meta,
+                                    plaintext: next_plaintext,
+                                    plaintext_bytes: plaintext_len_u64,
+                                    plaintext_sha256: plaintext_sha256_hex.clone(),
+                                    claim_expires_at: overwrite_claim.expires_at,
+                                    claim_update: Some(SavedDocumentClaimUpdate {
+                                        claim_id: overwrite_claim.claim_id,
+                                        server_key_id: overwrite_claim.server_key_id.clone(),
+                                        watermark_required: overwrite_claim.watermark_required,
+                                        watermark_label: overwrite_claim.watermark_label.clone(),
+                                    }),
+                                },
+                            )
+                            .is_ok()
+                        {
+                            if let Some(prepared_wm) = prepared_overwrite_watermark.take() {
+                                let _ = state
+                                    .watermark_state()
+                                    .commit_prepared_document_watermark(state, prepared_wm);
+                            }
+                            match &captured {
+                                CapturedEditorSource::BasicOrWiki { saved_revision, .. } => {
+                                    let _ = editor.mark_session_saved(
+                                        doc_id,
+                                        active_session_id,
+                                        *saved_revision,
+                                        updated_modified_at,
+                                    );
+                                }
+                                CapturedEditorSource::Lok {
+                                    edit_revision,
+                                    session_epoch,
+                                    owner_session_id,
+                                    ..
+                                } => {
+                                    lok_bridge.mark_session_saved_if_revision_matches(
+                                        doc_id,
+                                        *owner_session_id,
+                                        *session_epoch,
+                                        *edit_revision,
+                                        plaintext_sha256_bytes,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let _ = state
                         .delete_local_draft_async_best_effort(
                             &caller_user_id,
@@ -6486,7 +6701,15 @@ pub async fn force_overwrite_document_session_inner(
                             initial_logout_epoch,
                         )
                         .await;
-                    return Err(err);
+                    tracing::warn!(
+                        workspace_id = %core_ws_id,
+                        resource_id = %resource_id,
+                        new_blob_id = %new_blob_name,
+                        key_version = rotate_resp.current_key_version,
+                        error = %manifest_err,
+                        "workspace manifest update failed after force-overwrite key rotation commit; local editor session synchronized to rotated state"
+                    );
+                    return Err(manifest_err);
                 }
             };
 
@@ -6619,9 +6842,20 @@ pub async fn force_overwrite_document_session_inner(
             plaintext: next_plaintext,
             plaintext_bytes: plaintext_len_u64,
             plaintext_sha256: plaintext_sha256_hex.clone(),
-            claim_expires_at: retrieved.capability_claim.claims.expires_at,
+            claim_expires_at: overwrite_claim.expires_at,
+            claim_update: Some(SavedDocumentClaimUpdate {
+                claim_id: overwrite_claim.claim_id,
+                server_key_id: overwrite_claim.server_key_id.clone(),
+                watermark_required: overwrite_claim.watermark_required,
+                watermark_label: overwrite_claim.watermark_label.clone(),
+            }),
         },
     )?;
+    if let Some(prepared_wm) = prepared_overwrite_watermark.take() {
+        let _ = state
+            .watermark_state()
+            .commit_prepared_document_watermark(state, prepared_wm)?;
+    }
 
     match captured {
         CapturedEditorSource::BasicOrWiki { saved_revision, .. } => {
@@ -7462,5 +7696,77 @@ mod tests {
                 } if code == preserved_code
             ));
         }
+    }
+
+    #[test]
+    fn conflict_copy_path_synthesis_enforces_max_virtual_path_bytes_across_cas_retries() {
+        let ws_id =
+            veil_crypto::WorkspaceId::parse("ws_22222222-2222-4222-8222-222222222222").unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-13T15:24:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut manifest = WorkspaceManifest::new(ws_id, "Deep Workspace", 1, now, now).unwrap();
+
+        // Build a valid nested parent folder (depth 23 <= MAX_TREE_DEPTH=32) whose prefix leaves
+        // only 80 bytes before MAX_VIRTUAL_PATH_BYTES (4096).
+        let seg = "a".repeat(179);
+        let mut parent = format!("/{}", vec![seg.as_str(); 22].join("/"));
+        let target_parent_len = veil_crypto::MAX_VIRTUAL_PATH_BYTES - 80 - 1;
+        let rem = target_parent_len - parent.len() - 1;
+        parent.push('/');
+        parent.push_str(&"b".repeat(rem));
+        assert_eq!(parent.len(), target_parent_len);
+
+        let long_leaf = format!("{}.xlsx", "BudgetReport".repeat(5));
+        let original = format!("{parent}/{long_leaf}");
+        assert!(original.len() <= veil_crypto::MAX_VIRTUAL_PATH_BYTES);
+
+        let (copy1, name1) =
+            select_non_colliding_conflict_copy_path(&manifest, &original, now).unwrap();
+        assert!(
+            copy1.len() <= veil_crypto::MAX_VIRTUAL_PATH_BYTES,
+            "first conflict copy path exceeded MAX_VIRTUAL_PATH_BYTES: {}",
+            copy1.len()
+        );
+        assert!(
+            std::path::Path::new(&name1)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
+        );
+
+        // Collide copy1 so retry `-2` executes -> must still stay <= MAX_VIRTUAL_PATH_BYTES.
+        manifest
+            .record_entry(&copy1, OpaqueBlobName::random())
+            .unwrap();
+        let (copy2, name2) =
+            select_non_colliding_conflict_copy_path(&manifest, &original, now).unwrap();
+        assert!(
+            copy2.len() <= veil_crypto::MAX_VIRTUAL_PATH_BYTES,
+            "retry -2 conflict copy path exceeded MAX_VIRTUAL_PATH_BYTES: {}",
+            copy2.len()
+        );
+        assert!(name2.contains("-2)."));
+        assert!(
+            std::path::Path::new(&name2)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
+        );
+
+        // Parent path so close to 4096 that even the shortest conflict copy suffix + 1B stem
+        // cannot fit MUST fail closed up front with InvalidInput.
+        let mut tight_parent = format!("/{}", vec![seg.as_str(); 22].join("/"));
+        let tight_target = veil_crypto::MAX_VIRTUAL_PATH_BYTES - 16;
+        let tight_rem = tight_target - tight_parent.len() - 1;
+        tight_parent.push('/');
+        tight_parent.push_str(&"c".repeat(tight_rem));
+        let tight_original = format!("{tight_parent}/a.txt");
+        assert!(tight_original.len() <= veil_crypto::MAX_VIRTUAL_PATH_BYTES);
+
+        let err =
+            select_non_colliding_conflict_copy_path(&manifest, &tight_original, now).unwrap_err();
+        assert!(
+            matches!(err, DesktopError::InvalidInput(_)),
+            "expected InvalidInput when parent leaves insufficient bytes for conflict suffix, got {err:?}"
+        );
     }
 }

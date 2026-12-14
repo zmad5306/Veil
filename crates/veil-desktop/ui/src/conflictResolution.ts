@@ -21,6 +21,9 @@ import type {
 export const STORAGE_CONFLICT_BANNER_MESSAGE =
   "This document was changed elsewhere. Your local changes have been preserved.";
 
+export const RELOAD_MOUNT_FAILED_RECOVERY_MESSAGE =
+  "The latest saved version was loaded, but the document view could not reconnect. Choose Reload Latest to try again.";
+
 export const RELOAD_LATEST_CONFIRM_WARNING =
   "Your local unsaved changes will be discarded and replaced with the latest saved version.";
 
@@ -110,6 +113,12 @@ export function shouldAttachMarkdownContent(
 export interface StorageConflictBarOptions {
   busy: boolean;
   reloadConfirmOpen: boolean;
+  /**
+   * When true (e.g., Rust reload already replaced the live buffer and deleted `.vdraft`,
+   * but WebView event-listener attachment failed), hides Save as Copy and Overwrite and
+   * renders a reload-only recovery bar (`H-4`).
+   */
+  reloadOnly?: boolean;
   message?: string | null;
   actionError?: string | null;
   actionErrorRequiresKeyRefresh?: boolean;
@@ -144,75 +153,96 @@ export function renderStorageConflictBar(
   options: StorageConflictBarOptions,
 ): HTMLElement {
   const disabled = Boolean(options.busy);
+  const reloadOnly = Boolean(options.reloadOnly);
   const banner = createEl(
     "div",
     "editor-save-banner editor-save-banner-conflict conflict-resolution-bar",
   );
   banner.setAttribute("role", "alert");
   banner.setAttribute("data-editor-save-conflict", "true");
+  if (reloadOnly) {
+    banner.setAttribute("data-conflict-reload-only", "true");
+  }
 
   const topRow = createEl("div", "conflict-resolution-top");
+  const defaultMessage = reloadOnly
+    ? RELOAD_MOUNT_FAILED_RECOVERY_MESSAGE
+    : STORAGE_CONFLICT_BANNER_MESSAGE;
   const messageEl = createEl(
     "p",
     "conflict-resolution-message",
-    options.message?.trim() || STORAGE_CONFLICT_BANNER_MESSAGE,
+    options.message?.trim() || defaultMessage,
   );
   topRow.appendChild(messageEl);
 
   const actions = createEl("div", "conflict-resolution-actions");
 
-  const saveAsCopyBtn = createEl(
-    "button",
-    "btn btn-primary btn-sm",
-    "Save as Copy",
-  );
-  saveAsCopyBtn.type = "button";
-  saveAsCopyBtn.disabled = disabled;
-  saveAsCopyBtn.setAttribute("data-conflict-action", "save-as-copy");
-  saveAsCopyBtn.addEventListener("click", () => {
-    if (disabled) {
-      return;
-    }
-    options.onSaveAsCopy?.();
-  });
-  actions.appendChild(saveAsCopyBtn);
+  if (!reloadOnly) {
+    const saveAsCopyBtn = createEl(
+      "button",
+      "btn btn-primary btn-sm",
+      "Save as Copy",
+    );
+    saveAsCopyBtn.type = "button";
+    saveAsCopyBtn.disabled = disabled;
+    saveAsCopyBtn.setAttribute("data-conflict-action", "save-as-copy");
+    saveAsCopyBtn.addEventListener("click", () => {
+      if (disabled) {
+        return;
+      }
+      options.onSaveAsCopy?.();
+    });
+    actions.appendChild(saveAsCopyBtn);
+  }
 
   const reloadLatestBtn = createEl(
     "button",
-    "btn btn-secondary btn-sm",
+    reloadOnly ? "btn btn-primary btn-sm" : "btn btn-secondary btn-sm",
     "Reload Latest",
   );
   reloadLatestBtn.type = "button";
   reloadLatestBtn.disabled = disabled;
   reloadLatestBtn.setAttribute("data-conflict-action", "reload-latest");
-  reloadLatestBtn.setAttribute(
-    "aria-expanded",
-    options.reloadConfirmOpen ? "true" : "false",
-  );
+  if (!reloadOnly) {
+    reloadLatestBtn.setAttribute(
+      "aria-expanded",
+      options.reloadConfirmOpen ? "true" : "false",
+    );
+  }
   reloadLatestBtn.addEventListener("click", () => {
     if (disabled) {
       return;
     }
-    options.onToggleReloadConfirm?.(!options.reloadConfirmOpen);
+    if (reloadOnly) {
+      options.onConfirmReloadLatest?.();
+    } else {
+      options.onToggleReloadConfirm?.(!options.reloadConfirmOpen);
+    }
   });
   actions.appendChild(reloadLatestBtn);
 
-  const overwriteBtn = createEl("button", "btn btn-danger btn-sm", "Overwrite");
-  overwriteBtn.type = "button";
-  overwriteBtn.disabled = disabled;
-  overwriteBtn.setAttribute("data-conflict-action", "overwrite");
-  overwriteBtn.addEventListener("click", () => {
-    if (disabled) {
-      return;
-    }
-    options.onRequestOverwrite?.();
-  });
-  actions.appendChild(overwriteBtn);
+  if (!reloadOnly) {
+    const overwriteBtn = createEl(
+      "button",
+      "btn btn-danger btn-sm",
+      "Overwrite",
+    );
+    overwriteBtn.type = "button";
+    overwriteBtn.disabled = disabled;
+    overwriteBtn.setAttribute("data-conflict-action", "overwrite");
+    overwriteBtn.addEventListener("click", () => {
+      if (disabled) {
+        return;
+      }
+      options.onRequestOverwrite?.();
+    });
+    actions.appendChild(overwriteBtn);
+  }
 
   topRow.appendChild(actions);
   banner.appendChild(topRow);
 
-  if (options.reloadConfirmOpen) {
+  if (!reloadOnly && options.reloadConfirmOpen) {
     const confirmBox = createEl("div", "conflict-reload-confirm");
     confirmBox.setAttribute("role", "alert");
     confirmBox.setAttribute("data-conflict-reload-confirm", "true");

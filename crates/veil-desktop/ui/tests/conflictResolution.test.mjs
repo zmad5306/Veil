@@ -23,6 +23,7 @@ import {
   OVERWRITE_CONFLICT_RACED_MESSAGE,
   OverwriteConflictConfirmModalController,
   RELOAD_LATEST_CONFIRM_WARNING,
+  RELOAD_MOUNT_FAILED_RECOVERY_MESSAGE,
   renderStorageConflictBar,
   resolveAutosaveEditorKind,
   shouldAttachMarkdownContent,
@@ -2114,6 +2115,16 @@ test("[#193] Regression 4: LokEditorController real applyReloadedDocument() fail
       true,
       "conflict state must remain intact on non-watermark mid-open reload failure",
     );
+    assert.equal(
+      lok.isSessionMountFailed(),
+      true,
+      "sessionMountFailed must be exposed when listener attachment fails",
+    );
+    assert.equal(
+      lok.isDocumentDirty(),
+      false,
+      "dirty must be false because Rust already replaced the worker buffer",
+    );
     assert.ok(
       lok.getActiveDocument(),
       "activeDocument metadata must stay present for retryable conflict bar",
@@ -2134,15 +2145,28 @@ test("[#193] Regression 4: LokEditorController real applyReloadedDocument() fail
     assert.equal(await lok.saveDocumentAsync(false), false);
     assert.equal(saveCalls, 0);
 
-    // Retryable Reload Latest flow inside the conflict banner still works
+    // H-4: Save as Copy and Overwrite MUST be hidden on sessionMountFailed, copy must NOT
+    // claim local changes were preserved, and Reload Latest directly retries reload.
+    assert.equal(
+      lok.getElement().querySelector('[data-conflict-action="save-as-copy"]'),
+      null,
+      "Save as Copy must be hidden on sessionMountFailed",
+    );
+    assert.equal(
+      lok.getElement().querySelector('[data-conflict-action="overwrite"]'),
+      null,
+      "Overwrite must be hidden on sessionMountFailed",
+    );
+    const msgEl = lok.getElement().querySelector(".conflict-resolution-message");
+    assert.ok(msgEl && msgEl.textContent.includes(RELOAD_MOUNT_FAILED_RECOVERY_MESSAGE));
+    assert.equal(
+      msgEl.textContent.includes("Your local changes have been preserved"),
+      false,
+      "sessionMountFailed must not falsely claim local changes were preserved",
+    );
     const reloadBtn = lok.getElement().querySelector('[data-conflict-action="reload-latest"]');
     assert.equal(reloadBtn.disabled, false);
     reloadBtn.click();
-    const confirmReloadBtn = lok
-      .getElement()
-      .querySelector('[data-conflict-action="confirm-reload-latest"]');
-    assert.ok(confirmReloadBtn);
-    confirmReloadBtn.click();
     assert.equal(reloadConfirmClicks, 1);
 
     // 2. While openingBusy === true during retry applyReloadedDocument, Save controls stay disabled
@@ -3606,6 +3630,230 @@ test("[#193] Regression 11: main.ts handleDocumentFullSaveCompleted preserves st
     env.restore();
   }
 });
+
+test("[#193] Round-1 UI regressions: H-3/H-4/H-5/M-6/M-7 main.ts wiring and reloadOnly conflict bar", () => {
+  const env = createMockDomEnv();
+  try {
+    // 1. H-4: renderStorageConflictBar({ reloadOnly: true }) hides Save as Copy & Overwrite
+    let copyClicks = 0;
+    let overwriteClicks = 0;
+    let reloadClicks = 0;
+    const bar = renderStorageConflictBar({
+      busy: false,
+      reloadConfirmOpen: true,
+      reloadOnly: true,
+      onSaveAsCopy: () => {
+        copyClicks += 1;
+      },
+      onRequestOverwrite: () => {
+        overwriteClicks += 1;
+      },
+      onConfirmReloadLatest: () => {
+        reloadClicks += 1;
+      },
+    });
+    assert.equal(bar.getAttribute("data-conflict-reload-only"), "true");
+    assert.equal(bar.querySelector('[data-conflict-action="save-as-copy"]'), null);
+    assert.equal(bar.querySelector('[data-conflict-action="overwrite"]'), null);
+    assert.equal(bar.querySelector('[data-conflict-reload-confirm="true"]'), null);
+    assert.ok(
+      bar
+        .querySelector(".conflict-resolution-message")
+        .textContent.includes(RELOAD_MOUNT_FAILED_RECOVERY_MESSAGE),
+    );
+    bar.querySelector('[data-conflict-action="reload-latest"]').click();
+    assert.equal(reloadClicks, 1);
+    assert.equal(copyClicks, 0);
+    assert.equal(overwriteClicks, 0);
+
+    // 2. Static verification of main.ts Round-1 invariants (H-3, H-4, H-5, M-6, M-7, opened check)
+    const mainSrc = fs.readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8");
+    const restoreFn = mainSrc.slice(
+      mainSrc.indexOf("async function executeRestoreTabDraft("),
+      mainSrc.indexOf("async function handleDiscardTabDraft("),
+    );
+    const discardFn = mainSrc.slice(
+      mainSrc.indexOf("async function handleDiscardTabDraft("),
+      mainSrc.indexOf("function setTabConflictState("),
+    );
+    const copyFn = mainSrc.slice(
+      mainSrc.indexOf("async function handleConflictSaveAsCopy("),
+      mainSrc.indexOf("async function handleConflictReloadLatest("),
+    );
+    const reloadFn = mainSrc.slice(
+      mainSrc.indexOf("async function handleConflictReloadLatest("),
+      mainSrc.indexOf("function handleConflictRequestOverwrite("),
+    );
+    const overwriteFn = mainSrc.slice(
+      mainSrc.indexOf("async function executeForceOverwrite("),
+      mainSrc.indexOf("async function handleRecoverDraftFromHub("),
+    );
+
+    // M-6: restore & discard guard against inFlightConflictResolutions and discard preserves conflict pause
+    assert.ok(restoreFn.includes("inFlightConflictResolutions.has(docId)"));
+    assert.ok(discardFn.includes("inFlightConflictResolutions.has(docId)"));
+    assert.ok(discardFn.includes("draftAutosave.setConflictPaused(docId, true)"));
+
+    // H-5: flushPendingEdit failures are NOT swallowed in Save as Copy or Overwrite
+    assert.equal(copyFn.includes("flushPendingEdit().catch("), false);
+    assert.equal(overwriteFn.includes("flushPendingEdit().catch("), false);
+    assert.ok(copyFn.includes("await entry.controller.flushPendingEdit();"));
+    assert.ok(overwriteFn.includes("await entry.controller.flushPendingEdit();"));
+
+    // M-7 + Low polish: inFlightConflictResolutions released before tree refresh / handleOpenDocument
+    // and const opened = await handleOpenDocument(...) checked
+    assert.ok(
+      copyFn.indexOf("inFlightConflictResolutions.delete(docId);") <
+        copyFn.indexOf("refreshWorkspaceTreeAfterKeyRefresh"),
+    );
+    assert.ok(copyFn.includes("const opened = await handleOpenDocument("));
+    assert.ok(copyFn.includes("if (\n        !opened &&"));
+
+    // H-3 + H-4 + M-7 in reload handler:
+    // - !wmGate.ok fail-closes surface and clears local draft if resp.draft_deleted
+    // - sessionMountFailed reconciles clean/draft state
+    // - inFlightConflictResolutions released before await refreshSnapshot
+    // - catch triggers void refreshSnapshot()
+    const wmFailBlock = reloadFn.slice(
+      reloadFn.indexOf("if (!wmGate.ok)"),
+      reloadFn.indexOf("const wmSpec = watermarkCoordinator.getSpec"),
+    );
+    assert.ok(wmFailBlock.includes("if (resp.draft_deleted)"));
+    assert.ok(wmFailBlock.includes("lockViewportFailClosed"));
+    assert.ok(wmFailBlock.includes("lockFailClosed"));
+    assert.ok(reloadFn.includes("entry.controller.isSessionMountFailed()"));
+    assert.ok(
+      reloadFn.indexOf("inFlightConflictResolutions.delete(docId);") <
+        reloadFn.indexOf("await refreshSnapshot("),
+    );
+    const reloadCatchBlock = reloadFn.slice(reloadFn.indexOf("} catch (err) {"));
+    assert.ok(reloadCatchBlock.includes("void refreshSnapshot();"));
+  } finally {
+    env.restore();
+  }
+});
+
+test("[#193] Round-1 UI regression: EditorViewportController disables body controls during conflictActionBusy and updates watermarkRequired on applyReloadedBuffer escalation", async () => {
+  const env = createMockDomEnv();
+  try {
+    const docId = "doc-basic-r1";
+    const viewport = new EditorViewportController();
+    let renderCalls = 0;
+
+    // Seed Basic editor open with watermarkRequired = false initially
+    const optionalSpec = {
+      ...sampleWatermarkSpec(docId),
+      watermark_required: false,
+      server_verified: false,
+    };
+    const initialBuf = {
+      document_session_id: docId,
+      workspace_id: "ws-1",
+      resource_id: "res-basic-r1",
+      virtual_path: "/Notes.txt",
+      original_filename: "Notes.txt",
+      format: "txt",
+      revision: 1,
+      dirty: true,
+      modified_at: "2026-12-14T00:00:00Z",
+      content: { format: "txt", text: "Local draft text" },
+      runtime: {
+        health: "running",
+        active_sessions: 1,
+        max_document_bytes: 1024 * 1024,
+        sandboxed: true,
+      },
+    };
+    const openedOk = await viewport.openRecoveredBuffer(
+      {
+        document: {
+          document_session_id: docId,
+          workspace_id: "ws-1",
+          resource_id: "res-basic-r1",
+          opaque_blob_id: "blob-1",
+          key_version: 1,
+          document_version: 1,
+          original_filename: "Notes.txt",
+          virtual_path: "/Notes.txt",
+          mime_hint: "text/plain",
+          access_mode: "editable",
+          watermark_required: false,
+        },
+        buffer: initialBuf,
+        watermark_spec: optionalSpec,
+      },
+      () => {
+        renderCalls += 1;
+      },
+      { watermarkRequired: false },
+    );
+    assert.equal(openedOk, true);
+
+    const card = viewport.renderCard(false, () => {
+      renderCalls += 1;
+    });
+    const textarea = card.querySelector("textarea");
+    const applyBtn = Array.from(card.querySelectorAll("button")).find((b) =>
+      b.textContent.includes("Apply Changes"),
+    );
+    assert.ok(textarea, "Basic editor textarea should be rendered");
+    assert.ok(applyBtn, "Basic editor Apply Changes button should be rendered");
+
+    // Type unsaved text, trigger conflict busy -> body controls must disable WITHOUT wiping textarea
+    textarea.value = "User typed text in flight";
+    viewport.setConflictState(STORAGE_CONFLICT_BANNER_MESSAGE);
+    viewport.setConflictActionBusy(true);
+    assert.equal(textarea.disabled, true, "textarea must disable while conflictActionBusy");
+    assert.equal(applyBtn.disabled, true, "body Apply button must disable while conflictActionBusy");
+    assert.equal(
+      textarea.value,
+      "User typed text in flight",
+      "disabling body controls must preserve unsaved textarea value",
+    );
+
+    viewport.setConflictActionBusy(false);
+    assert.equal(textarea.disabled, false, "textarea must re-enable after conflictActionBusy");
+    assert.equal(applyBtn.disabled, false, "body Apply button must re-enable after conflictActionBusy");
+
+    // Escalate watermark_required from false -> true via applyReloadedBuffer with verified spec
+    const escalatedVerifiedSpec = {
+      ...sampleWatermarkSpec(docId),
+      watermark_required: true,
+      server_verified: true,
+    };
+    const escalatedApplied = viewport.applyReloadedBuffer(
+      { ...initialBuf, revision: 2, dirty: false },
+      () => {
+        renderCalls += 1;
+      },
+      { watermarkSpec: escalatedVerifiedSpec },
+    );
+    assert.equal(escalatedApplied, true);
+
+    // Subsequent reload with unverified spec MUST now fail closed because state.watermarkRequired updated to true
+    const unverifiedSpec = {
+      ...sampleWatermarkSpec(docId),
+      watermark_required: true,
+      server_verified: false,
+    };
+    const blockedReload = viewport.applyReloadedBuffer(
+      { ...initialBuf, revision: 3, dirty: false },
+      () => {
+        renderCalls += 1;
+      },
+      { watermarkSpec: unverifiedSpec },
+    );
+    assert.equal(
+      blockedReload,
+      false,
+      "escalated watermarkRequired must fail closed if a subsequent reload lacks server verification",
+    );
+    assert.ok(renderCalls > 0);
+  } finally {
+    env.restore();
+  }
+});
+
 
 
 

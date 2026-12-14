@@ -29,6 +29,7 @@ import {
   type OpenDocumentSessionDto,
 } from "./ipc.ts";
 import {
+  RELOAD_MOUNT_FAILED_RECOVERY_MESSAGE,
   renderStorageConflictBar,
   STORAGE_CONFLICT_BANNER_MESSAGE,
 } from "./conflictResolution.ts";
@@ -648,6 +649,10 @@ export class LokEditorController {
     return this.watermarkTamperLocked;
   }
 
+  isSessionMountFailed(): boolean {
+    return this.sessionMountFailed;
+  }
+
   /**
    * Displays the graceful non-blocking LibreOffice setup notice banner when LibreOffice
    * is not installed on the host, offering an explicit pure-Rust fallback action.
@@ -835,7 +840,6 @@ export class LokEditorController {
       options?.preserveConflictOnNonWatermarkFailure,
     );
     const prevConflictActive = this.conflictActive;
-    const prevConflictMessage = this.conflictMessage;
     const prevConflictActionBusy = this.conflictActionBusy;
     const prevConflictError = this.conflictError;
     const prevConflictErrorRequiresKeyRefresh =
@@ -980,10 +984,13 @@ export class LokEditorController {
             this.ribbon.scrubAllInputs();
             this.ribbon.setDisabled(true);
             setHidden(this.stageFrameEl, true);
+            this.isDirty = false;
+            this.updateDirtyBadge();
+            this.setDraftStatus(null);
+            this.opts.onDirtyChanged?.(docId, false);
             this.sessionMountFailed = true;
             this.conflictActive = true;
-            this.conflictMessage =
-              prevConflictMessage ?? STORAGE_CONFLICT_BANNER_MESSAGE;
+            this.conflictMessage = RELOAD_MOUNT_FAILED_RECOVERY_MESSAGE;
             this.conflictReloadConfirmOpen = false;
             this.conflictActionBusy = prevConflictActionBusy;
             this.conflictError = prevConflictError;
@@ -1785,12 +1792,17 @@ export class LokEditorController {
     const bar = renderStorageConflictBar({
       busy: disabled,
       reloadConfirmOpen: this.conflictReloadConfirmOpen,
-      message: this.conflictMessage ?? STORAGE_CONFLICT_BANNER_MESSAGE,
+      reloadOnly: this.sessionMountFailed,
+      message:
+        this.conflictMessage ??
+        (this.sessionMountFailed
+          ? RELOAD_MOUNT_FAILED_RECOVERY_MESSAGE
+          : STORAGE_CONFLICT_BANNER_MESSAGE),
       actionError: this.conflictError,
       actionErrorRequiresKeyRefresh: this.conflictErrorRequiresKeyRefresh,
       canRefreshWorkspaceKeys: this.opts.canRefreshWorkspaceKeys?.() === true,
       onSaveAsCopy: () => {
-        if (this.isBusy()) {
+        if (this.isBusy() || this.sessionMountFailed) {
           return;
         }
         if (this.conflictReloadConfirmOpen) {
@@ -1821,7 +1833,7 @@ export class LokEditorController {
         void this.opts.onConflictReloadLatest?.(docId);
       },
       onRequestOverwrite: () => {
-        if (this.isBusy()) {
+        if (this.isBusy() || this.sessionMountFailed) {
           return;
         }
         if (this.conflictReloadConfirmOpen) {

@@ -1354,6 +1354,13 @@ impl SupervisorCmd {
         };
         base.saturating_add(extra)
     }
+
+    fn is_droppable_on_reload(&self) -> bool {
+        matches!(
+            self,
+            Self::RenderTile { .. } | Self::RenderPartPreview { .. } | Self::PollEvents { .. }
+        )
+    }
 }
 
 struct SupervisorCommandQueueInner {
@@ -1413,8 +1420,8 @@ impl SupervisorCommandQueue {
     }
 
     /// Enqueues a bounded `ReloadDocument` payload (up to [`MAX_DOCUMENT_BYTES`]) while
-    /// preserving queue-depth limits and allowing a single large document reload when no
-    /// other oversized reload is queued.
+    /// preserving queue-depth limits and dropping stale non-mutating render/poll commands
+    /// superseded by the full document reload (`H-3`).
     fn try_enqueue_reload(&self, cmd: SupervisorCmd) -> Result<(), DesktopError> {
         let cmd_bytes = cmd.estimated_bytes();
         if cmd_bytes > MAX_DOCUMENT_BYTES.saturating_add(core::mem::size_of::<SupervisorCmd>()) {
@@ -1428,6 +1435,21 @@ impl SupervisorCommandQueue {
             return Err(DesktopError::Runtime(
                 "LOK worker supervisor channel is closed".to_owned(),
             ));
+        }
+        // Drop obsolete non-mutating render/poll commands so normal tile rendering cannot
+        // spuriously starve or abort a live document reload.
+        if guard
+            .queue
+            .iter()
+            .any(|(queued, _)| queued.is_droppable_on_reload())
+        {
+            guard
+                .queue
+                .retain(|(queued, _)| !queued.is_droppable_on_reload());
+            guard.queued_bytes = guard
+                .queue
+                .iter()
+                .fold(0usize, |acc, (_, b)| acc.saturating_add(*b));
         }
         if guard.queue.len() >= self.max_commands
             || (guard.queued_bytes > 0
@@ -4927,22 +4949,9 @@ impl LokBridgeManager {
             reply: reply_tx,
         })?;
 
-        let export_timeout = self.config().io_timeout;
-        let saved_bytes = match tokio::time::timeout(export_timeout, reply_rx).await {
-            Ok(Ok(Ok(bytes))) => bytes,
-            Ok(Ok(Err(err))) => return Err(err),
-            Ok(Err(_)) => {
-                return Err(DesktopError::Runtime(
-                    "LOK worker terminated during live document export".to_owned(),
-                ));
-            }
-            Err(_) => {
-                return Err(DesktopError::Runtime(format!(
-                    "LOK worker timed out during live document export after {}ms",
-                    export_timeout.as_millis()
-                )));
-            }
-        };
+        let saved_bytes = self
+            .await_live_export_reply(document_session_id, checked.token.session_epoch, reply_rx)
+            .await?;
 
         let _ = self.verify_post_op_and_emit_events(
             state,
@@ -4950,6 +4959,12 @@ impl LokBridgeManager {
             checked.token,
             Vec::new(),
         )?;
+
+        if saved_bytes.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "LibreOfficeKit live export returned empty document bytes".to_owned(),
+            ));
+        }
 
         if saved_bytes.len() > MAX_DOCUMENT_BYTES {
             return Err(DesktopError::InvalidInput(format!(
@@ -4969,6 +4984,46 @@ impl LokBridgeManager {
             session_epoch: checked.token.session_epoch,
             owner_session_id: checked.token.owner_session_id,
         })
+    }
+
+    async fn await_live_export_reply(
+        &self,
+        document_session_id: Uuid,
+        session_epoch: u64,
+        reply_rx: oneshot::Receiver<Result<Zeroizing<Vec<u8>>, DesktopError>>,
+    ) -> Result<Zeroizing<Vec<u8>>, DesktopError> {
+        let export_timeout = self.config().io_timeout;
+        let saved_bytes = match tokio::time::timeout(export_timeout, reply_rx).await {
+            Ok(Ok(Ok(bytes))) => bytes,
+            Ok(Ok(Err(err))) => return Err(err),
+            Ok(Err(_)) => {
+                let _ = self.force_kill_document_if_epoch(
+                    document_session_id,
+                    session_epoch,
+                    "live_export_failed",
+                );
+                return Err(DesktopError::Runtime(
+                    "LOK worker terminated during live document export".to_owned(),
+                ));
+            }
+            Err(_) => {
+                let _ = self.force_kill_document_if_epoch(
+                    document_session_id,
+                    session_epoch,
+                    "live_export_failed",
+                );
+                return Err(DesktopError::Runtime(format!(
+                    "LOK worker timed out during live document export after {}ms",
+                    export_timeout.as_millis()
+                )));
+            }
+        };
+        if saved_bytes.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "LibreOfficeKit live export returned empty document bytes".to_owned(),
+            ));
+        }
+        Ok(saved_bytes)
     }
 
     /// Marks an active `LibreOfficeKit` session clean (`dirty = false`) and updates its
@@ -5030,7 +5085,7 @@ impl LokBridgeManager {
 
     /// Reloads freshly fetched live server document bytes in-place into an already-open sandboxed
     /// `veil-lok-worker` via `SupervisorCmd::ReloadDocument`, marking the session `dirty = false`,
-    /// updating `base_plaintext_sha256`, and bumping `edit_revision`.
+    /// updating `base_plaintext_sha256`, and bumping `edit_revision` and `session_epoch`.
     ///
     /// Pre-validates OOXML bytes strictly BEFORE touching the live worker and deterministically
     /// reaps the worker via [`Self::force_kill_document`] on ANY failure or continuity loss so
@@ -5148,13 +5203,18 @@ impl LokBridgeManager {
             self.mark_document_dirty(checked.token);
         } else {
             let mut guard = lock_unpoisoned(&self.inner);
+            let next_epoch = guard.next_session_epoch.wrapping_add(1);
             if let Some(session) = guard.sessions.get_mut(&document_session_id)
                 && session.session_epoch == checked.token.session_epoch
                 && session.owner_session_id == checked.token.owner_session_id
             {
+                // Bump `session_epoch` so any in-flight `PostKey` / `PollEvents` checked out
+                // before the live reload cannot mark the freshly reloaded session dirty.
+                session.session_epoch = next_epoch;
                 session.base_plaintext_sha256 = reloaded_sha256;
                 session.dirty = false;
                 session.edit_revision = session.edit_revision.saturating_add(1);
+                guard.next_session_epoch = next_epoch;
             }
         }
 
@@ -5179,15 +5239,28 @@ impl LokBridgeManager {
         } else {
             "LOK worker terminated during live reload"
         };
-        match reply_rx.await {
-            Ok(Ok(ok)) => Ok(ok),
-            Ok(Err(err)) => {
+        let reload_timeout = self.config().io_timeout;
+        match tokio::time::timeout(reload_timeout, reply_rx).await {
+            Ok(Ok(Ok(ok))) => Ok(ok),
+            Ok(Ok(Err(err))) => {
                 let _ = self.force_kill_document(document_session_id, fail_reason);
                 Err(err)
             }
-            Err(_) => {
+            Ok(Err(_)) => {
                 let _ = self.force_kill_document(document_session_id, fail_reason);
                 Err(DesktopError::Runtime(terminated_msg.to_owned()))
+            }
+            Err(_) => {
+                let _ = self.force_kill_document(document_session_id, fail_reason);
+                let kind = if mark_dirty {
+                    "draft reload"
+                } else {
+                    "live reload"
+                };
+                Err(DesktopError::Runtime(format!(
+                    "LOK worker timed out during {kind} after {}ms",
+                    reload_timeout.as_millis()
+                )))
             }
         }
     }
@@ -6905,5 +6978,200 @@ mod tests {
                 "H-5: failed reload MUST purge worker_purge_registry"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn live_export_crash_and_timeout_reap_active_lok_session_and_reject_zero_bytes() {
+        let posture = Arc::new(SandboxPostureManager::new(
+            crate::sandbox_posture::SandboxSecurityConfig::default(),
+        ));
+        let mgr = LokBridgeManager::with_config(
+            LokBridgeConfig {
+                io_timeout: Duration::from_millis(50),
+                ..LokBridgeConfig::default()
+            },
+            posture,
+        );
+
+        // 1. Worker crash (dropped reply sender) and timeout MUST deterministically reap the
+        //    ActiveLokSession and purge worker_purge_registry (H-2).
+        for simulate_timeout in [false, true] {
+            let doc_id = Uuid::new_v4();
+            let owner_sid = Uuid::new_v4();
+            let worker_purge_registry = PurgeRegistry::new();
+            let secret_handle = worker_purge_registry.register_secret(
+                SecretBuffer::with_policy(b"export-worker-secret", MemoryLockPolicy::NoLock)
+                    .unwrap(),
+            );
+            let supervisor_exited = Arc::new((Mutex::new(false), Condvar::new()));
+            let supervisor_exited_bg = Arc::clone(&supervisor_exited);
+            let cmd_queue = SupervisorCommandQueue::new(16, 1024 * 1024);
+            let cmd_queue_bg = cmd_queue.clone();
+            let join_handle = std::thread::spawn(move || {
+                while cmd_queue_bg.recv_next().is_some() {}
+                let (lock, cvar) = &*supervisor_exited_bg;
+                *lock_unpoisoned(lock) = true;
+                cvar.notify_all();
+            });
+            let active = Arc::new(AtomicBool::new(true));
+            lock_unpoisoned(&mgr.inner).sessions.insert(
+                doc_id,
+                ActiveLokSession {
+                    document_session_id: doc_id,
+                    owner_session_id: owner_sid,
+                    format: LokDocumentFormat::Xlsx,
+                    session_epoch: 7,
+                    sandbox_tier: SandboxConfinementTier::OsPipeOnly,
+                    worker_pid: None,
+                    worker_purge_registry,
+                    host_scratch_lease: None,
+                    supervisor_exited,
+                    cmd_queue,
+                    join_handle: Some(join_handle),
+                    active: Arc::clone(&active),
+                    terminated: false,
+                    dirty: true,
+                    edit_revision: 1,
+                    base_plaintext_sha256: [0u8; 32],
+                },
+            );
+
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let _held_tx = if simulate_timeout {
+                Some(reply_tx)
+            } else {
+                drop(reply_tx);
+                None
+            };
+
+            let err = mgr
+                .await_live_export_reply(doc_id, 7, reply_rx)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, DesktopError::Runtime(_)));
+            if simulate_timeout {
+                assert!(
+                    err.to_string()
+                        .contains("timed out during live document export")
+                );
+            } else {
+                assert!(
+                    err.to_string()
+                        .contains("terminated during live document export")
+                );
+            }
+            assert!(
+                !mgr.is_document_active(doc_id),
+                "H-2: failed live export must reap ActiveLokSession"
+            );
+            assert_eq!(mgr.session_count(), 0);
+            assert!(!active.load(Ordering::SeqCst));
+            assert!(
+                secret_handle.is_purged(),
+                "H-2: failed live export must purge worker_purge_registry"
+            );
+        }
+
+        // 2. Zero-byte export MUST fail closed with InvalidInput.
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _ = reply_tx.send(Ok(Zeroizing::new(Vec::new())));
+        let zero_err = mgr
+            .await_live_export_reply(Uuid::new_v4(), 1, reply_rx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(zero_err, DesktopError::InvalidInput(_)),
+            "H-2: 0-byte export must fail closed with InvalidInput, got {zero_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn await_reload_reply_times_out_and_reaps_active_lok_session() {
+        let posture = Arc::new(SandboxPostureManager::new(
+            crate::sandbox_posture::SandboxSecurityConfig::default(),
+        ));
+        let mgr = LokBridgeManager::with_config(
+            LokBridgeConfig {
+                io_timeout: Duration::from_millis(50),
+                ..LokBridgeConfig::default()
+            },
+            posture,
+        );
+        let doc_id = Uuid::new_v4();
+        let owner_sid = Uuid::new_v4();
+        let worker_purge_registry = PurgeRegistry::new();
+        let secret_handle = worker_purge_registry.register_secret(
+            SecretBuffer::with_policy(b"reload-timeout-secret", MemoryLockPolicy::NoLock).unwrap(),
+        );
+        let supervisor_exited = Arc::new((Mutex::new(false), Condvar::new()));
+        let supervisor_exited_bg = Arc::clone(&supervisor_exited);
+        let cmd_queue = SupervisorCommandQueue::new(16, 1024 * 1024);
+        let cmd_queue_bg = cmd_queue.clone();
+        let join_handle = std::thread::spawn(move || {
+            while cmd_queue_bg.recv_next().is_some() {}
+            let (lock, cvar) = &*supervisor_exited_bg;
+            *lock_unpoisoned(lock) = true;
+            cvar.notify_all();
+        });
+        let active = Arc::new(AtomicBool::new(true));
+        lock_unpoisoned(&mgr.inner).sessions.insert(
+            doc_id,
+            ActiveLokSession {
+                document_session_id: doc_id,
+                owner_session_id: owner_sid,
+                format: LokDocumentFormat::Docx,
+                session_epoch: 1,
+                sandbox_tier: SandboxConfinementTier::OsPipeOnly,
+                worker_pid: None,
+                worker_purge_registry,
+                host_scratch_lease: None,
+                supervisor_exited,
+                cmd_queue,
+                join_handle: Some(join_handle),
+                active: Arc::clone(&active),
+                terminated: false,
+                dirty: true,
+                edit_revision: 0,
+                base_plaintext_sha256: [0u8; 32],
+            },
+        );
+
+        let (_held_tx, reply_rx) = oneshot::channel();
+        let err = mgr
+            .await_reload_reply(doc_id, reply_rx, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DesktopError::Runtime(_)));
+        assert!(err.to_string().contains("timed out during live reload"));
+        assert!(!mgr.is_document_active(doc_id));
+        assert_eq!(mgr.session_count(), 0);
+        assert!(secret_handle.is_purged());
+    }
+
+    #[test]
+    fn try_enqueue_reload_drops_stale_non_mutating_render_and_poll_commands() {
+        let q = SupervisorCommandQueue::new(2, 2048);
+        let (tx1, _rx1) = oneshot::channel();
+        let (tx2, _rx2) = oneshot::channel();
+        q.try_enqueue(SupervisorCmd::PollEvents { reply: tx1 })
+            .unwrap();
+        q.try_enqueue(SupervisorCmd::RenderPartPreview {
+            part: 0,
+            max_width_px: 256,
+            max_height_px: 256,
+            reply: tx2,
+        })
+        .unwrap();
+
+        // Queue is completely full of stale non-mutating render/poll commands, and the
+        // reload payload exceeds `max_bytes` (2048); `try_enqueue_reload` MUST drop the
+        // stale render/poll commands and enqueue the reload cleanly (`H-3`).
+        let (reload_tx, _reload_rx) = oneshot::channel();
+        q.try_enqueue_reload(SupervisorCmd::ReloadDocument {
+            format: LokDocumentFormat::Docx,
+            bytes: Zeroizing::new(vec![0x50; 4096]),
+            reply: reload_tx,
+        })
+        .expect("try_enqueue_reload must drop stale render/poll commands instead of failing busy");
     }
 }

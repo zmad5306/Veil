@@ -475,7 +475,49 @@ export class EditorViewportController {
   setConflictActionBusy(busy: boolean, onRender?: () => void): void {
     this.saveControls.setConflictActionBusy(busy, () => {
       this.rerenderSaveControlsIfMounted(onRender);
+      this.syncBodyControlsDisabled();
     });
+  }
+
+  private syncBodyControlsDisabled(): void {
+    const bodyDisabled =
+      Boolean(this.lastSaveBarContext?.parentBusy) ||
+      this.state.busy ||
+      this.saveControls.isBusy() ||
+      this.state.watermarkTamperLocked ||
+      this.state.watermarkBlockedDocId !== null ||
+      this.state.watermarkError !== null;
+    for (const input of this.liveInputElements) {
+      input.disabled = bodyDisabled;
+    }
+    const disableInteractiveDescendants = (root: HTMLElement | null): void => {
+      if (!root) {
+        return;
+      }
+      const children = Array.from(root.children ?? []) as HTMLElement[];
+      for (const child of children) {
+        if (child === this.saveControlsHostEl) {
+          continue;
+        }
+        const tag = (child.tagName ?? "").toUpperCase();
+        if (
+          tag === "BUTTON" ||
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT"
+        ) {
+          (
+            child as
+              | HTMLButtonElement
+              | HTMLInputElement
+              | HTMLTextAreaElement
+              | HTMLSelectElement
+          ).disabled = bodyDisabled;
+        }
+        disableInteractiveDescendants(child);
+      }
+    };
+    disableInteractiveDescendants(this.activeSurfaceEl);
   }
 
   setConflictError(
@@ -491,6 +533,7 @@ export class EditorViewportController {
   clearConflict(notice?: string | null, onRender?: () => void): void {
     this.saveControls.clearConflict(notice, () => {
       this.rerenderSaveControlsIfMounted(onRender);
+      this.syncBodyControlsDisabled();
     });
   }
 
@@ -524,12 +567,16 @@ export class EditorViewportController {
       dirty: options.dirty,
     };
     if (options.watermarkSpec) {
+      const effectiveWatermarkRequired =
+        this.state.watermarkRequired ||
+        options.watermarkSpec.watermark_required;
       const violation = validateWatermarkSpecForEditor(
         options.watermarkSpec,
         nextBuffer.document_session_id,
-        this.state.watermarkRequired,
+        effectiveWatermarkRequired,
       );
       if (violation) {
+        this.state.watermarkRequired = effectiveWatermarkRequired;
         this.state.watermarkBlockedDocId = nextBuffer.document_session_id;
         this.lockViewportFailClosed(nextBuffer.document_session_id, violation);
         onRender();
@@ -546,6 +593,7 @@ export class EditorViewportController {
           return false;
         }
       }
+      this.state.watermarkRequired = options.watermarkSpec.watermark_required;
       this.state.watermarkSpec = options.watermarkSpec;
       this.state.watermarkError = null;
       this.state.watermarkBlockedDocId = null;
