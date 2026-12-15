@@ -22,6 +22,10 @@ import {
 import type { CapabilityAccessMode } from "./ipc.ts";
 import type { ToastTone } from "./jitAuth.ts";
 import { attachDialogFocusTrap } from "./draftAutosave.ts";
+import {
+  formatEditAnywayHeaderNotice,
+  formatReadOnlyHeaderNotice,
+} from "./editLeaseModal.ts";
 
 export const FILES_TAB_ID = "files" as const;
 
@@ -32,6 +36,11 @@ export type SplitRatioPercent = (typeof SPLIT_RATIO_STEPS)[number];
 export type SplitRatioClass = `split-ratio-${SplitRatioPercent}`;
 
 export const DOC_ZOOM_OPTIONS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] as const;
+
+export interface TabEditLeasePresence {
+  holderLabel: string;
+  mode: "edit_anyway" | "read_only";
+}
 
 export interface DocumentTabDescriptor {
   tabId: string;
@@ -46,6 +55,8 @@ export interface DocumentTabDescriptor {
   accessMode: CapabilityAccessMode;
   dirty: boolean;
   hasLocalDraft?: boolean;
+  openedReadOnly?: boolean;
+  editLeasePresence?: TabEditLeasePresence | null;
   zoom: number;
   statusSummary: string;
   watermarkVerified: boolean;
@@ -97,6 +108,7 @@ export type TabShortcutAction =
 export interface DocTabPaneRefs {
   paneEl: HTMLElement;
   headerEl: HTMLElement;
+  presenceBannerHostEl: HTMLElement;
   recoveryBannerHostEl: HTMLElement;
   iconWrapEl?: HTMLElement;
   titleEl: HTMLElement;
@@ -531,6 +543,10 @@ export class TabWorkspaceManager {
       this.tabPaneRefs.delete(oldTabId);
       refs.headerEl.setAttribute("data-doc-tab-header", newDocumentSessionId);
       refs.dirtyBadgeEl.setAttribute("data-tab-dirty-badge", newDocumentSessionId);
+      refs.presenceBannerHostEl.setAttribute(
+        "data-doc-tab-presence-host",
+        newDocumentSessionId,
+      );
       refs.recoveryBannerHostEl.setAttribute(
         "data-doc-tab-recovery-host",
         newDocumentSessionId,
@@ -706,6 +722,11 @@ export class TabWorkspaceManager {
     headerEl.appendChild(rightGroup);
     paneEl.appendChild(headerEl);
 
+    // 1a. Per-Document Concurrent Editing Presence Host (strictly outside #44 watermark hosts)
+    const presenceBannerHostEl = el("div", "doc-tab-presence-host");
+    presenceBannerHostEl.setAttribute("data-doc-tab-presence-host", desc.tabId);
+    paneEl.appendChild(presenceBannerHostEl);
+
     // 1b. Per-Document Local Draft Recovery Banner Host (strictly outside #44 watermark hosts)
     const recoveryBannerHostEl = el("div", "doc-tab-recovery-host");
     recoveryBannerHostEl.setAttribute("data-doc-tab-recovery-host", desc.tabId);
@@ -756,6 +777,7 @@ export class TabWorkspaceManager {
     const refs: DocTabPaneRefs = {
       paneEl,
       headerEl,
+      presenceBannerHostEl,
       recoveryBannerHostEl,
       iconWrapEl,
       titleEl,
@@ -796,18 +818,51 @@ export class TabWorkspaceManager {
       );
     }
 
+    const clearReadOnlyAttr = (): void => {
+      if (typeof refs.paneEl.removeAttribute === "function") {
+        refs.paneEl.removeAttribute("data-tab-read-only");
+      }
+    };
     if (tab.accessMode === "view_only") {
-      refs.dirtyBadgeEl.textContent = "View only";
-      refs.dirtyBadgeEl.className = "doc-tab-badge doc-badge-view-only";
-      refs.dirtyBadgeEl.setAttribute("data-tab-dirty-state", "view_only");
+      if (tab.openedReadOnly || tab.kind !== "viewer") {
+        refs.dirtyBadgeEl.textContent = "Read-Only";
+        refs.dirtyBadgeEl.className = "doc-tab-badge doc-badge-read-only";
+        refs.dirtyBadgeEl.setAttribute("data-tab-dirty-state", "read_only");
+        refs.paneEl.setAttribute("data-tab-read-only", "true");
+      } else {
+        refs.dirtyBadgeEl.textContent = "View only";
+        refs.dirtyBadgeEl.className = "doc-tab-badge doc-badge-view-only";
+        refs.dirtyBadgeEl.setAttribute("data-tab-dirty-state", "view_only");
+        clearReadOnlyAttr();
+      }
     } else if (tab.dirty) {
       refs.dirtyBadgeEl.textContent = "Unsaved changes";
       refs.dirtyBadgeEl.className = "doc-tab-badge doc-badge-dirty";
       refs.dirtyBadgeEl.setAttribute("data-tab-dirty-state", "dirty");
+      clearReadOnlyAttr();
     } else {
       refs.dirtyBadgeEl.textContent = "Saved";
       refs.dirtyBadgeEl.className = "doc-tab-badge doc-badge-clean";
       refs.dirtyBadgeEl.setAttribute("data-tab-dirty-state", "clean");
+      clearReadOnlyAttr();
+    }
+
+    const presence = tab.editLeasePresence;
+    if (presence && presence.holderLabel.trim().length > 0) {
+      const modeClass =
+        presence.mode === "edit_anyway"
+          ? "doc-tab-presence-banner doc-tab-presence-edit-anyway"
+          : "doc-tab-presence-banner doc-tab-presence-read-only";
+      const message =
+        presence.mode === "edit_anyway"
+          ? formatEditAnywayHeaderNotice(presence.holderLabel)
+          : formatReadOnlyHeaderNotice(presence.holderLabel);
+      const strip = el("div", modeClass, message);
+      strip.setAttribute("role", "status");
+      strip.setAttribute("data-doc-tab-presence-mode", presence.mode);
+      refs.presenceBannerHostEl.replaceChildren(strip);
+    } else {
+      refs.presenceBannerHostEl.replaceChildren();
     }
 
     const pct = Math.round(tab.zoom * 100);
@@ -926,6 +981,8 @@ export class TabWorkspaceManager {
         DocumentTabDescriptor,
         | "dirty"
         | "hasLocalDraft"
+        | "openedReadOnly"
+        | "editLeasePresence"
         | "zoom"
         | "statusSummary"
         | "watermarkVerified"
@@ -1001,6 +1058,27 @@ export class TabWorkspaceManager {
     if (patch.mimeHint !== undefined && tab.mimeHint !== patch.mimeHint) {
       tab.mimeHint = patch.mimeHint;
       changed = true;
+    }
+    if (
+      patch.openedReadOnly !== undefined &&
+      Boolean(tab.openedReadOnly) !== patch.openedReadOnly
+    ) {
+      tab.openedReadOnly = patch.openedReadOnly;
+      changed = true;
+    }
+    if (patch.editLeasePresence !== undefined) {
+      const prev = tab.editLeasePresence ?? null;
+      const next = patch.editLeasePresence ?? null;
+      const samePresence =
+        prev === next ||
+        (prev !== null &&
+          next !== null &&
+          prev.holderLabel === next.holderLabel &&
+          prev.mode === next.mode);
+      if (!samePresence) {
+        tab.editLeasePresence = next;
+        changed = true;
+      }
     }
 
     if (!changed) {
@@ -1389,6 +1467,9 @@ export class TabWorkspaceManager {
 
     this.tabs.splice(index, 1);
     const refs = this.tabPaneRefs.get(tabId);
+    if (refs && typeof refs.presenceBannerHostEl.replaceChildren === "function") {
+      refs.presenceBannerHostEl.replaceChildren();
+    }
     if (refs && typeof refs.recoveryBannerHostEl.replaceChildren === "function") {
       refs.recoveryBannerHostEl.replaceChildren();
     }
@@ -1451,6 +1532,9 @@ export class TabWorkspaceManager {
     this.focusedPaneTabId = FILES_TAB_ID;
     this.tabs = [];
     for (const refs of this.tabPaneRefs.values()) {
+      if (typeof refs.presenceBannerHostEl.replaceChildren === "function") {
+        refs.presenceBannerHostEl.replaceChildren();
+      }
       if (typeof refs.recoveryBannerHostEl.replaceChildren === "function") {
         refs.recoveryBannerHostEl.replaceChildren();
       }

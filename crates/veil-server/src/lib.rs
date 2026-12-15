@@ -37,7 +37,8 @@ pub use capability::{
     MAX_CACHED_EXCHANGE_SESSIONS, SignedCapabilityClaim,
 };
 pub use config::{
-    Argon2Config, DEFAULT_DPOP_MAX_SKEW_SECS, MAX_DPOP_MAX_SKEW_SECS, MIN_DPOP_MAX_SKEW_SECS,
+    Argon2Config, DEFAULT_DPOP_MAX_SKEW_SECS, DEFAULT_EDIT_LEASE_RATE_LIMIT_MAX_REQUESTS,
+    DEFAULT_EDIT_LEASE_RATE_LIMIT_WINDOW_SECS, MAX_DPOP_MAX_SKEW_SECS, MIN_DPOP_MAX_SKEW_SECS,
     ServerConfig, TlsConfig,
 };
 pub use dpop::{
@@ -84,13 +85,15 @@ pub use signed_rosters::{
     WorkspaceAuthorityStatementInput, WorkspaceAuthorityStatementRecord,
 };
 pub use store::{
-    AccountDpopDeviceSummary, AtomicRoleAssignmentRequest, AtomicRoleRevocationRequest, AuditStore,
-    Clock, DEFAULT_DEVICE_LIST_LIMIT, DeviceListPage, IdentityStore, InMemoryAuditStore,
-    InMemoryIdentityStore, InMemoryKeyVaultStore, InMemoryPolicyStore, KeyVaultStore,
-    MAX_DEVICE_LIST_LIMIT, PasswordRotation, PolicyStore, PostgresAuditStore,
-    PostgresDpopNonceStore, PostgresExchangeSessionStore, PostgresIdentityStore,
-    PostgresKeyVaultStore, PostgresPolicyStore, SessionCreationLimits, SystemClock, TestClock,
-    TotpCommitOutcome,
+    AccountDpopDeviceSummary, AcquireEditLeaseResult, AtomicRoleAssignmentRequest,
+    AtomicRoleRevocationRequest, AuditStore, Clock, DEFAULT_DEVICE_LIST_LIMIT,
+    DEFAULT_EDIT_LEASE_LIST_LIMIT, DeviceListPage, DocumentEditLeaseRecord, EditLeaseView,
+    IdentityStore, InMemoryAuditStore, InMemoryIdentityStore, InMemoryKeyVaultStore,
+    InMemoryPolicyStore, KeyVaultStore, MAX_DEVICE_LIST_LIMIT, MAX_EDIT_LEASE_LIST_LIMIT,
+    PasswordRotation, PolicyStore, PostgresAuditStore, PostgresDpopNonceStore,
+    PostgresExchangeSessionStore, PostgresIdentityStore, PostgresKeyVaultStore,
+    PostgresPolicyStore, ReleaseEditLeaseResult, SessionCreationLimits, SystemClock, TestClock,
+    TotpCommitOutcome, WorkspaceEditLeaseList,
 };
 pub use totp::{
     EncryptedTotpSeed, StepUpAssertionResponse, StepUpClaims, TotpEnrollmentPayload,

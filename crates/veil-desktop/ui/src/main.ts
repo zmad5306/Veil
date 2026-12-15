@@ -1,4 +1,5 @@
 import {
+  acquireDocumentEditLease,
   approvePairedDevice,
   approveWindowClose,
   appStatus,
@@ -12,6 +13,7 @@ import {
   getSecurityPosture,
   isDpopDeviceRevokedError,
   isDraftAccessRevokedError,
+  isForbiddenError,
   isIdentityVerificationError,
   isSessionEndedError,
   isSessionRefreshAuthError,
@@ -32,6 +34,7 @@ import {
   openDocumentSession,
   parseIpcError,
   refreshSession,
+  releaseDocumentEditLease,
   reloadDocumentSession,
   restoreDocumentDraft,
   revokeAccountDevice,
@@ -49,6 +52,7 @@ import {
   type AppStatusDto,
   type DesktopSecurityPostureDto,
   type DisplayProtectionSnapshotDto,
+  type DocumentEditLeaseDto,
   type DraftEditorKind,
   type ForceOverwriteDocumentSessionResponseDto,
   type OpenDocumentSessionDto,
@@ -62,6 +66,7 @@ import {
 import "./conflictResolution.css";
 import "./devicesSettingsPanel.css";
 import "./draftRecovery.css";
+import "./editLeaseModal.css";
 import "./editorSaveControls.css";
 import "./editorViewport.css";
 import "./lokEditor.css";
@@ -89,6 +94,10 @@ import {
   renderDocumentRecoveryBanner,
   type DraftAutosaveStatusSnapshot,
 } from "./draftAutosave";
+import {
+  EditLeaseModalController,
+  formatEditLeaseHolderLabel,
+} from "./editLeaseModal";
 import {
   MoveModalController,
   type MoveItemTarget,
@@ -163,6 +172,7 @@ import {
   FILES_TAB_ID,
   TabWorkspaceManager,
   type DocumentTabDescriptor,
+  type TabEditLeasePresence,
 } from "./tabWorkspace";
 import { getSharedPrintAndDlpCoordinator } from "./viewerDlp";
 import {
@@ -564,6 +574,7 @@ const inFlightDraftRestores = new Set<string>();
 const inFlightDraftDiscards = new Set<string>();
 const inFlightConflictResolutions = new Set<string>();
 let globalTeardownGeneration = 0;
+let workspaceSwitchGeneration = 0;
 
 interface TabRecoveryBannerState {
   mode: "available" | "post_restore_conflict";
@@ -578,6 +589,16 @@ const draftConflictModal = new DraftConflictConfirmModalController(() => {
   render();
 });
 const overwriteConflictModal = new OverwriteConflictConfirmModalController(
+  () => {
+    render();
+  },
+  {
+    cancelJitPrompt: (reason) => {
+      jitAuth.cancelActivePrompt(reason);
+    },
+  },
+);
+const editLeaseModal = new EditLeaseModalController(
   () => {
     render();
   },
@@ -659,7 +680,11 @@ function registerAutosaveForTab(
       isEditable: () =>
         entry.kind === "wiki"
           ? entry.controller.getMode() === "editable"
-          : doc.access_mode === "editable",
+          : entry.kind === "lok"
+            ? !entry.controller.isReadOnly()
+            : entry.kind === "editor"
+              ? !entry.controller.isReadOnly()
+              : false,
       isDirty: () => {
         if (entry.kind === "editor") {
           return entry.controller.isDirty();
@@ -819,6 +844,7 @@ function handleRestoreTabDraftClick(docId: string): void {
     moveModal.close("draft_conflict_modal");
     keyRefreshModal.close("draft_conflict_modal");
     overwriteConflictModal.close("draft_conflict_modal", false);
+    editLeaseModal.close("draft_conflict_modal", false);
     const tab = tabWorkspace.getTab(docId);
     draftConflictModal.open({
       documentSessionId: docId,
@@ -1400,6 +1426,7 @@ function handleConflictActionSessionTeardown(err: unknown): void {
   const revoked = isDpopDeviceRevokedError(err);
   const reason = revoked ? "dpop_device_revoked" : "session_ended";
   overwriteConflictModal.close(reason, false);
+  editLeaseModal.close(reason, false);
   draftAutosave.cancelAll(reason);
   if (revoked) {
     setBanner(null, DPOP_DEVICE_REVOKED_ERROR_MESSAGE);
@@ -1844,6 +1871,7 @@ function handleConflictRequestOverwrite(docId: string): void {
   moveModal.close("overwrite_conflict_modal");
   keyRefreshModal.close("overwrite_conflict_modal");
   draftConflictModal.close(false);
+  editLeaseModal.close("overwrite_conflict_modal", false);
 
   const tab = tabWorkspace.getTab(docId);
   const workspaceId = resolveWorkspaceIdForDocumentSession(docId) ?? "";
@@ -2024,6 +2052,241 @@ async function executeForceOverwrite(
       setTabConflictActionBusy(entry, false);
     }
   }
+}
+
+function resolveEditLeaseHolderLabel(
+  lease: Pick<DocumentEditLeaseDto, "holder_user_id" | "is_self">,
+): string {
+  return formatEditLeaseHolderLabel(lease, {
+    currentUserId: state.session?.user_id,
+    currentUsername: state.session?.username,
+  });
+}
+
+function resolveEditLeasePresenceForOpenedDoc(
+  doc: OpenDocumentSessionDto,
+  options?: {
+    leasePosture?: "read_only" | "edit_anyway" | "acquire_direct";
+    editLeaseHolderLabel?: string;
+  },
+): TabEditLeasePresence | null {
+  if (options?.leasePosture === "read_only" && options.editLeaseHolderLabel) {
+    return {
+      holderLabel: options.editLeaseHolderLabel,
+      mode: "read_only",
+    };
+  }
+  if (options?.leasePosture === "edit_anyway" && options.editLeaseHolderLabel) {
+    return {
+      holderLabel: options.editLeaseHolderLabel,
+      mode: "edit_anyway",
+    };
+  }
+  if (doc.edit_lease && !doc.edit_lease.acquired && !doc.edit_lease.is_self) {
+    return {
+      holderLabel: resolveEditLeaseHolderLabel(doc.edit_lease),
+      mode: "edit_anyway",
+    };
+  }
+  return null;
+}
+
+async function executeForceReleaseEditLease(
+  workspaceId: string,
+  resourceId: string,
+  deviceId: string | undefined,
+  passphrase: string | undefined,
+  hint: {
+    effectivePermission: EffectivePermission;
+    filename: string;
+    virtualPath?: string;
+    openToSide?: boolean;
+  },
+  modalGen: number,
+): Promise<void> {
+  const sess = state.session;
+  if (
+    !sess ||
+    sess.status !== "authenticated" ||
+    !sess.session_id ||
+    isDisplayProtectionBlocked() ||
+    !editLeaseModal.isOpen() ||
+    editLeaseModal.getGeneration() !== modalGen
+  ) {
+    return;
+  }
+
+  const expectedSessionId = sess.session_id;
+  const actionTeardownGen = globalTeardownGeneration;
+  const actionWorkspaceSwitchGen = workspaceSwitchGeneration;
+  const label = hint.filename.trim() || "this document";
+  const isContinuityValid = (): boolean => {
+    const activeWorkspaceId = workspaceBrowser.getActiveWorkspaceId();
+    return (
+      actionTeardownGen === globalTeardownGeneration &&
+      actionWorkspaceSwitchGen === workspaceSwitchGeneration &&
+      (activeWorkspaceId === null || activeWorkspaceId === workspaceId) &&
+      !isDisplayProtectionBlocked() &&
+      state.session?.status === "authenticated" &&
+      state.session.session_id === expectedSessionId &&
+      editLeaseModal.isOpen() &&
+      editLeaseModal.getGeneration() === modalGen
+    );
+  };
+
+  editLeaseModal.setError(null, modalGen);
+  editLeaseModal.setBusy(true, modalGen);
+
+  let jitTracked = false;
+  try {
+    jitTracked = editLeaseModal.beginJitRequest(modalGen);
+    if (!jitTracked) {
+      return;
+    }
+    try {
+      await runWithJitAuth(
+        {
+          actionContext: `release the edit lock on ‘${label}’`,
+          requiresVault: true,
+          requiresStepUp: true,
+          deviceId,
+        },
+        () =>
+          releaseDocumentEditLease({
+            workspace_id: workspaceId,
+            resource_id: resourceId,
+            force: true,
+            expected_session_id: expectedSessionId,
+          }),
+      );
+    } finally {
+      if (jitTracked) {
+        editLeaseModal.endJitRequest(modalGen);
+        jitTracked = false;
+      }
+    }
+    if (!isContinuityValid()) {
+      return;
+    }
+
+    editLeaseModal.close("force_released", true);
+    void workspaceBrowser.refreshEditLeases();
+    showToast("Edit lock released", "success");
+    void handleOpenDocument(workspaceId, resourceId, deviceId, passphrase, {
+      ...hint,
+      leasePosture: "acquire_direct",
+    });
+  } catch (err) {
+    if (
+      actionTeardownGen !== globalTeardownGeneration ||
+      actionWorkspaceSwitchGen !== workspaceSwitchGeneration
+    ) {
+      return;
+    }
+    if (isJitAuthCancelledError(err)) {
+      return;
+    }
+    if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
+      handleConflictActionSessionTeardown(err);
+      return;
+    }
+    if (!isContinuityValid()) {
+      return;
+    }
+    if (isWorkspaceIntegrityError(err) || isIdentityVerificationError(err)) {
+      state.verificationAlertCode = parseIpcError(err)?.code ?? null;
+      editLeaseModal.setError(formatIpcError(err), modalGen);
+      return;
+    }
+    if (isForbiddenError(err)) {
+      editLeaseModal.setError(
+        "Only workspace owners and admins can release another person's edit lock.",
+        modalGen,
+      );
+      return;
+    }
+    editLeaseModal.setError(formatIpcError(err), modalGen);
+  } finally {
+    if (jitTracked) {
+      editLeaseModal.endJitRequest(modalGen);
+      jitTracked = false;
+    }
+    editLeaseModal.setBusy(false, modalGen);
+  }
+}
+
+function openEditLeaseConflictModal(
+  workspaceId: string,
+  resourceId: string,
+  deviceId: string | undefined,
+  passphrase: string | undefined,
+  lease: DocumentEditLeaseDto,
+  hint: {
+    effectivePermission: EffectivePermission;
+    filename: string;
+    virtualPath?: string;
+    openToSide?: boolean;
+  },
+): void {
+  if (!isWorkspaceUnlocked() || isDisplayProtectionBlocked()) {
+    return;
+  }
+  devicesSettingsPanel.teardown("edit_lease_modal", {
+    preserveAffectedWorkspaces: true,
+  });
+  state.settingsModalOpen = false;
+  contextualModal.close();
+  shareModal.close("edit_lease_modal");
+  moveModal.close("edit_lease_modal");
+  keyRefreshModal.close("edit_lease_modal");
+  draftConflictModal.close(false);
+  overwriteConflictModal.close("edit_lease_modal", false);
+
+  const activeTree = workspaceBrowser.getActiveTree();
+  const virtualPath =
+    hint.virtualPath ??
+    activeTree?.entries.find((e) => e.resource_id === resourceId)?.virtual_path;
+  const holderLabel = resolveEditLeaseHolderLabel(lease);
+  const canForceRelease = canRotateWorkspaceKeysById(workspaceId);
+
+  editLeaseModal.open({
+    workspaceId,
+    resourceId,
+    virtualPath,
+    filename: hint.filename,
+    lease,
+    holderLabel,
+    canForceRelease,
+    onOpenReadOnly: () => {
+      editLeaseModal.close("open_read_only", true);
+      void handleOpenDocument(workspaceId, resourceId, deviceId, passphrase, {
+        ...hint,
+        virtualPath,
+        leasePosture: "read_only",
+        editLeaseHolderLabel: holderLabel,
+      });
+    },
+    onEditAnyway: () => {
+      editLeaseModal.close("edit_anyway", true);
+      void handleOpenDocument(workspaceId, resourceId, deviceId, passphrase, {
+        ...hint,
+        virtualPath,
+        leasePosture: "edit_anyway",
+        editLeaseHolderLabel: holderLabel,
+      });
+    },
+    onConfirmForceRelease: (modalGen) => {
+      void executeForceReleaseEditLease(
+        workspaceId,
+        resourceId,
+        deviceId,
+        passphrase,
+        { ...hint, virtualPath },
+        modalGen,
+      );
+    },
+    onCancel: () => {},
+  });
 }
 
 async function handleRecoverDraftFromHub(
@@ -2328,6 +2591,7 @@ async function handleRecoverDraftFromHub(
           "success",
         );
         void workspaceBrowser.refreshRecoverableDrafts();
+        void workspaceBrowser.refreshEditLeases();
         recovered = true;
       } catch (err) {
         if (isJitAuthCancelledError(err)) {
@@ -2450,6 +2714,7 @@ async function finalizeApprovedWindowClose(): Promise<void> {
   moveModal.close();
   keyRefreshModal.close("window_close");
   overwriteConflictModal.close("window_close", false);
+  editLeaseModal.close("window_close", false);
   devicesSettingsPanel.teardown("window_close");
   await purgeAllTabsAndExitFocusMode("window_close");
   try {
@@ -2539,6 +2804,7 @@ function buildEditorTabSaveOptions(
         showToast("Document closed", "info");
       }
       void refreshSnapshot();
+      void workspaceBrowser.refreshEditLeases();
     },
     ...(options?.includeRequestCloseTab
       ? {
@@ -2629,6 +2895,7 @@ function openShareDocumentModal(target: ShareDocumentTarget): void {
   keyRefreshModal.close("share_modal");
   draftConflictModal.close(false);
   overwriteConflictModal.close("share_modal", false);
+  editLeaseModal.close("share_modal", false);
   void shareModal.open({
     workspaceId: target.workspaceId,
     resourceId: target.resourceId,
@@ -2650,6 +2917,7 @@ function openMoveItemModal(target: MoveItemTarget): void {
   keyRefreshModal.close("move_modal");
   draftConflictModal.close(false);
   overwriteConflictModal.close("move_modal", false);
+  editLeaseModal.close("move_modal", false);
   moveModal.open({
     ...target,
     deviceId: target.deviceId ?? workspaceBrowser.getActiveDeviceId(),
@@ -2669,6 +2937,7 @@ function openWorkspaceKeyRefreshModal(target: WorkspaceKeyRefreshTarget): void {
   moveModal.close("key_refresh_modal");
   draftConflictModal.close(false);
   overwriteConflictModal.close("key_refresh_modal", false);
+  editLeaseModal.close("key_refresh_modal", false);
   keyRefreshModal.open({
     ...target,
     deviceId: target.deviceId ?? workspaceBrowser.getActiveDeviceId(),
@@ -2810,6 +3079,7 @@ function createPerTabWikiController(docId: string): MarkdownWikiController {
     onDocumentClosed: (closedDocId) => {
       cleanupClosedTabLocally(closedDocId);
       void refreshSnapshot();
+      void workspaceBrowser.refreshEditLeases();
     },
     onRequestCloseTab: (targetDocId) => {
       void tabWorkspace.requestCloseTab(targetDocId);
@@ -2968,6 +3238,7 @@ function createPerTabLokController(docId: string): LokEditorController {
     onDocumentClosed: (closedDocId) => {
       cleanupClosedTabLocally(closedDocId);
       void refreshSnapshot();
+      void workspaceBrowser.refreshEditLeases();
     },
     onRequestCloseTab: (targetDocId) => {
       void tabWorkspace.requestCloseTab(targetDocId);
@@ -3121,6 +3392,8 @@ function registerDocumentTab(
     openToSide?: boolean;
     expectedTeardownGen?: number;
     skipDraftProbe?: boolean;
+    openedReadOnly?: boolean;
+    editLeasePresence?: TabEditLeasePresence | null;
   },
 ): RegisterDocumentTabResult {
   const docId = doc.document_session_id;
@@ -3170,6 +3443,15 @@ function registerDocumentTab(
     accessMode: doc.access_mode,
     dirty: false,
     hasLocalDraft: false,
+    openedReadOnly: Boolean(options?.openedReadOnly),
+    editLeasePresence:
+      options?.editLeasePresence !== undefined
+        ? options.editLeasePresence
+        : entry.kind === "viewer" ||
+            options?.openedReadOnly ||
+            doc.access_mode !== "editable"
+          ? null
+          : resolveEditLeasePresenceForOpenedDoc(doc),
     zoom: 1.0,
     statusSummary: initialStatus,
     watermarkVerified: Boolean(
@@ -3399,6 +3681,7 @@ const workspaceBrowser = new WorkspaceBrowserController({
     keyRefreshModal.close("contextual_modal");
     draftConflictModal.close(false);
     overwriteConflictModal.close("contextual_modal", false);
+    editLeaseModal.close("contextual_modal", false);
     contextualModal.open(cfg);
   },
   runWithJitAuth,
@@ -3668,6 +3951,7 @@ async function purgeAllTabsAndExitFocusMode(reason: string): Promise<void> {
   tabRecoveryState.clear();
   draftConflictModal.close(false);
   overwriteConflictModal.close(reason, false);
+  editLeaseModal.close(reason, false);
   draftAutosave.cancelAll(reason);
   tabWorkspace.purgeAllForGlobalTeardown();
   syncNativeFullscreenBestEffort(false);
@@ -3707,6 +3991,7 @@ const displayProtectionUiDeps: DisplayProtectionUiDeps = {
       devicesSettingsPanel.teardown("display_protection_blocked");
       draftConflictModal.close(false);
       overwriteConflictModal.close("display_protection_blocked", false);
+      editLeaseModal.close("display_protection_blocked", false);
       draftAutosave.cancelAll("display_protection_blocked");
       clearAuthSecretInputs();
       void purgeAllTabsAndExitFocusMode("display_protection_blocked");
@@ -3741,6 +4026,7 @@ const displayProtectionUiDeps: DisplayProtectionUiDeps = {
     }
     draftConflictModal.close(false);
     overwriteConflictModal.close("display_protection_failed", false);
+    editLeaseModal.close("display_protection_failed", false);
     draftAutosave.cancelAll("display_protection_failed");
   },
   setErrorBanner: (message) => {
@@ -4212,6 +4498,7 @@ async function handleWorkspacePurge(
   reason: string,
   preserveWorkspaceId?: string,
 ): Promise<void> {
+  workspaceSwitchGeneration += 1;
   if (preserveWorkspaceId === undefined) {
     clearWorkspaceScopedStaleErrorBanner();
     state.verificationAlertCode = null;
@@ -4221,6 +4508,7 @@ async function handleWorkspacePurge(
     keyRefreshModal.close(`workspace_purge:${reason}`);
     draftConflictModal.close(false);
     overwriteConflictModal.close(`workspace_purge:${reason}`, false);
+    editLeaseModal.close(`workspace_purge:${reason}`, false);
     destroyAllWatermarks(true);
     await purgeAllTabsAndExitFocusMode(reason);
     if (state.session) {
@@ -4266,6 +4554,13 @@ async function handleWorkspacePurge(
     activeOverwriteWs !== preserveWorkspaceId
   ) {
     overwriteConflictModal.close(`workspace_purge:${reason}`, false);
+  }
+  const activeEditLeaseWs = editLeaseModal.getActiveWorkspaceId();
+  if (
+    activeEditLeaseWs !== null &&
+    activeEditLeaseWs !== preserveWorkspaceId
+  ) {
+    editLeaseModal.close(`workspace_purge:${reason}`, false);
   }
 
   const currentDocs = state.session?.open_document_sessions ?? [];
@@ -4329,13 +4624,9 @@ async function refreshSnapshot(
     state.sessionRefreshFailed = false;
   }
   if (session.status !== "authenticated") {
-    contextualModal.close();
-    shareModal.close("session_inactive");
-    moveModal.close("session_inactive");
-    keyRefreshModal.close("session_inactive");
-    devicesSettingsPanel.teardown("session_inactive");
-    draftConflictModal.close(false);
-    overwriteConflictModal.close("session_inactive", false);
+    contextualModal.close(); shareModal.close("session_inactive"); moveModal.close("session_inactive");
+    keyRefreshModal.close("session_inactive"); devicesSettingsPanel.teardown("session_inactive");
+    draftConflictModal.close(false); overwriteConflictModal.close("session_inactive", false); editLeaseModal.close("session_inactive", false);
     workspaceBrowser.purgeUiState(session.status === "unauthenticated");
     destroyAllWatermarks(true);
     await purgeAllTabsAndExitFocusMode("session_inactive");
@@ -4348,6 +4639,7 @@ async function refreshSnapshot(
       devicesSettingsPanel.teardown("session_changed");
       draftConflictModal.close(false);
       overwriteConflictModal.close("session_changed", false);
+      editLeaseModal.close("session_changed", false);
       draftAutosave.cancelAll("session_changed");
       inFlightDraftRestores.clear();
       inFlightDraftDiscards.clear();
@@ -4355,6 +4647,7 @@ async function refreshSnapshot(
       tabRecoveryState.clear();
       tabWorkspace.clearAllRecoveryBanners();
       workspaceBrowser.resetRecoverableDrafts();
+      workspaceBrowser.resetEditLeases();
     }
     const activeIds = new Set(
       session.open_document_sessions.map((d) => d.document_session_id),
@@ -4421,6 +4714,7 @@ function openSettingsModal(tab: SettingsTabId = "security"): void {
   contextualModal.close();
   draftConflictModal.close(false);
   overwriteConflictModal.close("settings_modal", false);
+  editLeaseModal.close("settings_modal", false);
   if (
     state.settingsModalOpen &&
     state.activeSettingsTab === "devices" &&
@@ -4572,6 +4866,7 @@ async function handleReauthenticate(): Promise<void> {
   devicesSettingsPanel.teardown("reauthenticate");
   draftConflictModal.close(false);
   overwriteConflictModal.close("reauthenticate", false);
+  editLeaseModal.close("reauthenticate", false);
   const dirtyFilenames = getUnsavedDocumentFilenames();
   if (dirtyFilenames.length > 0) {
     contextualModal.open({
@@ -4603,6 +4898,7 @@ async function handleSelfDeviceRevoked(
   devicesSettingsPanel.teardown("self_device_revoked");
   draftConflictModal.close(false);
   overwriteConflictModal.close("self_device_revoked", false);
+  editLeaseModal.close("self_device_revoked", false);
   draftAutosave.cancelAll("self_device_revoked");
   inFlightDraftRestores.clear();
   inFlightDraftDiscards.clear();
@@ -5517,6 +5813,13 @@ function populateModalHost(modalHost: HTMLElement): void {
     modalHost.appendChild(activeOverwriteConflictModal);
     return;
   }
+  const activeEditLeaseModal = workspaceUnlocked
+    ? editLeaseModal.renderModal()
+    : null;
+  if (activeEditLeaseModal) {
+    modalHost.appendChild(activeEditLeaseModal);
+    return;
+  }
   const crudModal = workspaceUnlocked ? contextualModal.renderModal() : null;
   if (crudModal) {
     modalHost.appendChild(crudModal);
@@ -5761,6 +6064,7 @@ async function handleLogin(email: string, password: string): Promise<void> {
     moveModal.close();
     keyRefreshModal.close("login");
     overwriteConflictModal.close("login", false);
+    editLeaseModal.close("login", false);
     devicesSettingsPanel.teardown("login");
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState(priorStatus);
@@ -5884,6 +6188,7 @@ async function handleLock(): Promise<void> {
     moveModal.close();
     keyRefreshModal.close("lock_session");
     overwriteConflictModal.close("lock_session", false);
+    editLeaseModal.close("lock_session", false);
     devicesSettingsPanel.teardown("lock_session");
     toastManager.clearAll();
     workspaceBrowser.purgeUiState(true);
@@ -5899,15 +6204,11 @@ async function handleLock(): Promise<void> {
 
 async function handleLogout(): Promise<void> {
   await runAction(async () => {
-    state.settingsModalOpen = false;
-    state.authInlineError = null;
-    clearAuthSecretInputs();
-    jitAuth.cancelActivePrompt("logout");
-    contextualModal.close();
-    shareModal.close();
-    moveModal.close();
+    state.settingsModalOpen = false; state.authInlineError = null;
+    clearAuthSecretInputs(); jitAuth.cancelActivePrompt("logout");
+    contextualModal.close(); shareModal.close(); moveModal.close();
     keyRefreshModal.close("logout");
-    overwriteConflictModal.close("logout", false);
+    overwriteConflictModal.close("logout", false); editLeaseModal.close("logout", false);
     devicesSettingsPanel.teardown("logout");
     toastManager.clearAll();
     workspaceBrowser.purgeUiState(true);
@@ -6013,10 +6314,14 @@ async function handleOpenDocument(
   hint?: {
     effectivePermission: EffectivePermission;
     filename: string;
+    virtualPath?: string;
     openToSide?: boolean;
+    leasePosture?: "read_only" | "edit_anyway" | "acquire_direct";
+    editLeaseHolderLabel?: string;
   },
 ): Promise<boolean> {
   const openTeardownGen = globalTeardownGeneration;
+  const openWorkspaceSwitchGen = workspaceSwitchGeneration;
   // Multi-tab deduplication: re-opening an already-open document focuses its existing tab.
   const existingTab = tabWorkspace.findTabByResource(workspaceId, resourceId);
   if (existingTab) {
@@ -6037,6 +6342,7 @@ async function handleOpenDocument(
     if (
       ok &&
       openTeardownGen === globalTeardownGeneration &&
+      openWorkspaceSwitchGen === workspaceSwitchGeneration &&
       isWorkspaceUnlocked() &&
       !isDisplayProtectionBlocked()
     ) {
@@ -6054,21 +6360,115 @@ async function handleOpenDocument(
   }
 
   let openedSuccessfully = false;
+  let preAcquiredSelfLease = false;
+  let preAcquiredSessionId: string | undefined;
+  const pendingConflict: {
+    lease: DocumentEditLeaseDto | null;
+    sessionId: string | undefined;
+  } = {
+    lease: null,
+    sessionId: undefined,
+  };
+  const openReadOnly = hint?.leasePosture === "read_only";
+  const skipEditLease =
+    hint?.leasePosture === "edit_anyway" || openReadOnly;
   const openPromise = (async (): Promise<boolean> => {
   const openContext = hint?.filename
     ? `open ‘${hint.filename}’`
     : "open this document";
+  try {
   await runAction(async () => {
     if (isDisplayProtectionBlocked()) {
       setBanner(null, getDisplayProtectionBlockedMessage());
       return;
     }
 
+    const isEditableTarget =
+      hint?.effectivePermission === "edit" &&
+      (isMarkdownFilename(hint.filename) ||
+        isOfficeLokFilename(hint.filename) ||
+        isEditableDocumentFilename(hint.filename));
+
+    if (isEditableTarget && hint && hint.leasePosture === undefined) {
+      const preOpenSessionId = state.session?.session_id;
+      let preOpenLease: DocumentEditLeaseDto | null = null;
+      try {
+        preOpenLease = await runWithJitAuth(
+          {
+            actionContext: openContext,
+            requiresVault: true,
+            deviceId,
+          },
+          () =>
+            acquireDocumentEditLease({
+              workspace_id: workspaceId,
+              resource_id: resourceId,
+              ...(preOpenSessionId !== undefined
+                ? { expected_session_id: preOpenSessionId }
+                : {}),
+            }),
+        );
+      } catch (leaseErr) {
+        if (
+          isJitAuthCancelledError(leaseErr) ||
+          isSessionEndedError(leaseErr) ||
+          isDpopDeviceRevokedError(leaseErr)
+        ) {
+          throw leaseErr;
+        }
+        // Advisory lease check degrades gracefully if the server lease endpoint
+        // is temporarily unavailable; never block opening a document.
+        preOpenLease = null;
+      }
+
+      const activeWorkspaceId = workspaceBrowser.getActiveWorkspaceId();
+      const postCheckValid =
+        openTeardownGen === globalTeardownGeneration &&
+        openWorkspaceSwitchGen === workspaceSwitchGeneration &&
+        (activeWorkspaceId === null || activeWorkspaceId === workspaceId) &&
+        !isDisplayProtectionBlocked() &&
+        state.session?.status === "authenticated" &&
+        (preOpenSessionId === undefined ||
+          state.session.session_id === preOpenSessionId);
+      if (!postCheckValid) {
+        if (
+          preOpenLease?.acquired &&
+          preOpenLease.is_self &&
+          state.session?.status === "authenticated" &&
+          (preOpenSessionId === undefined ||
+            state.session.session_id === preOpenSessionId)
+        ) {
+          void releaseDocumentEditLease({
+            workspace_id: workspaceId,
+            resource_id: resourceId,
+            force: false,
+            ...(preOpenSessionId !== undefined
+              ? { expected_session_id: preOpenSessionId }
+              : {}),
+          }).catch(() => {});
+        }
+        return;
+      }
+
+      if (preOpenLease && !preOpenLease.acquired && !preOpenLease.is_self) {
+        pendingConflict.lease = preOpenLease;
+        pendingConflict.sessionId = preOpenSessionId;
+        void workspaceBrowser.refreshEditLeases();
+        return;
+      }
+
+      if (preOpenLease?.acquired && preOpenLease.is_self) {
+        preAcquiredSelfLease = true;
+        preAcquiredSessionId = state.session?.session_id;
+      }
+    }
+
     // Route Editable `.md`/`.markdown` into a dedicated Markdown Wiki tab via
     // #37 `editor_io_open_document` with `close_previous_editor_sessions: false`.
     if (
       hint?.effectivePermission === "edit" &&
-      isMarkdownFilename(hint.filename)
+      isMarkdownFilename(hint.filename) &&
+      !openReadOnly
     ) {
       const opened = await runWithJitAuth(
         {
@@ -6084,6 +6484,7 @@ async function handleOpenDocument(
             ...(passphrase !== undefined ? { passphrase } : {}),
             expected_session_id: state.session?.session_id,
             close_previous_editor_sessions: false,
+            ...(skipEditLease ? { skip_edit_lease: true } : {}),
           }),
       );
       const doc = opened.document;
@@ -6144,6 +6545,7 @@ async function handleOpenDocument(
       const regResult = registerDocumentTab(doc, entry, {
         openToSide: hint.openToSide,
         expectedTeardownGen: openTeardownGen,
+        editLeasePresence: resolveEditLeasePresenceForOpenedDoc(doc, hint),
       });
       if (regResult === "ineligible") {
         return;
@@ -6159,6 +6561,7 @@ async function handleOpenDocument(
       );
       refreshTabHeaderAndStatus(docId);
       openedSuccessfully = true;
+      void workspaceBrowser.refreshEditLeases();
       return;
     }
 
@@ -6176,8 +6579,18 @@ async function handleOpenDocument(
           deviceId,
           passphrase,
           openContext,
-          { openToSide: hint.openToSide, expectedTeardownGen: openTeardownGen },
+          {
+            openToSide: hint.openToSide,
+            expectedTeardownGen: openTeardownGen,
+            readOnly: openReadOnly,
+            skipEditLease,
+            leasePosture: hint.leasePosture,
+            editLeaseHolderLabel: hint.editLeaseHolderLabel,
+          },
         );
+        if (openedSuccessfully && !openReadOnly) {
+          void workspaceBrowser.refreshEditLeases();
+        }
         return;
       }
       if (lokStatus) {
@@ -6193,7 +6606,8 @@ async function handleOpenDocument(
     // without touching sibling view-only or editable tabs' watermarks.
     if (
       hint?.effectivePermission === "edit" &&
-      isEditableDocumentFilename(hint.filename)
+      isEditableDocumentFilename(hint.filename) &&
+      !(openReadOnly && isMarkdownFilename(hint.filename))
     ) {
       const tabEditor = new EditorViewportController(createPerTabEditorControllerOptions());
       const wrapperEl = el("div", "editor-tab-wrapper");
@@ -6219,6 +6633,8 @@ async function handleOpenDocument(
               ...(passphrase !== undefined ? { passphrase } : {}),
               expected_session_id: state.session?.session_id,
               close_previous_editor_sessions: false,
+              ...(openReadOnly ? { read_only: true } : {}),
+              ...(skipEditLease ? { skip_edit_lease: true } : {}),
             },
             () => {
               if (
@@ -6233,6 +6649,7 @@ async function handleOpenDocument(
               }
             },
             {
+              readOnly: openReadOnly,
               watermarkRequired: true,
               onWatermarkSpecLoaded: (loadedSpec) => {
                 if (
@@ -6281,9 +6698,13 @@ async function handleOpenDocument(
         return;
       }
       if (tabEditor.getActiveDocumentId() === docId) {
+        const ro = openReadOnly || doc.access_mode !== "editable";
+        const presence = resolveEditLeasePresenceForOpenedDoc(doc, hint);
         const regResult = registerDocumentTab(doc, placeholderEntry, {
           openToSide: hint.openToSide,
           expectedTeardownGen: openTeardownGen,
+          openedReadOnly: ro,
+          editLeasePresence: presence,
         });
         if (regResult === "ineligible") {
           return;
@@ -6294,6 +6715,9 @@ async function handleOpenDocument(
         }
         renderEditorTabWrapper(placeholderEntry);
         openedSuccessfully = true;
+        if (!openReadOnly) {
+          void workspaceBrowser.refreshEditLeases();
+        }
       } else if (tabEditor.getBlockedDocumentId() === docId) {
         tabEditor.wipeForPurge("watermark_blocked");
         wrapperEl.replaceChildren();
@@ -6305,6 +6729,14 @@ async function handleOpenDocument(
       return;
     }
 
+    const isKnownNonEditableHintFilename =
+      hint?.filename !== undefined &&
+      hint.filename !== "Document" &&
+      !isMarkdownFilename(hint.filename) &&
+      !isOfficeLokFilename(hint.filename) &&
+      !isEditableDocumentFilename(hint.filename);
+    const skipOpenSessionLease =
+      skipEditLease || isKnownNonEditableHintFilename;
     const doc = await runWithJitAuth(
       {
         actionContext: openContext,
@@ -6317,6 +6749,8 @@ async function handleOpenDocument(
           resource_id: resourceId,
           device_id: deviceId,
           ...(passphrase !== undefined ? { passphrase } : {}),
+          ...(openReadOnly ? { read_only: true } : {}),
+          ...(skipOpenSessionLease ? { skip_edit_lease: true } : {}),
         }),
     );
     const docId = doc.document_session_id;
@@ -6366,6 +6800,7 @@ async function handleOpenDocument(
         });
         if (openedEditable) {
           openedSuccessfully = true;
+          void workspaceBrowser.refreshEditLeases();
         }
       } else {
         const ctrl = createPerTabWikiController(docId);
@@ -6378,6 +6813,8 @@ async function handleOpenDocument(
         const regResult = registerDocumentTab(doc, entry, {
           openToSide: hint?.openToSide,
           expectedTeardownGen: openTeardownGen,
+          openedReadOnly: true,
+          editLeasePresence: resolveEditLeasePresenceForOpenedDoc(doc, hint),
         });
         if (regResult === "ineligible") {
           return;
@@ -6427,6 +6864,7 @@ async function handleOpenDocument(
         editorEntry.controller.getActiveDocumentId() === docId
       ) {
         openedSuccessfully = true;
+        void workspaceBrowser.refreshEditLeases();
       } else {
         setBanner(
           null,
@@ -6497,17 +6935,62 @@ async function handleOpenDocument(
       openTeardownGen,
     );
   });
+  } finally {
+    if (
+      preAcquiredSelfLease &&
+      !openedSuccessfully &&
+      !tabWorkspace.findTabByResource(workspaceId, resourceId) &&
+      state.session?.status === "authenticated" &&
+      (preAcquiredSessionId === undefined ||
+        state.session.session_id === preAcquiredSessionId)
+    ) {
+      void releaseDocumentEditLease({
+        workspace_id: workspaceId,
+        resource_id: resourceId,
+        force: false,
+        ...(preAcquiredSessionId !== undefined
+          ? { expected_session_id: preAcquiredSessionId }
+          : {}),
+      }).catch(() => {});
+    }
+  }
   return openedSuccessfully;
   })();
 
   inFlightDocumentOpens.set(inFlightKey, openPromise);
+  let result = false;
   try {
-    return await openPromise;
+    result = await openPromise;
   } finally {
     if (inFlightDocumentOpens.get(inFlightKey) === openPromise) {
       inFlightDocumentOpens.delete(inFlightKey);
     }
   }
+
+  if (pendingConflict.lease && hint) {
+    const activeWorkspaceId = workspaceBrowser.getActiveWorkspaceId();
+    const conflictModalContinuityValid =
+      openTeardownGen === globalTeardownGeneration &&
+      openWorkspaceSwitchGen === workspaceSwitchGeneration &&
+      (activeWorkspaceId === null || activeWorkspaceId === workspaceId) &&
+      !isDisplayProtectionBlocked() &&
+      state.session?.status === "authenticated" &&
+      (pendingConflict.sessionId === undefined ||
+        state.session.session_id === pendingConflict.sessionId) &&
+      !tabWorkspace.findTabByResource(workspaceId, resourceId);
+    if (conflictModalContinuityValid) {
+      openEditLeaseConflictModal(
+        workspaceId,
+        resourceId,
+        deviceId,
+        passphrase,
+        pendingConflict.lease,
+        hint,
+      );
+    }
+  }
+
+  return result;
 }
 
 async function handleOpenInMarkdownWiki(
@@ -6730,7 +7213,14 @@ async function openOfficeDocumentInLok(
   deviceId: string | undefined,
   passphrase?: string,
   actionContext = "open this document",
-  options?: { openToSide?: boolean; expectedTeardownGen?: number },
+  options?: {
+    openToSide?: boolean;
+    expectedTeardownGen?: number;
+    readOnly?: boolean;
+    skipEditLease?: boolean;
+    leasePosture?: "read_only" | "edit_anyway" | "acquire_direct";
+    editLeaseHolderLabel?: string;
+  },
 ): Promise<boolean> {
   const openTeardownGen =
     options?.expectedTeardownGen ?? globalTeardownGeneration;
@@ -6748,6 +7238,8 @@ async function openOfficeDocumentInLok(
         ...(passphrase !== undefined ? { passphrase } : {}),
         expected_session_id: state.session?.session_id,
         close_previous_sessions: false,
+        ...(options?.readOnly ? { read_only: true } : {}),
+        ...(options?.skipEditLease ? { skip_edit_lease: true } : {}),
       }),
   );
   const doc = opened.document;
@@ -6783,6 +7275,8 @@ async function openOfficeDocumentInLok(
     const regResult = registerDocumentTab(doc, entry, {
       openToSide: options?.openToSide,
       expectedTeardownGen: openTeardownGen,
+      openedReadOnly: Boolean(options?.readOnly || doc.access_mode !== "editable"),
+      editLeasePresence: resolveEditLeasePresenceForOpenedDoc(doc, options),
     });
     if (regResult === "ineligible") {
       return false;
@@ -6839,6 +7333,7 @@ async function handleOpenExistingInLok(
       document_session_id: docId,
       expected_session_id: state.session?.session_id,
       close_previous_sessions: false,
+      ...(doc.access_mode !== "editable" ? { read_only: true } : {}),
     });
     try {
       if (!isDocumentEligibleForTabRegistration(docId, openTeardownGen)) {
@@ -6857,6 +7352,7 @@ async function handleOpenExistingInLok(
       };
       const regResult = registerDocumentTab(doc, entry, {
         expectedTeardownGen: openTeardownGen,
+        openedReadOnly: doc.access_mode !== "editable",
       });
       if (regResult !== "created") {
         return;
@@ -6924,6 +7420,7 @@ async function executeCloseSingleDocumentTab(
       await closePromise;
       await refreshSnapshot();
       void workspaceBrowser.refreshRecoverableDrafts();
+      void workspaceBrowser.refreshEditLeases();
       showToast("Document closed", "info");
       return;
     }
@@ -6937,6 +7434,7 @@ async function executeCloseSingleDocumentTab(
       await closePromise;
       await refreshSnapshot();
       void workspaceBrowser.refreshRecoverableDrafts();
+      void workspaceBrowser.refreshEditLeases();
       showToast("Document closed", "info");
       return;
     }
@@ -6964,6 +7462,7 @@ async function executeCloseSingleDocumentTab(
       });
       await refreshSnapshot();
       void workspaceBrowser.refreshRecoverableDrafts();
+      void workspaceBrowser.refreshEditLeases();
       showToast("Document closed", "info");
       return;
     }
@@ -6974,6 +7473,7 @@ async function executeCloseSingleDocumentTab(
     });
     await refreshSnapshot();
     void workspaceBrowser.refreshRecoverableDrafts();
+    void workspaceBrowser.refreshEditLeases();
     showToast("Document closed", "info");
   });
 }
@@ -7002,6 +7502,15 @@ async function closeDocumentTabsForDeletedPaths(
   targetPath: string,
   itemKind: WorkspaceItemKind,
 ): Promise<void> {
+  if (editLeaseModal.getActiveWorkspaceId() === workspaceId) {
+    const activeLeasePath = editLeaseModal.getActiveVirtualPath();
+    if (
+      !activeLeasePath ||
+      isPathAffectedByDeletion(activeLeasePath, targetPath, itemKind)
+    ) {
+      editLeaseModal.close("item_deleted", false);
+    }
+  }
   const affectedIds = new Set<string>();
   for (const tab of tabWorkspace.getTabs()) {
     if (
@@ -7263,6 +7772,14 @@ function handleGlobalEscapeKey(): boolean {
     }
     return true;
   }
+  if (editLeaseModal.isOpen()) {
+    if (!editLeaseModal.isBusy()) {
+      if (!editLeaseModal.cancelReleaseConfirmation()) {
+        editLeaseModal.cancel(true);
+      }
+    }
+    return true;
+  }
   if (contextualModal.isOpen()) {
     contextualModal.close();
     return true;
@@ -7343,6 +7860,7 @@ function attachGlobalHubListeners(): void {
         jitAuth.isPromptOpen() ||
         draftConflictModal.isOpen() ||
         overwriteConflictModal.isOpen() ||
+        editLeaseModal.isOpen() ||
         contextualModal.isOpen() ||
         shareModal.isOpen() ||
         moveModal.isOpen() ||
@@ -7420,6 +7938,7 @@ function attachGlobalHubListeners(): void {
               jitAuth.isPromptOpen() ||
               draftConflictModal.isOpen() ||
               overwriteConflictModal.isOpen() ||
+              editLeaseModal.isOpen() ||
               contextualModal.isOpen() ||
               shareModal.isOpen() ||
               moveModal.isOpen() ||
@@ -7460,22 +7979,25 @@ function attachGlobalHubListeners(): void {
         if (focusedEntry?.kind === "lok") {
           event.preventDefault();
           event.stopImmediatePropagation?.();
-          focusedEntry.controller.triggerSave(false);
+          if (!focusedEntry.controller.isReadOnly()) {
+            focusedEntry.controller.triggerSave(false);
+          }
           return;
         }
-        if (
-          focusedEntry?.kind === "wiki" &&
-          focusedEntry.controller.getMode() === "editable"
-        ) {
+        if (focusedEntry?.kind === "wiki") {
           event.preventDefault();
           event.stopImmediatePropagation?.();
-          focusedEntry.controller.triggerSave(false);
+          if (focusedEntry.controller.getMode() === "editable") {
+            focusedEntry.controller.triggerSave(false);
+          }
           return;
         }
         if (focusedEntry?.kind === "editor") {
           event.preventDefault();
           event.stopImmediatePropagation?.();
-          void saveTabById(focusedTabId);
+          if (!focusedEntry.controller.isReadOnly()) {
+            void saveTabById(focusedTabId);
+          }
           return;
         }
         const activeEditorDocId = getActiveEditorDocumentId();
@@ -7557,6 +8079,7 @@ function handleSessionLockedEvent(evt: SessionPurgeEventDto): void {
   shareModal.close();
   moveModal.close();
   overwriteConflictModal.close(`session_locked:${evt.reason}`, false);
+  editLeaseModal.close(`session_locked:${evt.reason}`, false);
   teardownKeyAndDevicePanels(`session_locked:${evt.reason}`);
   toastManager.clearAll();
   state.settingsModalOpen = false;
@@ -7578,6 +8101,7 @@ function handleSessionPurgedEvent(evt: SessionPurgeEventDto): void {
   shareModal.close();
   moveModal.close();
   overwriteConflictModal.close(`session_purged:${evt.reason}`, false);
+  editLeaseModal.close(`session_purged:${evt.reason}`, false);
   teardownKeyAndDevicePanels(`session_purged:${evt.reason}`);
   toastManager.clearAll();
   state.settingsModalOpen = false;

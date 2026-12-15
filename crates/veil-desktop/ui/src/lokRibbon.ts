@@ -283,6 +283,7 @@ export class LokRibbonController {
   private readonly callbacks: LokRibbonCallbacks;
   private state: LokRibbonState = createInitialRibbonState();
   private disabled = false;
+  private readOnly = false;
 
   readonly ribbonEl: HTMLElement;
   readonly promptHostEl: HTMLElement;
@@ -340,6 +341,7 @@ export class LokRibbonController {
 
   // Calc sheet tabs container
   private readonly sheetTabListEl: HTMLElement;
+  private readonly sheetActionsEl: HTMLElement;
   private readonly addSheetBtn: HTMLButtonElement;
   private readonly renameSheetBtn: HTMLButtonElement;
   private readonly deleteSheetBtn: HTMLButtonElement;
@@ -650,6 +652,10 @@ export class LokRibbonController {
     this.cellAddressInput.setAttribute("aria-label", "Active Cell Address");
     this.cellAddressInput.setAttribute("autocomplete", "off");
     this.cellAddressInput.addEventListener("keydown", (evt: KeyboardEvent) => {
+      if (this.disabled || this.readOnly) {
+        evt.preventDefault();
+        return;
+      }
       if (evt.key === "Enter") {
         evt.preventDefault();
         const addr = this.cellAddressInput.value.trim();
@@ -671,6 +677,10 @@ export class LokRibbonController {
     this.formulaInput.setAttribute("aria-label", "Cell Formula");
     this.formulaInput.setAttribute("autocomplete", "off");
     this.formulaInput.addEventListener("keydown", (evt: KeyboardEvent) => {
+      if (this.disabled || this.readOnly) {
+        evt.preventDefault();
+        return;
+      }
       if (evt.key === "Enter") {
         evt.preventDefault();
         this.commitFormulaInput();
@@ -685,6 +695,9 @@ export class LokRibbonController {
     );
     this.formulaApplyBtn.setAttribute("data-lok-formula-apply", "true");
     this.formulaCancelBtn = this.makeBtn("✕", "Revert Formula", () => {
+      if (this.disabled || this.readOnly) {
+        return;
+      }
       this.formulaInput.value = this.state.cellFormula;
     });
 
@@ -698,7 +711,7 @@ export class LokRibbonController {
     this.sheetTabsEl = el("div", "lok-sheet-tabs lok-hidden");
     this.sheetTabsEl.setAttribute("data-lok-sheet-tabs", "true");
     this.sheetTabListEl = el("div", "lok-sheet-tab-list");
-    const sheetActions = el("div", "lok-sheet-tab-actions");
+    this.sheetActionsEl = el("div", "lok-sheet-tab-actions");
     this.addSheetBtn = this.makeBtn("+ Add Sheet", "Add Sheet", () =>
       this.openInlinePrompt("add_sheet"),
     );
@@ -708,11 +721,11 @@ export class LokRibbonController {
     this.deleteSheetBtn = this.makeBtn("Delete", "Delete Active Sheet", () =>
       this.openInlinePrompt("delete_sheet"),
     );
-    sheetActions.appendChild(this.addSheetBtn);
-    sheetActions.appendChild(this.renameSheetBtn);
-    sheetActions.appendChild(this.deleteSheetBtn);
+    this.sheetActionsEl.appendChild(this.addSheetBtn);
+    this.sheetActionsEl.appendChild(this.renameSheetBtn);
+    this.sheetActionsEl.appendChild(this.deleteSheetBtn);
     this.sheetTabsEl.appendChild(this.sheetTabListEl);
-    this.sheetTabsEl.appendChild(sheetActions);
+    this.sheetTabsEl.appendChild(this.sheetActionsEl);
 
     // --- Impress Left Slide Thumbnail Rail ---
     this.slideRailEl = el("aside", "lok-slide-rail lok-hidden");
@@ -805,14 +818,33 @@ export class LokRibbonController {
     }
   }
 
+  isReadOnly(): boolean {
+    return this.readOnly;
+  }
+
+  setReadOnly(readOnly: boolean): void {
+    this.readOnly = readOnly;
+    if (readOnly) {
+      this.closeInlinePrompt();
+    }
+    this.setDisabled(this.disabled);
+    this.syncDomFromState();
+  }
+
   setDisabled(disabled: boolean): void {
     this.disabled = disabled;
-    const controls = [
-      this.undoBtn,
-      this.redoBtn,
+    const editDisabled = disabled || this.readOnly;
+    const viewControls = [
       this.zoomOutBtn,
       this.zoomInBtn,
       this.zoomFitBtn,
+    ];
+    for (const ctrl of viewControls) {
+      ctrl.disabled = disabled;
+    }
+    const editControls = [
+      this.undoBtn,
+      this.redoBtn,
       this.fontFamilySelect,
       this.fontSizeSelect,
       this.boldBtn,
@@ -847,8 +879,20 @@ export class LokRibbonController {
       this.renameSheetBtn,
       this.deleteSheetBtn,
     ];
-    for (const ctrl of controls) {
-      ctrl.disabled = disabled;
+    for (const ctrl of editControls) {
+      ctrl.disabled = editDisabled;
+    }
+    for (const child of Array.from(this.sheetTabListEl.children)) {
+      const btn = child as HTMLButtonElement;
+      if ("disabled" in btn) {
+        btn.disabled = disabled;
+      }
+    }
+    for (const child of Array.from(this.slideRailListEl.children)) {
+      const btn = child as HTMLButtonElement;
+      if ("disabled" in btn) {
+        btn.disabled = disabled;
+      }
     }
     if (!disabled) {
       this.syncDomFromState();
@@ -865,11 +909,12 @@ export class LokRibbonController {
     this.cellAddressInput.value = "";
     this.formulaInput.value = "";
     this.state = createInitialRibbonState();
+    this.readOnly = false;
     this.setDisabled(true);
   }
 
   private commitFormulaInput(): void {
-    if (this.disabled) {
+    if (this.disabled || this.readOnly) {
       return;
     }
     const addr = this.cellAddressInput.value.trim() || undefined;
@@ -879,7 +924,7 @@ export class LokRibbonController {
   }
 
   private dispatchUno(command: string, argumentsJson?: string): void {
-    if (this.disabled) {
+    if (this.disabled || this.readOnly) {
       return;
     }
     if (isBlockedUnoCommandClient(command)) {
@@ -924,6 +969,7 @@ export class LokRibbonController {
     setHidden(this.impressGroupEl, !isImpress);
     setHidden(this.formulaBarEl, !isCalc);
     setHidden(this.sheetTabsEl, !isCalc);
+    setHidden(this.sheetActionsEl, this.readOnly);
     setHidden(this.slideRailEl, !isImpress);
 
     setToggleButtonActive(this.boldBtn, this.state.bold);
@@ -939,8 +985,9 @@ export class LokRibbonController {
     setToggleButtonActive(this.alignRightBtn, this.state.align === "right");
     setToggleButtonActive(this.alignJustifyBtn, this.state.align === "justify");
 
-    this.undoBtn.disabled = this.disabled || !this.state.undoEnabled;
-    this.redoBtn.disabled = this.disabled || !this.state.redoEnabled;
+    const editDisabled = this.disabled || this.readOnly;
+    this.undoBtn.disabled = editDisabled || !this.state.undoEnabled;
+    this.redoBtn.disabled = editDisabled || !this.state.redoEnabled;
 
     if (LOK_FONT_FAMILIES.includes(this.state.fontFamily)) {
       this.fontFamilySelect.value = this.state.fontFamily;
@@ -961,8 +1008,9 @@ export class LokRibbonController {
 
   private updateDeleteControlsDisabled(): void {
     const canDeletePart = this.state.parts.length > 1;
-    this.deleteSheetBtn.disabled = this.disabled || !canDeletePart;
-    this.delSlideBtn.disabled = this.disabled || !canDeletePart;
+    const editDisabled = this.disabled || this.readOnly;
+    this.deleteSheetBtn.disabled = editDisabled || !canDeletePart;
+    this.delSlideBtn.disabled = editDisabled || !canDeletePart;
   }
 
   private renderSheetTabs(): void {
@@ -1034,7 +1082,7 @@ export class LokRibbonController {
   }
 
   openInlinePrompt(kind: InlinePromptKind): void {
-    if (this.disabled) {
+    if (this.disabled || this.readOnly) {
       return;
     }
     this.closeInlinePrompt();

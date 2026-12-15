@@ -27,8 +27,9 @@ use veil_core::crypto::{
 };
 use veil_core::storage::BlobId;
 use veil_core::{
-    DeviceId, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, ResourceId, UserId,
-    WORKSPACE_MANIFEST_RESOURCE_ID, WorkspaceId, is_workspace_manifest_resource_id,
+    DeviceId, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, MAX_EDIT_LEASE_TTL_SECS,
+    MIN_EDIT_LEASE_TTL_SECS, ResourceId, UserId, WORKSPACE_MANIFEST_RESOURCE_ID, WorkspaceId,
+    is_workspace_manifest_resource_id,
 };
 
 use crate::audit::{
@@ -55,10 +56,10 @@ use crate::keys::{
     validate_opaque_resource_wkek_state, validate_workspace_wrapped_dek, validate_wrapped_envelope,
 };
 use crate::policy::{
-    AbacCondition, AbacEffect, AbacRule, CapabilityConstraints, WorkspaceRole,
+    AbacCondition, AbacEffect, AbacRule, CapabilityConstraints, PolicyAction, WorkspaceRole,
     WorkspaceRoleAssignment,
 };
-use crate::secret::{generate_opaque_token, hash_token};
+use crate::secret::{SecretString, generate_opaque_token, hash_token};
 use crate::signed_rosters::{
     AccountRootIdentityRecord, AppendDeviceRosterRequest, AppendDeviceRosterResult,
     AppendWorkspaceAuthorityRequest, AppendWorkspaceAuthorityResult, DeviceRosterStatementRecord,
@@ -217,6 +218,19 @@ pub const DEFAULT_DEVICE_LIST_LIMIT: u32 = 100;
 
 /// Hard server-enforced ceiling on devices returned per page.
 pub const MAX_DEVICE_LIST_LIMIT: u32 = 200;
+
+/// Default maximum number of active workspace edit leases returned by list endpoints.
+pub const DEFAULT_EDIT_LEASE_LIST_LIMIT: u32 = 200;
+
+/// Hard server-enforced ceiling on active workspace edit leases returned per list query.
+pub const MAX_EDIT_LEASE_LIST_LIMIT: u32 = 500;
+
+/// Minimum interval in seconds between opportunistic expired-lease prunes in
+/// [`PostgresKeyVaultStore`] and [`InMemoryKeyVaultStore`].
+const EDIT_LEASE_PRUNE_INTERVAL_SECS: i64 = 10;
+
+/// Maximum number of expired rows deleted per opportunistic prune batch (`FOR UPDATE SKIP LOCKED`).
+const EDIT_LEASE_PRUNE_BATCH_LIMIT: i64 = 500;
 
 /// Persisted RFC 6238 TOTP enrollment record with AES-256-GCM encrypted seed.
 #[derive(Clone, PartialEq, Eq)]
@@ -451,6 +465,167 @@ pub struct DeviceListPage {
     pub has_more: bool,
     /// Next `offset` cursor when `has_more == true`.
     pub next_offset: Option<u64>,
+}
+
+/// Persisted zero-knowledge advisory document edit lease.
+///
+/// Stores strictly opaque identifiers, a CSPRNG `lease_token` (zeroized on drop and
+/// redacted in `Debug`), and UTC timestamps — never filenames, paths, or document content.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DocumentEditLeaseRecord {
+    /// Opaque workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Opaque non-manifest document resource identifier.
+    pub resource_id: ResourceId,
+    /// Opaque user account identifier of the active lease holder.
+    pub holder_user_id: UserId,
+    /// Opaque device identifier of the active lease holder.
+    pub holder_device_id: DeviceId,
+    /// High-entropy opaque lease token (never exposed to non-holders or `GET` endpoints).
+    pub lease_token: SecretString,
+    /// UTC timestamp when the current holder originally acquired the lease (microsecond precision).
+    pub acquired_at: DateTime<Utc>,
+    /// UTC timestamp when this lease expires if not renewed (strictly `> acquired_at`).
+    pub expires_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for DocumentEditLeaseRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DocumentEditLeaseRecord")
+            .field("workspace_id", &self.workspace_id)
+            .field("resource_id", &self.resource_id)
+            .field("holder_user_id", &self.holder_user_id)
+            .field("holder_device_id", &self.holder_device_id)
+            .field("lease_token", &"[REDACTED]")
+            .field("acquired_at", &self.acquired_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Public/non-holder view of an active document edit lease (structurally omits `lease_token`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditLeaseView {
+    /// Opaque workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Opaque non-manifest document resource identifier.
+    pub resource_id: ResourceId,
+    /// Opaque user identifier currently holding the lease.
+    pub holder_user_id: UserId,
+    /// Opaque device identifier currently holding the lease.
+    pub holder_device_id: DeviceId,
+    /// UTC timestamp when the current holder acquired the lease.
+    pub acquired_at: DateTime<Utc>,
+    /// UTC timestamp when the lease expires.
+    pub expires_at: DateTime<Utc>,
+}
+
+impl From<&DocumentEditLeaseRecord> for EditLeaseView {
+    fn from(rec: &DocumentEditLeaseRecord) -> Self {
+        Self {
+            workspace_id: rec.workspace_id.clone(),
+            resource_id: rec.resource_id.clone(),
+            holder_user_id: rec.holder_user_id.clone(),
+            holder_device_id: rec.holder_device_id.clone(),
+            acquired_at: rec.acquired_at,
+            expires_at: rec.expires_at,
+        }
+    }
+}
+
+/// Outcome of an atomic [`KeyVaultStore::acquire_edit_lease`] operation.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AcquireEditLeaseResult {
+    /// `true` if caller acquired or renewed the lease; `false` if another active
+    /// `(holder_user_id, holder_device_id)` currently holds it.
+    pub acquired: bool,
+    /// Opaque workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Opaque non-manifest document resource identifier.
+    pub resource_id: ResourceId,
+    /// Opaque user identifier of the current active lease holder (caller when `acquired == true`).
+    pub holder_user_id: UserId,
+    /// Opaque device identifier of the current active lease holder (caller's device when `acquired == true`).
+    pub holder_device_id: DeviceId,
+    /// Present (`Some`) strictly when `acquired == true`; strictly `None` when `acquired == false`.
+    pub lease_token: Option<SecretString>,
+    /// UTC timestamp when the active holder acquired the lease.
+    pub acquired_at: DateTime<Utc>,
+    /// UTC timestamp when the active lease expires.
+    pub expires_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for AcquireEditLeaseResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcquireEditLeaseResult")
+            .field("acquired", &self.acquired)
+            .field("workspace_id", &self.workspace_id)
+            .field("resource_id", &self.resource_id)
+            .field("holder_user_id", &self.holder_user_id)
+            .field("holder_device_id", &self.holder_device_id)
+            .field(
+                "lease_token",
+                &self.lease_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("acquired_at", &self.acquired_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Outcome of an atomic [`KeyVaultStore::release_edit_lease`] operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseEditLeaseResult {
+    /// `true` if a matching active non-expired lease was deleted.
+    pub released: bool,
+    /// Previous holder's opaque `UserId` when `released == true`, else `None`.
+    pub previous_holder_user_id: Option<UserId>,
+    /// Previous holder's opaque `DeviceId` when `released == true`, else `None`.
+    pub previous_holder_device_id: Option<DeviceId>,
+}
+
+/// Bounded list of active non-expired edit leases in a workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceEditLeaseList {
+    /// Active non-expired leases ordered deterministically by `resource_id ASC`.
+    pub leases: Vec<EditLeaseView>,
+    /// `true` if at least one more active lease exists beyond the requested `limit`.
+    pub truncated: bool,
+}
+
+fn ensure_non_manifest_edit_lease_resource(resource_id: &ResourceId) -> Result<(), ServerError> {
+    if is_workspace_manifest_resource_id(resource_id.as_str()) {
+        return Err(ServerError::BadRequest {
+            code: "RESERVED_MANIFEST_RESOURCE_ID",
+            message: "workspace manifest resources cannot hold document edit leases".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_edit_lease_ttl(ttl_secs: u64) -> Result<i64, ServerError> {
+    if !(MIN_EDIT_LEASE_TTL_SECS..=MAX_EDIT_LEASE_TTL_SECS).contains(&ttl_secs) {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_EDIT_LEASE_TTL",
+            message: format!(
+                "edit lease ttl_secs must be between {MIN_EDIT_LEASE_TTL_SECS} and {MAX_EDIT_LEASE_TTL_SECS} seconds"
+            ),
+        });
+    }
+    i64::try_from(ttl_secs).map_err(|_| ServerError::BadRequest {
+        code: "INVALID_EDIT_LEASE_TTL",
+        message: "edit lease ttl_secs out of range".to_owned(),
+    })
+}
+
+fn validate_edit_lease_list_limit(limit: u32) -> Result<u32, ServerError> {
+    if limit == 0 || limit > MAX_EDIT_LEASE_LIST_LIMIT {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_PAGINATION",
+            message: format!("limit must be between 1 and {MAX_EDIT_LEASE_LIST_LIMIT}"),
+        });
+    }
+    Ok(limit)
 }
 
 /// Persistence interface for user accounts, sessions, TOTP enrollments, and
@@ -804,10 +979,18 @@ impl IdentityStore for InMemoryIdentityStore {
         Ok(guard.accounts_by_id.get(user_id.as_str()).cloned())
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn rotate_password_hash(
         &self,
         rotation: PasswordRotation,
     ) -> Result<(i64, u64), ServerError> {
+        // Strict InMemory Lock DAG: acquire KeyVault.write() BEFORE Identity.write()
+        // so edit leases bound to revoked sessions' devices are released atomically.
+        let kv_state = self.linked_key_vault_state();
+        let mut kv_guard = match kv_state.as_ref() {
+            Some(kv) => Some(kv.write().await),
+            None => None,
+        };
         let mut guard = self.state.write().await;
 
         let (status, current_version) = {
@@ -842,6 +1025,7 @@ impl IdentityStore for InMemoryIdentityStore {
         if rotation.now >= keep_session.access_expires_at {
             return Err(ServerError::SessionExpired);
         }
+        let keep_device_id = keep_session.device_id.clone();
 
         if guard
             .totp_by_user
@@ -880,6 +1064,7 @@ impl IdentityStore for InMemoryIdentityStore {
         let version = account.credentials_version;
 
         let mut revoked_sessions = 0u64;
+        let mut revoked_device_ids: HashSet<String> = HashSet::new();
         for session in guard.sessions_by_id.values_mut() {
             if session.user_id == rotation.user_id
                 && session.session_id != rotation.keep_session_id
@@ -887,6 +1072,11 @@ impl IdentityStore for InMemoryIdentityStore {
             {
                 session.revoked_at = Some(rotation.now);
                 revoked_sessions += 1;
+                if let Some(ref dev_id) = session.device_id
+                    && keep_device_id.as_ref() != Some(dev_id)
+                {
+                    revoked_device_ids.insert(dev_id.as_str().to_owned());
+                }
             }
         }
         for step_up in guard.step_ups_by_hash.values_mut() {
@@ -896,6 +1086,11 @@ impl IdentityStore for InMemoryIdentityStore {
             {
                 step_up.revoked_at = Some(rotation.now);
             }
+        }
+        if !revoked_device_ids.is_empty()
+            && let Some(kv_g) = kv_guard.as_mut()
+        {
+            delete_edit_leases_for_user_devices_mem(kv_g, &rotation.user_id, &revoked_device_ids);
         }
 
         Ok((version, revoked_sessions))
@@ -907,6 +1102,17 @@ impl IdentityStore for InMemoryIdentityStore {
         new_status: AccountStatus,
         now: DateTime<Utc>,
     ) -> Result<StatusTransitionResult, ServerError> {
+        // Strict InMemory Lock DAG: acquire KeyVault.write() BEFORE Identity.write()
+        // when suspending or revoking so active edit leases are released atomically.
+        let kv_state = if new_status == AccountStatus::Active {
+            None
+        } else {
+            self.linked_key_vault_state()
+        };
+        let mut kv_guard = match kv_state.as_ref() {
+            Some(kv) => Some(kv.write().await),
+            None => None,
+        };
         let mut guard = self.state.write().await;
         let account = guard
             .accounts_by_id
@@ -936,6 +1142,9 @@ impl IdentityStore for InMemoryIdentityStore {
                 if step_up.user_id == *user_id && step_up.revoked_at.is_none() {
                     step_up.revoked_at = Some(now);
                 }
+            }
+            if let Some(kv_g) = kv_guard.as_mut() {
+                delete_edit_leases_for_user_mem(kv_g, user_id);
             }
         }
 
@@ -1099,16 +1308,30 @@ impl IdentityStore for InMemoryIdentityStore {
         session_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<(), ServerError> {
+        // Strict InMemory Lock DAG: acquire KeyVault.write() BEFORE Identity.write()
+        // so bound-device edit leases are released atomically with zero lock inversion.
+        let kv_state = self.linked_key_vault_state();
+        let mut kv_guard = match kv_state.as_ref() {
+            Some(kv) => Some(kv.write().await),
+            None => None,
+        };
         let mut guard = self.state.write().await;
+        let mut revoked_bound: Option<(UserId, DeviceId)> = None;
         if let Some(session) = guard.sessions_by_id.get_mut(&session_id)
             && session.revoked_at.is_none()
         {
             session.revoked_at = Some(now);
+            if let Some(ref dev_id) = session.device_id {
+                revoked_bound = Some((session.user_id.clone(), dev_id.clone()));
+            }
         }
         for step_up in guard.step_ups_by_hash.values_mut() {
             if step_up.session_id == session_id && step_up.revoked_at.is_none() {
                 step_up.revoked_at = Some(now);
             }
+        }
+        if let (Some(kv_g), Some((user_id, device_id))) = (kv_guard.as_mut(), revoked_bound) {
+            delete_edit_leases_for_user_device_mem(kv_g, &user_id, &device_id);
         }
         Ok(())
     }
@@ -1163,21 +1386,20 @@ impl IdentityStore for InMemoryIdentityStore {
         device_id: &DeviceId,
         now: DateTime<Utc>,
     ) -> Result<u64, ServerError> {
-        // Maintain strict Level 4 (`key_vault` read) -> Level 5 (`identity` write) order.
+        // Maintain strict KeyVault.write() -> Identity.write() DAG order so device-bound
+        // sessions and document edit leases are released atomically.
         let kv_state = self.linked_key_vault_state();
         let owner_user_id = if let Some(ref kv) = kv_state {
-            let kv_guard = kv.read().await;
+            let mut kv_guard = kv.write().await;
             let Some(dev) = kv_guard.devices.get(device_id.as_str()) else {
                 return Ok(0);
             };
             let owner = dev.user_id.clone();
             let mut id_guard = self.state.write().await;
-            return Ok(revoke_device_sessions_in_memory(
-                &mut id_guard,
-                Some(&owner),
-                device_id,
-                now,
-            ));
+            let revoked =
+                revoke_device_sessions_in_memory(&mut id_guard, Some(&owner), device_id, now);
+            delete_edit_leases_for_user_device_mem(&mut kv_guard, &owner, device_id);
+            return Ok(revoked);
         } else {
             None
         };
@@ -1455,6 +1677,7 @@ const MIGRATION_0011_SQL: &str =
     include_str!("../migrations/0011_stale_wkek_epoch_enforcement.sql");
 const MIGRATION_0012_SQL: &str =
     include_str!("../migrations/0012_signed_rosters_and_workspace_authority.sql");
+const MIGRATION_0014_SQL: &str = include_str!("../migrations/0014_document_edit_leases.sql");
 
 /// Bounded retry cap for TOCTOU fixed-point workspace manifest discovery loops in
 /// `revoke_device_key`, `revoke_all_user_keys`, `revoke_account_and_all_keys`,
@@ -1494,6 +1717,7 @@ const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
         "0012_signed_rosters_and_workspace_authority",
         MIGRATION_0012_SQL,
     ),
+    (14, "0014_document_edit_leases", MIGRATION_0014_SQL),
 ];
 
 /// Fixed PostgreSQL advisory transaction lock key serializing startup migrations
@@ -2001,7 +2225,7 @@ impl IdentityStore for PostgresIdentityStore {
         }
 
         let session_row = sqlx::query(
-            "SELECT user_id, revoked_at, access_expires_at \
+            "SELECT user_id, device_id, revoked_at, access_expires_at \
              FROM sessions WHERE session_id = $1 FOR SHARE",
         )
         .bind(rotation.keep_session_id)
@@ -2016,6 +2240,9 @@ impl IdentityStore for PostgresIdentityStore {
         if session_user_id != rotation.user_id.as_str() {
             return Err(ServerError::SessionInvalid);
         }
+        let keep_session_device_id: Option<String> = session_row
+            .try_get("device_id")
+            .map_err(|err| map_sqlx_err("read keep_session.device_id", &err))?;
         let session_revoked_at: Option<DateTime<Utc>> = session_row
             .try_get("revoked_at")
             .map_err(|err| map_sqlx_err("read keep_session.revoked_at", &err))?;
@@ -2104,17 +2331,29 @@ impl IdentityStore for PostgresIdentityStore {
             .try_get("credentials_version")
             .map_err(|err| map_sqlx_err("read credentials_version", &err))?;
 
-        let revoked_sessions = sqlx::query(
+        let revoked_session_rows = sqlx::query(
             "UPDATE sessions SET revoked_at = $3 \
-             WHERE user_id = $1 AND session_id <> $2 AND revoked_at IS NULL",
+             WHERE user_id = $1 AND session_id <> $2 AND revoked_at IS NULL \
+             RETURNING device_id",
         )
         .bind(rotation.user_id.as_str())
         .bind(rotation.keep_session_id)
         .bind(rotation.now)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
-        .map_err(|err| map_sqlx_err("revoke other sessions", &err))?
-        .rows_affected();
+        .map_err(|err| map_sqlx_err("revoke other sessions", &err))?;
+        let revoked_sessions = u64::try_from(revoked_session_rows.len()).unwrap_or(u64::MAX);
+        let mut revoked_device_set: BTreeSet<String> = BTreeSet::new();
+        for srow in &revoked_session_rows {
+            let dev_id: Option<String> = srow
+                .try_get("device_id")
+                .map_err(|err| map_sqlx_err("read revoked session device_id", &err))?;
+            if let Some(dev_id) = dev_id
+                && keep_session_device_id.as_deref() != Some(dev_id.as_str())
+            {
+                revoked_device_set.insert(dev_id);
+            }
+        }
 
         sqlx::query(
             "UPDATE step_up_assertions SET revoked_at = $3 \
@@ -2126,6 +2365,16 @@ impl IdentityStore for PostgresIdentityStore {
         .execute(&mut *tx)
         .await
         .map_err(|err| map_sqlx_err("revoke other step_up_assertions", &err))?;
+
+        if !revoked_device_set.is_empty() {
+            let revoked_dev_ids: Vec<String> = revoked_device_set.into_iter().collect();
+            pg_delete_edit_leases_for_user_devices_tx(
+                &mut tx,
+                rotation.user_id.as_str(),
+                &revoked_dev_ids,
+            )
+            .await?;
+        }
 
         tx.commit()
             .await
@@ -2197,6 +2446,10 @@ impl IdentityStore for PostgresIdentityStore {
             .execute(&mut *tx)
             .await
             .map_err(|err| map_sqlx_err("revoke user step_up_assertions", &err))?;
+
+            // Level 5 (strictly after step_up_assertions): release all active edit leases
+            // held by the suspended or revoked account.
+            pg_delete_edit_leases_for_user_tx(&mut tx, user_id).await?;
         }
 
         tx.commit()
@@ -2429,12 +2682,14 @@ impl IdentityStore for PostgresIdentityStore {
             .await
             .map_err(|err| map_sqlx_err("begin revoke_session tx", &err))?;
 
-        sqlx::query(
-            "UPDATE sessions SET revoked_at = $2 WHERE session_id = $1 AND revoked_at IS NULL",
+        let revoked_row = sqlx::query(
+            "UPDATE sessions SET revoked_at = $2 \
+             WHERE session_id = $1 AND revoked_at IS NULL \
+             RETURNING user_id, device_id",
         )
         .bind(session_id)
         .bind(now)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|err| map_sqlx_err("revoke session", &err))?;
 
@@ -2447,6 +2702,19 @@ impl IdentityStore for PostgresIdentityStore {
         .execute(&mut *tx)
         .await
         .map_err(|err| map_sqlx_err("revoke session step_up_assertions", &err))?;
+
+        if let Some(row) = revoked_row {
+            let user_id: String = row
+                .try_get("user_id")
+                .map_err(|err| map_sqlx_err("read revoked session user_id", &err))?;
+            let device_id: Option<String> = row
+                .try_get("device_id")
+                .map_err(|err| map_sqlx_err("read revoked session device_id", &err))?;
+            if let Some(dev_id) = device_id {
+                let dev_ids = [dev_id];
+                pg_delete_edit_leases_for_user_devices_tx(&mut tx, &user_id, &dev_ids).await?;
+            }
+        }
 
         tx.commit()
             .await
@@ -2637,6 +2905,9 @@ impl IdentityStore for PostgresIdentityStore {
         .execute(&mut *tx)
         .await
         .map_err(|err| map_sqlx_err("revoke device-bound step_up_assertions", &err))?;
+
+        let dev_ids = [device_id.as_str().to_owned()];
+        pg_delete_edit_leases_for_user_devices_tx(&mut tx, &owner_user_id, &dev_ids).await?;
 
         tx.commit()
             .await
@@ -3613,6 +3884,70 @@ pub trait KeyVaultStore: Send + Sync + fmt::Debug {
         now: DateTime<Utc>,
     ) -> Result<(KeyRotationResult, Option<WkekEpochCommitmentRecord>), ServerError>;
 
+    /// Atomically acquires a new advisory edit lease (if absent or expired), renews an active
+    /// lease already held by `(holder_user_id, holder_device_id)`, or reports the current active
+    /// holder (`acquired = false`, `lease_token = None`) without modifying the lease.
+    ///
+    /// Enforces ADR-005 `L1 -> L3 -> L3b -> L4 -> L5a -> L5b` in PostgreSQL and
+    /// `Policy -> KeyVault -> Identity` in memory, atomically verifying active edit-capable role,
+    /// resource existence, active account, active owned device, and active device-bound session
+    /// inside the write lock/transaction to eliminate concurrent revocation/logout TOCTOU races.
+    #[allow(clippy::too_many_arguments)]
+    async fn acquire_edit_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        holder_user_id: &UserId,
+        holder_device_id: &DeviceId,
+        holder_session_id: Uuid,
+        ttl_secs: u64,
+        now: DateTime<Utc>,
+    ) -> Result<AcquireEditLeaseResult, ServerError>;
+
+    /// Atomically releases an active edit lease on `(workspace_id, resource_id)`.
+    ///
+    /// When `force == false`, requires an active edit-capable role (`KeyUnwrapEdit`) and releases
+    /// ONLY if the active lease is held by `(caller_user_id, caller_device_id)`. When
+    /// `force == true`, requires an active workspace-level `Owner|Admin` role (`WorkspaceManage`)
+    /// and a valid active `step_up_assertion_id` bound to `(caller_user_id, caller_session_id)`,
+    /// releasing any active lease regardless of holder and returning `previous_holder_user_id` for
+    /// audit logging.
+    ///
+    /// Enforces ADR-005 `L1 -> L3 -> L3b -> L4 -> L5a -> [L5a'] -> L5b` in PostgreSQL and
+    /// `Policy -> KeyVault -> Identity` in memory.
+    #[allow(clippy::too_many_arguments)]
+    async fn release_edit_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        caller_user_id: &UserId,
+        caller_device_id: &DeviceId,
+        caller_session_id: Uuid,
+        force: bool,
+        step_up_assertion_id: Option<Uuid>,
+        now: DateTime<Utc>,
+    ) -> Result<ReleaseEditLeaseResult, ServerError>;
+
+    /// Fetches the active non-expired (`expires_at > now`) edit lease for
+    /// `(workspace_id, resource_id)` without ever loading or returning `lease_token`.
+    /// Enforces `L3 -> L5` (`400` on manifest, `404` on missing resource).
+    async fn get_edit_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        now: DateTime<Utc>,
+    ) -> Result<Option<EditLeaseView>, ServerError>;
+
+    /// Lists up to `limit` (`1..=500`) active non-expired (`expires_at > now`) edit leases in
+    /// `workspace_id`, ordered deterministically by `resource_id ASC`, with `truncated = true`
+    /// iff more than `limit` active leases exist. Never selects or returns `lease_token`.
+    async fn list_workspace_edit_leases(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<WorkspaceEditLeaseList, ServerError>;
+
     /// Returns the underlying [`InMemoryKeyVaultStore`] when backed by the in-memory
     /// backend so [`crate::http::AppState`] can wire atomic Level 4 -> Level 5 store parity.
     #[doc(hidden)]
@@ -3756,6 +4091,29 @@ impl PolicyStore for InMemoryPolicyStore {
             assignment.user_id.as_str().to_owned(),
         );
         guard.roles.insert(key, assignment.clone());
+        if (!assignment.role.allows_action(PolicyAction::KeyUnwrapEdit)
+            || assignment.revoked_at.is_some())
+            && let Some(kv_state) = self.linked_key_vault_state()
+        {
+            let mut kv_guard = kv_state.write().await;
+            if let Some(ref res_id) = assignment.resource_id {
+                delete_edit_lease_for_resource_if_no_workspace_edit_role_mem(
+                    &guard,
+                    &mut kv_guard,
+                    &assignment.workspace_id,
+                    res_id,
+                    &assignment.user_id,
+                );
+            } else {
+                let target_users = HashSet::from([assignment.user_id.as_str()]);
+                delete_edit_leases_without_resource_edit_role_mem(
+                    &guard,
+                    &mut kv_guard,
+                    &assignment.workspace_id,
+                    &target_users,
+                );
+            }
+        }
         Ok(assignment)
     }
 
@@ -3872,6 +4230,32 @@ impl PolicyStore for InMemoryPolicyStore {
             req.assignment.user_id.as_str().to_owned(),
         );
         guard.roles.insert(key, req.assignment.clone());
+        if (!req
+            .assignment
+            .role
+            .allows_action(PolicyAction::KeyUnwrapEdit)
+            || req.assignment.revoked_at.is_some())
+            && let Some(kv_state) = self.linked_key_vault_state()
+        {
+            let mut kv_guard = kv_state.write().await;
+            if let Some(ref res_id) = req.assignment.resource_id {
+                delete_edit_lease_for_resource_if_no_workspace_edit_role_mem(
+                    &guard,
+                    &mut kv_guard,
+                    &req.assignment.workspace_id,
+                    res_id,
+                    &req.assignment.user_id,
+                );
+            } else {
+                let target_users = HashSet::from([req.assignment.user_id.as_str()]);
+                delete_edit_leases_without_resource_edit_role_mem(
+                    &guard,
+                    &mut kv_guard,
+                    &req.assignment.workspace_id,
+                    &target_users,
+                );
+            }
+        }
         Ok(req.assignment)
     }
 
@@ -3934,14 +4318,17 @@ impl PolicyStore for InMemoryPolicyStore {
                     }
                 }
             }
-            if revoked_workspace_level && let Some(kv_state) = self.linked_key_vault_state() {
+            if revoked_any && let Some(kv_state) = self.linked_key_vault_state() {
                 let mut kv_guard = kv_state.write().await;
-                let _ = mark_workspace_manifest_stale_mem(
-                    &mut kv_guard,
-                    workspace_id,
-                    WKEK_STALE_REASON_MEMBER_ROLE_REVOKED,
-                    now,
-                );
+                if revoked_workspace_level {
+                    let _ = mark_workspace_manifest_stale_mem(
+                        &mut kv_guard,
+                        workspace_id,
+                        WKEK_STALE_REASON_MEMBER_ROLE_REVOKED,
+                        now,
+                    );
+                }
+                delete_edit_leases_for_user_in_workspace_mem(&mut kv_guard, workspace_id, user_id);
             }
             return Ok(revoked_any);
         }
@@ -3954,6 +4341,16 @@ impl PolicyStore for InMemoryPolicyStore {
             && binding.revoked_at.is_none()
         {
             binding.revoked_at = Some(now);
+            if let (Some(res_id), Some(kv_state)) = (resource_id, self.linked_key_vault_state()) {
+                let mut kv_guard = kv_state.write().await;
+                delete_edit_lease_for_resource_if_no_workspace_edit_role_mem(
+                    &guard,
+                    &mut kv_guard,
+                    workspace_id,
+                    res_id,
+                    user_id,
+                );
+            }
             return Ok(true);
         }
         Ok(false)
@@ -3982,6 +4379,13 @@ impl PolicyStore for InMemoryPolicyStore {
                     workspace_id,
                     WKEK_STALE_REASON_MEMBER_ROLE_REVOKED,
                     now,
+                );
+                let target_users = HashSet::from([user_id.as_str()]);
+                delete_edit_leases_without_resource_edit_role_mem(
+                    &guard,
+                    &mut kv_guard,
+                    workspace_id,
+                    &target_users,
                 );
             }
             return Ok(true);
@@ -4166,25 +4570,50 @@ impl PolicyStore for InMemoryPolicyStore {
         // envelopes for the removed member and mark workspace WKEK stale iff a workspace-level
         // (`resource_id = None`) role binding was actually revoked.
         let mut revoked_manifest_envelopes = 0u64;
-        if revoked_workspace_level && let Some(kv_state) = self.linked_key_vault_state() {
+        if revoked_any && let Some(kv_state) = self.linked_key_vault_state() {
             let mut kv_guard = kv_state.write().await;
-            for env in kv_guard.envelopes.values_mut() {
-                if env.workspace_id == req.workspace_id
-                    && is_workspace_manifest_resource_id(env.resource_id.as_str())
-                    && env.recipient_user_id == req.target_user_id
-                    && env.status == WrappedEnvelopeStatus::Active
-                {
-                    env.status = WrappedEnvelopeStatus::Revoked;
-                    env.revoked_at = Some(req.now);
-                    revoked_manifest_envelopes += 1;
+            if revoked_workspace_level {
+                for env in kv_guard.envelopes.values_mut() {
+                    if env.workspace_id == req.workspace_id
+                        && is_workspace_manifest_resource_id(env.resource_id.as_str())
+                        && env.recipient_user_id == req.target_user_id
+                        && env.status == WrappedEnvelopeStatus::Active
+                    {
+                        env.status = WrappedEnvelopeStatus::Revoked;
+                        env.revoked_at = Some(req.now);
+                        revoked_manifest_envelopes += 1;
+                    }
                 }
+                let _ = mark_workspace_manifest_stale_mem(
+                    &mut kv_guard,
+                    &req.workspace_id,
+                    WKEK_STALE_REASON_MEMBER_ROLE_REVOKED,
+                    req.now,
+                );
             }
-            let _ = mark_workspace_manifest_stale_mem(
-                &mut kv_guard,
-                &req.workspace_id,
-                WKEK_STALE_REASON_MEMBER_ROLE_REVOKED,
-                req.now,
-            );
+            if req.workspace_only {
+                let target_users = HashSet::from([req.target_user_id.as_str()]);
+                delete_edit_leases_without_resource_edit_role_mem(
+                    &guard,
+                    &mut kv_guard,
+                    &req.workspace_id,
+                    &target_users,
+                );
+            } else if let Some(ref res_id) = req.resource_id {
+                delete_edit_lease_for_resource_if_no_workspace_edit_role_mem(
+                    &guard,
+                    &mut kv_guard,
+                    &req.workspace_id,
+                    res_id,
+                    &req.target_user_id,
+                );
+            } else {
+                delete_edit_leases_for_user_in_workspace_mem(
+                    &mut kv_guard,
+                    &req.workspace_id,
+                    &req.target_user_id,
+                );
+            }
         }
 
         Ok(AtomicRoleRevocationOutcome {
@@ -4645,6 +5074,24 @@ impl PolicyStore for InMemoryPolicyStore {
             }
         }
 
+        // Release edit leases for BOTH removed members AND members downgraded to Viewer
+        // (preserving leases on resources where a retained Viewer holds an active resource-scoped edit role).
+        let mut lease_evict_users: HashSet<&str> =
+            removed_user_id_strings.iter().map(String::as_str).collect();
+        for member in &req.statement.members {
+            if !authority_role_to_workspace_role(member.role)
+                .allows_action(PolicyAction::KeyUnwrapEdit)
+            {
+                lease_evict_users.insert(member.user_id.as_str());
+            }
+        }
+        delete_edit_leases_without_resource_edit_role_mem(
+            &guard,
+            &mut kv_guard,
+            &req.workspace_id,
+            &lease_evict_users,
+        );
+
         let removed_user_ids = removed_user_id_strings
             .into_iter()
             .map(|uid| UserId::new(uid).map_err(ServerError::from))
@@ -4698,6 +5145,296 @@ struct MemoryKeyVaultState {
     device_roster_statements: HashMap<(String, u64), Vec<DeviceRosterStatementRecord>>,
     /// Key: `(workspace_id, wk_version)`
     wkek_epoch_commitments: HashMap<(String, u32), WkekEpochCommitmentRecord>,
+    /// Key: `(workspace_id, resource_id)`
+    edit_leases: HashMap<(String, String), DocumentEditLeaseRecord>,
+}
+
+fn delete_edit_leases_for_device_mem(kv: &mut MemoryKeyVaultState, device_id: &DeviceId) {
+    kv.edit_leases
+        .retain(|_, lease| lease.holder_device_id != *device_id);
+}
+
+fn delete_edit_leases_for_user_mem(kv: &mut MemoryKeyVaultState, user_id: &UserId) {
+    kv.edit_leases
+        .retain(|_, lease| lease.holder_user_id != *user_id);
+}
+
+fn delete_edit_leases_for_user_device_mem(
+    kv: &mut MemoryKeyVaultState,
+    user_id: &UserId,
+    device_id: &DeviceId,
+) {
+    kv.edit_leases.retain(|_, lease| {
+        !(lease.holder_user_id == *user_id && lease.holder_device_id == *device_id)
+    });
+}
+
+fn delete_edit_leases_for_user_devices_mem(
+    kv: &mut MemoryKeyVaultState,
+    user_id: &UserId,
+    device_ids: &HashSet<String>,
+) {
+    if device_ids.is_empty() {
+        return;
+    }
+    kv.edit_leases.retain(|_, lease| {
+        !(lease.holder_user_id == *user_id && device_ids.contains(lease.holder_device_id.as_str()))
+    });
+}
+
+fn delete_edit_leases_for_user_in_workspace_mem(
+    kv: &mut MemoryKeyVaultState,
+    workspace_id: &WorkspaceId,
+    user_id: &UserId,
+) {
+    kv.edit_leases.retain(|(ws, _), lease| {
+        !(ws == workspace_id.as_str() && lease.holder_user_id == *user_id)
+    });
+}
+
+fn delete_edit_leases_without_resource_edit_role_mem(
+    policy: &MemoryPolicyState,
+    kv: &mut MemoryKeyVaultState,
+    workspace_id: &WorkspaceId,
+    user_ids: &HashSet<&str>,
+) {
+    if user_ids.is_empty() {
+        return;
+    }
+    kv.edit_leases.retain(|(ws, res), lease| {
+        if ws != workspace_id.as_str() || !user_ids.contains(lease.holder_user_id.as_str()) {
+            return true;
+        }
+        let res_role_key = (
+            ws.clone(),
+            res.clone(),
+            lease.holder_user_id.as_str().to_owned(),
+        );
+        policy.roles.get(&res_role_key).is_some_and(|r| {
+            r.revoked_at.is_none() && r.role.allows_action(PolicyAction::KeyUnwrapEdit)
+        })
+    });
+}
+
+fn delete_edit_lease_for_resource_if_no_workspace_edit_role_mem(
+    policy: &MemoryPolicyState,
+    kv: &mut MemoryKeyVaultState,
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    user_id: &UserId,
+) {
+    let ws_role_key = (
+        workspace_id.as_str().to_owned(),
+        role_scope_sentinel(None),
+        user_id.as_str().to_owned(),
+    );
+    let has_ws_edit_role = policy.roles.get(&ws_role_key).is_some_and(|r| {
+        r.revoked_at.is_none() && r.role.allows_action(PolicyAction::KeyUnwrapEdit)
+    });
+    if has_ws_edit_role {
+        return;
+    }
+    let lease_key = (
+        workspace_id.as_str().to_owned(),
+        resource_id.as_str().to_owned(),
+    );
+    if kv
+        .edit_leases
+        .get(&lease_key)
+        .is_some_and(|l| l.holder_user_id == *user_id)
+    {
+        kv.edit_leases.remove(&lease_key);
+    }
+}
+
+struct EditLeaseAuthCheck<'a> {
+    workspace_id: &'a WorkspaceId,
+    resource_id: &'a ResourceId,
+    user_id: &'a UserId,
+    device_id: &'a DeviceId,
+    session_id: Uuid,
+    require_ws_manage: bool,
+    step_up_assertion_id: Option<Uuid>,
+    now: DateTime<Utc>,
+}
+
+fn verify_in_memory_edit_lease_auth(
+    policy_guard: &MemoryPolicyState,
+    kv_guard: &MemoryKeyVaultState,
+    id_guard: &MemoryState,
+    check: &EditLeaseAuthCheck<'_>,
+) -> Result<(), ServerError> {
+    // 1. Level 1 (`workspace_roles`): checked BEFORE Level 3 to preserve 403-before-404.
+    let ws_key = (
+        check.workspace_id.as_str().to_owned(),
+        role_scope_sentinel(None),
+        check.user_id.as_str().to_owned(),
+    );
+    let res_key_role = (
+        check.workspace_id.as_str().to_owned(),
+        role_scope_sentinel(Some(check.resource_id)),
+        check.user_id.as_str().to_owned(),
+    );
+    let ws_role = policy_guard
+        .roles
+        .get(&ws_key)
+        .filter(|r| r.revoked_at.is_none())
+        .map(|r| r.role);
+    let res_role = policy_guard
+        .roles
+        .get(&res_key_role)
+        .filter(|r| r.revoked_at.is_none())
+        .map(|r| r.role);
+
+    if check.require_ws_manage {
+        if ws_role.is_none() && res_role.is_none() {
+            return Err(ServerError::PolicyDenied {
+                code: "NO_ROLE_ASSIGNMENT",
+                message: "policy denied workspace_manage: NO_ROLE_ASSIGNMENT".to_owned(),
+            });
+        }
+        if !matches!(ws_role, Some(WorkspaceRole::Owner | WorkspaceRole::Admin)) {
+            return Err(ServerError::PolicyDenied {
+                code: "ROLE_INSUFFICIENT",
+                message: "policy denied workspace_manage: ROLE_INSUFFICIENT".to_owned(),
+            });
+        }
+    } else {
+        match [ws_role, res_role].into_iter().flatten().max() {
+            None => {
+                return Err(ServerError::PolicyDenied {
+                    code: "NO_ROLE_ASSIGNMENT",
+                    message: "policy denied key_unwrap_edit: NO_ROLE_ASSIGNMENT".to_owned(),
+                });
+            }
+            Some(role) if !role.allows_action(PolicyAction::KeyUnwrapEdit) => {
+                return Err(ServerError::PolicyDenied {
+                    code: "ROLE_INSUFFICIENT",
+                    message: "policy denied key_unwrap_edit: ROLE_INSUFFICIENT".to_owned(),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+
+    // 2. Level 3 (`opaque_resources`).
+    let key = (
+        check.workspace_id.as_str().to_owned(),
+        check.resource_id.as_str().to_owned(),
+    );
+    if !kv_guard.resources.contains_key(&key) {
+        return Err(ServerError::NotFound(
+            "opaque resource not found".to_owned(),
+        ));
+    }
+
+    // 3. Level 3b (`accounts`).
+    let acct = id_guard
+        .accounts_by_id
+        .get(check.user_id.as_str())
+        .ok_or(ServerError::SessionInvalid)?;
+    if acct.status != AccountStatus::Active {
+        return Err(ServerError::AccountInactive {
+            status: acct.status,
+        });
+    }
+
+    // 4. Level 4 (`device_public_keys`).
+    let device = kv_guard
+        .devices
+        .get(check.device_id.as_str())
+        .ok_or(ServerError::DpopDeviceRevoked)?;
+    if device.user_id != *check.user_id || device.status != DeviceKeyStatus::Active {
+        return Err(ServerError::DpopDeviceRevoked);
+    }
+
+    // 5 & 6. Level 5a (`sessions`) + Level 5a' (`step_up_assertions`).
+    verify_in_memory_edit_lease_session_and_step_up(id_guard, check)
+}
+
+fn verify_in_memory_edit_lease_session_and_step_up(
+    id_guard: &MemoryState,
+    check: &EditLeaseAuthCheck<'_>,
+) -> Result<(), ServerError> {
+    let session = id_guard
+        .sessions_by_id
+        .get(&check.session_id)
+        .ok_or(ServerError::SessionInvalid)?;
+    if session.user_id != *check.user_id {
+        return Err(ServerError::SessionInvalid);
+    }
+    if session.revoked_at.is_some() {
+        return Err(ServerError::SessionRevoked);
+    }
+    if check.now >= truncate_to_micros(session.access_expires_at) {
+        return Err(ServerError::SessionExpired);
+    }
+    if session.device_id.as_ref() != Some(check.device_id) {
+        return Err(ServerError::DpopSessionDeviceMismatch);
+    }
+
+    if check.require_ws_manage {
+        let Some(assertion_id) = check.step_up_assertion_id else {
+            return Err(ServerError::TotpStepUpInvalid);
+        };
+        let step_up = id_guard
+            .step_ups_by_hash
+            .values()
+            .find(|s| s.assertion_id == assertion_id)
+            .ok_or(ServerError::TotpStepUpInvalid)?;
+        if step_up.user_id != *check.user_id
+            || step_up.session_id != check.session_id
+            || step_up.revoked_at.is_some()
+        {
+            return Err(ServerError::TotpStepUpInvalid);
+        }
+        if check.now >= truncate_to_micros(step_up.expires_at) {
+            return Err(ServerError::TotpStepUpExpired);
+        }
+    }
+
+    Ok(())
+}
+
+fn prune_expired_edit_leases_mem(kv: &mut MemoryKeyVaultState, now: DateTime<Utc>) -> u64 {
+    let now = truncate_to_micros(now);
+    let batch_limit = usize::try_from(EDIT_LEASE_PRUNE_BATCH_LIMIT).unwrap_or(usize::MAX);
+    let mut expired: Vec<(DateTime<Utc>, String, String)> = kv
+        .edit_leases
+        .iter()
+        .filter(|(_, lease)| lease.expires_at <= now)
+        .map(|((ws, res), lease)| (lease.expires_at, ws.clone(), res.clone()))
+        .collect();
+    expired.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut removed = 0u64;
+    for (_, ws, res) in expired.into_iter().take(batch_limit) {
+        if kv.edit_leases.remove(&(ws, res)).is_some() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn maybe_prune_expired_edit_leases_mem_locked(
+    last_prune: &AtomicI64,
+    kv: &mut MemoryKeyVaultState,
+    now: DateTime<Utc>,
+) {
+    let now_secs = now.timestamp();
+    let prev = last_prune.load(Ordering::Relaxed);
+    if now_secs.saturating_sub(prev) < EDIT_LEASE_PRUNE_INTERVAL_SECS {
+        return;
+    }
+    if last_prune
+        .compare_exchange(prev, now_secs, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        let _ = prune_expired_edit_leases_mem(kv, now);
+    }
 }
 
 /// Thread-safe in-memory [`KeyVaultStore`] enforcing identical uniqueness,
@@ -4708,6 +5445,7 @@ pub struct InMemoryKeyVaultStore {
     max_devices_per_user: usize,
     linked_identity: std::sync::RwLock<Option<Weak<RwLock<MemoryState>>>>,
     linked_policy: std::sync::RwLock<Option<Weak<RwLock<MemoryPolicyState>>>>,
+    last_lease_prune_unix_secs: Arc<AtomicI64>,
 }
 
 impl Default for InMemoryKeyVaultStore {
@@ -4732,6 +5470,30 @@ impl InMemoryKeyVaultStore {
             max_devices_per_user: max_devices_per_user.max(1),
             linked_identity: std::sync::RwLock::new(None),
             linked_policy: std::sync::RwLock::new(None),
+            last_lease_prune_unix_secs: Arc::new(AtomicI64::new(i64::MIN)),
+        }
+    }
+
+    /// Deletes up to `EDIT_LEASE_PRUNE_BATCH_LIMIT` (500) expired rows (`expires_at <= now`)
+    /// from the in-memory edit-lease map, matching PostgreSQL's bounded prune semantics.
+    pub async fn prune_expired_edit_leases(&self, now: DateTime<Utc>) -> Result<u64, ServerError> {
+        let mut guard = self.state.write().await;
+        Ok(prune_expired_edit_leases_mem(&mut guard, now))
+    }
+
+    async fn maybe_prune_expired_edit_leases(&self, now: DateTime<Utc>) {
+        let now_secs = now.timestamp();
+        let prev = self.last_lease_prune_unix_secs.load(Ordering::Relaxed);
+        if now_secs.saturating_sub(prev) < EDIT_LEASE_PRUNE_INTERVAL_SECS {
+            return;
+        }
+        if self
+            .last_lease_prune_unix_secs
+            .compare_exchange(prev, now_secs, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let mut guard = self.state.write().await;
+            let _ = prune_expired_edit_leases_mem(&mut guard, now);
         }
     }
 
@@ -5450,6 +6212,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                 revoked_envelopes += 1;
             }
         }
+        delete_edit_leases_for_device_mem(&mut guard, device_id);
 
         // ADR-005 §3.4.1: Match ANY manifest envelope (active OR revoked) at current_key_version
         // because the device may have already cached WKEK(v) before prior envelope revocation.
@@ -6054,6 +6817,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                 revoked_envelopes += 1;
             }
         }
+        delete_edit_leases_for_user_mem(&mut guard, user_id);
 
         // ADR-005 §3.4.1: Match ANY manifest envelope (active OR revoked) at current_key_version.
         let affected_ws_strings: BTreeSet<String> = guard
@@ -6132,6 +6896,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                 revoked_envelopes += 1;
             }
         }
+        delete_edit_leases_for_user_mem(&mut guard, user_id);
 
         let affected_ws_strings: BTreeSet<String> = guard
             .envelopes
@@ -6738,6 +7503,9 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                     revoked_envelopes += 1;
                 }
             }
+            guard
+                .edit_leases
+                .retain(|_, lease| !revoked_dev_set.contains(lease.holder_device_id.as_str()));
             for env in guard.envelopes.values() {
                 if revoked_dev_set.contains(env.recipient_device_id.as_str())
                     && is_workspace_manifest_resource_id(env.resource_id.as_str())
@@ -6863,6 +7631,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                 revoked_envelopes += 1;
             }
         }
+        delete_edit_leases_for_user_mem(&mut guard, &req.user_id);
 
         let affected_ws_strings: BTreeSet<String> = guard
             .envelopes
@@ -7690,6 +8459,268 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             persisted_commitment,
         ))
     }
+
+    async fn acquire_edit_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        holder_user_id: &UserId,
+        holder_device_id: &DeviceId,
+        holder_session_id: Uuid,
+        ttl_secs: u64,
+        now: DateTime<Utc>,
+    ) -> Result<AcquireEditLeaseResult, ServerError> {
+        ensure_non_manifest_edit_lease_resource(resource_id)?;
+        let ttl_i64 = validate_edit_lease_ttl(ttl_secs)?;
+        let now = truncate_to_micros(now);
+        let expires_at = truncate_to_micros(now + TimeDelta::seconds(ttl_i64));
+
+        let policy_state = self.linked_policy_state().ok_or_else(|| {
+            ServerError::Internal(
+                "in-memory policy store is not linked to key vault store".to_owned(),
+            )
+        })?;
+        let id_state = self.linked_identity_state().ok_or_else(|| {
+            ServerError::Internal(
+                "in-memory identity store is not linked to key vault store".to_owned(),
+            )
+        })?;
+
+        // Strict InMemory Lock DAG: Policy.read() -> KeyVault.write() -> Identity.read().
+        let policy_guard = policy_state.read().await;
+        let mut guard = self.state.write().await;
+        let id_guard = id_state.read().await;
+
+        verify_in_memory_edit_lease_auth(
+            &policy_guard,
+            &guard,
+            &id_guard,
+            &EditLeaseAuthCheck {
+                workspace_id,
+                resource_id,
+                user_id: holder_user_id,
+                device_id: holder_device_id,
+                session_id: holder_session_id,
+                require_ws_manage: false,
+                step_up_assertion_id: None,
+                now,
+            },
+        )?;
+
+        let key = (
+            workspace_id.as_str().to_owned(),
+            resource_id.as_str().to_owned(),
+        );
+
+        maybe_prune_expired_edit_leases_mem_locked(
+            &self.last_lease_prune_unix_secs,
+            &mut guard,
+            now,
+        );
+
+        if let Some(existing) = guard.edit_leases.get_mut(&key)
+            && existing.expires_at > now
+        {
+            if existing.holder_user_id == *holder_user_id
+                && existing.holder_device_id == *holder_device_id
+            {
+                if existing.acquired_at >= expires_at {
+                    existing.acquired_at = now;
+                }
+                existing.expires_at = expires_at;
+                return Ok(AcquireEditLeaseResult {
+                    acquired: true,
+                    workspace_id: existing.workspace_id.clone(),
+                    resource_id: existing.resource_id.clone(),
+                    holder_user_id: existing.holder_user_id.clone(),
+                    holder_device_id: existing.holder_device_id.clone(),
+                    lease_token: Some(existing.lease_token.clone()),
+                    acquired_at: existing.acquired_at,
+                    expires_at: existing.expires_at,
+                });
+            }
+            return Ok(AcquireEditLeaseResult {
+                acquired: false,
+                workspace_id: existing.workspace_id.clone(),
+                resource_id: existing.resource_id.clone(),
+                holder_user_id: existing.holder_user_id.clone(),
+                holder_device_id: existing.holder_device_id.clone(),
+                lease_token: None,
+                acquired_at: existing.acquired_at,
+                expires_at: existing.expires_at,
+            });
+        }
+
+        let lease_token = generate_opaque_token();
+        let record = DocumentEditLeaseRecord {
+            workspace_id: workspace_id.clone(),
+            resource_id: resource_id.clone(),
+            holder_user_id: holder_user_id.clone(),
+            holder_device_id: holder_device_id.clone(),
+            lease_token: lease_token.clone(),
+            acquired_at: now,
+            expires_at,
+        };
+        guard.edit_leases.insert(key, record);
+        Ok(AcquireEditLeaseResult {
+            acquired: true,
+            workspace_id: workspace_id.clone(),
+            resource_id: resource_id.clone(),
+            holder_user_id: holder_user_id.clone(),
+            holder_device_id: holder_device_id.clone(),
+            lease_token: Some(lease_token),
+            acquired_at: now,
+            expires_at,
+        })
+    }
+
+    async fn release_edit_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        caller_user_id: &UserId,
+        caller_device_id: &DeviceId,
+        caller_session_id: Uuid,
+        force: bool,
+        step_up_assertion_id: Option<Uuid>,
+        now: DateTime<Utc>,
+    ) -> Result<ReleaseEditLeaseResult, ServerError> {
+        ensure_non_manifest_edit_lease_resource(resource_id)?;
+        if force && step_up_assertion_id.is_none() {
+            return Err(ServerError::TotpStepUpInvalid);
+        }
+        let now = truncate_to_micros(now);
+
+        let policy_state = self.linked_policy_state().ok_or_else(|| {
+            ServerError::Internal(
+                "in-memory policy store is not linked to key vault store".to_owned(),
+            )
+        })?;
+        let id_state = self.linked_identity_state().ok_or_else(|| {
+            ServerError::Internal(
+                "in-memory identity store is not linked to key vault store".to_owned(),
+            )
+        })?;
+
+        // Strict InMemory Lock DAG: Policy.read() -> KeyVault.write() -> Identity.read().
+        let policy_guard = policy_state.read().await;
+        let mut guard = self.state.write().await;
+        let id_guard = id_state.read().await;
+
+        verify_in_memory_edit_lease_auth(
+            &policy_guard,
+            &guard,
+            &id_guard,
+            &EditLeaseAuthCheck {
+                workspace_id,
+                resource_id,
+                user_id: caller_user_id,
+                device_id: caller_device_id,
+                session_id: caller_session_id,
+                require_ws_manage: force,
+                step_up_assertion_id,
+                now,
+            },
+        )?;
+
+        let key = (
+            workspace_id.as_str().to_owned(),
+            resource_id.as_str().to_owned(),
+        );
+
+        maybe_prune_expired_edit_leases_mem_locked(
+            &self.last_lease_prune_unix_secs,
+            &mut guard,
+            now,
+        );
+
+        let Some(existing) = guard.edit_leases.get(&key) else {
+            return Ok(ReleaseEditLeaseResult {
+                released: false,
+                previous_holder_user_id: None,
+                previous_holder_device_id: None,
+            });
+        };
+        if existing.expires_at <= now {
+            guard.edit_leases.remove(&key);
+            return Ok(ReleaseEditLeaseResult {
+                released: false,
+                previous_holder_user_id: None,
+                previous_holder_device_id: None,
+            });
+        }
+        if force
+            || (existing.holder_user_id == *caller_user_id
+                && existing.holder_device_id == *caller_device_id)
+        {
+            let prev_user = existing.holder_user_id.clone();
+            let prev_dev = existing.holder_device_id.clone();
+            guard.edit_leases.remove(&key);
+            return Ok(ReleaseEditLeaseResult {
+                released: true,
+                previous_holder_user_id: Some(prev_user),
+                previous_holder_device_id: Some(prev_dev),
+            });
+        }
+        Ok(ReleaseEditLeaseResult {
+            released: false,
+            previous_holder_user_id: None,
+            previous_holder_device_id: None,
+        })
+    }
+
+    async fn get_edit_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        now: DateTime<Utc>,
+    ) -> Result<Option<EditLeaseView>, ServerError> {
+        ensure_non_manifest_edit_lease_resource(resource_id)?;
+        let now = truncate_to_micros(now);
+        let guard = self.state.read().await;
+        let key = (
+            workspace_id.as_str().to_owned(),
+            resource_id.as_str().to_owned(),
+        );
+        if !guard.resources.contains_key(&key) {
+            return Err(ServerError::NotFound(
+                "opaque resource not found".to_owned(),
+            ));
+        }
+        Ok(guard
+            .edit_leases
+            .get(&key)
+            .filter(|lease| lease.expires_at > now)
+            .map(EditLeaseView::from))
+    }
+
+    async fn list_workspace_edit_leases(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<WorkspaceEditLeaseList, ServerError> {
+        let limit = validate_edit_lease_list_limit(limit)?;
+        let now = truncate_to_micros(now);
+        self.maybe_prune_expired_edit_leases(now).await;
+
+        let guard = self.state.read().await;
+        let mut active: Vec<EditLeaseView> = guard
+            .edit_leases
+            .values()
+            .filter(|lease| lease.workspace_id == *workspace_id && lease.expires_at > now)
+            .map(EditLeaseView::from)
+            .collect();
+        active.sort_by(|a, b| a.resource_id.as_str().cmp(b.resource_id.as_str()));
+
+        let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+        let truncated = active.len() > limit_usize;
+        active.truncate(limit_usize);
+        Ok(WorkspaceEditLeaseList {
+            leases: active,
+            truncated,
+        })
+    }
 }
 
 /// Thread-safe in-memory [`AuditStore`] maintaining a tamper-evident SHA-256 chain.
@@ -7764,19 +8795,20 @@ impl PostgresPolicyStore {
 pub struct PostgresKeyVaultStore {
     pool: PgPool,
     max_devices_per_user: usize,
+    last_lease_prune_unix_secs: Arc<AtomicI64>,
 }
 
 impl PostgresKeyVaultStore {
     /// Wraps an existing `sqlx::PgPool` with the default per-user device quota.
     #[must_use]
-    pub const fn new(pool: PgPool) -> Self {
+    pub fn new(pool: PgPool) -> Self {
         Self::with_max_devices_per_user(pool, DEFAULT_MAX_DEVICES_PER_USER)
     }
 
     /// Wraps an existing `sqlx::PgPool` enforcing an explicit per-user registered
     /// device quota (clamped to at least 1).
     #[must_use]
-    pub const fn with_max_devices_per_user(pool: PgPool, max_devices_per_user: usize) -> Self {
+    pub fn with_max_devices_per_user(pool: PgPool, max_devices_per_user: usize) -> Self {
         let clamped = if max_devices_per_user == 0 {
             1
         } else {
@@ -7785,6 +8817,7 @@ impl PostgresKeyVaultStore {
         Self {
             pool,
             max_devices_per_user: clamped,
+            last_lease_prune_unix_secs: Arc::new(AtomicI64::new(i64::MIN)),
         }
     }
 
@@ -7792,6 +8825,53 @@ impl PostgresKeyVaultStore {
     #[must_use]
     pub const fn max_devices_per_user(&self) -> usize {
         self.max_devices_per_user
+    }
+
+    /// Deletes up to `EDIT_LEASE_PRUNE_BATCH_LIMIT` (500) expired rows (`expires_at <= now`)
+    /// from `document_edit_leases` using `FOR UPDATE SKIP LOCKED` outside any caller transaction
+    /// so inline pruning never blocks or deadlocks with active lease or revocation transactions.
+    pub async fn prune_expired_edit_leases(&self, now: DateTime<Utc>) -> Result<u64, ServerError> {
+        let now = truncate_to_micros(now);
+        let deleted = sqlx::query(
+            "WITH expired AS ( \
+                 SELECT workspace_id, resource_id \
+                 FROM document_edit_leases \
+                 WHERE expires_at <= $1 \
+                 ORDER BY expires_at ASC, workspace_id ASC, resource_id ASC \
+                 LIMIT $2 \
+                 FOR UPDATE SKIP LOCKED \
+             ) \
+             DELETE FROM document_edit_leases l \
+             USING expired e \
+             WHERE l.workspace_id = e.workspace_id \
+               AND l.resource_id = e.resource_id",
+        )
+        .bind(now)
+        .bind(EDIT_LEASE_PRUNE_BATCH_LIMIT)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| map_sqlx_err("prune expired document_edit_leases", &err))?
+        .rows_affected();
+        Ok(deleted)
+    }
+
+    async fn maybe_prune_expired_edit_leases(&self, now: DateTime<Utc>) {
+        let now_secs = now.timestamp();
+        let prev = self.last_lease_prune_unix_secs.load(Ordering::Relaxed);
+        if now_secs.saturating_sub(prev) < EDIT_LEASE_PRUNE_INTERVAL_SECS {
+            return;
+        }
+        if self
+            .last_lease_prune_unix_secs
+            .compare_exchange(prev, now_secs, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+            && let Err(err) = self.prune_expired_edit_leases(now).await
+        {
+            tracing::warn!(
+                error = %err,
+                "opportunistic pruning of expired document_edit_leases failed"
+            );
+        }
     }
 }
 
@@ -8277,6 +9357,18 @@ impl PolicyStore for PostgresPolicyStore {
         &self,
         assignment: WorkspaceRoleAssignment,
     ) -> Result<WorkspaceRoleAssignment, ServerError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin upsert_role_assignment tx", &e))?;
+
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(workspace_role_lock_key(&assignment.workspace_id))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("acquire workspace role advisory lock", &e))?;
+
         let resource_sentinel = role_scope_sentinel(assignment.resource_id.as_ref());
         let row = sqlx::query(
             "INSERT INTO workspace_roles \
@@ -8296,10 +9388,35 @@ impl PolicyStore for PostgresPolicyStore {
         .bind(assignment.granted_by.as_str())
         .bind(assignment.granted_at)
         .bind(assignment.revoked_at)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| map_sqlx_err("upsert_role_assignment", &e))?;
 
+        if !assignment.role.allows_action(PolicyAction::KeyUnwrapEdit)
+            || assignment.revoked_at.is_some()
+        {
+            if let Some(ref res_id) = assignment.resource_id {
+                pg_delete_edit_lease_for_resource_if_no_workspace_edit_role_tx(
+                    &mut tx,
+                    &assignment.workspace_id,
+                    res_id,
+                    &assignment.user_id,
+                )
+                .await?;
+            } else {
+                let target_users = [assignment.user_id.as_str().to_owned()];
+                pg_delete_edit_leases_without_resource_edit_role_tx(
+                    &mut tx,
+                    &assignment.workspace_id,
+                    &target_users,
+                )
+                .await?;
+            }
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit upsert_role_assignment tx", &e))?;
         parse_workspace_role_row(&row)
     }
 
@@ -8466,6 +9583,31 @@ impl PolicyStore for PostgresPolicyStore {
         .await
         .map_err(|e| map_sqlx_err("assign_role_assignment_atomic upsert", &e))?;
 
+        if !req
+            .assignment
+            .role
+            .allows_action(PolicyAction::KeyUnwrapEdit)
+            || req.assignment.revoked_at.is_some()
+        {
+            if let Some(ref res_id) = req.assignment.resource_id {
+                pg_delete_edit_lease_for_resource_if_no_workspace_edit_role_tx(
+                    &mut tx,
+                    &req.assignment.workspace_id,
+                    res_id,
+                    &req.assignment.user_id,
+                )
+                .await?;
+            } else {
+                let target_users = [req.assignment.user_id.as_str().to_owned()];
+                pg_delete_edit_leases_without_resource_edit_role_tx(
+                    &mut tx,
+                    &req.assignment.workspace_id,
+                    &target_users,
+                )
+                .await?;
+            }
+        }
+
         tx.commit()
             .await
             .map_err(|e| map_sqlx_err("commit assign_role_assignment_atomic tx", &e))?;
@@ -8566,12 +9708,28 @@ impl PolicyStore for PostgresPolicyStore {
                 )
                 .await?;
             }
+            if affected > 0 {
+                pg_delete_edit_leases_for_user_in_workspace_tx(&mut tx, workspace_id, user_id)
+                    .await?;
+            }
 
             tx.commit()
                 .await
                 .map_err(|e| map_sqlx_err("commit revoke_role_assignment tx", &e))?;
             return Ok(affected > 0);
         }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin revoke_role_assignment resource tx", &e))?;
+
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(workspace_role_lock_key(workspace_id))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("acquire workspace role advisory lock", &e))?;
 
         let resource_sentinel = role_scope_sentinel(resource_id);
         let affected = sqlx::query(
@@ -8582,11 +9740,26 @@ impl PolicyStore for PostgresPolicyStore {
         .bind(&resource_sentinel)
         .bind(user_id.as_str())
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| map_sqlx_err("revoke_role_assignment", &e))?
         .rows_affected();
 
+        if affected > 0
+            && let Some(res_id) = resource_id
+        {
+            pg_delete_edit_lease_for_resource_if_no_workspace_edit_role_tx(
+                &mut tx,
+                workspace_id,
+                res_id,
+                user_id,
+            )
+            .await?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit revoke_role_assignment resource tx", &e))?;
         Ok(affected > 0)
     }
 
@@ -8630,6 +9803,13 @@ impl PolicyStore for PostgresPolicyStore {
                 &ws_ids,
                 WKEK_STALE_REASON_MEMBER_ROLE_REVOKED,
                 now,
+            )
+            .await?;
+            let target_users = [user_id.as_str().to_owned()];
+            pg_delete_edit_leases_without_resource_edit_role_tx(
+                &mut tx,
+                workspace_id,
+                &target_users,
             )
             .await?;
         }
@@ -8896,6 +10076,33 @@ impl PolicyStore for PostgresPolicyStore {
                 req.now,
             )
             .await?;
+        }
+
+        if affected > 0 {
+            if req.workspace_only {
+                let target_users = [req.target_user_id.as_str().to_owned()];
+                pg_delete_edit_leases_without_resource_edit_role_tx(
+                    &mut tx,
+                    &req.workspace_id,
+                    &target_users,
+                )
+                .await?;
+            } else if let Some(ref res_id) = req.resource_id {
+                pg_delete_edit_lease_for_resource_if_no_workspace_edit_role_tx(
+                    &mut tx,
+                    &req.workspace_id,
+                    res_id,
+                    &req.target_user_id,
+                )
+                .await?;
+            } else {
+                pg_delete_edit_leases_for_user_in_workspace_tx(
+                    &mut tx,
+                    &req.workspace_id,
+                    &req.target_user_id,
+                )
+                .await?;
+            }
         }
 
         tx.commit()
@@ -9629,6 +10836,26 @@ impl PolicyStore for PostgresPolicyStore {
                 .await?;
                 wkek_marked_stale = true;
             }
+        }
+
+        // Release edit leases for BOTH removed members AND members downgraded to Viewer
+        // (strictly at Level 5 after wrapped_key_envelopes; NOT nested inside removed-only check).
+        let mut lease_evict_users: BTreeSet<String> = removed_user_id_strings.clone();
+        for member in &req.statement.members {
+            if !authority_role_to_workspace_role(member.role)
+                .allows_action(PolicyAction::KeyUnwrapEdit)
+            {
+                lease_evict_users.insert(member.user_id.clone());
+            }
+        }
+        if !lease_evict_users.is_empty() {
+            let evict_vec: Vec<String> = lease_evict_users.into_iter().collect();
+            pg_delete_edit_leases_without_resource_edit_role_tx(
+                &mut tx,
+                &req.workspace_id,
+                &evict_vec,
+            )
+            .await?;
         }
 
         tx.commit()
@@ -10451,6 +11678,478 @@ async fn pg_mark_workspace_manifests_stale_tx(
     .await
     .map_err(|e| map_sqlx_err("mark workspace manifests stale", &e))?;
     Ok(())
+}
+
+async fn pg_delete_edit_leases_for_device_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    device_id: &DeviceId,
+) -> Result<u64, ServerError> {
+    let deleted = sqlx::query(
+        "WITH locked AS MATERIALIZED ( \
+             SELECT l.workspace_id, l.resource_id \
+             FROM document_edit_leases l \
+             WHERE l.holder_device_id = $1 \
+             ORDER BY l.workspace_id ASC, l.resource_id ASC \
+             FOR UPDATE OF l \
+         ) \
+         DELETE FROM document_edit_leases l \
+         USING locked \
+         WHERE l.workspace_id = locked.workspace_id \
+           AND l.resource_id = locked.resource_id",
+    )
+    .bind(device_id.as_str())
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("cascade-delete edit leases for device", &e))?
+    .rows_affected();
+    Ok(deleted)
+}
+
+async fn pg_delete_edit_leases_for_devices_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    device_ids: &[String],
+) -> Result<u64, ServerError> {
+    if device_ids.is_empty() {
+        return Ok(0);
+    }
+    let deleted = sqlx::query(
+        "WITH locked AS MATERIALIZED ( \
+             SELECT l.workspace_id, l.resource_id \
+             FROM document_edit_leases l \
+             WHERE l.holder_device_id = ANY($1) \
+             ORDER BY l.workspace_id ASC, l.resource_id ASC \
+             FOR UPDATE OF l \
+         ) \
+         DELETE FROM document_edit_leases l \
+         USING locked \
+         WHERE l.workspace_id = locked.workspace_id \
+           AND l.resource_id = locked.resource_id",
+    )
+    .bind(device_ids)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("cascade-delete edit leases for devices", &e))?
+    .rows_affected();
+    Ok(deleted)
+}
+
+async fn pg_delete_edit_leases_for_user_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: &UserId,
+) -> Result<u64, ServerError> {
+    let deleted = sqlx::query(
+        "WITH locked AS MATERIALIZED ( \
+             SELECT l.workspace_id, l.resource_id \
+             FROM document_edit_leases l \
+             WHERE l.holder_user_id = $1 \
+             ORDER BY l.workspace_id ASC, l.resource_id ASC \
+             FOR UPDATE OF l \
+         ) \
+         DELETE FROM document_edit_leases l \
+         USING locked \
+         WHERE l.workspace_id = locked.workspace_id \
+           AND l.resource_id = locked.resource_id",
+    )
+    .bind(user_id.as_str())
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("cascade-delete edit leases for user", &e))?
+    .rows_affected();
+    Ok(deleted)
+}
+
+async fn pg_delete_edit_leases_for_user_devices_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: &str,
+    device_ids: &[String],
+) -> Result<u64, ServerError> {
+    if device_ids.is_empty() {
+        return Ok(0);
+    }
+    let deleted = sqlx::query(
+        "WITH locked AS MATERIALIZED ( \
+             SELECT l.workspace_id, l.resource_id \
+             FROM document_edit_leases l \
+             WHERE l.holder_user_id = $1 \
+               AND l.holder_device_id = ANY($2) \
+             ORDER BY l.workspace_id ASC, l.resource_id ASC \
+             FOR UPDATE OF l \
+         ) \
+         DELETE FROM document_edit_leases l \
+         USING locked \
+         WHERE l.workspace_id = locked.workspace_id \
+           AND l.resource_id = locked.resource_id",
+    )
+    .bind(user_id)
+    .bind(device_ids)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("cascade-delete edit leases for user devices", &e))?
+    .rows_affected();
+    Ok(deleted)
+}
+
+async fn pg_delete_edit_leases_for_user_in_workspace_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: &WorkspaceId,
+    user_id: &UserId,
+) -> Result<u64, ServerError> {
+    let deleted = sqlx::query(
+        "WITH locked AS MATERIALIZED ( \
+             SELECT l.workspace_id, l.resource_id \
+             FROM document_edit_leases l \
+             WHERE l.workspace_id = $1 \
+               AND l.holder_user_id = $2 \
+             ORDER BY l.workspace_id ASC, l.resource_id ASC \
+             FOR UPDATE OF l \
+         ) \
+         DELETE FROM document_edit_leases l \
+         USING locked \
+         WHERE l.workspace_id = locked.workspace_id \
+           AND l.resource_id = locked.resource_id",
+    )
+    .bind(workspace_id.as_str())
+    .bind(user_id.as_str())
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("cascade-delete edit leases for user in workspace", &e))?
+    .rows_affected();
+    Ok(deleted)
+}
+
+/// Must be called while holding Level 1 (`workspace_role_lock_key(workspace_id)`).
+/// Deletes leases held by `user_ids` in `workspace_id` EXCEPT on resources where the
+/// user still holds an active resource-scoped `Editor | Admin | Owner` role.
+async fn pg_delete_edit_leases_without_resource_edit_role_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: &WorkspaceId,
+    user_ids: &[String],
+) -> Result<u64, ServerError> {
+    if user_ids.is_empty() {
+        return Ok(0);
+    }
+    let deleted = sqlx::query(
+        "WITH locked AS MATERIALIZED ( \
+             SELECT l.workspace_id, l.resource_id \
+             FROM document_edit_leases l \
+             WHERE l.workspace_id = $1 \
+               AND l.holder_user_id = ANY($2) \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM workspace_roles r \
+                   WHERE r.workspace_id = l.workspace_id \
+                     AND r.resource_id = l.resource_id \
+                     AND r.resource_id <> '' \
+                     AND r.user_id = l.holder_user_id \
+                     AND r.revoked_at IS NULL \
+                     AND r.role IN ('editor', 'admin', 'owner') \
+               ) \
+             ORDER BY l.workspace_id ASC, l.resource_id ASC \
+             FOR UPDATE OF l \
+         ) \
+         DELETE FROM document_edit_leases l \
+         USING locked \
+         WHERE l.workspace_id = locked.workspace_id \
+           AND l.resource_id = locked.resource_id",
+    )
+    .bind(workspace_id.as_str())
+    .bind(user_ids)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("cascade-delete edit leases without resource edit role", &e))?
+    .rows_affected();
+    Ok(deleted)
+}
+
+/// Must be called while holding Level 1 (`workspace_role_lock_key(workspace_id)`).
+/// Deletes the single lease `(workspace_id, resource_id)` if held by `user_id` AND
+/// `user_id` does NOT hold an active workspace-level `Editor | Admin | Owner` role.
+async fn pg_delete_edit_lease_for_resource_if_no_workspace_edit_role_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    user_id: &UserId,
+) -> Result<u64, ServerError> {
+    let has_ws_edit_role: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM workspace_roles \
+             WHERE workspace_id = $1 \
+               AND resource_id = '' \
+               AND user_id = $2 \
+               AND revoked_at IS NULL \
+               AND role IN ('editor', 'admin', 'owner') \
+         )",
+    )
+    .bind(workspace_id.as_str())
+    .bind(user_id.as_str())
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("check workspace edit role before resource lease delete", &e))?;
+    if has_ws_edit_role {
+        return Ok(0);
+    }
+    let deleted = sqlx::query(
+        "DELETE FROM document_edit_leases \
+         WHERE workspace_id = $1 AND resource_id = $2 AND holder_user_id = $3",
+    )
+    .bind(workspace_id.as_str())
+    .bind(resource_id.as_str())
+    .bind(user_id.as_str())
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("cascade-delete resource edit lease", &e))?
+    .rows_affected();
+    Ok(deleted)
+}
+
+/// Locks and verifies caller authorization and liveness in strict ADR-005 order:
+/// `L1 (advisory shared + workspace_roles) -> L3 (opaque_resources FOR SHARE) ->
+///  L3b (accounts FOR SHARE) -> L4 (device_public_keys FOR SHARE) ->
+///  L5a (sessions FOR SHARE) -> [L5a' (step_up_assertions FOR SHARE)]`,
+/// strictly before any Level 5b `document_edit_leases` mutation.
+async fn pg_lock_and_verify_edit_lease_auth_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    check: &EditLeaseAuthCheck<'_>,
+) -> Result<(), ServerError> {
+    // 1. ADR-005 Level 1: Shared workspace role advisory lock + active role verification
+    //    (checked BEFORE L3 opaque_resources to preserve 403-before-404 zero existence oracle).
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+        .bind(workspace_role_lock_key(check.workspace_id))
+        .execute(&mut **tx)
+        .await
+        .map_err(|err| map_sqlx_err("acquire shared workspace role lock for edit lease", &err))?;
+
+    let role_rows = sqlx::query(
+        "SELECT resource_id, role \
+         FROM workspace_roles \
+         WHERE workspace_id = $1 \
+           AND resource_id IN ('', $2) \
+           AND user_id = $3 \
+           AND revoked_at IS NULL",
+    )
+    .bind(check.workspace_id.as_str())
+    .bind(check.resource_id.as_str())
+    .bind(check.user_id.as_str())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| map_sqlx_err("verify workspace_roles for edit lease", &err))?;
+
+    if role_rows.is_empty() {
+        let message = if check.require_ws_manage {
+            "policy denied workspace_manage: NO_ROLE_ASSIGNMENT"
+        } else {
+            "policy denied key_unwrap_edit: NO_ROLE_ASSIGNMENT"
+        };
+        return Err(ServerError::PolicyDenied {
+            code: "NO_ROLE_ASSIGNMENT",
+            message: message.to_owned(),
+        });
+    }
+
+    let mut has_edit_role = false;
+    let mut has_ws_owner_or_admin = false;
+    for row in role_rows {
+        let row_res_id: String = row
+            .try_get("resource_id")
+            .map_err(|err| map_sqlx_err("read workspace_roles.resource_id for edit lease", &err))?;
+        let raw_role: String = row
+            .try_get("role")
+            .map_err(|err| map_sqlx_err("read workspace_roles.role for edit lease", &err))?;
+        let role = WorkspaceRole::from_db_str(&raw_role)?;
+        if role.allows_action(PolicyAction::KeyUnwrapEdit) {
+            has_edit_role = true;
+        }
+        if row_res_id.is_empty() && matches!(role, WorkspaceRole::Owner | WorkspaceRole::Admin) {
+            has_ws_owner_or_admin = true;
+        }
+    }
+
+    if check.require_ws_manage {
+        if !has_ws_owner_or_admin {
+            return Err(ServerError::PolicyDenied {
+                code: "ROLE_INSUFFICIENT",
+                message: "policy denied workspace_manage: ROLE_INSUFFICIENT".to_owned(),
+            });
+        }
+    } else if !has_edit_role {
+        return Err(ServerError::PolicyDenied {
+            code: "ROLE_INSUFFICIENT",
+            message: "policy denied key_unwrap_edit: ROLE_INSUFFICIENT".to_owned(),
+        });
+    }
+
+    // 2. ADR-005 Level 3: Lock target non-manifest opaque_resource FOR SHARE.
+    let resource_exists = sqlx::query_scalar::<_, i32>(
+        "SELECT 1 FROM opaque_resources \
+         WHERE workspace_id = $1 AND resource_id = $2 \
+         FOR SHARE",
+    )
+    .bind(check.workspace_id.as_str())
+    .bind(check.resource_id.as_str())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|err| map_sqlx_err("lock opaque_resources for edit lease", &err))?;
+    if resource_exists.is_none() {
+        return Err(ServerError::NotFound(
+            "opaque resource not found".to_owned(),
+        ));
+    }
+
+    // 3. ADR-005 Level 3b: Lock owning account FOR SHARE before Level 4 so PostgreSQL's
+    //    implicit FK `FOR KEY SHARE` on `accounts(holder_user_id)` never inverts L4 -> L3b.
+    let account_row = sqlx::query("SELECT status FROM accounts WHERE user_id = $1 FOR SHARE")
+        .bind(check.user_id.as_str())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|err| map_sqlx_err("lock accounts for edit lease", &err))?
+        .ok_or(ServerError::SessionInvalid)?;
+    let raw_account_status: String = account_row
+        .try_get("status")
+        .map_err(|err| map_sqlx_err("read accounts.status for edit lease", &err))?;
+    let account_status = AccountStatus::from_db_str(&raw_account_status)?;
+    if account_status != AccountStatus::Active {
+        return Err(ServerError::AccountInactive {
+            status: account_status,
+        });
+    }
+
+    // 4. ADR-005 Level 4: Lock device FOR SHARE and verify ownership + Active status.
+    pg_lock_and_verify_edit_lease_device_and_session_tx(tx, check).await
+}
+
+async fn pg_lock_and_verify_edit_lease_device_and_session_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    check: &EditLeaseAuthCheck<'_>,
+) -> Result<(), ServerError> {
+    // 4. ADR-005 Level 4: Lock device FOR SHARE and verify ownership + Active status.
+    let device_row = sqlx::query(
+        "SELECT user_id, status FROM device_public_keys WHERE device_id = $1 FOR SHARE",
+    )
+    .bind(check.device_id.as_str())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|err| map_sqlx_err("lock device_public_keys for edit lease", &err))?
+    .ok_or(ServerError::DpopDeviceRevoked)?;
+    let device_owner: String = device_row
+        .try_get("user_id")
+        .map_err(|err| map_sqlx_err("read device owner for edit lease", &err))?;
+    let raw_device_status: String = device_row
+        .try_get("status")
+        .map_err(|err| map_sqlx_err("read device status for edit lease", &err))?;
+    if device_owner != check.user_id.as_str()
+        || DeviceKeyStatus::from_db_str(&raw_device_status)? != DeviceKeyStatus::Active
+    {
+        return Err(ServerError::DpopDeviceRevoked);
+    }
+
+    // 5. ADR-005 Level 5a: Lock caller session FOR SHARE strictly BEFORE L5b document_edit_leases,
+    //    serializing against `revoke_session` (which takes FOR NO KEY UPDATE on `sessions` before L5b).
+    let session_row = sqlx::query(
+        "SELECT user_id, device_id, revoked_at, access_expires_at \
+         FROM sessions \
+         WHERE session_id = $1 \
+         FOR SHARE",
+    )
+    .bind(check.session_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|err| map_sqlx_err("lock sessions for edit lease", &err))?
+    .ok_or(ServerError::SessionInvalid)?;
+    let session_user_id: String = session_row
+        .try_get("user_id")
+        .map_err(|err| map_sqlx_err("read session.user_id for edit lease", &err))?;
+    if session_user_id != check.user_id.as_str() {
+        return Err(ServerError::SessionInvalid);
+    }
+    let session_revoked_at: Option<DateTime<Utc>> = session_row
+        .try_get("revoked_at")
+        .map_err(|err| map_sqlx_err("read session.revoked_at for edit lease", &err))?;
+    if session_revoked_at.is_some() {
+        return Err(ServerError::SessionRevoked);
+    }
+    let session_access_expires_at: DateTime<Utc> = session_row
+        .try_get("access_expires_at")
+        .map_err(|err| map_sqlx_err("read session.access_expires_at for edit lease", &err))?;
+    if check.now >= truncate_to_micros(session_access_expires_at) {
+        return Err(ServerError::SessionExpired);
+    }
+    let session_device_id: Option<String> = session_row
+        .try_get("device_id")
+        .map_err(|err| map_sqlx_err("read session.device_id for edit lease", &err))?;
+    if session_device_id.as_deref() != Some(check.device_id.as_str()) {
+        return Err(ServerError::DpopSessionDeviceMismatch);
+    }
+
+    // 6. ADR-005 Level 5a': When force-releasing, lock and verify active step-up assertion.
+    if check.require_ws_manage {
+        let Some(assertion_id) = check.step_up_assertion_id else {
+            return Err(ServerError::TotpStepUpInvalid);
+        };
+        let step_up_row = sqlx::query(
+            "SELECT user_id, session_id, revoked_at, expires_at \
+             FROM step_up_assertions \
+             WHERE assertion_id = $1 \
+             FOR SHARE",
+        )
+        .bind(assertion_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|err| map_sqlx_err("lock step_up_assertions for edit lease", &err))?
+        .ok_or(ServerError::TotpStepUpInvalid)?;
+
+        let step_up_user_id: String = step_up_row
+            .try_get("user_id")
+            .map_err(|err| map_sqlx_err("read step_up.user_id for edit lease", &err))?;
+        let step_up_session_id: Uuid = step_up_row
+            .try_get("session_id")
+            .map_err(|err| map_sqlx_err("read step_up.session_id for edit lease", &err))?;
+        let step_up_revoked_at: Option<DateTime<Utc>> = step_up_row
+            .try_get("revoked_at")
+            .map_err(|err| map_sqlx_err("read step_up.revoked_at for edit lease", &err))?;
+        if step_up_user_id != check.user_id.as_str()
+            || step_up_session_id != check.session_id
+            || step_up_revoked_at.is_some()
+        {
+            return Err(ServerError::TotpStepUpInvalid);
+        }
+        let step_up_expires_at: DateTime<Utc> = step_up_row
+            .try_get("expires_at")
+            .map_err(|err| map_sqlx_err("read step_up.expires_at for edit lease", &err))?;
+        if check.now >= truncate_to_micros(step_up_expires_at) {
+            return Err(ServerError::TotpStepUpExpired);
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_edit_lease_view_row(row: &sqlx::postgres::PgRow) -> Result<EditLeaseView, ServerError> {
+    let raw_ws: String = row
+        .try_get("workspace_id")
+        .map_err(|e| map_sqlx_err("read document_edit_leases.workspace_id", &e))?;
+    let raw_res: String = row
+        .try_get("resource_id")
+        .map_err(|e| map_sqlx_err("read document_edit_leases.resource_id", &e))?;
+    let raw_user: String = row
+        .try_get("holder_user_id")
+        .map_err(|e| map_sqlx_err("read document_edit_leases.holder_user_id", &e))?;
+    let raw_dev: String = row
+        .try_get("holder_device_id")
+        .map_err(|e| map_sqlx_err("read document_edit_leases.holder_device_id", &e))?;
+    let acquired_at: DateTime<Utc> = row
+        .try_get("acquired_at")
+        .map_err(|e| map_sqlx_err("read document_edit_leases.acquired_at", &e))?;
+    let expires_at: DateTime<Utc> = row
+        .try_get("expires_at")
+        .map_err(|e| map_sqlx_err("read document_edit_leases.expires_at", &e))?;
+
+    Ok(EditLeaseView {
+        workspace_id: WorkspaceId::new(raw_ws)?,
+        resource_id: ResourceId::new(raw_res)?,
+        holder_user_id: UserId::new(raw_user)?,
+        holder_device_id: DeviceId::new(raw_dev)?,
+        acquired_at: truncate_to_micros(acquired_at),
+        expires_at: truncate_to_micros(expires_at),
+    })
 }
 
 async fn pg_discover_device_manifest_workspaces<'e, E>(
@@ -11401,6 +13100,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             .map_err(|e| map_sqlx_err("cascade-revoke device envelopes", &e))?
             .rows_affected();
 
+            pg_delete_edit_leases_for_device_tx(&mut tx, device_id).await?;
+
             // TOCTOU fixed-point re-query (holding Level 4 device='revoked' so no new
             // manifest envelopes can be inserted for this device).
             let discovered_now =
@@ -12248,6 +13949,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             .map_err(|e| map_sqlx_err("revoke all user envelopes", &e))?
             .rows_affected();
 
+            pg_delete_edit_leases_for_user_tx(&mut tx, user_id).await?;
+
             // TOCTOU fixed-point re-query (holding Level 3b account lock + Level 4 all user devices revoked).
             let discovered_now = pg_discover_user_manifest_workspaces(&mut *tx, user_id).await?;
             let missing: Vec<String> = discovered_now.difference(&locked_ws_ids).cloned().collect();
@@ -12400,6 +14103,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             .await
             .map_err(|e| map_sqlx_err("revoke all user envelopes", &e))?
             .rows_affected();
+
+            pg_delete_edit_leases_for_user_tx(&mut tx, user_id).await?;
 
             // TOCTOU fixed-point re-query (holding Level 3b account FOR NO KEY UPDATE + Level 4 all devices revoked).
             let discovered_now = pg_discover_user_manifest_workspaces(&mut *tx, user_id).await?;
@@ -13288,6 +14993,11 @@ impl KeyVaultStore for PostgresKeyVaultStore {
                 session_bound_device_id = Some(ctx.caller_device_id.clone());
             }
 
+            // Strictly AFTER recovery session binding so `document_edit_leases` is always LAST in L5.
+            if !rev_ids.is_empty() {
+                pg_delete_edit_leases_for_devices_tx(&mut tx, &rev_ids).await?;
+            }
+
             // TOCTOU fixed-point re-query for any newly revoked devices.
             let affected_vec = if rev_ids.is_empty() {
                 Vec::new()
@@ -13523,6 +15233,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             .await
             .map_err(|e| map_sqlx_err("revoke all user envelopes for root reset", &e))?
             .rows_affected();
+
+            pg_delete_edit_leases_for_user_tx(&mut tx, &req.user_id).await?;
 
             // TOCTOU fixed-point re-query while holding L3b account FOR NO KEY UPDATE + L4 all devices revoked.
             let discovered_now =
@@ -14704,6 +16416,364 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             persisted_commitment,
         ))
     }
+
+    async fn acquire_edit_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        holder_user_id: &UserId,
+        holder_device_id: &DeviceId,
+        holder_session_id: Uuid,
+        ttl_secs: u64,
+        now: DateTime<Utc>,
+    ) -> Result<AcquireEditLeaseResult, ServerError> {
+        ensure_non_manifest_edit_lease_resource(resource_id)?;
+        let ttl_i64 = validate_edit_lease_ttl(ttl_secs)?;
+        let now = truncate_to_micros(now);
+        let expires_at = truncate_to_micros(now + TimeDelta::seconds(ttl_i64));
+
+        // Out-of-transaction opportunistic pruning (`FOR UPDATE SKIP LOCKED`, max 500 rows).
+        self.maybe_prune_expired_edit_leases(now).await;
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_sqlx_err("begin acquire_edit_lease tx", &err))?;
+
+        // Strict ADR-005 order: L1 -> L3 -> L3b -> L4 -> L5a before L5b upsert.
+        pg_lock_and_verify_edit_lease_auth_tx(
+            &mut tx,
+            &EditLeaseAuthCheck {
+                workspace_id,
+                resource_id,
+                user_id: holder_user_id,
+                device_id: holder_device_id,
+                session_id: holder_session_id,
+                require_ws_manage: false,
+                step_up_assertion_id: None,
+                now,
+            },
+        )
+        .await?;
+
+        // ADR-005 Level 5b: Atomic acquire / self-renew / expired-takeover upsert.
+        let fresh_token = generate_opaque_token();
+        for _attempt in 0..4 {
+            let acquired_row = sqlx::query(
+                "INSERT INTO document_edit_leases \
+                     (workspace_id, resource_id, holder_user_id, holder_device_id, lease_token, acquired_at, expires_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                 ON CONFLICT (workspace_id, resource_id) DO UPDATE \
+                     SET holder_user_id = EXCLUDED.holder_user_id, \
+                         holder_device_id = EXCLUDED.holder_device_id, \
+                         lease_token = CASE \
+                             WHEN document_edit_leases.expires_at > $6 \
+                              AND document_edit_leases.holder_user_id = $3 \
+                              AND document_edit_leases.holder_device_id = $4 \
+                             THEN document_edit_leases.lease_token \
+                             ELSE EXCLUDED.lease_token \
+                         END, \
+                         acquired_at = CASE \
+                             WHEN document_edit_leases.expires_at > $6 \
+                              AND document_edit_leases.holder_user_id = $3 \
+                              AND document_edit_leases.holder_device_id = $4 \
+                              AND document_edit_leases.acquired_at < EXCLUDED.expires_at \
+                             THEN document_edit_leases.acquired_at \
+                             ELSE EXCLUDED.acquired_at \
+                         END, \
+                         expires_at = EXCLUDED.expires_at \
+                     WHERE document_edit_leases.expires_at <= $6 \
+                        OR (document_edit_leases.holder_user_id = $3 \
+                            AND document_edit_leases.holder_device_id = $4) \
+                 RETURNING workspace_id, resource_id, holder_user_id, holder_device_id, lease_token, acquired_at, expires_at",
+            )
+            .bind(workspace_id.as_str())
+            .bind(resource_id.as_str())
+            .bind(holder_user_id.as_str())
+            .bind(holder_device_id.as_str())
+            .bind(fresh_token.expose_secret())
+            .bind(now)
+            .bind(expires_at)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| map_sqlx_err("upsert document_edit_leases", &err))?;
+
+            if let Some(row) = acquired_row {
+                let view = parse_edit_lease_view_row(&row)?;
+                let raw_token: String = row
+                    .try_get("lease_token")
+                    .map_err(|err| map_sqlx_err("read document_edit_leases.lease_token", &err))?;
+                tx.commit()
+                    .await
+                    .map_err(|err| map_sqlx_err("commit acquire_edit_lease tx", &err))?;
+                return Ok(AcquireEditLeaseResult {
+                    acquired: true,
+                    workspace_id: view.workspace_id,
+                    resource_id: view.resource_id,
+                    holder_user_id: view.holder_user_id,
+                    holder_device_id: view.holder_device_id,
+                    lease_token: Some(SecretString::new(raw_token)),
+                    acquired_at: view.acquired_at,
+                    expires_at: view.expires_at,
+                });
+            }
+
+            // Held by another active `(holder_user_id, holder_device_id)`: inspect WITHOUT
+            // selecting `lease_token`.
+            let holder_row = sqlx::query(
+                "SELECT workspace_id, resource_id, holder_user_id, holder_device_id, acquired_at, expires_at \
+                 FROM document_edit_leases \
+                 WHERE workspace_id = $1 AND resource_id = $2",
+            )
+            .bind(workspace_id.as_str())
+            .bind(resource_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| map_sqlx_err("inspect conflicting document_edit_leases row", &err))?;
+
+            if let Some(row) = holder_row {
+                let view = parse_edit_lease_view_row(&row)?;
+                if view.expires_at > now
+                    && (view.holder_user_id != *holder_user_id
+                        || view.holder_device_id != *holder_device_id)
+                {
+                    tx.commit().await.map_err(|err| {
+                        map_sqlx_err("commit conflicting acquire_edit_lease tx", &err)
+                    })?;
+                    return Ok(AcquireEditLeaseResult {
+                        acquired: false,
+                        workspace_id: view.workspace_id,
+                        resource_id: view.resource_id,
+                        holder_user_id: view.holder_user_id,
+                        holder_device_id: view.holder_device_id,
+                        lease_token: None,
+                        acquired_at: view.acquired_at,
+                        expires_at: view.expires_at,
+                    });
+                }
+            }
+        }
+
+        Err(ServerError::Internal(
+            "edit lease acquisition did not converge".to_owned(),
+        ))
+    }
+
+    async fn release_edit_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        caller_user_id: &UserId,
+        caller_device_id: &DeviceId,
+        caller_session_id: Uuid,
+        force: bool,
+        step_up_assertion_id: Option<Uuid>,
+        now: DateTime<Utc>,
+    ) -> Result<ReleaseEditLeaseResult, ServerError> {
+        ensure_non_manifest_edit_lease_resource(resource_id)?;
+        if force && step_up_assertion_id.is_none() {
+            return Err(ServerError::TotpStepUpInvalid);
+        }
+        let now = truncate_to_micros(now);
+        self.maybe_prune_expired_edit_leases(now).await;
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_sqlx_err("begin release_edit_lease tx", &err))?;
+
+        // Strict ADR-005 order: L1 -> L3 -> L3b -> L4 -> L5a -> [L5a'] before L5b delete.
+        pg_lock_and_verify_edit_lease_auth_tx(
+            &mut tx,
+            &EditLeaseAuthCheck {
+                workspace_id,
+                resource_id,
+                user_id: caller_user_id,
+                device_id: caller_device_id,
+                session_id: caller_session_id,
+                require_ws_manage: force,
+                step_up_assertion_id,
+                now,
+            },
+        )
+        .await?;
+
+        // ADR-005 Level 5b: Lock single PK row FOR UPDATE.
+        let existing_row = sqlx::query(
+            "SELECT holder_user_id, holder_device_id, expires_at \
+             FROM document_edit_leases \
+             WHERE workspace_id = $1 AND resource_id = $2 \
+             FOR UPDATE",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("lock document_edit_leases for release", &err))?;
+
+        let Some(row) = existing_row else {
+            tx.commit()
+                .await
+                .map_err(|err| map_sqlx_err("commit empty release_edit_lease tx", &err))?;
+            return Ok(ReleaseEditLeaseResult {
+                released: false,
+                previous_holder_user_id: None,
+                previous_holder_device_id: None,
+            });
+        };
+
+        let raw_holder_user: String = row
+            .try_get("holder_user_id")
+            .map_err(|err| map_sqlx_err("read release holder_user_id", &err))?;
+        let raw_holder_device: String = row
+            .try_get("holder_device_id")
+            .map_err(|err| map_sqlx_err("read release holder_device_id", &err))?;
+        let expires_at: DateTime<Utc> = row
+            .try_get("expires_at")
+            .map_err(|err| map_sqlx_err("read release expires_at", &err))?;
+        let holder_user_id = UserId::new(raw_holder_user)?;
+        let holder_device_id = DeviceId::new(raw_holder_device)?;
+
+        if truncate_to_micros(expires_at) <= now {
+            sqlx::query(
+                "DELETE FROM document_edit_leases \
+                 WHERE workspace_id = $1 AND resource_id = $2",
+            )
+            .bind(workspace_id.as_str())
+            .bind(resource_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_sqlx_err("cleanup expired document_edit_leases row", &err))?;
+            tx.commit()
+                .await
+                .map_err(|err| map_sqlx_err("commit expired release_edit_lease tx", &err))?;
+            return Ok(ReleaseEditLeaseResult {
+                released: false,
+                previous_holder_user_id: None,
+                previous_holder_device_id: None,
+            });
+        }
+
+        if force || (holder_user_id == *caller_user_id && holder_device_id == *caller_device_id) {
+            sqlx::query(
+                "DELETE FROM document_edit_leases \
+                 WHERE workspace_id = $1 AND resource_id = $2",
+            )
+            .bind(workspace_id.as_str())
+            .bind(resource_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_sqlx_err("delete document_edit_leases row", &err))?;
+            tx.commit()
+                .await
+                .map_err(|err| map_sqlx_err("commit release_edit_lease tx", &err))?;
+            return Ok(ReleaseEditLeaseResult {
+                released: true,
+                previous_holder_user_id: Some(holder_user_id),
+                previous_holder_device_id: Some(holder_device_id),
+            });
+        }
+
+        tx.commit()
+            .await
+            .map_err(|err| map_sqlx_err("commit noop release_edit_lease tx", &err))?;
+        Ok(ReleaseEditLeaseResult {
+            released: false,
+            previous_holder_user_id: None,
+            previous_holder_device_id: None,
+        })
+    }
+
+    async fn get_edit_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        now: DateTime<Utc>,
+    ) -> Result<Option<EditLeaseView>, ServerError> {
+        ensure_non_manifest_edit_lease_resource(resource_id)?;
+        let now = truncate_to_micros(now);
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_sqlx_err("begin get_edit_lease tx", &err))?;
+
+        // ADR-005 Level 3: Lock target non-manifest opaque_resource FOR SHARE.
+        let resource_exists = sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM opaque_resources \
+             WHERE workspace_id = $1 AND resource_id = $2 \
+             FOR SHARE",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("lock opaque_resources for get_edit_lease", &err))?;
+        if resource_exists.is_none() {
+            return Err(ServerError::NotFound(
+                "opaque resource not found".to_owned(),
+            ));
+        }
+
+        // ADR-005 Level 5: Read active non-expired lease WITHOUT selecting `lease_token`.
+        let row = sqlx::query(
+            "SELECT workspace_id, resource_id, holder_user_id, holder_device_id, acquired_at, expires_at \
+             FROM document_edit_leases \
+             WHERE workspace_id = $1 \
+               AND resource_id = $2 \
+               AND expires_at > $3",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("get document_edit_leases row", &err))?;
+
+        tx.commit()
+            .await
+            .map_err(|err| map_sqlx_err("commit get_edit_lease tx", &err))?;
+        row.as_ref().map(parse_edit_lease_view_row).transpose()
+    }
+
+    async fn list_workspace_edit_leases(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<WorkspaceEditLeaseList, ServerError> {
+        let limit = validate_edit_lease_list_limit(limit)?;
+        let now = truncate_to_micros(now);
+        self.maybe_prune_expired_edit_leases(now).await;
+
+        let fetch_limit = i64::from(limit) + 1;
+        let rows = sqlx::query(
+            "SELECT workspace_id, resource_id, holder_user_id, holder_device_id, acquired_at, expires_at \
+             FROM document_edit_leases \
+             WHERE workspace_id = $1 \
+               AND expires_at > $2 \
+             ORDER BY resource_id ASC \
+             LIMIT $3",
+        )
+        .bind(workspace_id.as_str())
+        .bind(now)
+        .bind(fetch_limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| map_sqlx_err("list workspace document_edit_leases", &err))?;
+
+        let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+        let truncated = rows.len() > limit_usize;
+        let leases = rows
+            .iter()
+            .take(limit_usize)
+            .map(parse_edit_lease_view_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(WorkspaceEditLeaseList { leases, truncated })
+    }
 }
 
 #[async_trait]
@@ -15342,7 +17412,7 @@ mod tests {
 
     #[test]
     fn migration_0004_adds_hardware_isolation_posture_with_zero_plaintext_columns() {
-        assert_eq!(EMBEDDED_MIGRATIONS.len(), 12);
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 13);
         assert_eq!(EMBEDDED_MIGRATIONS[3].0, 4);
         assert_eq!(EMBEDDED_MIGRATIONS[3].1, "0004_device_hardware_isolation");
 
@@ -15529,7 +17599,7 @@ mod tests {
 
     #[test]
     fn migration_0008_adds_totp_enrollment_generation_and_bounds() {
-        assert_eq!(EMBEDDED_MIGRATIONS.len(), 12);
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 13);
         assert_eq!(EMBEDDED_MIGRATIONS[7].0, 8);
         assert_eq!(
             EMBEDDED_MIGRATIONS[7].1,
@@ -15603,7 +17673,7 @@ mod tests {
 
     #[test]
     fn migration_0010_adds_dpop_keys_session_binding_and_nonce_cache() {
-        assert_eq!(EMBEDDED_MIGRATIONS.len(), 12);
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 13);
         assert_eq!(EMBEDDED_MIGRATIONS[9].0, 10);
         assert_eq!(
             EMBEDDED_MIGRATIONS[9].1,
@@ -15668,7 +17738,7 @@ mod tests {
 
     #[test]
     fn migration_0011_adds_wkek_epoch_status_and_partial_stale_index() {
-        assert_eq!(EMBEDDED_MIGRATIONS.len(), 12);
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 13);
         assert_eq!(EMBEDDED_MIGRATIONS[10].0, 11);
         assert_eq!(
             EMBEDDED_MIGRATIONS[10].1,
@@ -15734,7 +17804,7 @@ mod tests {
 
     #[test]
     fn migration_0012_adds_signed_rosters_workspace_authority_and_wkek_commitments() {
-        assert_eq!(EMBEDDED_MIGRATIONS.len(), 12);
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 13);
         assert_eq!(EMBEDDED_MIGRATIONS[11].0, 12);
         assert_eq!(
             EMBEDDED_MIGRATIONS[11].1,
@@ -15795,6 +17865,85 @@ mod tests {
             assert!(
                 !sql_without_comments.contains(forbidden_col),
                 "migration 0012 must never contain column `{forbidden_col}`"
+            );
+        }
+    }
+
+    #[test]
+    fn migration_0014_defines_document_edit_leases_with_zero_plaintext_columns() {
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 13);
+        assert_eq!(EMBEDDED_MIGRATIONS[12].0, 14);
+        assert_eq!(EMBEDDED_MIGRATIONS[12].1, "0014_document_edit_leases");
+
+        let statements = split_sql_statements(MIGRATION_0014_SQL);
+        assert_eq!(statements.len(), 4);
+        assert!(statements[0].starts_with("CREATE TABLE IF NOT EXISTS document_edit_leases"));
+        assert!(
+            statements[1]
+                .starts_with("CREATE INDEX IF NOT EXISTS idx_document_edit_leases_expires_at")
+        );
+        assert!(
+            statements[2]
+                .starts_with("CREATE INDEX IF NOT EXISTS idx_document_edit_leases_holder_user")
+        );
+        assert!(
+            statements[3]
+                .starts_with("CREATE INDEX IF NOT EXISTS idx_document_edit_leases_holder_device")
+        );
+
+        let raw_lower = MIGRATION_0014_SQL.to_ascii_lowercase();
+        let sql_without_comments: String = MIGRATION_0014_SQL
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_ascii_lowercase();
+
+        assert!(!raw_lower.contains("do $$"));
+        assert!(!raw_lower.contains("$$"));
+        assert!(sql_without_comments.contains("primary key (workspace_id, resource_id)"));
+        assert!(sql_without_comments.contains("references accounts (user_id) on delete cascade"));
+        assert!(
+            sql_without_comments
+                .contains("references device_public_keys (device_id) on delete cascade")
+        );
+        assert!(
+            sql_without_comments.contains(
+                "references opaque_resources (workspace_id, resource_id) on delete cascade"
+            )
+        );
+        assert!(sql_without_comments.contains("chk_document_edit_leases_non_manifest_resource"));
+        assert!(sql_without_comments.contains(
+            "check (resource_id not in ('res_workspace_manifest', '__workspace_manifest__'))"
+        ));
+        assert!(sql_without_comments.contains("chk_document_edit_leases_expiry_after_acquired"));
+        assert!(sql_without_comments.contains("check (expires_at > acquired_at)"));
+        assert!(sql_without_comments.contains("idx_document_edit_leases_expires_at"));
+        assert!(sql_without_comments.contains("idx_document_edit_leases_holder_user"));
+        assert!(sql_without_comments.contains("idx_document_edit_leases_holder_device"));
+
+        for forbidden_col in [
+            "filename",
+            "file_name",
+            "document_content",
+            "plaintext",
+            "raw_key",
+            "unwrapped_key",
+            "symmetric_key",
+            "secret_seed",
+            "decaps_key",
+            "signing_key",
+            "private_key",
+            "virtual_path",
+            "title",
+        ] {
+            assert!(
+                !sql_without_comments.contains(forbidden_col),
+                "migration 0014 SQL must never contain `{forbidden_col}`"
+            );
+            assert!(
+                !raw_lower.contains(forbidden_col),
+                "migration 0014 raw text must never contain `{forbidden_col}`"
             );
         }
     }

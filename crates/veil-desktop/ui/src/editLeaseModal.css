@@ -1,0 +1,101 @@
+/* Check-Out Conflict Prompt Modal (Issue #194).
+ * Imported centrally in main.ts (`style-src 'self'`).
+ * Strictly semantic var(--...) tokens from styles.css — ZERO bare hex/rgb/rgba literals.
+ */
+
+.edit-lease-modal {
+  max-width: 520px;
+}
+
+.edit-lease-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.edit-lease-modal-lead {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.edit-lease-modal-subline {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.edit-lease-confirm-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.edit-lease-confirm-text {
+  margin: 0;
+  font-size: 0.8rem;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.edit-lease-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.edit-lease-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  font-size: 0.8rem;
+}
+
+.edit-lease-error-text {
+  flex: 1 1 200px;
+}
+
+.edit-lease-modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.edit-lease-modal-actions-primary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.edit-lease-modal-actions-admin {
+  display: flex;
+  align-items: center;
+}
+
+@media print {
+  .edit-lease-modal-backdrop,
+  .edit-lease-modal,
+  .edit-lease-confirm-box,
+  .edit-lease-error {
+    display: none !important;
+    visibility: hidden !important;
+  }
+}

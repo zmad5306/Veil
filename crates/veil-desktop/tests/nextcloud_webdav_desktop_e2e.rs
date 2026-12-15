@@ -1091,6 +1091,8 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
             resource_id: docx_resource_id.clone(),
             device_id: Some(alice_device.to_owned()),
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1163,6 +1165,8 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
                 passphrase: Some(SecretText::new(alice_passphrase)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1238,6 +1242,8 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
                 passphrase: Some(SecretText::new(alice_passphrase)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1348,6 +1354,8 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
                 passphrase: Some(SecretText::new(alice_passphrase)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1672,6 +1680,8 @@ async fn desktop_direct_webdav_bearer_token_auth_and_zero_secret_leakage() {
             resource_id: created.resource_id,
             device_id: Some(bob_device.to_owned()),
             passphrase: Some(SecretText::new(bob_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1826,6 +1836,8 @@ async fn desktop_nextcloud_local_regression_works_with_sync_root() {
             resource_id,
             device_id: Some(carol_device.to_owned()),
             passphrase: Some(SecretText::new(carol_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();

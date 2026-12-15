@@ -2710,6 +2710,7 @@ struct ActiveEditorSession {
     original_filename: String,
     virtual_path: String,
     format: EditableDocumentFormat,
+    read_only: bool,
     revision: u64,
     dirty: bool,
     opened_at: DateTime<Utc>,
@@ -3330,6 +3331,7 @@ impl EditorRuntimeManager {
             original_filename: summary.original_filename,
             virtual_path: summary.virtual_path,
             format,
+            read_only: false,
             revision: 1,
             dirty: false,
             opened_at: now,
@@ -3427,7 +3429,7 @@ impl EditorRuntimeManager {
             )));
         }
 
-        let owner_session_id = {
+        let (owner_session_id, is_read_only) = {
             let guard = lock_unpoisoned(&self.inner);
             let Some(session) = guard.sessions.get(&document_session_id) else {
                 return Err(DesktopError::DocumentSessionNotFound(document_session_id));
@@ -3439,13 +3441,16 @@ impl EditorRuntimeManager {
                     "active desktop session changed; editor buffer access denied".to_owned(),
                 ));
             }
-            session.owner_session_id
+            (session.owner_session_id, session.read_only)
         };
 
         // Verify `DesktopAppState` session continuity, document presence, and `#44`
         // watermark state without holding `EditorRuntimeManager` lock (prevents lock-order inversion).
-        state
-            .verify_authenticated_session_continuity(owner_session_id, Some(document_session_id))?;
+        state.verify_authenticated_document_session_continuity(
+            owner_session_id,
+            Some(document_session_id),
+            !is_read_only,
+        )?;
         state.watermark_state().ensure_document_watermark_verified(
             state,
             document_session_id,
@@ -3488,6 +3493,11 @@ impl EditorRuntimeManager {
             let Some(session) = guard.sessions.get(&doc_id) else {
                 return Err(DesktopError::DocumentSessionNotFound(doc_id));
             };
+            if session.read_only {
+                return Err(DesktopError::CapabilityDenied(
+                    "document session is view-only; editing is forbidden".to_owned(),
+                ));
+            }
             (guard.teardown_epoch, session.owner_session_id)
         };
 
@@ -3625,13 +3635,35 @@ impl EditorRuntimeManager {
         expected_session_id: Option<Uuid>,
         streamed_plaintext: Zeroizing<Vec<u8>>,
     ) -> Result<EditorBufferDto, DesktopError> {
+        self.open_session_from_streamed_bytes_with_mode(
+            state,
+            document_session_id,
+            expected_session_id,
+            streamed_plaintext,
+            false,
+        )
+    }
+
+    /// Variant of [`Self::open_session_from_streamed_bytes`] that supports verified
+    /// `ViewOnly` read-only sessions when `allow_view_only == true` (storing `read_only`
+    /// strictly from the server-signed capability `access_mode`).
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn open_session_from_streamed_bytes_with_mode(
+        self: &Arc<Self>,
+        state: &DesktopAppState,
+        document_session_id: Uuid,
+        expected_session_id: Option<Uuid>,
+        streamed_plaintext: Zeroizing<Vec<u8>>,
+        allow_view_only: bool,
+    ) -> Result<EditorBufferDto, DesktopError> {
         let start_epoch = lock_unpoisoned(&self.inner).teardown_epoch;
         state.ensure_sandbox_allowed()?;
 
         let (summary, owner_session_id, doc_registry, format) = state
-            .with_editable_document_plaintext(
+            .with_document_plaintext_for_editor(
                 document_session_id,
                 expected_session_id,
+                allow_view_only,
                 |summary, _| {
                     let format = EditableDocumentFormat::detect(
                         &summary.original_filename,
@@ -3646,6 +3678,8 @@ impl EditorRuntimeManager {
                     Ok(format)
                 },
             )?;
+
+        let is_read_only = summary.access_mode != veil_cli::CapabilityAccessMode::Editable;
 
         state.watermark_state().ensure_document_watermark_verified(
             state,
@@ -3685,6 +3719,7 @@ impl EditorRuntimeManager {
             original_filename: summary.original_filename,
             virtual_path: summary.virtual_path,
             format,
+            read_only: is_read_only,
             revision: 1,
             dirty: false,
             opened_at: now,
@@ -3699,9 +3734,11 @@ impl EditorRuntimeManager {
         let doc_id = summary.document_session_id;
         let doc_hook_fired = self.ensure_doc_close_hook_registered(doc_id, &doc_registry);
 
-        if let Err(err) =
-            state.verify_authenticated_session_continuity(owner_session_id, Some(doc_id))
-        {
+        if let Err(err) = state.verify_authenticated_document_session_continuity(
+            owner_session_id,
+            Some(doc_id),
+            !is_read_only,
+        ) {
             let _ = editor_session.purge_and_zeroize();
             return Err(err);
         }
@@ -3779,6 +3816,11 @@ impl EditorRuntimeManager {
             let Some(session) = guard.sessions.get(&document_session_id) else {
                 return Err(DesktopError::DocumentSessionNotFound(document_session_id));
             };
+            if session.read_only {
+                return Err(DesktopError::CapabilityDenied(
+                    "document session is view-only; saving is forbidden".to_owned(),
+                ));
+            }
             session.owner_session_id
         };
 
@@ -3969,6 +4011,11 @@ impl EditorRuntimeManager {
             let Some(session) = guard.sessions.get(&document_session_id) else {
                 return Err(DesktopError::DocumentSessionNotFound(document_session_id));
             };
+            if session.read_only {
+                return Err(DesktopError::CapabilityDenied(
+                    "document session is view-only; draft autosave is forbidden".to_owned(),
+                ));
+            }
             session.owner_session_id
         };
 
@@ -4206,6 +4253,7 @@ impl EditorRuntimeManager {
             original_filename: effective_filename,
             virtual_path: effective_virtual_path,
             format,
+            read_only: false,
             revision: 2,
             dirty: mark_dirty,
             opened_at: now,

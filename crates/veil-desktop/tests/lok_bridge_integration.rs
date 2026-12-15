@@ -1139,6 +1139,8 @@ async fn lok_mock_pipe_end_to_end_writer_calc_impress_events_and_uno_blocking() 
                 passphrase: Some(SecretText::new("alice-keystore-pass-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1160,6 +1162,8 @@ async fn lok_mock_pipe_end_to_end_writer_calc_impress_events_and_uno_blocking() 
                 passphrase: Some(SecretText::new("alice-keystore-pass-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1324,6 +1328,8 @@ async fn lok_mock_pipe_end_to_end_writer_calc_impress_events_and_uno_blocking() 
                 passphrase: Some(SecretText::new("alice-keystore-pass-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1375,6 +1381,8 @@ async fn lok_mock_pipe_end_to_end_writer_calc_impress_events_and_uno_blocking() 
                 passphrase: Some(SecretText::new("alice-keystore-pass-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1527,6 +1535,8 @@ async fn lok_security_expiry_watermark_tamper_display_loss_lock_logout_teardown(
                 passphrase: Some(SecretText::new("sec-pass-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1582,6 +1592,8 @@ async fn lok_security_expiry_watermark_tamper_display_loss_lock_logout_teardown(
                 passphrase: Some(SecretText::new("sec-pass-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1610,6 +1622,8 @@ async fn lok_security_expiry_watermark_tamper_display_loss_lock_logout_teardown(
                 passphrase: Some(SecretText::new("sec-pass-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1659,6 +1673,8 @@ async fn lok_security_expiry_watermark_tamper_display_loss_lock_logout_teardown(
                 passphrase: Some(SecretText::new("sec-pass-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1858,6 +1874,8 @@ async fn lok_save_document_fresh_nonces_key_rotation_and_http_404_vs_403_handlin
                 passphrase: Some(SecretText::new("alice-save-ks-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2072,6 +2090,8 @@ async fn lok_sandboxed_mock_binary_process_spawn_and_reap() {
                 passphrase: Some(SecretText::new("bin-pass-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2251,6 +2271,8 @@ async fn lok_real_libreofficekit_docx_xlsx_pptx_end_to_end_render_edit_save_tear
                 passphrase: Some(SecretText::new("reallok-ks-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2370,6 +2392,8 @@ async fn lok_real_libreofficekit_docx_xlsx_pptx_end_to_end_render_edit_save_tear
                 passphrase: Some(SecretText::new("reallok-ks-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2452,6 +2476,8 @@ async fn lok_real_libreofficekit_docx_xlsx_pptx_end_to_end_render_edit_save_tear
                 passphrase: Some(SecretText::new("reallok-ks-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2723,6 +2749,8 @@ async fn lok_real_libreofficekit_ospipe_fallback_zero_host_plaintext_leak_on_clo
                 passphrase: Some(SecretText::new("ospipe-ks-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2793,6 +2821,8 @@ async fn lok_real_libreofficekit_ospipe_fallback_zero_host_plaintext_leak_on_clo
                 passphrase: Some(SecretText::new("ospipe-ks-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2956,6 +2986,8 @@ async fn lok_open_document_async_cancellation_closes_fresh_session_and_wipes_scr
                     passphrase: Some(SecretText::new("cancel-ks-99")),
                     expected_session_id: Some(session_id),
                     close_previous_sessions: true,
+                    read_only: false,
+                    skip_edit_lease: false,
                 },
             )
             .await
@@ -3147,6 +3179,8 @@ async fn lok_real_libreofficekit_ospipe_async_cancellation_mid_spawn_zero_leak()
                     passphrase: Some(SecretText::new("cancel-real-ks-99")),
                     expected_session_id: Some(session_id),
                     close_previous_sessions: true,
+                    read_only: false,
+                    skip_edit_lease: false,
                 },
             )
             .await
@@ -3290,6 +3324,8 @@ async fn lok_open_document_returns_initial_events_for_writer_and_calc() {
                 passphrase: Some(SecretText::new("init-ev-ks-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3326,6 +3362,8 @@ async fn lok_open_document_returns_initial_events_for_writer_and_calc() {
                 passphrase: Some(SecretText::new("init-ev-ks-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3459,6 +3497,8 @@ async fn lok_multi_tab_concurrent_sessions_isolated_close_and_global_purge() {
                 passphrase: None,
                 expected_session_id: Some(session_id),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3480,6 +3520,8 @@ async fn lok_multi_tab_concurrent_sessions_isolated_close_and_global_purge() {
                 passphrase: Some(SecretText::new("multitab-ks-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3703,6 +3745,8 @@ async fn lok_multi_tab_concurrent_sessions_isolated_close_and_global_purge() {
                 passphrase: None,
                 expected_session_id: Some(session_id),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3759,6 +3803,8 @@ async fn lok_multi_tab_concurrent_sessions_isolated_close_and_global_purge() {
                 passphrase: None,
                 expected_session_id: Some(session_id),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3812,6 +3858,8 @@ async fn lok_multi_tab_concurrent_sessions_isolated_close_and_global_purge() {
                     passphrase: None,
                     expected_session_id: Some(session_id_2),
                     close_previous_sessions: false,
+                    read_only: false,
+                    skip_edit_lease: false,
                 },
             )
             .await
@@ -3847,6 +3895,8 @@ async fn lok_multi_tab_concurrent_sessions_isolated_close_and_global_purge() {
                     passphrase: None,
                     expected_session_id: Some(session_id_2),
                     close_previous_sessions: false,
+                    read_only: false,
+                    skip_edit_lease: false,
                 },
             )
             .await
@@ -3934,6 +3984,8 @@ async fn lok_multi_tab_concurrent_in_flight_sibling_close_does_not_abort_active_
                 passphrase: Some(SecretText::new("inflight-ks-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3953,6 +4005,8 @@ async fn lok_multi_tab_concurrent_in_flight_sibling_close_does_not_abort_active_
                 passphrase: Some(SecretText::new("inflight-ks-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4097,6 +4151,8 @@ async fn lok_multi_tab_sandboxed_binary_isolated_pid_reap_and_global_purge() {
                 passphrase: Some(SecretText::new("dual-pid-ks-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4116,6 +4172,8 @@ async fn lok_multi_tab_sandboxed_binary_isolated_pid_reap_and_global_purge() {
                 passphrase: Some(SecretText::new("dual-pid-ks-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4308,6 +4366,8 @@ async fn lock_session_during_in_flight_lok_open_immediately_kills_and_reaps_pend
                     passphrase: Some(SecretText::new("pending-reap-ks-99")),
                     expected_session_id: Some(session_id),
                     close_previous_sessions: true,
+                    read_only: false,
+                    skip_edit_lease: false,
                 },
             )
             .await
@@ -4487,6 +4547,8 @@ async fn concurrent_pending_lok_opens_cap_rejects_excess_and_cancels_single_doc_
                         passphrase: Some(SecretText::new("pending-cap-ks-99")),
                         expected_session_id: Some(session_id),
                         close_previous_sessions: false,
+                        read_only: false,
+                        skip_edit_lease: false,
                     },
                 )
                 .await
@@ -4519,6 +4581,8 @@ async fn concurrent_pending_lok_opens_cap_rejects_excess_and_cancels_single_doc_
                 passphrase: Some(SecretText::new("pending-cap-ks-99")),
                 expected_session_id: Some(session_id),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await

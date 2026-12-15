@@ -463,6 +463,28 @@
   color: var(--warn-text);
 }
 
+.hub-lease-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  font-size: 0.7rem;
+  font-weight: 600;
+  background: var(--purple-soft);
+  border: 1px solid var(--purple-border);
+  color: var(--purple-text);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hub-grid-card-lease {
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+}
+
 /* Hover-Revealed Quick Actions & Row-Anchored Context Menu */
 .hub-cell-actions {
   text-align: right;
@@ -881,7 +903,10 @@
 @media print {
   .wb-draft-recovery-host,
   .wb-draft-recovery-banner,
-  .wb-conflict-banner {
+  .wb-conflict-banner,
+  .hub-lease-pill,
+  .hub-grid-card-lease,
+  [data-details-edit-lease="true"] {
     display: none !important;
     visibility: hidden !important;
   }

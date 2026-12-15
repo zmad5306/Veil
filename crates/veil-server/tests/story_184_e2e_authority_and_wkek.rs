@@ -3028,7 +3028,7 @@ async fn t1_f16_manifest_share_allows_classical_wrap_under_mixed_classical_commi
 fn t1_f17_openapi_3_1_exact_1_to_1_api_routes_parity_and_zero_broken_refs() {
     let spec: Value = serde_json::from_str(OPENAPI_SPEC_STR).expect("parse OpenAPI JSON");
     assert_eq!(spec["openapi"], "3.1.0");
-    assert_eq!(API_ROUTES.len(), 49);
+    assert_eq!(API_ROUTES.len(), 53);
 
     let code_routes: BTreeSet<(String, String)> = API_ROUTES
         .iter()
@@ -6063,7 +6063,7 @@ async fn t3_17_f13_f12_atomic_manifest_attach_standalone_post_and_retrieve_embed
 fn t3_18_f17_openapi_3_1_full_story3_route_param_error_parity() {
     let spec: Value = serde_json::from_str(OPENAPI_SPEC_STR).unwrap();
     assert_eq!(spec["openapi"], "3.1.0");
-    assert_eq!(API_ROUTES.len(), 49);
+    assert_eq!(API_ROUTES.len(), 53);
 
     // All 8 Story 3 routes exist in BOTH API_ROUTES and OpenAPI paths.
     let expected_story3 = [
@@ -7013,7 +7013,7 @@ async fn t4_10_offboarded_admin_historical_read_continuity_and_anti_oracle() {
 async fn t4_15_dual_backend_parity_and_openapi_3_1_conformance() {
     let spec: Value = serde_json::from_str(OPENAPI_SPEC_STR).unwrap();
     assert_eq!(spec["openapi"], "3.1.0");
-    assert_eq!(API_ROUTES.len(), 49);
+    assert_eq!(API_ROUTES.len(), 53);
 
     let server = Story184TestServer::spawn(ServerOpts {
         require_signed_rosters: true,

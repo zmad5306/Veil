@@ -92,6 +92,8 @@ export interface LokOpenDocumentRequest {
   passphrase?: string;
   expected_session_id?: string;
   close_previous_sessions?: boolean;
+  read_only?: boolean;
+  skip_edit_lease?: boolean;
 }
 
 export interface LokInitialEventDto {

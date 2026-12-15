@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{
     ConnectInfo, DefaultBodyLimit, Extension, FromRequestParts, Path, Query, Request, State,
 };
@@ -42,7 +43,8 @@ use veil_core::dpop::{
 };
 use veil_core::storage::BlobId;
 use veil_core::{
-    DeviceId, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, ResourceId, UserId,
+    DEFAULT_EDIT_LEASE_TTL_SECS, DeviceId, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID,
+    MAX_EDIT_LEASE_TTL_SECS, MIN_EDIT_LEASE_TTL_SECS, ResourceId, UserId,
     WORKSPACE_MANIFEST_RESOURCE_ID, WorkspaceId, is_workspace_manifest_resource_id,
 };
 
@@ -92,10 +94,11 @@ use crate::signed_rosters::{
 };
 use crate::store::{
     AtomicRoleAssignmentRequest, AtomicRoleRevocationRequest, AuditStore, Clock,
-    DEFAULT_DEVICE_LIST_LIMIT, IdentityStore, InMemoryAuditStore, InMemoryKeyVaultStore,
-    InMemoryPolicyStore, KeyVaultStore, MAX_DEVICE_LIST_LIMIT, PolicyStore, PostgresAuditStore,
-    PostgresDpopNonceStore, PostgresExchangeSessionStore, PostgresIdentityStore,
-    PostgresKeyVaultStore, PostgresPolicyStore, StatusTransitionResult,
+    DEFAULT_DEVICE_LIST_LIMIT, DEFAULT_EDIT_LEASE_LIST_LIMIT, IdentityStore, InMemoryAuditStore,
+    InMemoryKeyVaultStore, InMemoryPolicyStore, KeyVaultStore, MAX_DEVICE_LIST_LIMIT,
+    MAX_EDIT_LEASE_LIST_LIMIT, PolicyStore, PostgresAuditStore, PostgresDpopNonceStore,
+    PostgresExchangeSessionStore, PostgresIdentityStore, PostgresKeyVaultStore,
+    PostgresPolicyStore, StatusTransitionResult,
 };
 use crate::totp::{StepUpAssertionResponse, StepUpClaims, TotpEnrollmentPayload, TotpService};
 
@@ -130,6 +133,20 @@ pub const API_ROUTES: &[(&str, &str)] = &[
         "GET",
         "/v1/workspaces/{workspace_id}/historical-signers/{user_id}/roster",
     ),
+    // Zero-knowledge document edit leases (session + mandatory DPoP; inline TOTP step-up on force=true)
+    (
+        "POST",
+        "/v1/workspaces/{workspace_id}/resources/{resource_id}/edit-lease",
+    ),
+    (
+        "DELETE",
+        "/v1/workspaces/{workspace_id}/resources/{resource_id}/edit-lease",
+    ),
+    (
+        "GET",
+        "/v1/workspaces/{workspace_id}/resources/{resource_id}/edit-lease",
+    ),
+    ("GET", "/v1/workspaces/{workspace_id}/edit-leases"),
     // Step-up-protected user key, device & signed-roster operations
     ("POST", "/v1/identity/root"),
     ("POST", "/v1/identity/roster"),
@@ -183,10 +200,19 @@ const MAX_AUTH_RATE_LIMIT_BUCKETS: usize = 16_384;
 /// Hard bucket cap for per-principal denied-request audit throttling.
 const MAX_AUDIT_DENIAL_THROTTLE_BUCKETS: usize = 8_192;
 
+/// Hard bucket cap for per-(user, device) edit-lease rate limiting.
+const MAX_EDIT_LEASE_RATE_LIMIT_BUCKETS: usize = 16_384;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum AuthRateLimitKey {
     Ip(IpAddr),
     UnknownSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct EditLeaseRateLimitKey {
+    user_id: String,
+    device_id: String,
 }
 
 /// Normalizes a client IP address for rate-limit bucketing:
@@ -401,6 +427,8 @@ pub struct AppState {
     auth_rate_limiter: Arc<BoundedWindowLimiter<AuthRateLimitKey>>,
     /// Bounded per-principal fixed-window throttler protecting `audit_log` from denial floods.
     audit_denial_throttler: Arc<BoundedWindowLimiter<AuditDenialThrottleKey>>,
+    /// Bounded per-(user, device) fixed-window rate limiter protecting edit-lease endpoints.
+    edit_lease_rate_limiter: Arc<BoundedWindowLimiter<EditLeaseRateLimitKey>>,
 }
 
 impl fmt::Debug for AppState {
@@ -419,6 +447,7 @@ impl fmt::Debug for AppState {
             .field("dpop_nonces", &self.dpop_nonces)
             .field("auth_rate_limiter", &self.auth_rate_limiter)
             .field("audit_denial_throttler", &self.audit_denial_throttler)
+            .field("edit_lease_rate_limiter", &self.edit_lease_rate_limiter)
             .finish()
     }
 }
@@ -546,6 +575,12 @@ impl AppState {
             MAX_AUDIT_DENIAL_THROTTLE_BUCKETS,
             SaturationPolicy::EvictOldest,
         ));
+        let edit_lease_rate_limiter = Arc::new(BoundedWindowLimiter::new(
+            config.edit_lease_rate_limit_max_requests,
+            config.edit_lease_rate_limit_window_secs,
+            MAX_EDIT_LEASE_RATE_LIMIT_BUCKETS,
+            SaturationPolicy::FailClosed,
+        ));
         Ok(Self {
             config,
             store,
@@ -560,6 +595,7 @@ impl AppState {
             dpop_nonces,
             auth_rate_limiter,
             audit_denial_throttler,
+            edit_lease_rate_limiter,
         })
     }
 
@@ -783,6 +819,7 @@ struct RefreshRequest {
 
 const MAX_LOGOUT_BODY_BYTES: usize = 4 * 1024;
 const MAX_REFRESH_BODY_BYTES: usize = 4 * 1024;
+const MAX_EDIT_LEASE_BODY_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct LogoutRequest {
@@ -1779,6 +1816,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .merge(public_routes)
         .merge(session_routes)
+        .merge(edit_lease_routes(&state))
         .merge(admin_routes(&state))
         .merge(sensitive_routes(&state))
         .layer(middleware::from_fn_with_state(
@@ -1787,6 +1825,32 @@ pub fn build_router(state: AppState) -> Router {
         ))
         .layer(trace_layer)
         .with_state(state)
+}
+
+fn edit_lease_routes(state: &AppState) -> Router<AppState> {
+    Router::new()
+        .route(
+            "/v1/workspaces/{workspace_id}/resources/{resource_id}/edit-lease",
+            get(get_edit_lease_handler)
+                .post(acquire_edit_lease_handler)
+                .delete(release_edit_lease_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/edit-leases",
+            get(list_workspace_edit_leases_handler),
+        )
+        // Innermost: DPoP verification (reads SessionClaims from require_session; binds optional X-Veil-Step-Up bytes)
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_device_pop,
+        ))
+        // Body size limit extension (4 KiB) for Axum extractors; acquire handler also enforces explicit 4 KiB to_bytes
+        .route_layer(DefaultBodyLimit::max(MAX_EDIT_LEASE_BODY_BYTES))
+        // Outermost: Session authentication (extracts Bearer token, inserts SessionClaims)
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_session,
+        ))
 }
 
 fn admin_routes(state: &AppState) -> Router<AppState> {
@@ -2048,6 +2112,23 @@ pub async fn require_admin(request: Request, next: Next) -> Result<Response, Ser
     Ok(next.run(request).await)
 }
 
+async fn validate_inline_totp_step_up(
+    state: &AppState,
+    claims: &SessionClaims,
+    headers: &HeaderMap,
+) -> Result<StepUpClaims, ServerError> {
+    ensure_unique_auth_and_dpop_headers(headers)?;
+    let header_name = HeaderName::from_static(STEP_UP_HEADER);
+    let raw_step_up = headers
+        .get(&header_name)
+        .and_then(|val| val.to_str().ok())
+        .map(str::trim);
+    state
+        .totp
+        .validate_step_up_token(&claims.user_id, claims.session_id, raw_step_up)
+        .await
+}
+
 /// Protocol-level TOTP MFA step-up enforcement middleware.
 ///
 /// Rejects sensitive requests unless the authenticated user has confirmed TOTP
@@ -2066,17 +2147,7 @@ pub async fn require_totp_step_up(
         .cloned()
         .ok_or(ServerError::SessionInvalid)?;
 
-    let header_name = HeaderName::from_static(STEP_UP_HEADER);
-    let raw_step_up = request
-        .headers()
-        .get(&header_name)
-        .and_then(|val| val.to_str().ok())
-        .map(str::trim);
-
-    let step_up = state
-        .totp
-        .validate_step_up_token(&claims.user_id, claims.session_id, raw_step_up)
-        .await?;
+    let step_up = validate_inline_totp_step_up(&state, &claims, request.headers()).await?;
 
     claims.totp_verified = true;
     claims.totp_verified_at = Some(step_up.verified_at);
@@ -3305,7 +3376,7 @@ async fn authorize_workspace_role_manager(
     let decision = evaluate_request_policy(
         state,
         actor,
-        step_up,
+        Some(step_up),
         client_ip,
         pop_device,
         PolicyAction::WorkspaceManage,
@@ -3678,7 +3749,7 @@ async fn execute_role_revocation(
         let _ = enforce_policy_allow(
             state,
             actor,
-            step_up,
+            Some(step_up),
             client_ip,
             pop_device,
             PolicyAction::KeyRevoke,
@@ -3728,7 +3799,7 @@ async fn execute_role_revocation(
                 let _ = enforce_policy_allow(
                     state,
                     actor,
-                    step_up,
+                    Some(step_up),
                     client_ip,
                     pop_device,
                     PolicyAction::KeyRevoke,
@@ -4280,7 +4351,7 @@ struct LoadedPolicyInputs {
 async fn load_request_policy_inputs(
     state: &AppState,
     claims: &SessionClaims,
-    step_up: &StepUpClaims,
+    step_up: Option<&StepUpClaims>,
     client_ip: Option<IpAddr>,
     device: Option<&DevicePublicKeyRecord>,
     scope: &PolicyScope,
@@ -4305,7 +4376,7 @@ async fn load_request_policy_inputs(
         device_status: device.map(|d| d.status),
         device_posture: device.map(|d| d.trust_posture),
         device_hardware_isolation: device.map(|d| d.hardware_isolation_posture),
-        mfa_verified_at: Some(step_up.verified_at),
+        mfa_verified_at: step_up.map(|s| s.verified_at).or(claims.totp_verified_at),
         resource_tags,
     };
 
@@ -4330,7 +4401,7 @@ async fn load_request_policy_inputs(
 async fn evaluate_request_policy(
     state: &AppState,
     claims: &SessionClaims,
-    step_up: &StepUpClaims,
+    step_up: Option<&StepUpClaims>,
     client_ip: Option<IpAddr>,
     device: Option<&DevicePublicKeyRecord>,
     action: PolicyAction,
@@ -4469,7 +4540,7 @@ async fn execute_envelope_retrieval(
     let decision = evaluate_request_policy(
         state,
         claims,
-        step_up,
+        Some(step_up),
         client_ip,
         Some(&device),
         action,
@@ -4722,7 +4793,7 @@ async fn execute_envelope_retrieval(
                     evaluate_request_policy(
                         state,
                         claims,
-                        step_up,
+                        Some(step_up),
                         client_ip,
                         Some(&device),
                         PolicyAction::KeyRotate,
@@ -4853,7 +4924,7 @@ async fn resolve_required_caller_device(
 async fn enforce_policy_allow(
     state: &AppState,
     claims: &SessionClaims,
-    step_up: &StepUpClaims,
+    step_up: Option<&StepUpClaims>,
     client_ip: Option<IpAddr>,
     device: Option<&DevicePublicKeyRecord>,
     action: PolicyAction,
@@ -4946,7 +5017,7 @@ async fn create_exchange_session_handler(
     let _ = enforce_policy_allow(
         &state,
         &claims,
-        &step_up,
+        Some(&step_up),
         client_ip,
         Some(&device),
         action,
@@ -5234,7 +5305,7 @@ async fn create_resource_envelopes_handler(
     let (_, matched_rule_ids) = enforce_policy_allow(
         &state,
         &claims,
-        &step_up,
+        Some(&step_up),
         client_ip,
         Some(&caller_device),
         policy_action,
@@ -5513,7 +5584,7 @@ async fn share_resource_envelopes_handler(
     let (_, matched_rule_ids) = enforce_policy_allow(
         &state,
         &claims,
-        &step_up,
+        Some(&step_up),
         client_ip,
         Some(&caller_device),
         PolicyAction::KeyShare,
@@ -5654,7 +5725,7 @@ async fn rotate_keys_handler(
     let policy_inputs = load_request_policy_inputs(
         &state,
         &claims,
-        &step_up,
+        Some(&step_up),
         client_ip,
         Some(&caller_device),
         &scope,
@@ -6008,7 +6079,7 @@ async fn revoke_resource_envelopes_handler(
     let (_, matched_rule_ids) = enforce_policy_allow(
         &state,
         &claims,
-        &step_up,
+        Some(&step_up),
         client_ip,
         Some(&caller_device),
         PolicyAction::KeyRevoke,
@@ -6173,7 +6244,7 @@ async fn get_user_device_public_keys_handler(
         let _ = enforce_policy_allow(
             &state,
             &claims,
-            &step_up,
+            Some(&step_up),
             client_ip,
             Some(&caller_device),
             PolicyAction::KeyShare,
@@ -6617,7 +6688,7 @@ async fn append_workspace_authority_handler(
         let _ = enforce_policy_allow(
             &state,
             &actor,
-            &step_up,
+            Some(&step_up),
             client_ip,
             pop_device,
             PolicyAction::WorkspaceManage,
@@ -6642,7 +6713,7 @@ async fn append_workspace_authority_handler(
             let _ = enforce_policy_allow(
                 &state,
                 &actor,
-                &step_up,
+                Some(&step_up),
                 client_ip,
                 pop_device,
                 PolicyAction::KeyRevoke,
@@ -6687,7 +6758,7 @@ async fn append_workspace_authority_handler(
                 let _ = enforce_policy_allow(
                     &state,
                     &actor,
-                    &step_up,
+                    Some(&step_up),
                     client_ip,
                     pop_device,
                     PolicyAction::KeyRevoke,
@@ -6814,7 +6885,7 @@ async fn publish_wkek_commitment_handler(
     let _ = enforce_policy_allow(
         &state,
         &actor,
-        &step_up,
+        Some(&step_up),
         client_ip,
         pop_device,
         PolicyAction::KeyRotate,
@@ -6920,6 +6991,597 @@ async fn get_historical_signer_roster_handler(
         workspace_id: workspace_id.as_str().to_owned(),
         user_id: target_user_id.as_str().to_owned(),
         statements,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Knowledge Advisory Document Edit Leases (Story #194)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcquireEditLeaseRequest {
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseEditLeaseQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListWorkspaceEditLeasesQuery {
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct DocumentEditLeaseResponse {
+    acquired: bool,
+    workspace_id: String,
+    resource_id: String,
+    holder_user_id: String,
+    is_self: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease_token: Option<String>,
+    acquired_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for DocumentEditLeaseResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DocumentEditLeaseResponse")
+            .field("acquired", &self.acquired)
+            .field("workspace_id", &self.workspace_id)
+            .field("resource_id", &self.resource_id)
+            .field("holder_user_id", &self.holder_user_id)
+            .field("is_self", &self.is_self)
+            .field(
+                "lease_token",
+                &self.lease_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("acquired_at", &self.acquired_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ReleaseEditLeaseResponse {
+    released: bool,
+    forced: bool,
+    workspace_id: String,
+    resource_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_holder_user_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceEditLeaseEntry {
+    resource_id: String,
+    holder_user_id: String,
+    is_self: bool,
+    acquired_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+struct GetEditLeaseResponse {
+    workspace_id: String,
+    resource_id: String,
+    active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease: Option<WorkspaceEditLeaseEntry>,
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceEditLeasesResponse {
+    workspace_id: String,
+    leases: Vec<WorkspaceEditLeaseEntry>,
+    truncated: bool,
+}
+
+fn enforce_edit_lease_rate_limit(
+    state: &AppState,
+    user_id: &UserId,
+    device_id: &DeviceId,
+) -> Result<(), ServerError> {
+    let key = EditLeaseRateLimitKey {
+        user_id: user_id.as_str().to_owned(),
+        device_id: device_id.as_str().to_owned(),
+    };
+    state
+        .edit_lease_rate_limiter
+        .check_and_record(key, state.clock.now())
+        .map_err(|retry_after_secs| ServerError::TooManyRequests {
+            code: "EDIT_LEASE_RATE_LIMITED",
+            message: "too many edit-lease requests for this device; retry later".to_owned(),
+            retry_after_secs,
+        })
+}
+
+fn reject_manifest_edit_lease_resource(resource_id: &ResourceId) -> Result<(), ServerError> {
+    if is_workspace_manifest_resource_id(resource_id.as_str()) {
+        return Err(ServerError::BadRequest {
+            code: "RESERVED_MANIFEST_RESOURCE_ID",
+            message: "workspace manifest resources cannot hold document edit leases".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+async fn acquire_edit_lease_handler(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
+    observed_ip: ObservedClientIp,
+    Path((raw_workspace_id, raw_resource_id)): Path<(String, String)>,
+    body: Body,
+) -> Result<Json<DocumentEditLeaseResponse>, ServerError> {
+    let pop = verified_pop.ok_or(ServerError::DpopProofMissing)?.0;
+    enforce_edit_lease_rate_limit(&state, &claims.user_id, &pop.device.device_id)?;
+
+    let workspace_id = WorkspaceId::new(raw_workspace_id)?;
+    let resource_id = ResourceId::new(raw_resource_id)?;
+    reject_manifest_edit_lease_resource(&resource_id)?;
+
+    let body_bytes = axum::body::to_bytes(body, MAX_EDIT_LEASE_BODY_BYTES)
+        .await
+        .map_err(|err| {
+            ServerError::PayloadTooLarge(format!(
+                "edit-lease request body exceeded maximum allowed size of {MAX_EDIT_LEASE_BODY_BYTES} bytes: {err}"
+            ))
+        })?;
+    let payload: AcquireEditLeaseRequest = if body_bytes.iter().all(u8::is_ascii_whitespace) {
+        AcquireEditLeaseRequest::default()
+    } else {
+        serde_json::from_slice(&body_bytes).map_err(|_| ServerError::BadRequest {
+            code: "INVALID_REQUEST",
+            message: "invalid edit-lease request payload".to_owned(),
+        })?
+    };
+
+    let ttl_secs = payload.ttl_secs.unwrap_or(DEFAULT_EDIT_LEASE_TTL_SECS);
+    if !(MIN_EDIT_LEASE_TTL_SECS..=MAX_EDIT_LEASE_TTL_SECS).contains(&ttl_secs) {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_EDIT_LEASE_TTL",
+            message: format!(
+                "ttl_secs must be between {MIN_EDIT_LEASE_TTL_SECS} and {MAX_EDIT_LEASE_TTL_SECS} seconds"
+            ),
+        });
+    }
+
+    let now = state.clock.now();
+    let client_ip = observed_ip.client_ip;
+    let maybe_resource = state
+        .key_vault
+        .find_opaque_resource(&workspace_id, &resource_id)
+        .await?;
+    let resource_tags = maybe_resource
+        .as_ref()
+        .map(|r| r.classification_tags.clone())
+        .unwrap_or_default();
+    let scope = PolicyScope::Resource {
+        workspace_id: workspace_id.clone(),
+        resource_id: resource_id.clone(),
+    };
+
+    // Enforce 403-before-404 (zero existence oracle).
+    let _ = enforce_policy_allow(
+        &state,
+        &claims,
+        None,
+        client_ip,
+        Some(&pop.device),
+        PolicyAction::KeyUnwrapEdit,
+        &scope,
+        resource_tags,
+        now,
+    )
+    .await?;
+
+    if maybe_resource.is_none() {
+        return Err(ServerError::NotFound(
+            "opaque resource not found".to_owned(),
+        ));
+    }
+
+    let result = match state
+        .key_vault
+        .acquire_edit_lease(
+            &workspace_id,
+            &resource_id,
+            &claims.user_id,
+            &pop.device.device_id,
+            claims.session_id,
+            ttl_secs,
+            now,
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(ServerError::PolicyDenied { code, .. }) => {
+            return Err(audit_policy_denial(
+                &state,
+                &claims,
+                Some(&pop.device),
+                &scope,
+                PolicyAction::KeyUnwrapEdit,
+                code,
+                &[],
+                client_ip,
+                now,
+            )
+            .await?);
+        }
+        Err(err) => return Err(err),
+    };
+
+    let is_self =
+        result.holder_user_id == claims.user_id && result.holder_device_id == pop.device.device_id;
+    let lease_token = if result.acquired {
+        result
+            .lease_token
+            .as_ref()
+            .map(|token| token.expose_secret().to_owned())
+    } else {
+        None
+    };
+
+    Ok(Json(DocumentEditLeaseResponse {
+        acquired: result.acquired,
+        workspace_id: result.workspace_id.as_str().to_owned(),
+        resource_id: result.resource_id.as_str().to_owned(),
+        holder_user_id: result.holder_user_id.as_str().to_owned(),
+        is_self,
+        lease_token,
+        acquired_at: result.acquired_at,
+        expires_at: result.expires_at,
+    }))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn release_edit_lease_handler(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
+    observed_ip: ObservedClientIp,
+    headers: HeaderMap,
+    Path((raw_workspace_id, raw_resource_id)): Path<(String, String)>,
+    query: Result<Query<ReleaseEditLeaseQuery>, QueryRejection>,
+) -> Result<Json<ReleaseEditLeaseResponse>, ServerError> {
+    let pop = verified_pop.ok_or(ServerError::DpopProofMissing)?.0;
+    enforce_edit_lease_rate_limit(&state, &claims.user_id, &pop.device.device_id)?;
+
+    let Query(query) = query.map_err(|_| ServerError::BadRequest {
+        code: "INVALID_QUERY",
+        message: "invalid query parameters; expected optional force=true|false".to_owned(),
+    })?;
+
+    let workspace_id = WorkspaceId::new(raw_workspace_id)?;
+    let resource_id = ResourceId::new(raw_resource_id)?;
+    reject_manifest_edit_lease_resource(&resource_id)?;
+
+    let now = state.clock.now();
+    let client_ip = observed_ip.client_ip;
+    let maybe_resource = state
+        .key_vault
+        .find_opaque_resource(&workspace_id, &resource_id)
+        .await?;
+    let resource_tags = maybe_resource
+        .as_ref()
+        .map(|r| r.classification_tags.clone())
+        .unwrap_or_default();
+    let scope = PolicyScope::Resource {
+        workspace_id: workspace_id.clone(),
+        resource_id: resource_id.clone(),
+    };
+
+    let step_up_assertion_id = if query.force {
+        // Force-release requires fresh TOTP step-up MFA + active workspace-level Owner|Admin
+        // role satisfying ABAC `WorkspaceManage` (NO non-member Global Admin bypass, NO resource-only Admin).
+        let step_up = validate_inline_totp_step_up(&state, &claims, &headers).await?;
+        let policy_inputs = load_request_policy_inputs(
+            &state,
+            &claims,
+            Some(&step_up),
+            client_ip,
+            Some(&pop.device),
+            &scope,
+            resource_tags,
+            now,
+        )
+        .await?;
+        let decision = evaluate_policy(
+            &policy_inputs.principal,
+            &policy_inputs.context,
+            PolicyAction::WorkspaceManage,
+            &scope,
+            &policy_inputs.role_assignments,
+            &policy_inputs.abac_rules,
+        );
+        let matched_rule_ids = match decision {
+            PolicyDecision::Deny {
+                reason,
+                matched_rule_ids,
+            } => {
+                return Err(audit_policy_denial(
+                    &state,
+                    &claims,
+                    Some(&pop.device),
+                    &scope,
+                    PolicyAction::WorkspaceManage,
+                    reason,
+                    &matched_rule_ids,
+                    client_ip,
+                    now,
+                )
+                .await?);
+            }
+            PolicyDecision::Allow {
+                matched_rule_ids, ..
+            } => matched_rule_ids,
+        };
+        let has_active_ws_owner_or_admin = policy_inputs.role_assignments.iter().any(|r| {
+            r.resource_id.is_none()
+                && r.revoked_at.is_none()
+                && matches!(r.role, WorkspaceRole::Owner | WorkspaceRole::Admin)
+        });
+        if !has_active_ws_owner_or_admin {
+            return Err(audit_policy_denial(
+                &state,
+                &claims,
+                Some(&pop.device),
+                &scope,
+                PolicyAction::WorkspaceManage,
+                "ROLE_INSUFFICIENT",
+                &matched_rule_ids,
+                client_ip,
+                now,
+            )
+            .await?);
+        }
+        Some(step_up.assertion_id)
+    } else {
+        let _ = enforce_policy_allow(
+            &state,
+            &claims,
+            None,
+            client_ip,
+            Some(&pop.device),
+            PolicyAction::KeyUnwrapEdit,
+            &scope,
+            resource_tags,
+            now,
+        )
+        .await?;
+        None
+    };
+
+    // Enforce 403-before-404 (zero existence oracle).
+    if maybe_resource.is_none() {
+        return Err(ServerError::NotFound(
+            "opaque resource not found".to_owned(),
+        ));
+    }
+
+    let release_action = if query.force {
+        PolicyAction::WorkspaceManage
+    } else {
+        PolicyAction::KeyUnwrapEdit
+    };
+    let release = match state
+        .key_vault
+        .release_edit_lease(
+            &workspace_id,
+            &resource_id,
+            &claims.user_id,
+            &pop.device.device_id,
+            claims.session_id,
+            query.force,
+            step_up_assertion_id,
+            now,
+        )
+        .await
+    {
+        Ok(release) => release,
+        Err(ServerError::PolicyDenied { code, .. }) => {
+            return Err(audit_policy_denial(
+                &state,
+                &claims,
+                Some(&pop.device),
+                &scope,
+                release_action,
+                code,
+                &[],
+                client_ip,
+                now,
+            )
+            .await?);
+        }
+        Err(err) => return Err(err),
+    };
+
+    if query.force {
+        state
+            .audit_store
+            .append_audit_event(
+                NewAuditEvent::new(
+                    now,
+                    claims.user_id.clone(),
+                    "edit_lease.force_release",
+                    "allow",
+                    if release.released {
+                        "FORCE_RELEASED"
+                    } else {
+                        "NO_ACTIVE_LEASE"
+                    },
+                    json!({
+                        "released": release.released,
+                        "previous_holder_user_id": release
+                            .previous_holder_user_id
+                            .as_ref()
+                            .map(UserId::as_str),
+                        "client_ip": client_ip.map(|ip| ip.to_string()),
+                    }),
+                )
+                .with_device(Some(pop.device.device_id.clone()))
+                .with_workspace(Some(workspace_id.clone()))
+                .with_resource(Some(resource_id.clone())),
+            )
+            .await?;
+    }
+
+    Ok(Json(ReleaseEditLeaseResponse {
+        released: release.released,
+        forced: query.force,
+        workspace_id: workspace_id.as_str().to_owned(),
+        resource_id: resource_id.as_str().to_owned(),
+        previous_holder_user_id: release
+            .previous_holder_user_id
+            .map(|uid| uid.as_str().to_owned()),
+    }))
+}
+
+async fn get_edit_lease_handler(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
+    observed_ip: ObservedClientIp,
+    Path((raw_workspace_id, raw_resource_id)): Path<(String, String)>,
+) -> Result<Json<GetEditLeaseResponse>, ServerError> {
+    let pop = verified_pop.ok_or(ServerError::DpopProofMissing)?.0;
+    enforce_edit_lease_rate_limit(&state, &claims.user_id, &pop.device.device_id)?;
+
+    let workspace_id = WorkspaceId::new(raw_workspace_id)?;
+    let resource_id = ResourceId::new(raw_resource_id)?;
+    reject_manifest_edit_lease_resource(&resource_id)?;
+
+    let now = state.clock.now();
+    let client_ip = observed_ip.client_ip;
+    let maybe_resource = state
+        .key_vault
+        .find_opaque_resource(&workspace_id, &resource_id)
+        .await?;
+    let resource_tags = maybe_resource
+        .as_ref()
+        .map(|r| r.classification_tags.clone())
+        .unwrap_or_default();
+    let scope = PolicyScope::Resource {
+        workspace_id: workspace_id.clone(),
+        resource_id: resource_id.clone(),
+    };
+
+    // Enforce 403-before-404 (zero existence oracle).
+    let _ = enforce_policy_allow(
+        &state,
+        &claims,
+        None,
+        client_ip,
+        Some(&pop.device),
+        PolicyAction::KeyUnwrapRead,
+        &scope,
+        resource_tags,
+        now,
+    )
+    .await?;
+
+    if maybe_resource.is_none() {
+        return Err(ServerError::NotFound(
+            "opaque resource not found".to_owned(),
+        ));
+    }
+
+    let lease = state
+        .key_vault
+        .get_edit_lease(&workspace_id, &resource_id, now)
+        .await?
+        .map(|view| WorkspaceEditLeaseEntry {
+            resource_id: view.resource_id.as_str().to_owned(),
+            holder_user_id: view.holder_user_id.as_str().to_owned(),
+            is_self: view.holder_user_id == claims.user_id
+                && view.holder_device_id == pop.device.device_id,
+            acquired_at: view.acquired_at,
+            expires_at: view.expires_at,
+        });
+
+    Ok(Json(GetEditLeaseResponse {
+        workspace_id: workspace_id.as_str().to_owned(),
+        resource_id: resource_id.as_str().to_owned(),
+        active: lease.is_some(),
+        lease,
+    }))
+}
+
+async fn list_workspace_edit_leases_handler(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
+    observed_ip: ObservedClientIp,
+    Path(raw_workspace_id): Path<String>,
+    query: Result<Query<ListWorkspaceEditLeasesQuery>, QueryRejection>,
+) -> Result<Json<WorkspaceEditLeasesResponse>, ServerError> {
+    let pop = verified_pop.ok_or(ServerError::DpopProofMissing)?.0;
+    enforce_edit_lease_rate_limit(&state, &claims.user_id, &pop.device.device_id)?;
+
+    let Query(query) = query.map_err(|_| ServerError::BadRequest {
+        code: "INVALID_QUERY",
+        message: "invalid query parameters; expected optional limit (1..=500)".to_owned(),
+    })?;
+    let limit = query.limit.unwrap_or(DEFAULT_EDIT_LEASE_LIST_LIMIT);
+    if limit == 0 || limit > MAX_EDIT_LEASE_LIST_LIMIT {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_PAGINATION",
+            message: format!("limit must be between 1 and {MAX_EDIT_LEASE_LIST_LIMIT}"),
+        });
+    }
+
+    let workspace_id = WorkspaceId::new(raw_workspace_id)?;
+    let now = state.clock.now();
+    let client_ip = observed_ip.client_ip;
+    let scope = PolicyScope::Workspace {
+        workspace_id: workspace_id.clone(),
+    };
+
+    let _ = enforce_policy_allow(
+        &state,
+        &claims,
+        None,
+        client_ip,
+        Some(&pop.device),
+        PolicyAction::WorkspaceRead,
+        &scope,
+        Vec::new(),
+        now,
+    )
+    .await?;
+
+    let page = state
+        .key_vault
+        .list_workspace_edit_leases(&workspace_id, limit, now)
+        .await?;
+    let leases = page
+        .leases
+        .into_iter()
+        .map(|view| WorkspaceEditLeaseEntry {
+            resource_id: view.resource_id.as_str().to_owned(),
+            holder_user_id: view.holder_user_id.as_str().to_owned(),
+            is_self: view.holder_user_id == claims.user_id
+                && view.holder_device_id == pop.device.device_id,
+            acquired_at: view.acquired_at,
+            expires_at: view.expires_at,
+        })
+        .collect();
+
+    Ok(Json(WorkspaceEditLeasesResponse {
+        workspace_id: workspace_id.as_str().to_owned(),
+        leases,
+        truncated: page.truncated,
     }))
 }
 
