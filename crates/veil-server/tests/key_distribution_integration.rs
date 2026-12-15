@@ -609,6 +609,135 @@ impl KeyVaultStore for SpyKeyVaultStore {
             )
             .await
     }
+
+    async fn create_resource_with_workspace_wrapped_dek_and_commitment(
+        &self,
+        resource: OpaqueResourceRecord,
+        wrapped_dek: WorkspaceWrappedDekRecord,
+        require_pq_hybrid_wkek: bool,
+        enforce_stale_wkek: bool,
+        blob_commitment: Option<veil_server::keys::BlobCommitmentSubmission>,
+        require_blob_commitments: bool,
+    ) -> Result<(OpaqueResourceRecord, WorkspaceWrappedDekRecord), ServerError> {
+        self.inner
+            .create_resource_with_workspace_wrapped_dek_and_commitment(
+                resource,
+                wrapped_dek,
+                require_pq_hybrid_wkek,
+                enforce_stale_wkek,
+                blob_commitment,
+                require_blob_commitments,
+            )
+            .await
+    }
+
+    #[allow(clippy::fn_params_excessive_bools)]
+    async fn rotate_resource_workspace_wrapped_dek_and_commitment(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: BlobId,
+        new_key_version: u32,
+        expected_current_key_version: Option<u32>,
+        require_existing_team_pool: bool,
+        require_pq_hybrid_wkek: bool,
+        enforce_stale_wkek: bool,
+        new_wrapped_dek: WorkspaceWrappedDekRecord,
+        blob_commitment: Option<veil_server::keys::BlobCommitmentSubmission>,
+        require_blob_commitments: bool,
+        now: DateTime<Utc>,
+    ) -> Result<KeyRotationResult, ServerError> {
+        self.inner
+            .rotate_resource_workspace_wrapped_dek_and_commitment(
+                workspace_id,
+                resource_id,
+                new_blob_id,
+                new_key_version,
+                expected_current_key_version,
+                require_existing_team_pool,
+                require_pq_hybrid_wkek,
+                enforce_stale_wkek,
+                new_wrapped_dek,
+                blob_commitment,
+                require_blob_commitments,
+                now,
+            )
+            .await
+    }
+
+    async fn create_resource_with_envelopes_and_blob_commitment(
+        &self,
+        resource: OpaqueResourceRecord,
+        envelopes: Vec<WrappedKeyEnvelopeRecord>,
+        wkek_commitment: Option<veil_server::WkekCommitmentSubmission>,
+        require_signed_rosters: bool,
+        blob_commitment: Option<veil_server::keys::BlobCommitmentSubmission>,
+        require_blob_commitments: bool,
+    ) -> Result<
+        (
+            OpaqueResourceRecord,
+            Vec<WrappedKeyEnvelopeRecord>,
+            Option<veil_server::WkekEpochCommitmentRecord>,
+        ),
+        ServerError,
+    > {
+        self.inner
+            .create_resource_with_envelopes_and_blob_commitment(
+                resource,
+                envelopes,
+                wkek_commitment,
+                require_signed_rosters,
+                blob_commitment,
+                require_blob_commitments,
+            )
+            .await
+    }
+
+    async fn rotate_resource_keys_with_blob_commitment(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: BlobId,
+        new_key_version: u32,
+        expected_current_key_version: Option<u32>,
+        new_envelopes: Vec<WrappedKeyEnvelopeRecord>,
+        strict_pq: bool,
+        wkek_commitment: Option<veil_server::WkekCommitmentSubmission>,
+        require_signed_rosters: bool,
+        blob_commitment: Option<veil_server::keys::BlobCommitmentSubmission>,
+        require_blob_commitments: bool,
+        now: DateTime<Utc>,
+    ) -> Result<
+        (
+            KeyRotationResult,
+            Option<veil_server::WkekEpochCommitmentRecord>,
+        ),
+        ServerError,
+    > {
+        self.inner
+            .rotate_resource_keys_with_blob_commitment(
+                workspace_id,
+                resource_id,
+                new_blob_id,
+                new_key_version,
+                expected_current_key_version,
+                new_envelopes,
+                strict_pq,
+                wkek_commitment,
+                require_signed_rosters,
+                blob_commitment,
+                require_blob_commitments,
+                now,
+            )
+            .await
+    }
+
+    async fn commit_resource_blob(
+        &self,
+        input: veil_server::keys::CommitResourceBlobInput,
+    ) -> Result<OpaqueResourceRecord, ServerError> {
+        self.inner.commit_resource_blob(input).await
+    }
 }
 
 struct Actor {
@@ -5948,6 +6077,17 @@ async fn require_pq_hybrid_kem_rejects_workspace_wrapped_dek_writes_until_wkek_r
                 wkek_epoch_status: WkekEpochStatus::Active,
                 wkek_stale_reason: None,
                 wkek_stale_since: None,
+                current_blob_sha256: None,
+                prev_blob_sha256: None,
+                current_revision: 1,
+                commitment_authority_seq: None,
+                commitment_signer_user_id: None,
+                commitment_signer_root_generation: None,
+                commitment_signer_roster_seq: None,
+                commitment_signer_device_id: None,
+                commitment_signature_algorithm: None,
+                commitment_signature: None,
+                commitment_pq_signature: None,
             },
             vec![
                 WrappedKeyEnvelopeRecord {
@@ -6007,6 +6147,17 @@ async fn require_pq_hybrid_kem_rejects_workspace_wrapped_dek_writes_until_wkek_r
                 wkek_epoch_status: WkekEpochStatus::Active,
                 wkek_stale_reason: None,
                 wkek_stale_since: None,
+                current_blob_sha256: None,
+                prev_blob_sha256: None,
+                current_revision: 1,
+                commitment_authority_seq: None,
+                commitment_signer_user_id: None,
+                commitment_signer_root_generation: None,
+                commitment_signer_roster_seq: None,
+                commitment_signer_device_id: None,
+                commitment_signature_algorithm: None,
+                commitment_signature: None,
+                commitment_pq_signature: None,
             },
             WorkspaceWrappedDekRecord {
                 wrapped_dek_id: uuid::Uuid::new_v4(),
@@ -6209,6 +6360,17 @@ async fn require_pq_hybrid_kem_rejects_workspace_wrapped_dek_writes_until_wkek_r
             wkek_epoch_status: WkekEpochStatus::Active,
             wkek_stale_reason: None,
             wkek_stale_since: None,
+            current_blob_sha256: None,
+            prev_blob_sha256: None,
+            current_revision: 1,
+            commitment_authority_seq: None,
+            commitment_signer_user_id: None,
+            commitment_signer_root_generation: None,
+            commitment_signer_roster_seq: None,
+            commitment_signer_device_id: None,
+            commitment_signature_algorithm: None,
+            commitment_signature: None,
+            commitment_pq_signature: None,
         })
         .await
         .unwrap();
@@ -6226,6 +6388,17 @@ async fn require_pq_hybrid_kem_rejects_workspace_wrapped_dek_writes_until_wkek_r
                 wkek_epoch_status: WkekEpochStatus::Active,
                 wkek_stale_reason: None,
                 wkek_stale_since: None,
+                current_blob_sha256: None,
+                prev_blob_sha256: None,
+                current_revision: 1,
+                commitment_authority_seq: None,
+                commitment_signer_user_id: None,
+                commitment_signer_root_generation: None,
+                commitment_signer_roster_seq: None,
+                commitment_signer_device_id: None,
+                commitment_signature_algorithm: None,
+                commitment_signature: None,
+                commitment_pq_signature: None,
             },
             WorkspaceWrappedDekRecord {
                 wrapped_dek_id: uuid::Uuid::new_v4(),

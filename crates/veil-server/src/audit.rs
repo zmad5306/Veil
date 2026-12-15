@@ -13,6 +13,7 @@ use core::fmt;
 use chrono::{DateTime, TimeZone as _, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use subtle::ConstantTimeEq as _;
 use uuid::Uuid;
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 
@@ -234,30 +235,65 @@ pub fn compute_audit_entry_hash(entry: &AuditLogEntry) -> [u8; 32] {
     out
 }
 
-/// Verifies an entire ordered audit log starting from genesis (`seq = 1`).
+/// Verifies a contiguous segment of ordered audit log entries starting from
+/// `expected_start_seq` and anchored to `expected_prev_hash`.
 ///
-/// Detects any modified field, forged hash, reordered entry, or deleted row.
-pub fn verify_audit_chain(entries: &[AuditLogEntry]) -> Result<(), AuditChainViolation> {
-    let mut expected_prev_hash = GENESIS_AUDIT_HASH;
+/// Uses constant-time digest comparisons ([`subtle::ConstantTimeEq`]) for every
+/// 32-byte hash check and checked `i64` arithmetic to prevent overflow. Audit
+/// log sequences are strictly 1-based (`seq >= 1`); non-empty segments with
+/// `expected_start_seq <= 0` are rejected with [`AuditChainViolation::SequenceGap`].
+/// Returns `Ok(())` cleanly for an empty slice.
+pub fn verify_audit_chain_segment(
+    entries: &[AuditLogEntry],
+    expected_start_seq: i64,
+    expected_prev_hash: [u8; 32],
+) -> Result<(), AuditChainViolation> {
+    let Some(first) = entries.first() else {
+        return Ok(());
+    };
+    if expected_start_seq < 1 {
+        return Err(AuditChainViolation::SequenceGap {
+            expected_seq: 1,
+            actual_seq: first.seq,
+        });
+    }
 
-    for (expected_seq, entry) in (1_i64..).zip(entries.iter()) {
+    let mut expected_seq = expected_start_seq;
+    let mut prev_hash = expected_prev_hash;
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx > 0 {
+            expected_seq = expected_seq
+                .checked_add(1)
+                .ok_or(AuditChainViolation::SequenceGap {
+                    expected_seq: i64::MAX,
+                    actual_seq: entry.seq,
+                })?;
+        }
         if entry.seq != expected_seq {
             return Err(AuditChainViolation::SequenceGap {
                 expected_seq,
                 actual_seq: entry.seq,
             });
         }
-        if entry.prev_hash != expected_prev_hash {
+        if !bool::from(entry.prev_hash.ct_eq(&prev_hash)) {
             return Err(AuditChainViolation::PrevHashMismatch { seq: entry.seq });
         }
         let recomputed = compute_audit_entry_hash(entry);
-        if recomputed != entry.entry_hash {
+        if !bool::from(recomputed.ct_eq(&entry.entry_hash)) {
             return Err(AuditChainViolation::EntryHashMismatch { seq: entry.seq });
         }
-        expected_prev_hash = entry.entry_hash;
+        prev_hash = entry.entry_hash;
     }
 
     Ok(())
+}
+
+/// Verifies an entire ordered audit log starting from genesis (`seq = 1`).
+///
+/// Detects any modified field, forged hash, reordered entry, or deleted row.
+pub fn verify_audit_chain(entries: &[AuditLogEntry]) -> Result<(), AuditChainViolation> {
+    verify_audit_chain_segment(entries, 1, GENESIS_AUDIT_HASH)
 }
 
 fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
@@ -420,6 +456,109 @@ mod tests {
         assert_eq!(
             verify_audit_chain(&chain),
             Err(AuditChainViolation::PrevHashMismatch { seq: 2 })
+        );
+    }
+
+    #[test]
+    fn verify_audit_chain_segment_handles_empty_mid_chain_and_failures() {
+        let chain = sample_chain(6);
+
+        // Empty slice succeeds cleanly for any start seq / anchor hash.
+        assert_eq!(
+            verify_audit_chain_segment(&[], 1, GENESIS_AUDIT_HASH),
+            Ok(())
+        );
+        assert_eq!(
+            verify_audit_chain_segment(&[], 7, chain[5].entry_hash),
+            Ok(())
+        );
+
+        // Full chain matches verify_audit_chain.
+        assert_eq!(
+            verify_audit_chain_segment(&chain, 1, GENESIS_AUDIT_HASH),
+            Ok(())
+        );
+
+        // Mid-chain tail segment starting at seq 4 anchored at seq 3's entry_hash.
+        assert_eq!(
+            verify_audit_chain_segment(&chain[3..], 4, chain[2].entry_hash),
+            Ok(())
+        );
+
+        // Wrong expected_start_seq -> SequenceGap.
+        assert_eq!(
+            verify_audit_chain_segment(&chain[3..], 5, chain[2].entry_hash),
+            Err(AuditChainViolation::SequenceGap {
+                expected_seq: 5,
+                actual_seq: 4,
+            })
+        );
+
+        // Wrong expected_prev_hash -> PrevHashMismatch.
+        let mut wrong_prev = chain[2].entry_hash;
+        wrong_prev[0] ^= 0x01;
+        assert_eq!(
+            verify_audit_chain_segment(&chain[3..], 4, wrong_prev),
+            Err(AuditChainViolation::PrevHashMismatch { seq: 4 })
+        );
+
+        // Tampered entry inside segment -> EntryHashMismatch.
+        let mut tampered_segment = chain[3..].to_vec();
+        tampered_segment[1].reason_code = "FORGED".to_owned();
+        assert_eq!(
+            verify_audit_chain_segment(&tampered_segment, 4, chain[2].entry_hash),
+            Err(AuditChainViolation::EntryHashMismatch { seq: 5 })
+        );
+    }
+
+    #[test]
+    fn verify_audit_chain_segment_rejects_non_positive_start_seq() {
+        let actor = UserId::new("usr_admin_01").unwrap();
+        let ts = Utc.timestamp_opt(1_700_000_000, 0).single().unwrap();
+        let entry_seq_0 = AuditLogEntry::from_event(
+            0,
+            GENESIS_AUDIT_HASH,
+            NewAuditEvent::new(
+                ts,
+                actor.clone(),
+                "policy_rule_create",
+                "allow",
+                "SEQ_ZERO",
+                json!({}),
+            ),
+        );
+        assert_eq!(
+            verify_audit_chain_segment(&[entry_seq_0], 0, GENESIS_AUDIT_HASH),
+            Err(AuditChainViolation::SequenceGap {
+                expected_seq: 1,
+                actual_seq: 0,
+            })
+        );
+
+        let entry_seq_neg = AuditLogEntry::from_event(
+            -5,
+            GENESIS_AUDIT_HASH,
+            NewAuditEvent::new(
+                ts,
+                actor,
+                "policy_rule_create",
+                "allow",
+                "SEQ_NEG",
+                json!({}),
+            ),
+        );
+        assert_eq!(
+            verify_audit_chain_segment(&[entry_seq_neg], -5, GENESIS_AUDIT_HASH),
+            Err(AuditChainViolation::SequenceGap {
+                expected_seq: 1,
+                actual_seq: -5,
+            })
+        );
+
+        // Empty slice remains Ok(()) even if expected_start_seq <= 0.
+        assert_eq!(
+            verify_audit_chain_segment(&[], 0, GENESIS_AUDIT_HASH),
+            Ok(())
         );
     }
 }

@@ -17,15 +17,20 @@
 //!   so un-upgraded callers NEVER clobber ADR-005 authority or WKEK commitment pins.
 
 use core::fmt;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use veil_core::WorkspaceId;
+use veil_core::{WorkspaceId, is_workspace_manifest_resource_id};
+use veil_crypto::constant_time_eq_digest;
 
 use crate::client::WrappedEnvelopeInputDto;
 use crate::envelope_codec::WORKSPACE_MANIFEST_RESOURCE_ID;
-use crate::error::{CliError, ERR_WKEK_COMMITMENT_INVALID, ERR_WORKSPACE_AUTHORITY_INVALID};
+use crate::error::{
+    CliError, ERR_BLOB_ROLLBACK_DETECTED, ERR_MANIFEST_ROLLBACK_DETECTED,
+    ERR_WKEK_COMMITMENT_INVALID, ERR_WORKSPACE_AUTHORITY_INVALID,
+};
 use crate::session::{
     SessionStore, ensure_secure_dir, read_secure_file_nofollow_bounded, write_secure_file_atomic,
 };
@@ -101,8 +106,26 @@ impl fmt::Debug for LocalWorkspaceState {
     }
 }
 
-/// Non-secret ADR-005 Story 3 workspace authority and WKEK epoch commitment pin state
-/// persisted inside `WorkspaceStateStore` v2 (`<config-dir>/workspaces/<workspace-id>.json`).
+/// Non-secret monotonic ADR-005 §3.5.3 per-resource blob freshness commitment pin stored in
+/// [`WorkspaceSecurityPinV2::resource_commitment_pins`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceCommitmentPinV2 {
+    /// Highest verified monotonic resource revision (`>= 1`).
+    pub highest_revision: u64,
+    /// Lowercase 64-char hex SHA-256 of the verified wire ciphertext at `highest_revision`.
+    pub last_blob_sha256_hex: String,
+    /// Highest verified `BlobFreshnessCommitment.authority_seq` (`Some(>= 1)` once committed;
+    /// `None` ONLY for pre-ADR-005 legacy uncommitted manifests tracking `manifest.revision`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_commitment_authority_seq: Option<u64>,
+    /// Highest verified resource `current_key_version` (`>= 1`) observed with this pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_key_version: Option<u32>,
+}
+
+/// Non-secret ADR-005 Story 3 & Story 4 workspace authority, WKEK epoch commitment, and
+/// per-resource blob freshness commitment pin state persisted inside `WorkspaceStateStore` v2
+/// (`<config-dir>/workspaces/<workspace-id>.json`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSecurityPinV2 {
     /// 64-char lowercase hex hash of `WorkspaceAuthorityStatement[authority_seq == 1]`.
@@ -147,6 +170,10 @@ pub struct WorkspaceSecurityPinV2 {
     /// Offline Path B `key_chain` continuity pin: `recipient_devices_hash` (64-hex) at `highest_wk_version`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_wkek_recipient_devices_hash_hex: Option<String>,
+    /// Monotonic per-resource ADR-005 §3.5.3 blob freshness commitment pins keyed by `resource_id`
+    /// (covers both documents and `res_workspace_manifest`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resource_commitment_pins: BTreeMap<String, ResourceCommitmentPinV2>,
 }
 
 impl WorkspaceSecurityPinV2 {
@@ -165,10 +192,79 @@ impl WorkspaceSecurityPinV2 {
             || self.highest_wk_version.is_some_and(|v| v >= 1)
     }
 
-    /// Returns `true` if either an authority or WKEK commitment pin has been recorded.
+    /// Returns `true` if any resource has a signed `BlobFreshnessCommitment` pin
+    /// (`last_commitment_authority_seq.is_some()`). Uncommitted legacy manifest revision pins
+    /// (`last_commitment_authority_seq == None`) intentionally return `false`.
+    #[must_use]
+    pub fn has_committed_resource_pin(&self) -> bool {
+        self.resource_commitment_pins
+            .values()
+            .any(|p| p.last_commitment_authority_seq.is_some())
+    }
+
+    /// Returns `true` if any signed authority, WKEK commitment, or committed blob freshness pin
+    /// has been recorded (NEVER triggered by uncommitted pre-ADR-005 legacy manifest pins).
     #[must_use]
     pub fn has_any_signed_pin(&self) -> bool {
-        self.has_authority_pin() || self.has_commitment_pin()
+        self.has_authority_pin() || self.has_commitment_pin() || self.has_committed_resource_pin()
+    }
+
+    /// Returns the recorded [`ResourceCommitmentPinV2`] for `resource_id`, if any.
+    #[must_use]
+    pub fn resource_commitment_pin(&self, resource_id: &str) -> Option<&ResourceCommitmentPinV2> {
+        self.resource_commitment_pins.get(resource_id)
+    }
+
+    /// Returns the recorded [`ResourceCommitmentPinV2`] for `res_workspace_manifest`, if any.
+    #[must_use]
+    pub fn manifest_commitment_pin(&self) -> Option<&ResourceCommitmentPinV2> {
+        self.resource_commitment_pins
+            .get(WORKSPACE_MANIFEST_RESOURCE_ID)
+    }
+
+    /// Returns the highest locally observed `WorkspaceManifest.revision`, if any.
+    #[must_use]
+    pub fn highest_manifest_revision(&self) -> Option<u64> {
+        self.manifest_commitment_pin().map(|p| p.highest_revision)
+    }
+
+    /// Validates and monotonically records a [`ResourceCommitmentPinV2`] for `resource_id`.
+    ///
+    /// Rejects malformed pins, revision regressions, `authority_seq` regressions, committed-to-
+    /// uncommitted stripping, and same-revision ciphertext hash equivocation fail-closed.
+    pub fn record_resource_commitment_pin(
+        &mut self,
+        resource_id: &str,
+        pin: ResourceCommitmentPinV2,
+    ) -> Result<(), CliError> {
+        validate_resource_commitment_pin(resource_id, &pin)?;
+        if let Some(existing) = self.resource_commitment_pins.get(resource_id) {
+            let merged = merge_single_resource_commitment_pin(resource_id, existing, &pin, false)?;
+            self.resource_commitment_pins
+                .insert(resource_id.to_owned(), merged);
+        } else {
+            self.resource_commitment_pins
+                .insert(resource_id.to_owned(), pin);
+        }
+        Ok(())
+    }
+
+    /// Validates and monotonically records an opened `WorkspaceManifest` revision and ciphertext
+    /// SHA-256 pin (enforced ALWAYS even on pre-ADR-005 uncommitted legacy manifests).
+    pub fn record_opened_manifest_pin(
+        &mut self,
+        revision: u64,
+        blob_sha256_hex: &str,
+        commitment_authority_seq: Option<u64>,
+        key_version: Option<u32>,
+    ) -> Result<(), CliError> {
+        let pin = ResourceCommitmentPinV2 {
+            highest_revision: revision,
+            last_blob_sha256_hex: blob_sha256_hex.to_owned(),
+            last_commitment_authority_seq: commitment_authority_seq,
+            last_key_version: key_version,
+        };
+        self.record_resource_commitment_pin(WORKSPACE_MANIFEST_RESOURCE_ID, pin)
     }
 }
 
@@ -294,6 +390,7 @@ impl WorkspaceStateStore {
                 state.workspace_id
             )));
         }
+        validate_all_resource_commitment_pins(&state.security_pin.resource_commitment_pins)?;
         Ok(Some(state))
     }
 
@@ -314,6 +411,7 @@ impl WorkspaceStateStore {
         }
         let mut normalized = state.clone();
         normalized.version = WORKSPACE_STATE_VERSION_V2;
+        validate_all_resource_commitment_pins(&normalized.security_pin.resource_commitment_pins)?;
 
         if let Some(existing) = self.load_optional_v2(workspace_id)? {
             enforce_monotonic_security_pin_merge(
@@ -550,7 +648,176 @@ pub(crate) fn enforce_monotonic_security_pin_merge(
             Some(_) => {}
         }
     }
+
+    validate_all_resource_commitment_pins(&next.resource_commitment_pins)?;
+    for (res_id, old_pin) in &existing.resource_commitment_pins {
+        if let Some(new_pin) = next.resource_commitment_pins.get(res_id) {
+            let merged = merge_single_resource_commitment_pin(res_id, old_pin, new_pin, false)?;
+            next.resource_commitment_pins.insert(res_id.clone(), merged);
+        } else {
+            // Preserve sibling resource pins that were absent from a partial/legacy snapshot.
+            next.resource_commitment_pins
+                .insert(res_id.clone(), old_pin.clone());
+        }
+    }
+
     Ok(())
+}
+
+/// Validates every entry in a `resource_commitment_pins` map.
+pub(crate) fn validate_all_resource_commitment_pins(
+    pins: &BTreeMap<String, ResourceCommitmentPinV2>,
+) -> Result<(), CliError> {
+    for (res_id, pin) in pins {
+        validate_resource_commitment_pin(res_id, pin)?;
+    }
+    Ok(())
+}
+
+/// Validates a single [`ResourceCommitmentPinV2`] entry.
+pub(crate) fn validate_resource_commitment_pin(
+    resource_id: &str,
+    pin: &ResourceCommitmentPinV2,
+) -> Result<(), CliError> {
+    if resource_id.is_empty() {
+        return Err(CliError::Config(
+            "resource_commitment_pins contains empty resource_id key".to_owned(),
+        ));
+    }
+    if pin.highest_revision == 0 {
+        return Err(CliError::Config(format!(
+            "resource commitment pin for `{resource_id}` has invalid highest_revision 0"
+        )));
+    }
+    let _ = decode_pin_sha256_32(&pin.last_blob_sha256_hex).map_err(|msg| {
+        CliError::Config(format!(
+            "resource commitment pin for `{resource_id}` has invalid last_blob_sha256_hex: {msg}"
+        ))
+    })?;
+    if pin.last_commitment_authority_seq == Some(0) {
+        return Err(CliError::Config(format!(
+            "resource commitment pin for `{resource_id}` has invalid last_commitment_authority_seq 0"
+        )));
+    }
+    if pin.last_key_version == Some(0) {
+        return Err(CliError::Config(format!(
+            "resource commitment pin for `{resource_id}` has invalid last_key_version 0"
+        )));
+    }
+    Ok(())
+}
+
+/// Merges a single [`ResourceCommitmentPinV2`] monotonically.
+///
+/// When `clamp_stale_revision` is `false` (used by `save_v2` and direct `record_*` calls),
+/// any revision or `authority_seq` regression fails closed with `BLOB_ROLLBACK_DETECTED` /
+/// `MANIFEST_ROLLBACK_DETECTED`. When `clamp_stale_revision` is `true` (used by concurrent
+/// reader pin-persistence helpers), a strictly higher on-disk revision is preserved without
+/// failing while same-revision equivocation and committed-to-uncommitted stripping still fail
+/// closed.
+pub(crate) fn merge_single_resource_commitment_pin(
+    resource_id: &str,
+    existing: &ResourceCommitmentPinV2,
+    next: &ResourceCommitmentPinV2,
+    clamp_stale_revision: bool,
+) -> Result<ResourceCommitmentPinV2, CliError> {
+    validate_resource_commitment_pin(resource_id, existing)?;
+    validate_resource_commitment_pin(resource_id, next)?;
+    let rollback_code = if is_workspace_manifest_resource_id(resource_id) {
+        ERR_MANIFEST_ROLLBACK_DETECTED
+    } else {
+        ERR_BLOB_ROLLBACK_DETECTED
+    };
+
+    if next.highest_revision < existing.highest_revision {
+        if clamp_stale_revision {
+            return Ok(existing.clone());
+        }
+        return Err(CliError::security_code(
+            rollback_code,
+            format!(
+                "refusing to regress pinned highest_revision ({} -> {}) for resource `{resource_id}`",
+                existing.highest_revision, next.highest_revision
+            ),
+        ));
+    }
+
+    if next.highest_revision == existing.highest_revision {
+        let old_sha = decode_pin_sha256_32(&existing.last_blob_sha256_hex)
+            .map_err(|msg| CliError::security_code(rollback_code, msg))?;
+        let new_sha = decode_pin_sha256_32(&next.last_blob_sha256_hex)
+            .map_err(|msg| CliError::security_code(rollback_code, msg))?;
+        if !constant_time_eq_digest(&old_sha, &new_sha) {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "same-revision equivocation detected at revision {} for resource `{resource_id}`",
+                    existing.highest_revision
+                ),
+            ));
+        }
+    }
+
+    let merged_auth_seq = match (
+        existing.last_commitment_authority_seq,
+        next.last_commitment_authority_seq,
+    ) {
+        (Some(old_auth), None) => {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "refusing to strip committed last_commitment_authority_seq ({old_auth} -> None) for resource `{resource_id}`"
+                ),
+            ));
+        }
+        (Some(old_auth), Some(new_auth)) if new_auth < old_auth => {
+            if clamp_stale_revision && next.highest_revision == existing.highest_revision {
+                Some(old_auth)
+            } else {
+                return Err(CliError::security_code(
+                    rollback_code,
+                    format!(
+                        "refusing to regress pinned last_commitment_authority_seq ({old_auth} -> {new_auth}) for resource `{resource_id}`"
+                    ),
+                ));
+            }
+        }
+        (_, new_auth) => new_auth,
+    };
+
+    let merged_key_version = match (existing.last_key_version, next.last_key_version) {
+        (Some(old_kv), None) => Some(old_kv),
+        (Some(old_kv), Some(new_kv)) if new_kv < old_kv => {
+            if clamp_stale_revision && next.highest_revision == existing.highest_revision {
+                Some(old_kv)
+            } else {
+                return Err(CliError::security_code(
+                    rollback_code,
+                    format!(
+                        "refusing to regress pinned last_key_version ({old_kv} -> {new_kv}) for resource `{resource_id}`"
+                    ),
+                ));
+            }
+        }
+        (_, new_kv) => new_kv,
+    };
+
+    Ok(ResourceCommitmentPinV2 {
+        highest_revision: next.highest_revision,
+        last_blob_sha256_hex: next.last_blob_sha256_hex.clone(),
+        last_commitment_authority_seq: merged_auth_seq,
+        last_key_version: merged_key_version,
+    })
+}
+
+fn decode_pin_sha256_32(raw: &str) -> Result<[u8; 32], &'static str> {
+    if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("must be 64-character lowercase hex");
+    }
+    let bytes = hex::decode(raw).map_err(|_| "invalid hexadecimal")?;
+    bytes
+        .try_into()
+        .map_err(|_| "must decode to exactly 32 bytes")
 }
 
 #[cfg(test)]
@@ -696,5 +963,241 @@ mod tests {
                 Err(CliError::Config(_))
             ));
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn resource_commitment_pins_monotonic_merge_sibling_preservation_and_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(tmp.path().to_path_buf());
+        let ws_store = WorkspaceStateStore::from_session_store(&store);
+        let ws_id = WorkspaceId::new("ws_33333333-3333-4444-8555-666666666666").unwrap();
+        let now = Utc::now();
+        let h1 = "11".repeat(32);
+        let h2 = "22".repeat(32);
+        let h3 = "33".repeat(32);
+
+        // 1. Legacy v2 file without `resource_commitment_pins` deserializes cleanly.
+        let legacy_v2_json = serde_json::json!({
+            "version": 2,
+            "workspace_id": ws_id.as_str(),
+            "manifest_resource_id": WORKSPACE_MANIFEST_RESOURCE_ID,
+            "mounted_at": now.to_rfc3339(),
+        });
+        ensure_secure_dir(ws_store.dir()).unwrap();
+        write_secure_file_atomic(
+            &ws_store.state_path(&ws_id),
+            serde_json::to_vec(&legacy_v2_json).unwrap().as_slice(),
+        )
+        .unwrap();
+        let loaded = ws_store.load_optional_v2(&ws_id).unwrap().unwrap();
+        assert!(loaded.security_pin.resource_commitment_pins.is_empty());
+        assert!(!loaded.security_pin.has_any_signed_pin());
+
+        // 2. Uncommitted legacy manifest pin does NOT flip `has_any_signed_pin()`.
+        ws_store
+            .update_security_pin(&ws_id, Some("blob_man_1"), now, |pin| {
+                pin.record_opened_manifest_pin(3, &h1, None, Some(1))
+            })
+            .unwrap();
+        let after_legacy_man = ws_store.load_optional_v2(&ws_id).unwrap().unwrap();
+        assert_eq!(
+            after_legacy_man.security_pin.highest_manifest_revision(),
+            Some(3)
+        );
+        assert!(!after_legacy_man.security_pin.has_any_signed_pin());
+
+        // 3. Committed doc pin + manifest pin advance, sibling preservation, and legacy `save()`.
+        ws_store
+            .update_security_pin(&ws_id, Some("blob_man_2"), now, |pin| {
+                pin.record_opened_manifest_pin(4, &h2, Some(2), Some(1))?;
+                pin.record_resource_commitment_pin(
+                    "res_doc_a",
+                    ResourceCommitmentPinV2 {
+                        highest_revision: 2,
+                        last_blob_sha256_hex: h1.clone(),
+                        last_commitment_authority_seq: Some(2),
+                        last_key_version: Some(1),
+                    },
+                )
+            })
+            .unwrap();
+        let after_commit = ws_store.load_optional_v2(&ws_id).unwrap().unwrap();
+        assert!(after_commit.security_pin.has_any_signed_pin());
+
+        // Partial v2 snapshot omitting `res_doc_a` preserves sibling pin.
+        let mut partial = after_commit.clone();
+        partial
+            .security_pin
+            .resource_commitment_pins
+            .remove("res_doc_a");
+        partial
+            .security_pin
+            .record_resource_commitment_pin(
+                "res_doc_b",
+                ResourceCommitmentPinV2 {
+                    highest_revision: 1,
+                    last_blob_sha256_hex: h3.clone(),
+                    last_commitment_authority_seq: Some(2),
+                    last_key_version: Some(1),
+                },
+            )
+            .unwrap();
+        ws_store.save_v2(&ws_id, &partial).unwrap();
+
+        // Legacy `save()` preserves ALL resource pins.
+        let v1_view = ws_store.load_optional(&ws_id).unwrap().unwrap();
+        ws_store.save(&ws_id, &v1_view).unwrap();
+        let reloaded = ws_store.load_optional_v2(&ws_id).unwrap().unwrap();
+        assert_eq!(
+            reloaded
+                .security_pin
+                .resource_commitment_pin("res_doc_a")
+                .unwrap()
+                .highest_revision,
+            2
+        );
+        assert_eq!(
+            reloaded
+                .security_pin
+                .resource_commitment_pin("res_doc_b")
+                .unwrap()
+                .highest_revision,
+            1
+        );
+        assert_eq!(reloaded.security_pin.highest_manifest_revision(), Some(4));
+
+        // 4. Revision regression rejected fail-closed (manifest -> MANIFEST_ROLLBACK_DETECTED, doc -> BLOB_ROLLBACK_DETECTED).
+        let mut reg_man = reloaded.clone();
+        reg_man
+            .security_pin
+            .resource_commitment_pins
+            .get_mut(WORKSPACE_MANIFEST_RESOURCE_ID)
+            .unwrap()
+            .highest_revision = 3;
+        let err = ws_store.save_v2(&ws_id, &reg_man).unwrap_err();
+        assert!(err.has_error_code(ERR_MANIFEST_ROLLBACK_DETECTED));
+
+        let mut reg_doc = reloaded.clone();
+        reg_doc
+            .security_pin
+            .resource_commitment_pins
+            .get_mut("res_doc_a")
+            .unwrap()
+            .highest_revision = 1;
+        let err = ws_store.save_v2(&ws_id, &reg_doc).unwrap_err();
+        assert!(err.has_error_code(ERR_BLOB_ROLLBACK_DETECTED));
+
+        // 5. authority_seq regression & committed->uncommitted stripping rejected fail-closed.
+        let mut reg_auth = reloaded.clone();
+        reg_auth
+            .security_pin
+            .resource_commitment_pins
+            .get_mut("res_doc_a")
+            .unwrap()
+            .last_commitment_authority_seq = Some(1);
+        let err = ws_store.save_v2(&ws_id, &reg_auth).unwrap_err();
+        assert!(err.has_error_code(ERR_BLOB_ROLLBACK_DETECTED));
+
+        let mut strip_auth = reloaded.clone();
+        strip_auth
+            .security_pin
+            .resource_commitment_pins
+            .get_mut("res_doc_a")
+            .unwrap()
+            .last_commitment_authority_seq = None;
+        let err = ws_store.save_v2(&ws_id, &strip_auth).unwrap_err();
+        assert!(err.has_error_code(ERR_BLOB_ROLLBACK_DETECTED));
+
+        // 6. Same-revision hash equivocation rejected fail-closed.
+        let mut equiv = reloaded.clone();
+        equiv
+            .security_pin
+            .resource_commitment_pins
+            .get_mut("res_doc_a")
+            .unwrap()
+            .last_blob_sha256_hex = h3.clone();
+        let err = ws_store.save_v2(&ws_id, &equiv).unwrap_err();
+        assert!(err.has_error_code(ERR_BLOB_ROLLBACK_DETECTED));
+
+        // 7. Malformed hex / zero revision rejected on save_v2 and load_optional_v2.
+        let mut bad_hex = reloaded.clone();
+        bad_hex
+            .security_pin
+            .resource_commitment_pins
+            .get_mut("res_doc_a")
+            .unwrap()
+            .last_blob_sha256_hex = "ZZ".repeat(32);
+        assert!(matches!(
+            ws_store.save_v2(&ws_id, &bad_hex),
+            Err(CliError::Config(_))
+        ));
+
+        let mut bad_rev = reloaded;
+        bad_rev
+            .security_pin
+            .resource_commitment_pins
+            .get_mut("res_doc_a")
+            .unwrap()
+            .highest_revision = 0;
+        assert!(matches!(
+            ws_store.save_v2(&ws_id, &bad_rev),
+            Err(CliError::Config(_))
+        ));
+
+        // 8. Finding 4b: last_key_version regression at strictly higher revision MUST fail closed
+        //    even when `clamp_stale_revision == true` (clamping only applies when revision is equal).
+        let existing_kv2 = ResourceCommitmentPinV2 {
+            highest_revision: 2,
+            last_blob_sha256_hex: h1.clone(),
+            last_commitment_authority_seq: Some(2),
+            last_key_version: Some(2),
+        };
+        let next_higher_rev_lower_kv = ResourceCommitmentPinV2 {
+            highest_revision: 3,
+            last_blob_sha256_hex: h2.clone(),
+            last_commitment_authority_seq: Some(2),
+            last_key_version: Some(1),
+        };
+        let err_doc_kv = merge_single_resource_commitment_pin(
+            "res_doc_a",
+            &existing_kv2,
+            &next_higher_rev_lower_kv,
+            true,
+        )
+        .unwrap_err();
+        assert!(err_doc_kv.has_error_code(ERR_BLOB_ROLLBACK_DETECTED));
+        let err_man_kv = merge_single_resource_commitment_pin(
+            WORKSPACE_MANIFEST_RESOURCE_ID,
+            &existing_kv2,
+            &next_higher_rev_lower_kv,
+            true,
+        )
+        .unwrap_err();
+        assert!(err_man_kv.has_error_code(ERR_MANIFEST_ROLLBACK_DETECTED));
+
+        // Equal revision with clamp_stale_revision=true clamps cleanly; false fails closed.
+        let same_rev_lower_kv = ResourceCommitmentPinV2 {
+            highest_revision: 2,
+            last_blob_sha256_hex: h1,
+            last_commitment_authority_seq: Some(2),
+            last_key_version: Some(1),
+        };
+        let clamped = merge_single_resource_commitment_pin(
+            "res_doc_a",
+            &existing_kv2,
+            &same_rev_lower_kv,
+            true,
+        )
+        .unwrap();
+        assert_eq!(clamped.last_key_version, Some(2));
+        let err_strict = merge_single_resource_commitment_pin(
+            "res_doc_a",
+            &existing_kv2,
+            &same_rev_lower_kv,
+            false,
+        )
+        .unwrap_err();
+        assert!(err_strict.has_error_code(ERR_BLOB_ROLLBACK_DETECTED));
     }
 }

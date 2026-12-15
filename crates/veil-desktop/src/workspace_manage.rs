@@ -25,7 +25,8 @@
 //! 4. Server-signed Ed25519 `CapabilityAccessMode::Editable` verification on manifest.
 //! 5. Session, workspace-switch, display-protection, and step-up continuity checks BEFORE
 //!    and AFTER every `.await` (including error paths) and inside every optimistic-concurrency
-//!    retry (`WriteCondition::IfMatch`, bounded reads via `into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES)`).
+//!    retry (`WriteCondition::IfNotExists` + `POST .../commitment` CAS, bounded reads via
+//!    `into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES)`).
 //! 6. All cryptographic material lives inside `SecretBuffer` / `PurgeRegistry` with RAII
 //!    [`ScopedPurgeGuard`] scrubbing on every exit path.
 //! 7. ZERO decrypted paths, folder names, filenames, or secrets in `tracing::*` logs,
@@ -38,13 +39,21 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
-use veil_cli::envelope_codec::{WORKSPACE_MANIFEST_AAD_CONTEXT, manifest_resource_attr_key};
-use veil_cli::{CapabilityAccessMode, EpochVerificationMode};
-use veil_core::{ResourceId, UserId, WorkspaceId};
+use veil_cli::envelope_codec::{
+    WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID, manifest_resource_attr_key,
+};
+use veil_cli::{
+    CallerCommitmentSignerCoords, CapabilityAccessMode, CliError, ERR_COMMITMENT_CONFLICT,
+    ERR_MANIFEST_ROLLBACK_DETECTED, EpochVerificationMode, LocalSession, ResourceCommitmentPinV2,
+    VeilApiClient, sha256_bytes, verify_commit_resource_blob_response,
+    verify_opened_manifest_commitment_sync,
+};
+use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
     EncryptedWorkspaceManifest, MAX_FOLDER_PATH_SEGMENTS, MAX_VIRTUAL_PATH_BYTES,
-    MAX_VIRTUAL_PATH_SEGMENTS, ManifestItemKind, ManifestMutationError, PurgeRegistry,
-    WorkspaceManifest, validate_folder_path, validate_folder_segment,
+    MAX_VIRTUAL_PATH_SEGMENTS, ManifestItemKind, ManifestMutationError, OpaqueBlobName,
+    PurgeRegistry, Purgeable as _, SharedSecretHandle, WorkspaceManifest, validate_folder_path,
+    validate_folder_segment,
 };
 use veil_storage::{BlobAddress, BlobId, BlobStream, StorageBackend, StorageError, WriteCondition};
 
@@ -53,9 +62,19 @@ use crate::document_create::{
     contains_forbidden_control_or_bidi, decode_percent_strict_bounded,
     normalize_target_folder_path, validate_document_filename, validate_single_segment,
 };
-use crate::editor_io::{ScopedPurgeGuard, UnlockedManifestContext, unlock_manifest_with_mode};
+use crate::editor_io::{
+    ScopedPurgeGuard, UnlockedManifestContext, rollback_uncommitted_blob, unlock_manifest_with_mode,
+};
 use crate::error::DesktopError;
-use crate::state::{DesktopAppState, MAX_MANIFEST_BLOB_BYTES, ResolvedDeviceKeypair};
+use crate::state::{
+    DesktopAppState, MAX_MANIFEST_BLOB_BYTES, ResolvedDeviceKeypair,
+    map_dpop_missing_to_vault_locked,
+};
+use crate::verification_adapter::{
+    apply_committed_manifest_to_retrieved, build_manifest_commit_request_sync,
+    persist_resource_commitment_pin_blocking, resolve_caller_commitment_signer_coords_desktop,
+    verify_fetched_blob_commitment_desktop,
+};
 
 /// Maximum optimistic-concurrency CAS retries when committing `EncryptedWorkspaceManifest`.
 const MAX_MANIFEST_UPDATE_RETRIES: usize = 4;
@@ -588,16 +607,21 @@ struct PreparedWorkspaceMutationSession {
     op_registry: PurgeRegistry,
     purge_guard: ScopedPurgeGuard,
     user_id: UserId,
+    device_id: DeviceId,
     core_ws_id: WorkspaceId,
     storage_ws_id: veil_storage::WorkspaceId,
     crypto_ws_id: veil_crypto::WorkspaceId,
     continuity: ContinuityGuard,
+    session_handle: SharedSecretHandle<LocalSession>,
+    dpop_api: VeilApiClient,
     resolved_keypair: ResolvedDeviceKeypair,
+    signer_coords: Option<CallerCommitmentSignerCoords>,
     mctx: UnlockedManifestContext,
     backend: Arc<dyn StorageBackend>,
 }
 
 impl PreparedWorkspaceMutationSession {
+    #[allow(clippy::too_many_lines)]
     async fn prepare(
         state: &DesktopAppState,
         workspace_id: &str,
@@ -637,6 +661,7 @@ impl PreparedWorkspaceMutationSession {
 
         continuity.verify(state)?;
         if resolved_keypair.handle().is_purged() {
+            session_handle.purge_now();
             return Err(DesktopError::SessionLocked(
                 "desktop session locked while preparing workspace mutation".to_owned(),
             ));
@@ -659,6 +684,8 @@ impl PreparedWorkspaceMutationSession {
             }
         };
 
+        let dpop_api = state.api_client_for_keypair(&resolved_device_id, resolved_keypair.handle());
+
         // Verify server-signed Ed25519 Editable capability + §3.2.3 Path A ActiveWrite gate
         // with `Some(backend.as_ref())` so manifest decrypt runs BEFORE Phase 3 pin persistence.
         let mctx_res = unlock_manifest_with_mode(
@@ -675,60 +702,169 @@ impl PreparedWorkspaceMutationSession {
             || continuity.verify(state),
         )
         .await;
-        session_handle.purge_now();
         // Check continuity AFTER `.await` INCLUDING on error paths.
         if let Err(err) = continuity.verify(state) {
             resolved_keypair.release_if_ephemeral();
+            session_handle.purge_now();
             return Err(err);
         }
         let Some(mctx) = (match mctx_res {
             Ok(opt) => opt,
             Err(err) => {
                 resolved_keypair.release_if_ephemeral();
+                session_handle.purge_now();
                 return Err(err);
             }
         }) else {
             resolved_keypair.release_if_ephemeral();
+            session_handle.purge_now();
             return Err(DesktopError::Config(
                 "workspace manifest not initialized on server".to_owned(),
             ));
+        };
+
+        let signer_coords = if mctx.signed_mode {
+            match resolve_caller_commitment_signer_coords_desktop(
+                state,
+                &dpop_api,
+                &session_handle,
+                &core_ws_id,
+                &resolved_device_id,
+                resolved_keypair.handle(),
+                mctx.verified_authority.as_ref(),
+                false,
+                state.now(),
+                || continuity.verify(state),
+            )
+            .await
+            {
+                Ok((_, coords)) => coords,
+                Err(err) => {
+                    resolved_keypair.release_if_ephemeral();
+                    mctx.purge_now();
+                    session_handle.purge_now();
+                    return Err(err);
+                }
+            }
+        } else {
+            None
         };
 
         Ok(Self {
             op_registry,
             purge_guard,
             user_id,
+            device_id: resolved_device_id,
             core_ws_id,
             storage_ws_id,
             crypto_ws_id,
             continuity,
+            session_handle,
+            dpop_api,
             resolved_keypair,
+            signer_coords,
             mctx,
             backend,
         })
     }
 
-    /// Runs a continuity-guarded optimistic-concurrency CAS loop (`WriteCondition::IfMatch`)
-    /// up to [`MAX_MANIFEST_UPDATE_RETRIES`] attempts, re-verifying session/display-protection/
-    /// step-up continuity BEFORE and AFTER every `.await` (including error paths) and
-    /// re-validating all domain invariants inside `mutate` on every retry.
+    /// Runs a continuity-guarded crash-safe fresh-blob CAS loop (`WriteCondition::IfNotExists` +
+    /// `POST /v1/workspaces/{ws}/resources/res_workspace_manifest/commitment`) up to
+    /// [`MAX_MANIFEST_UPDATE_RETRIES`] attempts, verifying fetched & opened manifest commitments
+    /// on every attempt and re-verifying session/display-protection/step-up continuity BEFORE
+    /// and AFTER every `.await`.
+    #[allow(clippy::too_many_lines)]
     async fn update_manifest_with_retry_guarded<T, F>(
-        &self,
+        &mut self,
         state: &DesktopAppState,
         mut mutate: F,
     ) -> Result<(u64, T), DesktopError>
     where
         F: FnMut(&mut WorkspaceManifest) -> Result<T, DesktopError>,
     {
+        let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+        let mut last_conflict_err: Option<DesktopError> = None;
+
         for attempt in 0..MAX_MANIFEST_UPDATE_RETRIES {
+            if attempt > 0 {
+                self.continuity.verify(state)?;
+                let refreshed_opt = unlock_manifest_with_mode(
+                    state,
+                    &self.op_registry,
+                    &self.session_handle,
+                    &self.core_ws_id,
+                    &self.storage_ws_id,
+                    &self.device_id,
+                    self.resolved_keypair.handle(),
+                    Some(self.backend.as_ref()),
+                    Some(CapabilityAccessMode::Editable),
+                    EpochVerificationMode::ActiveWrite { require_pq: false },
+                    || self.continuity.verify(state),
+                )
+                .await?;
+                self.continuity.verify(state)?;
+                let prev_wk_version = self.mctx.wk_version;
+                let Some(refreshed_mctx) = refreshed_opt else {
+                    return Err(DesktopError::Config(
+                        "workspace manifest not initialized on server".to_owned(),
+                    ));
+                };
+                if refreshed_mctx.wk_version < prev_wk_version {
+                    return Err(DesktopError::security_verification(
+                        ERR_MANIFEST_ROLLBACK_DETECTED,
+                        format!(
+                            "workspace manifest key_version regressed on CAS retry ({} < {prev_wk_version})",
+                            refreshed_mctx.wk_version
+                        ),
+                    ));
+                }
+                self.mctx = refreshed_mctx;
+                if self.mctx.signed_mode {
+                    let (_, refreshed_coords) = resolve_caller_commitment_signer_coords_desktop(
+                        state,
+                        &self.dpop_api,
+                        &self.session_handle,
+                        &self.core_ws_id,
+                        &self.device_id,
+                        self.resolved_keypair.handle(),
+                        self.mctx.verified_authority.as_ref(),
+                        false,
+                        state.now(),
+                        || self.continuity.verify(state),
+                    )
+                    .await?;
+                    self.signer_coords = refreshed_coords;
+                } else {
+                    self.signer_coords = None;
+                }
+            }
+
+            let old_manifest_addr = self.mctx.manifest_addr.clone();
             self.continuity.verify(state)?;
-            let blob_res = self.backend.get_blob(&self.mctx.manifest_addr).await;
+            let blob_res = self.backend.get_blob(&old_manifest_addr).await;
             self.continuity.verify(state)?;
             let blob_obj = blob_res?;
 
             let bytes_res = blob_obj.into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES).await;
             self.continuity.verify(state)?;
             let (manifest_bytes, manifest_meta) = bytes_res?;
+
+            let (fetched_outcome, local_manifest_pin) = verify_fetched_blob_commitment_desktop(
+                state,
+                &self.dpop_api,
+                &self.session_handle,
+                &self.core_ws_id,
+                &manifest_res_id,
+                &manifest_bytes,
+                old_manifest_addr.blob_id.as_str(),
+                manifest_meta.id.as_str(),
+                &self.mctx.manifest_retrieved,
+                self.mctx.verified_authority.as_ref(),
+                self.mctx.verified_head_commitment.as_ref(),
+                false,
+                || self.continuity.verify(state),
+            )
+            .await?;
 
             if self.resolved_keypair.handle().is_purged() {
                 return Err(DesktopError::SessionLocked(
@@ -738,7 +874,7 @@ impl PreparedWorkspaceMutationSession {
 
             let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
             let now = state.now();
-            let (new_rev, updated_wire, output) = self.mctx.with_ephemeral_wkek_key(
+            let (new_rev, updated_wire, output, opened_pin) = self.mctx.with_ephemeral_wkek_key(
                 self.resolved_keypair.handle(),
                 &self.op_registry,
                 state.keystore_memory_lock_policy(),
@@ -747,6 +883,16 @@ impl PreparedWorkspaceMutationSession {
                         encrypted.open(&self.crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)?;
                     let manifest_handle = self.op_registry.register_secret(manifest);
                     let seal_res = manifest_handle.with_lock(|m| {
+                        let opened_pin = verify_opened_manifest_commitment_sync(
+                            &self.core_ws_id,
+                            m.revision,
+                            fetched_outcome.expected_server_revision,
+                            &fetched_outcome.blob_sha256_hex,
+                            fetched_outcome.commitment_authority_seq,
+                            Some(self.mctx.wk_version),
+                            local_manifest_pin.as_ref(),
+                        )
+                        .map_err(DesktopError::from)?;
                         let output = mutate(m)?;
                         let effective_ts = now.max(m.created_at);
                         m.bump_revision(effective_ts)?;
@@ -759,36 +905,196 @@ impl PreparedWorkspaceMutationSession {
                             WORKSPACE_MANIFEST_AAD_CONTEXT,
                         )?;
                         let wire = enc.to_bytes()?;
-                        Ok::<(u64, Vec<u8>, T), DesktopError>((rev, wire, output))
+                        Ok::<(u64, Vec<u8>, T, ResourceCommitmentPinV2), DesktopError>((
+                            rev, wire, output, opened_pin,
+                        ))
                     });
                     manifest_handle.purge_now();
                     seal_res
                 },
             )?;
 
+            // Persist opened manifest pin BEFORE staging/committing (ZERO WKEK/manifest in RAM).
+            self.continuity.verify(state)?;
+            let persist_opened_res = persist_resource_commitment_pin_blocking(
+                state.session_store(),
+                &self.core_ws_id,
+                WORKSPACE_MANIFEST_RESOURCE_ID,
+                opened_pin,
+                Some(old_manifest_addr.blob_id.as_str().to_owned()),
+                now,
+            )
+            .await;
+            self.continuity.verify(state)?;
+            persist_opened_res?;
+
+            let new_blob_name = OpaqueBlobName::random();
+            let new_blob_id = BlobId::new(new_blob_name.as_str())?;
+            let new_manifest_addr = BlobAddress::new(self.storage_ws_id.clone(), new_blob_id);
+            let new_sha256 = sha256_bytes(&updated_wire);
+
+            let (commit_req, committed_auth_seq) = build_manifest_commit_request_sync(
+                &self.mctx.manifest_retrieved,
+                self.mctx.signed_mode,
+                &self.core_ws_id,
+                &manifest_res_id,
+                self.mctx.wk_version,
+                new_rev,
+                new_blob_name.as_str(),
+                new_sha256,
+                self.user_id.as_str(),
+                &self.device_id,
+                self.resolved_keypair.handle(),
+                self.signer_coords,
+            )?;
+
             self.continuity.verify(state)?;
             let put_res = self
                 .backend
                 .put_blob_atomic(
-                    &self.mctx.manifest_addr,
+                    &new_manifest_addr,
                     BlobStream::from_bytes(updated_wire),
-                    WriteCondition::IfMatch(manifest_meta.version),
+                    WriteCondition::IfNotExists,
                 )
                 .await;
-            // Re-verify continuity AFTER `.await` INCLUDING on error paths before deciding
-            // whether to retry or propagate.
-            self.continuity.verify(state)?;
+            let staged_meta = match put_res {
+                Ok(meta) => {
+                    if let Err(err) = self.continuity.verify(state) {
+                        rollback_uncommitted_blob(
+                            self.backend.as_ref(),
+                            &new_manifest_addr,
+                            &meta.version,
+                            None,
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                    meta
+                }
+                Err(err) => {
+                    self.continuity.verify(state)?;
+                    if err.is_conflict() && attempt + 1 < MAX_MANIFEST_UPDATE_RETRIES {
+                        last_conflict_err = Some(DesktopError::Storage(err));
+                        continue;
+                    }
+                    return Err(DesktopError::Storage(err));
+                }
+            };
 
-            match put_res {
-                Ok(_) => return Ok((new_rev, output)),
-                Err(err) if err.is_conflict() && attempt + 1 < MAX_MANIFEST_UPDATE_RETRIES => {}
-                Err(err) => return Err(DesktopError::Storage(err)),
+            let commit_outcome = {
+                let mut session_snapshot = match self.session_handle.with_lock(|s| {
+                    if s.is_purged() || s.access_token.is_empty() {
+                        return Err(DesktopError::SessionLocked(
+                            "desktop session locked before committing manifest".to_owned(),
+                        ));
+                    }
+                    Ok(s.clone())
+                }) {
+                    Ok(snap) => snap,
+                    Err(err) => {
+                        rollback_uncommitted_blob(
+                            self.backend.as_ref(),
+                            &new_manifest_addr,
+                            &staged_meta.version,
+                            None,
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                };
+                let res = self
+                    .dpop_api
+                    .commit_resource_blob(
+                        &session_snapshot.access_token,
+                        session_snapshot.step_up_token.as_ref(),
+                        &self.core_ws_id,
+                        &manifest_res_id,
+                        &commit_req,
+                    )
+                    .await;
+                session_snapshot.purge();
+                res
+            };
+
+            match commit_outcome {
+                Ok(committed) => {
+                    let verified_pin = verify_commit_resource_blob_response(
+                        &self.core_ws_id,
+                        &manifest_res_id,
+                        &committed,
+                        new_blob_name.as_str(),
+                        self.mctx.wk_version,
+                        new_rev,
+                        &new_sha256,
+                        committed_auth_seq,
+                    )
+                    .map_err(DesktopError::from)?;
+                    let superseded_addr =
+                        std::mem::replace(&mut self.mctx.manifest_addr, new_manifest_addr);
+                    apply_committed_manifest_to_retrieved(
+                        &mut self.mctx.manifest_retrieved,
+                        &committed,
+                    );
+                    let persist_res = persist_resource_commitment_pin_blocking(
+                        state.session_store(),
+                        &self.core_ws_id,
+                        WORKSPACE_MANIFEST_RESOURCE_ID,
+                        verified_pin,
+                        Some(new_blob_name.as_str().to_owned()),
+                        now,
+                    )
+                    .await;
+                    if let Err(del_err) = self
+                        .backend
+                        .delete_blob(&superseded_addr, Some(&manifest_meta.version))
+                        .await
+                        && !matches!(del_err, StorageError::NotFound { .. })
+                    {
+                        tracing::warn!(
+                            workspace_id = %self.core_ws_id,
+                            old_manifest_blob_id = %superseded_addr.blob_id,
+                            error = %del_err,
+                            "superseded old manifest blob deletion failed after workspace mutation CAS commit"
+                        );
+                    }
+                    persist_res?;
+                    self.continuity.verify_session_and_display(state)?;
+                    return Ok((new_rev, output));
+                }
+                Err(cli_err) => {
+                    if cli_err.is_definitive_server_rejection() {
+                        let _ = self
+                            .backend
+                            .delete_blob(&new_manifest_addr, Some(&staged_meta.version))
+                            .await;
+                    } else {
+                        tracing::warn!(
+                            workspace_id = %self.core_ws_id,
+                            staged_manifest_blob_id = %new_manifest_addr.blob_id,
+                            "preserving staged manifest blob after ambiguous workspace mutation CAS outcome"
+                        );
+                    }
+                    self.continuity.verify(state)?;
+                    if matches!(
+                        &cli_err,
+                        CliError::Server { status: 409, code, .. }
+                            if code == ERR_COMMITMENT_CONFLICT
+                    ) && attempt + 1 < MAX_MANIFEST_UPDATE_RETRIES
+                    {
+                        last_conflict_err = Some(map_dpop_missing_to_vault_locked(cli_err));
+                        continue;
+                    }
+                    return Err(map_dpop_missing_to_vault_locked(cli_err));
+                }
             }
         }
 
-        Err(DesktopError::Conflict(
-            "exceeded optimistic-concurrency retries while updating workspace manifest".to_owned(),
-        ))
+        Err(last_conflict_err.unwrap_or_else(|| {
+            DesktopError::Conflict(
+                "exceeded optimistic-concurrency retries while updating workspace manifest"
+                    .to_owned(),
+            )
+        }))
     }
 
     /// Explicitly scrubs all secret handles registered in `op_registry` and drops this
@@ -803,11 +1109,13 @@ impl PreparedWorkspaceMutationSession {
         let backend = Arc::clone(&self.backend);
         let continuity = self.continuity;
 
+        self.session_handle.purge_now();
         self.resolved_keypair.release_if_ephemeral();
         self.mctx.purge_now();
         let _ = self.op_registry.on_file_close();
         drop(self.mctx);
         drop(self.resolved_keypair);
+        drop(self.session_handle);
         drop(self.purge_guard);
         drop(self.op_registry);
 
@@ -845,7 +1153,7 @@ pub async fn create_workspace_folder_inner(
     let canonical_target =
         compose_new_folder_path(&request.parent_folder_path, &request.folder_name)?;
 
-    let prepared = PreparedWorkspaceMutationSession::prepare(
+    let mut prepared = PreparedWorkspaceMutationSession::prepare(
         state,
         &request.workspace_id,
         request.device_id.as_deref(),
@@ -898,7 +1206,7 @@ pub async fn rename_workspace_item_inner(
     let validated_new_name = validate_rename_leaf_name(request.item_kind, &request.new_name)?;
     let manifest_kind = ManifestItemKind::from(request.item_kind);
 
-    let prepared = PreparedWorkspaceMutationSession::prepare(
+    let mut prepared = PreparedWorkspaceMutationSession::prepare(
         state,
         &request.workspace_id,
         request.device_id.as_deref(),
@@ -966,7 +1274,7 @@ pub async fn move_workspace_item_inner(
     let canonical_destination = validate_move_destination_path(&request.destination_folder_path)?;
     let manifest_kind = ManifestItemKind::from(request.item_kind);
 
-    let prepared = PreparedWorkspaceMutationSession::prepare(
+    let mut prepared = PreparedWorkspaceMutationSession::prepare(
         state,
         &request.workspace_id,
         request.device_id.as_deref(),
@@ -1055,7 +1363,7 @@ pub async fn delete_workspace_item_inner(
     let canonical_target = validate_existing_item_path(&request.target_path)?;
     let manifest_kind = ManifestItemKind::from(request.item_kind);
 
-    let prepared = PreparedWorkspaceMutationSession::prepare(
+    let mut prepared = PreparedWorkspaceMutationSession::prepare(
         state,
         &request.workspace_id,
         request.device_id.as_deref(),

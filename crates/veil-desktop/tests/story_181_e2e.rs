@@ -228,8 +228,10 @@ impl<B: StorageBackend + Send + Sync> StorageBackend for E2eStorageSpy<B> {
                 ))
             });
         }
-        if matches!(condition, WriteCondition::IfMatch(_))
-            && !self.in_conflict_hook.load(Ordering::SeqCst)
+        if matches!(
+            condition,
+            WriteCondition::IfMatch(_) | WriteCondition::IfNotExists
+        ) && !self.in_conflict_hook.load(Ordering::SeqCst)
         {
             let current = self.inject_if_match_conflicts.load(Ordering::SeqCst);
             if current > 0
@@ -1167,12 +1169,13 @@ fn assert_no_secret_leak(err: &DesktopError, secrets: &[&str]) {
 
 fn assert_manifest_put_precedes_all_deletes(
     op_log: &[(&'static str, String)],
-    manifest_blob_id: &str,
+    _previous_manifest_blob_id: &str,
 ) {
-    let manifest_put_idx = op_log
+    let (manifest_put_idx, committed_manifest_blob_id) = op_log
         .iter()
-        .position(|(op, blob_id)| *op == "put" && blob_id == manifest_blob_id)
-        .expect("expected manifest put_blob_atomic event in storage op_log");
+        .enumerate()
+        .find_map(|(idx, (op, blob_id))| (*op == "put").then_some((idx, blob_id.as_str())))
+        .expect("expected fresh manifest put_blob_atomic event in storage op_log");
     let first_delete_idx = op_log
         .iter()
         .position(|(op, _)| *op == "delete")
@@ -1184,8 +1187,8 @@ fn assert_manifest_put_precedes_all_deletes(
     assert!(
         op_log
             .iter()
-            .all(|(op, blob_id)| !(*op == "delete" && blob_id == manifest_blob_id)),
-        "manifest blob must never appear in delete_blob calls"
+            .all(|(op, blob_id)| !(*op == "delete" && blob_id == committed_manifest_blob_id)),
+        "newly committed manifest blob `{committed_manifest_blob_id}` must never appear in delete_blob calls"
     );
 }
 
@@ -1894,8 +1897,20 @@ async fn t1_file_delete_preserves_parent_and_cleans_orphan_blob() {
     assert_eq!(deleted.deleted_blob_count, 1);
     assert_eq!(deleted.deleted_paths, vec!["/Projects/Solo.md".to_owned()]);
 
-    // Post-commit orphan blob deleted from blind storage; manifest blob untouched.
-    assert_eq!(fx.spy.deleted_blobs(), vec![solo_blob_id.clone()]);
+    // Post-commit orphan blob deleted from blind storage; newly committed manifest blob intact.
+    assert!(fx.spy.deleted_blobs().contains(&solo_blob_id));
+    assert_eq!(fx.spy.deleted_blobs().len(), 2);
+    let live_manifest_blob_id = fx
+        .state
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: fx.ws_id.clone(),
+            passphrase: None,
+            device_id: Some(fx.device_id.clone()),
+        })
+        .await
+        .unwrap()
+        .manifest_blob_id;
+    assert_ne!(live_manifest_blob_id, manifest_blob_id);
     let storage_ws = StorageWsId::new(&fx.ws_id).unwrap();
     let storage_blobs: Vec<String> = fx
         .spy
@@ -1905,7 +1920,7 @@ async fn t1_file_delete_preserves_parent_and_cleans_orphan_blob() {
         .into_iter()
         .map(|b| b.id.as_str().to_owned())
         .collect();
-    assert!(storage_blobs.contains(&manifest_blob_id));
+    assert!(storage_blobs.contains(&live_manifest_blob_id));
     assert!(!storage_blobs.contains(&solo_blob_id));
 
     // Parent folder `/Projects` is preserved in `manifest.folders` and tree!
@@ -2836,7 +2851,8 @@ async fn t2_nonempty_folder_delete_structured_counts_and_shared_blob_and_delete_
     .unwrap();
     assert_eq!(del_a.deleted_file_count, 1);
     assert_eq!(del_a.deleted_blob_count, 0);
-    assert_eq!(fx.spy.delete_count(), 0);
+    assert!(!fx.spy.deleted_blobs().contains(&shared_doc.opaque_blob_id));
+    assert_eq!(fx.spy.delete_count(), 1);
 
     fx.spy.reset_metrics();
     let del_b = delete_workspace_item_inner(
@@ -2854,7 +2870,8 @@ async fn t2_nonempty_folder_delete_structured_counts_and_shared_blob_and_delete_
     .unwrap();
     assert_eq!(del_b.deleted_file_count, 1);
     assert_eq!(del_b.deleted_blob_count, 1);
-    assert_eq!(fx.spy.deleted_blobs(), vec![shared_doc.opaque_blob_id]);
+    assert!(fx.spy.deleted_blobs().contains(&shared_doc.opaque_blob_id));
+    assert_eq!(fx.spy.deleted_blobs().len(), 2);
     assert_manifest_put_precedes_all_deletes(&fx.spy.op_log(), &manifest_blob_id);
 
     // (c) Post-commit `StorageBackend::delete_blob` failure tolerance: inject failure on
@@ -2886,11 +2903,10 @@ async fn t2_nonempty_folder_delete_structured_counts_and_shared_blob_and_delete_
     );
     assert_eq!(
         fx.spy.delete_count(),
-        3,
-        "post-commit cleanup must attempt deleting all 3 orphaned blobs"
+        4,
+        "post-commit cleanup must attempt deleting 1 superseded manifest blob + all 3 orphaned blobs"
     );
     assert_manifest_put_precedes_all_deletes(&fx.spy.op_log(), &manifest_blob_id);
-    assert!(!fx.spy.deleted_blobs().contains(&manifest_blob_id));
 
     let after = fx
         .state
@@ -2962,7 +2978,6 @@ async fn t2_nonempty_folder_delete_structured_counts_and_shared_blob_and_delete_
         .into_iter()
         .map(|b| b.id.as_str().to_owned())
         .collect();
-    assert!(blobs_on_disk.contains(&manifest_blob_id));
     assert!(blobs_on_disk.contains(&fail_put_doc.opaque_blob_id));
     let still_present = fx
         .state
@@ -2973,6 +2988,7 @@ async fn t2_nonempty_folder_delete_structured_counts_and_shared_blob_and_delete_
         })
         .await
         .unwrap();
+    assert!(blobs_on_disk.contains(&still_present.manifest_blob_id));
     assert!(
         still_present
             .entries
@@ -4115,8 +4131,20 @@ async fn t3_lifecycle_empty_folder_create_doc_open_rename_ancestor_save_move_del
     assert_eq!(deleted.deleted_file_count, 1);
     assert_eq!(deleted.deleted_folder_count, 3); // /Released, /Released/Artemis, /Released/Artemis/Specs
     assert_eq!(deleted.deleted_blob_count, 1);
-    assert_eq!(fx.spy.deleted_blobs(), vec![save2.opaque_blob_id.clone()]);
+    assert!(fx.spy.deleted_blobs().contains(&save2.opaque_blob_id));
+    assert_eq!(fx.spy.deleted_blobs().len(), 2);
 
+    let live_manifest_blob_id = fx
+        .state
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: fx.ws_id.clone(),
+            passphrase: None,
+            device_id: Some(fx.device_id.clone()),
+        })
+        .await
+        .unwrap()
+        .manifest_blob_id;
+    assert_ne!(live_manifest_blob_id, manifest_blob_id);
     let storage_ws = StorageWsId::new(&fx.ws_id).unwrap();
     let remaining_blobs: Vec<String> = fx
         .spy
@@ -4126,7 +4154,7 @@ async fn t3_lifecycle_empty_folder_create_doc_open_rename_ancestor_save_move_del
         .into_iter()
         .map(|b| b.id.as_str().to_owned())
         .collect();
-    assert!(remaining_blobs.contains(&manifest_blob_id));
+    assert!(remaining_blobs.contains(&live_manifest_blob_id));
     assert!(!remaining_blobs.contains(&save2.opaque_blob_id));
 }
 
@@ -4308,8 +4336,7 @@ async fn t3_optimistic_concurrency_ifmatch_conflict_retry_under_crud() {
     .await
     .unwrap_err();
     assert!(
-        matches!(exhausted_err, DesktopError::Storage(ref s) if s.is_conflict())
-            || matches!(exhausted_err, DesktopError::Conflict(_)),
+        exhausted_err.is_conflict(),
         "expected conflict error on retry exhaustion, got {exhausted_err:?}"
     );
     assert_no_secret_leak(&exhausted_err, &["ExhaustedFolder"]);
@@ -4521,7 +4548,8 @@ async fn t4_q4_finance_board_package_reorganization() {
     )
     .await
     .unwrap();
-    assert_eq!(fx.spy.deleted_blobs(), vec![scratch.opaque_blob_id]);
+    assert!(fx.spy.deleted_blobs().contains(&scratch.opaque_blob_id));
+    assert_eq!(fx.spy.deleted_blobs().len(), 2);
 
     let (sink, _rx) = ChannelSyncEventSink::channel();
     let tree = sync_mgr
@@ -4918,7 +4946,13 @@ async fn t4_engineering_multi_client_concurrent_edit_move_and_teardown() {
     assert_eq!(teardown.deleted_file_count, 2);
     assert_eq!(teardown.deleted_folder_count, 3);
     assert_eq!(teardown.deleted_blob_count, 1);
-    assert_eq!(fx.spy.deleted_blobs(), vec![rfc1.opaque_blob_id]);
+    assert!(fx.spy.deleted_blobs().contains(&rfc1.opaque_blob_id));
+    assert!(
+        !fx.spy
+            .deleted_blobs()
+            .contains(&template_doc.opaque_blob_id)
+    );
+    assert_eq!(fx.spy.deleted_blobs().len(), 2);
 
     // Verify shared template blob is STILL present in blind storage and manifest validates cleanly!
     let storage_ws = StorageWsId::new(&fx.ws_id).unwrap();

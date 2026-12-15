@@ -2470,7 +2470,14 @@ async fn m5_followup_cli_403_fail_closed_409_codes_rotate_all_403_and_lost_updat
     //    `rotate-wkek` downloads/decrypts the manifest (because roster preflight now runs strictly
     //    before manifest download and WKEK generation) -> MUST fail closed with Crypto error and
     //    leave wk_version=1!
-    let old_manifest_disk_path = workspace_dir.join(&manifest_blob_v1);
+    let live_manifest_blob_id = veil_cli::WorkspaceStateStore::from_session_store(
+        &veil_cli::SessionStore::new(owner.config_dir.clone()),
+    )
+    .load_optional(&veil_core::WorkspaceId::new(&workspace_id).unwrap())
+    .unwrap()
+    .and_then(|s| s.manifest_blob_id)
+    .unwrap_or_else(|| manifest_blob_v1.clone());
+    let old_manifest_disk_path = workspace_dir.join(&live_manifest_blob_id);
     let orig_manifest_bytes = fs::read(&old_manifest_disk_path).unwrap();
     *faults.mutate_manifest_on_list_roles.lock().unwrap() = Some(old_manifest_disk_path.clone());
 

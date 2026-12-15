@@ -204,7 +204,10 @@ impl<B: StorageBackend + Send + Sync> StorageBackend for SpyStorageBackend<B> {
         condition: WriteCondition,
     ) -> BoxFuture<'a, Result<BlobMetadata, StorageError>> {
         self.put_calls.fetch_add(1, Ordering::SeqCst);
-        if matches!(condition, WriteCondition::IfMatch(_)) {
+        if matches!(
+            condition,
+            WriteCondition::IfMatch(_) | WriteCondition::IfNotExists
+        ) {
             let prev = self.fail_next_if_match_conflicts.load(Ordering::SeqCst);
             if prev > 0
                 && self
@@ -1579,7 +1582,7 @@ async fn delete_workspace_item_handles_non_empty_recursive_shared_blobs_and_clea
         })
         .await
         .unwrap();
-    let manifest_blob_id = listing_before.manifest_blob_id.clone();
+    let _manifest_blob_id = listing_before.manifest_blob_id.clone();
 
     // 1. Delete single file `/SingleDir/Solo.md`: preserves `/SingleDir`, cleans up blob post-commit.
     spy.reset_counts();
@@ -1600,9 +1603,12 @@ async fn delete_workspace_item_handles_non_empty_recursive_shared_blobs_and_clea
     assert_eq!(del_single.deleted_folder_count, 0);
     assert_eq!(del_single.deleted_blob_count, 1);
     assert_eq!(del_single.deleted_paths, vec!["/SingleDir/Solo.md"]);
+    let deleted_after_single = spy.deleted_blobs();
+    assert!(deleted_after_single.contains(&file_single.opaque_blob_id));
     assert_eq!(
-        spy.deleted_blobs(),
-        vec![file_single.opaque_blob_id.clone()]
+        deleted_after_single.len(),
+        2,
+        "expected superseded old manifest blob plus deleted file blob"
     );
 
     let after_single = state
@@ -1707,12 +1713,21 @@ async fn delete_workspace_item_handles_non_empty_recursive_shared_blobs_and_clea
             "/Project/Sub/B.md".to_owned(),
         ]
     );
+    let live_manifest_blob_id = state
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: ws_id.clone(),
+            passphrase: None,
+            device_id: Some(device_id.clone()),
+        })
+        .await
+        .unwrap()
+        .manifest_blob_id;
     let deleted_blobs = spy.deleted_blobs();
     assert!(deleted_blobs.contains(&file_a.opaque_blob_id));
     assert!(deleted_blobs.contains(&file_b.opaque_blob_id));
-    assert!(!deleted_blobs.contains(&manifest_blob_id));
+    assert!(!deleted_blobs.contains(&live_manifest_blob_id));
 
-    // Verify manifest blob still exists on storage!
+    // Verify the live committed manifest blob still exists on storage!
     let storage_ws_id = StorageWsId::new(&ws_id).unwrap();
     let remaining_storage_blobs: Vec<String> = spy
         .list_blobs(&storage_ws_id)
@@ -1721,7 +1736,7 @@ async fn delete_workspace_item_handles_non_empty_recursive_shared_blobs_and_clea
         .into_iter()
         .map(|b| b.id.as_str().to_owned())
         .collect();
-    assert!(remaining_storage_blobs.contains(&manifest_blob_id));
+    assert!(remaining_storage_blobs.contains(&live_manifest_blob_id));
     assert!(!remaining_storage_blobs.contains(&file_a.opaque_blob_id));
     assert!(!remaining_storage_blobs.contains(&file_b.opaque_blob_id));
 
@@ -1761,7 +1776,8 @@ async fn delete_workspace_item_handles_non_empty_recursive_shared_blobs_and_clea
     spy.set_fail_delete_blob(false);
     assert_eq!(del_resilient.deleted_file_count, 1);
     assert_eq!(del_resilient.deleted_blob_count, 0);
-    assert_eq!(spy.deleted_blobs(), vec![resilient_doc.opaque_blob_id]);
+    assert!(spy.deleted_blobs().contains(&resilient_doc.opaque_blob_id));
+    assert_eq!(spy.deleted_blobs().len(), 2);
 
     // 6. Reject deleting root `/`.
     let root_err = delete_workspace_item_inner(
@@ -1930,7 +1946,15 @@ async fn shared_blob_is_preserved_until_last_referencing_entry_is_deleted() {
     .unwrap();
     assert_eq!(del1.deleted_file_count, 1);
     assert_eq!(del1.deleted_blob_count, 0);
-    assert_eq!(spy.delete_count(), 0);
+    assert!(
+        !spy.deleted_blobs().contains(&shared_doc.opaque_blob_id),
+        "shared blob MUST NOT be deleted while `/SharedTwo.md` still references it"
+    );
+    assert_eq!(
+        spy.delete_count(),
+        1,
+        "only the superseded old manifest blob should be cleaned up"
+    );
 
     // 2. Delete `/SharedTwo.md` -> now unreferenced, so shared blob IS deleted!
     spy.reset_counts();
@@ -1949,7 +1973,8 @@ async fn shared_blob_is_preserved_until_last_referencing_entry_is_deleted() {
     .unwrap();
     assert_eq!(del2.deleted_file_count, 1);
     assert_eq!(del2.deleted_blob_count, 1);
-    assert_eq!(spy.deleted_blobs(), vec![shared_doc.opaque_blob_id]);
+    assert!(spy.deleted_blobs().contains(&shared_doc.opaque_blob_id));
+    assert_eq!(spy.deleted_blobs().len(), 2);
 }
 
 #[tokio::test]
@@ -3065,7 +3090,11 @@ async fn pr186_m1_post_commit_step_up_expiry_during_recursive_delete_completes_c
 
     assert_eq!(del.deleted_file_count, 2);
     assert_eq!(del.deleted_blob_count, 2);
-    assert_eq!(spy.delete_count(), 2);
+    assert_eq!(
+        spy.delete_count(),
+        3,
+        "expected 1 superseded manifest blob delete + 2 deleted file blobs"
+    );
 }
 
 #[tokio::test]

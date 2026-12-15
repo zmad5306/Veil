@@ -43,9 +43,10 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use totp_rs::{Algorithm, Secret, TOTP};
 use veil_cli::{
-    Cli, CliClock, CliError, DeviceRosterStatementDto, DeviceRosterStatementInputDto,
-    ERR_DEVICE_ROSTER_EQUIVOCATION, ERR_DEVICE_ROSTER_ROLLBACK, ERR_DEVICE_ROSTER_UNVERIFIED,
-    ERR_IDENTITY_KEY_MISMATCH, ERR_PQ_HYBRID_KEM_REQUIRED, ERR_WKEK_COMMITMENT_INVALID,
+    Cli, CliClock, CliError, CommitResourceBlobRequestDto, DeviceRosterStatementDto,
+    DeviceRosterStatementInputDto, ERR_DEVICE_ROSTER_EQUIVOCATION, ERR_DEVICE_ROSTER_ROLLBACK,
+    ERR_DEVICE_ROSTER_UNVERIFIED, ERR_IDENTITY_KEY_MISMATCH, ERR_MANIFEST_ROLLBACK_DETECTED,
+    ERR_PQ_HYBRID_KEM_REQUIRED, ERR_WKEK_COMMITMENT_INVALID,
     ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED, ERR_WORKSPACE_AUTHORITY_INVALID,
     EncryptedAccountRootKeystore, EncryptedDeviceKeystore, IdentityPinStore, ScriptedSecretInput,
     SecretText, SessionStore, VeilApiClient, WORKSPACE_MANIFEST_RESOURCE_ID, WorkspaceStateStore,
@@ -963,6 +964,142 @@ impl GateHarness {
         .to_bytes()
         .unwrap()
     }
+
+    async fn commit_forged_v2_manifest_key_chain(&self, actor: &TestActor, ws_id: &str) {
+        let store = SessionStore::new(actor.config_dir.clone());
+        let sess = store.load_for_server(&self.proxy_url).unwrap();
+        let mut api = VeilApiClient::new(&self.server_url)
+            .unwrap()
+            .with_clock(self.cli_clock());
+        let dev_id = DeviceId::new(&actor.device_id).unwrap();
+        let ks = EncryptedDeviceKeystore::load(&store.device_keystore_path(&dev_id)).unwrap();
+        let reg = PurgeRegistry::new();
+        let kp = reg.register_secret(
+            ks.unlock(&SecretText::new(&actor.dev_passphrase), &reg)
+                .unwrap(),
+        );
+        api.set_dpop_signer(dev_id.clone(), kp.clone());
+        self.advance_totp();
+        let step_code = self.totp_code(&actor.totp_secret);
+        let step_resp = api
+            .totp_verify(&sess.access_token, &SecretText::new(&step_code))
+            .await
+            .unwrap();
+        let ws_core = WorkspaceId::new(ws_id).unwrap();
+        let manifest_res = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap();
+        let exch = api
+            .create_exchange_session(
+                &sess.access_token,
+                Some(&step_resp.step_up_token),
+                &ws_core,
+                &manifest_res,
+                &dev_id,
+                None,
+            )
+            .await
+            .unwrap();
+        let retrieved = api
+            .retrieve_key_envelopes(
+                &sess.access_token,
+                Some(&step_resp.step_up_token),
+                &ws_core,
+                &manifest_res,
+                &dev_id,
+                exch.exchange_session_id,
+                &exch.retrieval_nonce,
+                None,
+            )
+            .await
+            .unwrap();
+        let env = veil_cli::envelope_codec::find_active_device_envelope(
+            &retrieved.envelopes,
+            &actor.device_id,
+            2,
+        )
+        .unwrap();
+        let (real_wkek2, cipher2) = kp
+            .with_lock(|k| {
+                veil_cli::envelope_codec::unwrap_workspace_key_from_server(
+                    env,
+                    k,
+                    ws_id,
+                    &actor.device_id,
+                    2,
+                    MemoryLockPolicy::BestEffort,
+                )
+            })
+            .unwrap();
+
+        let crypto_ws = ws_core.to_crypto_id().unwrap();
+        let fake_wkek1 = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
+        let fake_link =
+            WrappedWorkspaceKeyLink::wrap(&fake_wkek1, &real_wkek2, ws_id, 1, 2, cipher2).unwrap();
+        let now_ts = self.clock.now();
+        let old_rev = retrieved.current_revision.unwrap();
+        let old_sha_hex = retrieved.current_blob_sha256_hex.as_deref().unwrap();
+        let prev_sha: [u8; 32] = hex::decode(old_sha_hex).unwrap().try_into().unwrap();
+        let new_rev = old_rev + 1;
+        let mut forged =
+            WorkspaceManifest::new(crypto_ws.clone(), "Forged Chain", 2, now_ts, now_ts).unwrap();
+        forged.revision = new_rev;
+        forged.record_wkek_link(fake_link).unwrap();
+        let pk2 = PayloadKey::from_secret_buffer(real_wkek2).unwrap();
+        let forged_bytes = EncryptedWorkspaceManifest::seal(
+            &crypto_ws,
+            &forged,
+            cipher2,
+            &pk2,
+            veil_cli::envelope_codec::WORKSPACE_MANIFEST_AAD_CONTEXT,
+        )
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+        let forged_blob_name = veil_crypto::OpaqueBlobName::random();
+        let manifest_path = self
+            .sync_root
+            .path()
+            .join("Veil")
+            .join(ws_id)
+            .join(forged_blob_name.as_str());
+        fs::write(&manifest_path, &forged_bytes).unwrap();
+        let coords = veil_cli::commitment::resolve_caller_commitment_signer_coords(
+            &api, &store, &sess, &ws_core, &dev_id, None, now_ts,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let signed = veil_cli::commitment::build_signed_blob_commitment(
+            &kp,
+            &ws_core,
+            &manifest_res,
+            2,
+            new_rev,
+            forged_blob_name.as_str(),
+            veil_cli::commitment::sha256_bytes(&forged_bytes),
+            prev_sha,
+            &sess.user_id,
+            &dev_id,
+            coords,
+        )
+        .unwrap();
+        let commit_req = CommitResourceBlobRequestDto::signed(
+            &retrieved.current_blob_id,
+            2,
+            Some(old_sha_hex.to_owned()),
+            Some(old_rev),
+            &signed,
+        );
+        api.commit_resource_blob(
+            &sess.access_token,
+            Some(&step_resp.step_up_token),
+            &ws_core,
+            &manifest_res,
+            &commit_req,
+        )
+        .await
+        .unwrap();
+        kp.purge_now();
+    }
 }
 
 // ============================================================================
@@ -1712,19 +1849,14 @@ async fn t2_f21_cli_stale_revoked_signer_broken_key_chain_fails_closed_even_with
         .unwrap()
         .json();
     let v2_blob_id = rot["new_manifest_blob_id"].as_str().unwrap().to_owned();
+    let _ = &v2_blob_id;
+    // Compromised active signer Bob commits a valid BlobFreshnessCommitment over a forged v2
+    // manifest whose `key_chain` wraps fake_wkek1 != pinned WKEK(1), THEN revokes dev_bob_g24.
+    // Story 4's BlobFreshnessCommitment passes, and Story 3's Path B key_chain defense MUST still
+    // catch the fabricated WKEK(1) link with `WKEK_COMMITMENT_INVALID`!
+    h.commit_forged_v2_manifest_key_chain(&bob, &ws_id).await;
     h.revoke_device_via_signed_roster(&bob, &bob.device_id)
         .await;
-
-    // Overwrite v2 manifest blob with forged key_chain wrapping fake_wkek1 != pinned WKEK(1)
-    let forged_bytes = h.forge_v2_manifest_key_chain(&alice, &ws_id).await;
-    let manifest_path = h
-        .sync_root
-        .path()
-        .join("Veil")
-        .join(&ws_id)
-        .join(&v2_blob_id);
-    assert!(manifest_path.is_file());
-    fs::write(&manifest_path, &forged_bytes).unwrap();
 
     h.clear_recorded();
 
@@ -1853,7 +1985,8 @@ async fn t2_f21_cli_tampered_manifest_ciphertext_or_downgraded_wrap_posture_zero
         .join(&manifest_blob_id);
     let orig_bytes = fs::read(&manifest_path).unwrap();
 
-    // (a) Flip a byte inside manifest blob ciphertext -> AEAD decrypt fails before any envelope POST
+    // (a) Flip a byte inside committed manifest blob ciphertext -> ADR-005 §3.5.3 pre-decryption
+    //     SHA-256 verification fails closed with MANIFEST_ROLLBACK_DETECTED before any envelope POST
     let mut tampered = orig_bytes.clone();
     let last = tampered.len() - 1;
     tampered[last] ^= 0x5A;
@@ -1865,8 +1998,8 @@ async fn t2_f21_cli_tampered_manifest_ciphertext_or_downgraded_wrap_posture_zero
         .await
         .unwrap_err();
     assert!(
-        e_aead.has_error_code(ERR_WKEK_COMMITMENT_INVALID) && e_aead.to_string().contains("AEAD"),
-        "expected AEAD failure wrapped in WKEK_COMMITMENT_INVALID, got {e_aead:?}"
+        e_aead.has_error_code(ERR_MANIFEST_ROLLBACK_DETECTED),
+        "expected pre-decryption MANIFEST_ROLLBACK_DETECTED on tampered committed manifest, got {e_aead:?}"
     );
     h.assert_zero_mutations_recorded();
 
@@ -2545,7 +2678,12 @@ async fn t4_02_cli_offline_owner_stale_epoch_recovery_via_key_chain_and_forged_c
         )
         .await
         .unwrap_err();
-    assert!(e_forged.has_error_code(ERR_WKEK_COMMITMENT_INVALID));
+    // (a) Uncommitted disk swap with forged key_chain manifest -> caught strictly BEFORE
+    //     decryption with MANIFEST_ROLLBACK_DETECTED even with --confirm-revoked-signer!
+    assert!(
+        e_forged.has_error_code(ERR_MANIFEST_ROLLBACK_DETECTED),
+        "expected pre-decryption MANIFEST_ROLLBACK_DETECTED on tampered manifest blob, got {e_forged:?}"
+    );
     h.assert_zero_mutations_recorded();
 
     // (b) Restore honest manifest -> Alice reads v1 doc via Path B, hits confirmation gate without flag,

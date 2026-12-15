@@ -39,7 +39,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use veil_core::{DeviceId, UserId, WorkspaceId};
+use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
     CipherSuite, DeviceRosterEntry, DeviceRosterStatement, Ed25519VerifyingKey,
     EncryptedWorkspaceManifest, HybridPublicKey, MemoryLockPolicy, MlKem768PublicKey, PayloadKey,
@@ -57,15 +57,20 @@ use crate::client::{
     VeilApiClient, WKEK_EPOCH_STATUS_ACTIVE, WKEK_EPOCH_STATUS_STALE,
 };
 use crate::commands::MAX_MANIFEST_BLOB_BYTES;
+use crate::commitment::{
+    extract_and_cross_check_blob_commitment, verify_fetched_blob_commitment_sync,
+    verify_opened_manifest_commitment_sync,
+};
 use crate::envelope_codec::{
-    RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT, envelope_is_pq_hybrid,
-    find_active_device_envelope, unwrap_workspace_key_from_server,
+    RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
+    envelope_is_pq_hybrid, find_active_device_envelope, unwrap_workspace_key_from_server,
 };
 use crate::error::{
-    CliError, ERR_DEVICE_ROSTER_EQUIVOCATION, ERR_DEVICE_ROSTER_ROLLBACK,
-    ERR_DEVICE_ROSTER_UNVERIFIED, ERR_IDENTITY_KEY_MISMATCH, ERR_PQ_HYBRID_KEM_REQUIRED,
-    ERR_SIGNED_AUTHORITY_REQUIRED, ERR_WKEK_COMMITMENT_INVALID,
-    ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED, ERR_WORKSPACE_AUTHORITY_INVALID,
+    CliError, ERR_BLOB_ROLLBACK_DETECTED, ERR_DEVICE_ROSTER_EQUIVOCATION,
+    ERR_DEVICE_ROSTER_ROLLBACK, ERR_DEVICE_ROSTER_UNVERIFIED, ERR_IDENTITY_KEY_MISMATCH,
+    ERR_MANIFEST_ROLLBACK_DETECTED, ERR_PQ_HYBRID_KEM_REQUIRED, ERR_SIGNED_AUTHORITY_REQUIRED,
+    ERR_WKEK_COMMITMENT_INVALID, ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED,
+    ERR_WORKSPACE_AUTHORITY_INVALID,
 };
 use crate::identity_pins::{
     DirectoryDeviceView, IdentityPinStore, IdentityPinsSnapshot,
@@ -73,7 +78,10 @@ use crate::identity_pins::{
 };
 use crate::keystore::{EncryptedDeviceKeystore, UnlockedDeviceKeypair};
 use crate::session::{LocalSession, SessionStore};
-use crate::workspace_state::{LocalWorkspaceStateV2, WorkspaceSecurityPinV2, WorkspaceStateStore};
+use crate::workspace_state::{
+    LocalWorkspaceStateV2, ResourceCommitmentPinV2, WorkspaceSecurityPinV2, WorkspaceStateStore,
+    merge_single_resource_commitment_pin,
+};
 
 /// Canonical error code alias exported for downstream consumers (`veil-desktop`).
 pub const CODE_WORKSPACE_AUTHORITY_INVALID: &str = ERR_WORKSPACE_AUTHORITY_INVALID;
@@ -364,11 +372,18 @@ pub struct PrefetchedWorkspaceEpoch {
     pub stale_revoked_signer_warning: Option<StaleRevokedSignerWarning>,
     /// Downloaded encrypted `WorkspaceManifest` ciphertext bytes (when storage backend provided).
     pub manifest_bytes: Option<Vec<u8>>,
+    /// Actual blind-storage blob ID returned by storage for `manifest_bytes` (ADR-005 §3.5.3).
+    pub manifest_actual_blob_id: Option<String>,
     /// Optimistic-concurrency storage version token of the downloaded manifest blob.
     pub manifest_version_token: Option<VersionToken>,
+    /// Previously persisted local manifest commitment pin from `WorkspaceStateStore` v2.
+    pub local_manifest_pin: Option<ResourceCommitmentPinV2>,
+    /// Prefetched historical signer device roster for the manifest's `BlobFreshnessCommitment`
+    /// signer (populated in Phase 1 so Phase 2 stays 100% synchronous with zero `.await`).
+    pub prefetched_manifest_signer_roster: Option<Vec<DeviceRosterStatement>>,
     /// Staged in-memory `IdentityPinStore` updates (committed in Phase 3).
     pub staged_identity_pins: IdentityPinsSnapshot,
-    /// Next `WorkspaceSecurityPinV2` state to persist in Phase 3 (when `signed_mode == true`).
+    /// Next `WorkspaceSecurityPinV2` state to persist in Phase 3.
     pub workspace_pin_update: Option<WorkspaceSecurityPinV2>,
 }
 
@@ -764,8 +779,34 @@ fn validate_wkek_epoch_status<'a>(
 /// Fetches and verifies the workspace authority chain, bounded `WkekEpochCommitment` chain,
 /// signer historical/latest device rosters, Path A/B signer liveness, server-independent PQ
 /// posture, and (when `backend` is supplied) downloads the encrypted manifest blob bytes.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub async fn prefetch_and_verify_workspace_epoch_metadata(
+    api: &VeilApiClient,
+    session: &LocalSession,
+    workspace_id: &WorkspaceId,
+    retrieved: KeyEnvelopeAccessResponseDto,
+    local_ws: Option<&LocalWorkspaceStateV2>,
+    identity_pins: IdentityPinsSnapshot,
+    backend: Option<&dyn StorageBackend>,
+    mode: EpochVerificationMode,
+    now: DateTime<Utc>,
+) -> Result<PrefetchedWorkspaceEpoch, VerificationGateError> {
+    Box::pin(prefetch_and_verify_workspace_epoch_metadata_inner(
+        api,
+        session,
+        workspace_id,
+        retrieved,
+        local_ws,
+        identity_pins,
+        backend,
+        mode,
+        now,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn prefetch_and_verify_workspace_epoch_metadata_inner(
     api: &VeilApiClient,
     session: &LocalSession,
     workspace_id: &WorkspaceId,
@@ -807,6 +848,8 @@ pub async fn prefetch_and_verify_workspace_epoch_metadata(
         None
     };
 
+    let local_manifest_pin = local_pin.and_then(|p| p.manifest_commitment_pin()).cloned();
+
     // Rolling-compatibility & anti-stripping decision matrix (§3.1).
     if !server_has_authority {
         if head_commitment_dto.is_some() {
@@ -817,8 +860,16 @@ pub async fn prefetch_and_verify_workspace_epoch_metadata(
                 ),
             });
         }
+        if retrieved.has_any_blob_commitment_field() {
+            return Err(VerificationGateError::Security {
+                code: ERR_BLOB_ROLLBACK_DETECTED,
+                message: format!(
+                    "server returned orphaned BlobFreshnessCommitment without WorkspaceAuthorityStatement for `{workspace_id}`"
+                ),
+            });
+        }
         // Legacy unsigned workspace (rolling compatibility).
-        let (manifest_bytes, manifest_version_token) =
+        let (manifest_bytes, manifest_version_token, manifest_actual_blob_id) =
             download_manifest_if_backend(backend, workspace_id, &retrieved.current_blob_id).await?;
         return Ok(PrefetchedWorkspaceEpoch {
             workspace_id: workspace_id.clone(),
@@ -837,7 +888,10 @@ pub async fn prefetch_and_verify_workspace_epoch_metadata(
                 .and_then(OfflineBaselineCommitmentPin::from_security_pin),
             stale_revoked_signer_warning: None,
             manifest_bytes,
+            manifest_actual_blob_id,
             manifest_version_token,
+            local_manifest_pin,
+            prefetched_manifest_signer_roster: None,
             staged_identity_pins: identity_pins,
             workspace_pin_update: None,
         });
@@ -913,8 +967,11 @@ pub async fn prefetch_and_verify_workspace_epoch_metadata(
                 ),
             });
         }
-        let (manifest_bytes, manifest_version_token) =
+        let (manifest_bytes, manifest_version_token, manifest_actual_blob_id) =
             download_manifest_if_backend(backend, workspace_id, &retrieved.current_blob_id).await?;
+        let prefetched_manifest_signer_roster =
+            prefetch_manifest_blob_signer_roster(api, session, workspace_id, &retrieved, None)
+                .await?;
         let mut next_pin = local_pin.cloned().unwrap_or_default();
         update_authority_pin_fields(&mut next_pin, &authority);
         return Ok(PrefetchedWorkspaceEpoch {
@@ -934,7 +991,10 @@ pub async fn prefetch_and_verify_workspace_epoch_metadata(
                 .and_then(OfflineBaselineCommitmentPin::from_security_pin),
             stale_revoked_signer_warning: None,
             manifest_bytes,
+            manifest_actual_blob_id,
             manifest_version_token,
+            local_manifest_pin,
+            prefetched_manifest_signer_roster,
             staged_identity_pins: identity_pins,
             workspace_pin_update: Some(next_pin),
         });
@@ -1601,8 +1661,11 @@ pub async fn prefetch_and_verify_workspace_epoch_metadata(
         });
     }
 
-    // Step 6: Download encrypted manifest blob bytes BEFORE unwrapping WKEK (still Phase 1!).
-    let (manifest_bytes, manifest_version_token) =
+    // Step 6: Download encrypted manifest blob bytes and prefetch manifest blob commitment
+    // signer roster BEFORE unwrapping WKEK (still Phase 1; prefetched even when backend is None
+    // so read-only callers like `workspace status` that attach `manifest_bytes` before Phase 2
+    // get full zero-await commitment verification!).
+    let (manifest_bytes, manifest_version_token, manifest_actual_blob_id) =
         download_manifest_if_backend(backend, workspace_id, &retrieved.current_blob_id).await?;
     if mode.requires_manifest_decrypt() && manifest_bytes.is_none() {
         return Err(VerificationGateError::Security {
@@ -1612,6 +1675,14 @@ pub async fn prefetch_and_verify_workspace_epoch_metadata(
             ),
         });
     }
+    let prefetched_manifest_signer_roster = prefetch_manifest_blob_signer_roster(
+        api,
+        session,
+        workspace_id,
+        &retrieved,
+        Some(&signer_roster_cache),
+    )
+    .await?;
 
     // Construct next WorkspaceSecurityPinV2 for Phase 3 persistence.
     let mut next_pin = local_pin.cloned().unwrap_or_default();
@@ -1638,7 +1709,10 @@ pub async fn prefetch_and_verify_workspace_epoch_metadata(
             .and_then(OfflineBaselineCommitmentPin::from_security_pin),
         stale_revoked_signer_warning,
         manifest_bytes,
+        manifest_actual_blob_id,
         manifest_version_token,
+        local_manifest_pin,
+        prefetched_manifest_signer_roster,
         staged_identity_pins: identity_pins,
         workspace_pin_update: Some(next_pin),
     })
@@ -1740,9 +1814,56 @@ pub fn verify_and_unwrap_prefetched_epoch(
         }
     }
 
-    // Step 7b: Decrypt EncryptedWorkspaceManifest under WKEK(v) BEFORE returning!
+    // Step 7b: Verify ADR-005 §3.5.3 fetched-blob commitment STRICTLY BEFORE decrypting
+    // `EncryptedWorkspaceManifest`, then verify opened `manifest.revision` immediately AFTER!
     // M-4: `ActiveWrite` MUST verify manifest decrypt when `signed_mode == true`.
+    let mut workspace_pin_update = prefetched.workspace_pin_update;
     let manifest_handle = if let Some(ref raw_manifest_bytes) = prefetched.manifest_bytes {
+        let manifest_res_id = match ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID) {
+            Ok(id) => id,
+            Err(err) => {
+                wkek_key_handle.purge_now();
+                wkek_buf_handle.purge_now();
+                scrub_stack_frame();
+                return Err(VerificationGateError::Cli(CliError::from(err)));
+            }
+        };
+        let authority_view = if prefetched.verified_authority_chain.is_empty() {
+            None
+        } else {
+            Some(VerifiedWorkspaceAuthorityChain {
+                statements: prefetched.verified_authority_chain.clone(),
+                hashes: prefetched.verified_authority_hashes.clone(),
+                genesis_wk_version: prefetched.genesis_wk_version,
+            })
+        };
+        let actual_blob_id = prefetched
+            .manifest_actual_blob_id
+            .as_deref()
+            .unwrap_or(prefetched.retrieved.current_blob_id.as_str());
+        let fetched_outcome = match verify_fetched_blob_commitment_sync(
+            &prefetched.workspace_id,
+            &manifest_res_id,
+            raw_manifest_bytes,
+            &prefetched.retrieved.current_blob_id,
+            actual_blob_id,
+            &prefetched.retrieved,
+            prefetched.local_manifest_pin.as_ref(),
+            prefetched.local_highest_wk_version,
+            authority_view.as_ref(),
+            prefetched.prefetched_manifest_signer_roster.as_deref(),
+            prefetched.head_commitment.as_ref(),
+            false,
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                wkek_key_handle.purge_now();
+                wkek_buf_handle.purge_now();
+                scrub_stack_frame();
+                return Err(map_cli_to_gate_error(err));
+            }
+        };
+
         let crypto_ws_id = match prefetched.workspace_id.to_crypto_id() {
             Ok(id) => id,
             Err(err) => {
@@ -1757,7 +1878,38 @@ pub fn verify_and_unwrap_prefetched_epoch(
                 .with_lock(|key| enc.open(&crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT))
         });
         match open_res {
-            Ok(manifest) => Some(op_registry.register_secret(manifest)),
+            Ok(manifest) => {
+                let opened_pin = match verify_opened_manifest_commitment_sync(
+                    &prefetched.workspace_id,
+                    manifest.revision,
+                    fetched_outcome.expected_server_revision,
+                    &fetched_outcome.blob_sha256_hex,
+                    fetched_outcome.commitment_authority_seq,
+                    Some(wk_version),
+                    prefetched.local_manifest_pin.as_ref(),
+                ) {
+                    Ok(pin) => pin,
+                    Err(err) => {
+                        drop(manifest);
+                        wkek_key_handle.purge_now();
+                        wkek_buf_handle.purge_now();
+                        scrub_stack_frame();
+                        return Err(map_cli_to_gate_error(err));
+                    }
+                };
+                let pin_target =
+                    workspace_pin_update.get_or_insert_with(WorkspaceSecurityPinV2::default);
+                if let Err(err) = pin_target
+                    .record_resource_commitment_pin(WORKSPACE_MANIFEST_RESOURCE_ID, opened_pin)
+                {
+                    drop(manifest);
+                    wkek_key_handle.purge_now();
+                    wkek_buf_handle.purge_now();
+                    scrub_stack_frame();
+                    return Err(map_cli_to_gate_error(err));
+                }
+                Some(op_registry.register_secret(manifest))
+            }
             Err(err) => {
                 wkek_key_handle.purge_now();
                 wkek_buf_handle.purge_now();
@@ -1907,7 +2059,7 @@ pub fn verify_and_unwrap_prefetched_epoch(
     let manifest_blob_id = prefetched.retrieved.current_blob_id.clone();
     let pin_updates = VerifiedEpochPinUpdates {
         staged_identity_pins: prefetched.staged_identity_pins,
-        workspace_pin_update: prefetched.workspace_pin_update,
+        workspace_pin_update,
         manifest_blob_id: manifest_blob_id.clone(),
     };
 
@@ -2079,6 +2231,20 @@ pub fn persist_verified_epoch_pins(
                                 pin.last_wkek_commitment_hash_hex
                                     .clone_from(&next_pin.last_wkek_commitment_hash_hex);
                             }
+                        }
+                    }
+                    for (res_id, new_res_pin) in &next_pin.resource_commitment_pins {
+                        if let Some(existing_res_pin) = pin.resource_commitment_pins.get(res_id) {
+                            let merged = merge_single_resource_commitment_pin(
+                                res_id,
+                                existing_res_pin,
+                                new_res_pin,
+                                true,
+                            )?;
+                            pin.resource_commitment_pins
+                                .insert(res_id.clone(), merged);
+                        } else {
+                            pin.record_resource_commitment_pin(res_id, new_res_pin.clone())?;
                         }
                     }
                 }
@@ -2434,9 +2600,9 @@ async fn download_manifest_if_backend(
     backend: Option<&dyn StorageBackend>,
     workspace_id: &WorkspaceId,
     manifest_blob_id: &str,
-) -> Result<(Option<Vec<u8>>, Option<VersionToken>), VerificationGateError> {
+) -> Result<(Option<Vec<u8>>, Option<VersionToken>, Option<String>), VerificationGateError> {
     let Some(storage) = backend else {
-        return Ok((None, None));
+        return Ok((None, None, None));
     };
     let storage_ws_id = workspace_id.to_storage_id().map_err(CliError::from)?;
     let blob_id = BlobId::new(manifest_blob_id).map_err(CliError::from)?;
@@ -2448,7 +2614,57 @@ async fn download_manifest_if_backend(
         .into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES)
         .await
         .map_err(CliError::from)?;
-    Ok((Some(bytes), Some(meta.version)))
+    Ok((
+        Some(bytes),
+        Some(meta.version),
+        Some(meta.id.as_str().to_owned()),
+    ))
+}
+
+async fn prefetch_manifest_blob_signer_roster(
+    api: &VeilApiClient,
+    session: &LocalSession,
+    workspace_id: &WorkspaceId,
+    retrieved: &KeyEnvelopeAccessResponseDto,
+    signer_roster_cache: Option<&BTreeMap<String, Vec<DeviceRosterStatement>>>,
+) -> Result<Option<Vec<DeviceRosterStatement>>, VerificationGateError> {
+    let Some(comm) =
+        extract_and_cross_check_blob_commitment(retrieved).map_err(map_cli_to_gate_error)?
+    else {
+        return Ok(None);
+    };
+    if let Some(cached) = signer_roster_cache.and_then(|c| c.get(&comm.signer_user_id)) {
+        return Ok(Some(cached.clone()));
+    }
+    let signer_uid =
+        UserId::new(&comm.signer_user_id).map_err(|err| VerificationGateError::Security {
+            code: ERR_BLOB_ROLLBACK_DETECTED,
+            message: format!(
+                "invalid manifest commitment signer_user_id `{}`: {err}",
+                comm.signer_user_id
+            ),
+        })?;
+    let hist_resp = api
+        .get_historical_signer_roster(
+            &session.access_token,
+            workspace_id,
+            &signer_uid,
+            None,
+            None,
+        )
+        .await
+        .map_err(|err| VerificationGateError::Security {
+            code: ERR_BLOB_ROLLBACK_DETECTED,
+            message: format!(
+                "failed to fetch historical signer roster for manifest commitment signer `{}`: {err}",
+                comm.signer_user_id
+            ),
+        })?;
+    let mut stmts = Vec::with_capacity(hist_resp.statements.len());
+    for dto in &hist_resp.statements {
+        stmts.push(dto.to_statement().map_err(map_cli_to_gate_error)?);
+    }
+    Ok(Some(stmts))
 }
 
 /// Helper to populate `WorkspaceSecurityPinV2` authority fields from a verified authority chain.
@@ -2529,6 +2745,8 @@ fn map_cli_to_gate_error(err: CliError) -> VerificationGateError {
             CODE_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED => {
                 Some(CODE_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED)
             }
+            ERR_BLOB_ROLLBACK_DETECTED => Some(ERR_BLOB_ROLLBACK_DETECTED),
+            ERR_MANIFEST_ROLLBACK_DETECTED => Some(ERR_MANIFEST_ROLLBACK_DETECTED),
             _ => None,
         };
         if let Some(c) = static_code {
@@ -2594,6 +2812,9 @@ mod tests {
                     issued_at: now,
                     expires_at: now,
                     server_key_id: "cap_ed25519_0000000000000000".to_owned(),
+                    current_blob_id: None,
+                    current_blob_sha256_hex: None,
+                    current_revision: None,
                 },
                 signature_algorithm: "ed25519".to_owned(),
                 signature_b64: "AA==".to_owned(),
@@ -2601,6 +2822,17 @@ mod tests {
             active_recipient_user_ids: vec!["usr_alice".to_owned()],
             all_active_envelopes_pq_hybrid: Some(true),
             wkek_commitment: None,
+            current_blob_sha256_hex: None,
+            prev_blob_sha256_hex: None,
+            current_revision: None,
+            commitment_signature_algorithm: None,
+            commitment_authority_seq: None,
+            commitment_signer_user_id: None,
+            commitment_signer_root_generation: None,
+            commitment_signer_roster_seq: None,
+            commitment_signer_device_id: None,
+            commitment_signature_b64: None,
+            commitment_pq_signature_b64: None,
         }
     }
 
@@ -2818,7 +3050,10 @@ mod tests {
             offline_pinned_baseline: None,
             stale_revoked_signer_warning: Some(warning.clone()),
             manifest_bytes: Some(valid_manifest_bytes.clone()),
+            manifest_actual_blob_id: None,
             manifest_version_token: None,
+            local_manifest_pin: None,
+            prefetched_manifest_signer_roster: None,
             staged_identity_pins: IdentityPinsSnapshot::default(),
             workspace_pin_update: None,
         };
@@ -2858,7 +3093,10 @@ mod tests {
             offline_pinned_baseline: None,
             stale_revoked_signer_warning: Some(warning.clone()),
             manifest_bytes: Some(valid_manifest_bytes),
+            manifest_actual_blob_id: None,
             manifest_version_token: None,
+            local_manifest_pin: None,
+            prefetched_manifest_signer_roster: None,
             staged_identity_pins: IdentityPinsSnapshot::default(),
             workspace_pin_update: None,
         };
@@ -2916,7 +3154,10 @@ mod tests {
             offline_pinned_baseline: None,
             stale_revoked_signer_warning: Some(warning),
             manifest_bytes: Some(fake_manifest_bytes),
+            manifest_actual_blob_id: None,
             manifest_version_token: None,
+            local_manifest_pin: None,
+            prefetched_manifest_signer_roster: None,
             staged_identity_pins: IdentityPinsSnapshot::default(),
             workspace_pin_update: None,
         };
@@ -2983,7 +3224,10 @@ mod tests {
             offline_pinned_baseline: None,
             stale_revoked_signer_warning: None,
             manifest_bytes: None,
+            manifest_actual_blob_id: None,
             manifest_version_token: None,
+            local_manifest_pin: None,
+            prefetched_manifest_signer_roster: None,
             staged_identity_pins: IdentityPinsSnapshot::default(),
             workspace_pin_update: None,
         };
@@ -3311,7 +3555,10 @@ mod tests {
             offline_pinned_baseline: None,
             stale_revoked_signer_warning: Some(warning),
             manifest_bytes: Some(manifest_bytes),
+            manifest_actual_blob_id: None,
             manifest_version_token: None,
+            local_manifest_pin: None,
+            prefetched_manifest_signer_roster: None,
             staged_identity_pins: IdentityPinsSnapshot::default(),
             workspace_pin_update: None,
         };
@@ -3347,7 +3594,10 @@ mod tests {
             offline_pinned_baseline: None,
             stale_revoked_signer_warning: None,
             manifest_bytes: None,
+            manifest_actual_blob_id: None,
             manifest_version_token: None,
+            local_manifest_pin: None,
+            prefetched_manifest_signer_roster: None,
             staged_identity_pins: IdentityPinsSnapshot::default(),
             workspace_pin_update: None,
         };
@@ -3478,7 +3728,10 @@ mod tests {
             offline_pinned_baseline: None,
             stale_revoked_signer_warning: None,
             manifest_bytes: None,
+            manifest_actual_blob_id: None,
             manifest_version_token: None,
+            local_manifest_pin: None,
+            prefetched_manifest_signer_roster: None,
             staged_identity_pins: IdentityPinsSnapshot::default(),
             workspace_pin_update: None,
         };
@@ -3529,7 +3782,10 @@ mod tests {
             offline_pinned_baseline: None,
             stale_revoked_signer_warning: None,
             manifest_bytes: None,
+            manifest_actual_blob_id: None,
             manifest_version_token: None,
+            local_manifest_pin: None,
+            prefetched_manifest_signer_roster: None,
             staged_identity_pins: IdentityPinsSnapshot::default(),
             workspace_pin_update: None,
         };

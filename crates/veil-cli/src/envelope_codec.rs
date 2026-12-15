@@ -20,8 +20,8 @@ use veil_crypto::{
     CipherSuite, EncryptedWorkspaceManifest, EnvelopeScope, FileKeyEnvelope, HybridPublicKey,
     KEY_ENVELOPE_VERSION, KEY_LEN, KeyWrapAlgorithm, ML_KEM_768_CIPHERTEXT_LEN, MemoryLockPolicy,
     MlKem768PublicKey, NONCE_LEN, PayloadKey, PurgeRegistry, SecretBuffer, SharedSecretHandle,
-    TAG_LEN, WorkspaceKeyEnvelope, WorkspaceWrappedDek, WrappedKeyEnvelope, X25519_PUBLIC_KEY_LEN,
-    X25519PublicKey, resolve_workspace_key_version,
+    TAG_LEN, WkekEpochCommitment, WorkspaceKeyEnvelope, WorkspaceWrappedDek, WrappedKeyEnvelope,
+    X25519_PUBLIC_KEY_LEN, X25519PublicKey, resolve_workspace_key_version,
 };
 use veil_storage::{BlobAddress, BlobId, StorageBackend};
 
@@ -31,7 +31,7 @@ use crate::client::{
     WorkspaceWrappedDekDto, WorkspaceWrappedDekInputDto, WrappedEnvelopeInputDto,
     WrappedKeyEnvelopeDto,
 };
-use crate::error::CliError;
+use crate::error::{CliError, ERR_COMMITMENT_CONFLICT, ERR_MANIFEST_ROLLBACK_DETECTED};
 use crate::keystore::{EncryptedDeviceKeystore, UnlockedDeviceKeypair};
 use crate::session::{LocalSession, SessionStore};
 
@@ -786,6 +786,12 @@ pub struct PreUnlockedWorkspaceKey {
     pub wk_version: u32,
     /// Opaque blob identifier of the encrypted `WorkspaceManifest` for historical chain lookups.
     pub manifest_blob_id: String,
+    /// Optional already-verified manifest retrieve response for commitment verification.
+    pub manifest_retrieved: Option<KeyEnvelopeAccessResponseDto>,
+    /// Optional already-verified workspace authority chain to avoid redundant `/authority` calls.
+    pub verified_authority: Option<crate::verification_gate::VerifiedWorkspaceAuthorityChain>,
+    /// Optional `verification_gate.rs`-verified head `WkekEpochCommitment` for `wk_version`.
+    pub verified_head_commitment: Option<WkekEpochCommitment>,
 }
 
 impl core::fmt::Debug for PreUnlockedWorkspaceKey {
@@ -794,6 +800,12 @@ impl core::fmt::Debug for PreUnlockedWorkspaceKey {
             .field("wkek_handle", &"[REDACTED]")
             .field("wk_version", &self.wk_version)
             .field("manifest_blob_id", &self.manifest_blob_id)
+            .field("has_manifest_retrieved", &self.manifest_retrieved.is_some())
+            .field("has_verified_authority", &self.verified_authority.is_some())
+            .field(
+                "has_verified_head_commitment",
+                &self.verified_head_commitment.is_some(),
+            )
             .finish()
     }
 }
@@ -848,7 +860,7 @@ pub async fn unwrap_document_dek_dual_mode(
         let mut owned_wkek_handle: Option<SharedSecretHandle<SecretBuffer>> = None;
         let mut owned_manifest_handle: Option<SharedSecretHandle<veil_crypto::WorkspaceManifest>> =
             None;
-        let (wkek_ref_handle, current_wk_version, manifest_blob_id) =
+        let (wkek_ref_handle, current_wk_version, _manifest_blob_id) =
             if let Some(pre) = pre_unlocked_wkek {
                 (
                     &pre.wkek_handle,
@@ -919,16 +931,76 @@ pub async fn unwrap_document_dek_dual_mode(
                 let manifest_handle = if let Some(existing_mh) = owned_manifest_handle.take() {
                     existing_mh
                 } else {
+                    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+                    let manifest_retrieved_owned =
+                        match pre_unlocked_wkek.and_then(|pre| pre.manifest_retrieved.as_ref()) {
+                            Some(mr) => mr.clone(),
+                            None => {
+                                ephemeral_retrieve_verified(
+                                    api,
+                                    store,
+                                    session,
+                                    pinned_capability_key_fingerprint,
+                                    workspace_id,
+                                    &manifest_res_id,
+                                    device_id,
+                                    None,
+                                    now,
+                                )
+                                .await?
+                            }
+                        };
+                    if manifest_retrieved_owned.current_key_version < current_wk_version {
+                        return Err(CliError::security_code(
+                            ERR_MANIFEST_ROLLBACK_DETECTED,
+                            format!(
+                                "workspace manifest key_version regressed during historical key-chain lookup ({} < verified epoch v{current_wk_version})",
+                                manifest_retrieved_owned.current_key_version
+                            ),
+                        ));
+                    }
+                    if manifest_retrieved_owned.current_key_version > current_wk_version {
+                        return Err(CliError::security_code(
+                            ERR_COMMITMENT_CONFLICT,
+                            format!(
+                                "workspace manifest key_version advanced during historical key-chain lookup ({} > verified epoch v{current_wk_version}); re-run command to verify the new WKEK epoch",
+                                manifest_retrieved_owned.current_key_version
+                            ),
+                        ));
+                    }
+                    let existing_authority =
+                        pre_unlocked_wkek.and_then(|pre| pre.verified_authority.as_ref());
+                    let existing_wkek_commitment =
+                        pre_unlocked_wkek.and_then(|pre| pre.verified_head_commitment.as_ref());
+
                     let crypto_ws_id = workspace_id.to_crypto_id()?;
                     let storage_ws_id = workspace_id.to_storage_id()?;
-                    let manifest_addr =
-                        BlobAddress::new(storage_ws_id, BlobId::new(&manifest_blob_id)?);
+                    let manifest_addr = BlobAddress::new(
+                        storage_ws_id,
+                        BlobId::new(&manifest_retrieved_owned.current_blob_id)?,
+                    );
 
-                    let (manifest_bytes, _) = backend
+                    let (manifest_bytes, manifest_meta) = backend
                         .get_blob(&manifest_addr)
                         .await?
                         .into_bytes_bounded(crate::commands::MAX_MANIFEST_BLOB_BYTES)
                         .await?;
+                    let fetched_outcome = crate::commitment::verify_fetched_blob_commitment(
+                        api,
+                        store,
+                        session,
+                        workspace_id,
+                        &manifest_res_id,
+                        &manifest_bytes,
+                        &manifest_retrieved_owned.current_blob_id,
+                        manifest_meta.id.as_str(),
+                        &manifest_retrieved_owned,
+                        existing_authority,
+                        existing_wkek_commitment,
+                        false,
+                        now,
+                    )
+                    .await?;
                     let encrypted_manifest =
                         EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
 
@@ -942,6 +1014,17 @@ pub async fn unwrap_document_dek_dual_mode(
                     });
                     manifest_key_handle.purge_now();
                     let manifest = opened_manifest?;
+                    let _ = crate::commitment::verify_opened_manifest_commitment(
+                        store,
+                        workspace_id,
+                        manifest.revision,
+                        fetched_outcome.expected_server_revision,
+                        &fetched_outcome.blob_sha256_hex,
+                        fetched_outcome.commitment_authority_seq,
+                        Some(current_wk_version),
+                        Some(&manifest_retrieved_owned.current_blob_id),
+                        now,
+                    )?;
                     op_registry.register_secret(manifest)
                 };
 

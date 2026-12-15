@@ -17,20 +17,21 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
 use veil_cli::envelope_codec::{
-    WORKSPACE_MANIFEST_AAD_CONTEXT, manifest_resource_attr_key,
-    wrap_dek_with_workspace_key_for_server, wrap_file_dek_for_server,
+    manifest_resource_attr_key, wrap_dek_with_workspace_key_for_server, wrap_file_dek_for_server,
 };
 use veil_cli::{
-    CapabilityAccessMode, EpochVerificationMode, SecretText, UnlockedDeviceKeypair,
-    ephemeral_retrieve_verified,
+    BlobFreshnessCommitmentInputDto, CapabilityAccessMode, CommitResourceBlobRequestDto,
+    ERR_BLOB_ROLLBACK_DETECTED, EpochVerificationMode, ResourceCommitmentPinV2, SecretText,
+    build_signed_blob_commitment, ephemeral_retrieve_verified, sha256_bytes,
+    verify_commit_resource_blob_response,
 };
 use veil_core::{ResourceId, WorkspaceId};
 use veil_crypto::{
-    CipherSuite, DEFAULT_CHUNK_SIZE, DocumentMetadata, EncryptedWorkspaceManifest,
-    MemoryLockPolicy, OpaqueBlobName, PayloadKey, PurgeRegistry, SealedBlob, SharedSecretHandle,
-    WorkspaceManifest, generate_symmetric_key, scrub_stack_frame, seal_blob_stream,
+    CipherSuite, DEFAULT_CHUNK_SIZE, DocumentMetadata, MemoryLockPolicy, OpaqueBlobName,
+    PayloadKey, PurgeRegistry, SealedBlob, WorkspaceManifest, generate_symmetric_key,
+    scrub_stack_frame, seal_blob_stream,
 };
-use veil_storage::{BlobAddress, BlobId, BlobStream, StorageBackend, WriteCondition};
+use veil_storage::{BlobAddress, BlobId, BlobStream, StorageBackend, StorageError, WriteCondition};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::editor_io::{
@@ -43,7 +44,11 @@ use crate::editor_runtime::{
     EditorApplyEditRequest, EditorDraftSnapshot, EditorEditOperation, EditorRuntimeManager,
 };
 use crate::error::DesktopError;
-use crate::state::DesktopAppState;
+use crate::state::{DesktopAppState, map_dpop_missing_to_vault_locked};
+use crate::verification_adapter::{
+    persist_resource_commitment_pin_blocking, read_verified_decrypted_manifest_snapshot_desktop,
+    resolve_caller_commitment_signer_coords_desktop, verify_fetched_blob_commitment_desktop,
+};
 use crate::workspace_browser::{EffectivePermission, MAX_TREE_DEPTH, WorkspaceBrowserEntryDto};
 
 // ---------------------------------------------------------------------------
@@ -3814,31 +3819,6 @@ fn manifest_has_file_prefix_collision(manifest: &WorkspaceManifest, target_path:
     false
 }
 
-async fn read_decrypted_manifest_snapshot(
-    backend: &dyn StorageBackend,
-    registry: &PurgeRegistry,
-    crypto_ws_id: &veil_crypto::WorkspaceId,
-    mctx: &crate::editor_io::UnlockedManifestContext,
-    keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
-    lock_policy: MemoryLockPolicy,
-) -> Result<WorkspaceManifest, DesktopError> {
-    let (manifest_bytes, _) = backend
-        .get_blob(&mctx.manifest_addr)
-        .await?
-        .into_bytes_bounded(crate::state::MAX_MANIFEST_BLOB_BYTES)
-        .await?;
-    let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
-    let cloned = mctx.with_ephemeral_wkek_key(keypair_handle, registry, lock_policy, |key| {
-        let manifest = encrypted.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)?;
-        // Track temporarily in registry to guarantee scrub if anything fails before caller drops it.
-        let handle = registry.register_secret(manifest);
-        let cloned = handle.with_lock(|m| m.clone());
-        handle.purge_now();
-        Ok(cloned)
-    })?;
-    Ok(cloned)
-}
-
 pub async fn wiki_create_page_inner(
     state: &DesktopAppState,
     request: CreateWikiPageRequest,
@@ -3878,34 +3858,35 @@ pub async fn wiki_create_page_inner(
         .to_owned();
 
     // 2. Execute the shared zero-knowledge document creation pipeline.
-    let prepared = crate::document_create::PreparedWorkspaceCreateSession::prepare(
-        state,
-        crate::document_create::WorkspaceCreateSessionParams {
-            workspace_id: request.workspace_id,
-            passphrase: request.passphrase,
-            device_id: request.device_id,
-            expected_session_id: request.expected_session_id,
-            cipher_suite: request.cipher_suite,
-            restricted: request.restricted,
-            additional_recipient_users: request.additional_recipient_users,
-        },
+    let mut prepared = Box::pin(
+        crate::document_create::PreparedWorkspaceCreateSession::prepare(
+            state,
+            crate::document_create::WorkspaceCreateSessionParams {
+                workspace_id: request.workspace_id,
+                passphrase: request.passphrase,
+                device_id: request.device_id,
+                expected_session_id: request.expected_session_id,
+                cipher_suite: request.cipher_suite,
+                restricted: request.restricted,
+                additional_recipient_users: request.additional_recipient_users,
+            },
+        ),
     )
     .await?;
 
-    let record = prepared
-        .create_document(
-            state,
-            crate::document_create::CreateDocumentInput {
-                virtual_path,
-                filename: original_filename,
-                mime_type: "text/markdown".to_owned(),
-                plaintext,
-                max_plaintext_bytes: DEFAULT_MAX_EDITOR_DOCUMENT_BYTES,
-                conflict_message:
-                    "a wiki page or conflicting path already exists at the target location",
-            },
-        )
-        .await?;
+    let record = Box::pin(prepared.create_document(
+        state,
+        crate::document_create::CreateDocumentInput {
+            virtual_path,
+            filename: original_filename,
+            mime_type: "text/markdown".to_owned(),
+            plaintext,
+            max_plaintext_bytes: DEFAULT_MAX_EDITOR_DOCUMENT_BYTES,
+            conflict_message:
+                "a wiki page or conflicting path already exists at the target location",
+        },
+    ))
+    .await?;
     prepared.purge_now();
 
     tracing::info!(
@@ -4111,7 +4092,7 @@ pub async fn wiki_create_subpage_inner(
     )?;
     let backend = backend_res?;
 
-    let Some(mctx) = unlock_manifest_with_mode(
+    let Some(mut mctx) = unlock_manifest_with_mode(
         state,
         &op_registry,
         &session_handle,
@@ -4146,123 +4127,135 @@ pub async fn wiki_create_subpage_inner(
         initial_display_guard.as_ref(),
     )?;
 
-    // Inspect decrypted manifest to decide Branch 1 (folder / existing landing page) vs
-    // Branch 2 (atomic leaf promotion `Guide.md` -> `Guide/Readme.md` + `Guide/Subpage.md`).
-    let manifest_snapshot = read_decrypted_manifest_snapshot(
+    // Inspect commitment-verified decrypted manifest synchronously inside `extract_sync`
+    // (decrypted `WorkspaceManifest` is purged strictly BEFORE pin persistence `.await`) to
+    // decide Branch 1 (folder / existing landing page) vs Branch 2 (atomic leaf promotion
+    // `Guide.md` -> `Guide/Readme.md` + `Guide/Subpage.md`).
+    let plan = read_verified_decrypted_manifest_snapshot_desktop(
+        state,
+        &dpop_api,
+        &session_handle,
         backend.as_ref(),
         &op_registry,
         &crypto_ws_id,
         &mctx,
         resolved_keypair.handle(),
-        state.keystore_memory_lock_policy(),
-    )
-    .await?;
-    let snapshot_handle = op_registry.register_secret(manifest_snapshot);
-
-    let plan = snapshot_handle.with_lock(|manifest| {
-        if normalized_parent == "/" {
-            let subpage_path = validate_and_normalize_wiki_path(&format!("/{subpage_filename}"))?;
-            if manifest_has_case_insensitive_path(manifest, &subpage_path)
-                || manifest_has_file_prefix_collision(manifest, &subpage_path)
-            {
-                return Err(DesktopError::Conflict(
-                    "target wiki page already exists".to_owned(),
-                ));
-            }
-            return Ok(SubpagePlan::DirectInFolder { subpage_path });
-        }
-
-        let parent_leaf = normalized_parent
-            .rsplit('/')
-            .next()
-            .unwrap_or(&normalized_parent);
-        let parent_is_existing_entry = manifest.entries.get(&normalized_parent).cloned();
-
-        if let Some(parent_blob_name) = parent_is_existing_entry {
-            if !is_markdown_virtual_path(&normalized_parent) {
-                return Err(DesktopError::InvalidInput(
-                    "cannot create a wiki subpage under a non-Markdown file".to_owned(),
-                ));
-            }
-            // If parent is ALREADY the *winning* folder landing page (`Readme.md` / `README.md` /
-            // sole `index.md`), create directly inside its folder without double-nesting.
-            // Demoted landing candidates (e.g., `/Precedence/index.md` alongside
-            // `/Precedence/Readme.md`, or root `/index.md` alongside `/Readme.md`) fall through
-            // to Branch 2 leaf promotion, matching TS `computeNewSubpagePlan`.
-            if is_winning_folder_landing_in_manifest(manifest, &normalized_parent) {
-                let parent_dir = normalized_parent
-                    .rsplit_once('/')
-                    .map_or("", |(d, _)| if d.is_empty() { "" } else { d });
+        || {
+            state.verify_workspace_mutation_continuity(
+                active_session_id,
+                initial_switch_epoch,
+                initial_display_purge_epoch,
+                initial_display_guard.as_ref(),
+            )
+        },
+        |manifest| {
+            if normalized_parent == "/" {
                 let subpage_path =
-                    validate_and_normalize_wiki_path(&format!("{parent_dir}/{subpage_filename}"))?;
+                    validate_and_normalize_wiki_path(&format!("/{subpage_filename}"))?;
                 if manifest_has_case_insensitive_path(manifest, &subpage_path)
                     || manifest_has_file_prefix_collision(manifest, &subpage_path)
                 {
                     return Err(DesktopError::Conflict(
-                        "target wiki subpage already exists".to_owned(),
+                        "target wiki page already exists".to_owned(),
                     ));
                 }
                 return Ok(SubpagePlan::DirectInFolder { subpage_path });
             }
 
-            // Branch 2: Atomic leaf promotion `Guide.md` -> `Guide/Readme.md` + `Guide/<subpage>`.
-            let parent_res_str = manifest
-                .custom_attributes
-                .get(&manifest_resource_attr_key(&normalized_parent))
-                .ok_or_else(|| {
-                    DesktopError::Config(
-                        "parent wiki page is missing its resource_id binding in workspace manifest"
+            let parent_leaf = normalized_parent
+                .rsplit('/')
+                .next()
+                .unwrap_or(&normalized_parent);
+            let parent_is_existing_entry = manifest.entries.get(&normalized_parent).cloned();
+
+            if let Some(parent_blob_name) = parent_is_existing_entry {
+                if !is_markdown_virtual_path(&normalized_parent) {
+                    return Err(DesktopError::InvalidInput(
+                        "cannot create a wiki subpage under a non-Markdown file".to_owned(),
+                    ));
+                }
+                // If parent is ALREADY the *winning* folder landing page (`Readme.md` / `README.md` /
+                // sole `index.md`), create directly inside its folder without double-nesting.
+                // Demoted landing candidates (e.g., `/Precedence/index.md` alongside
+                // `/Precedence/Readme.md`, or root `/index.md` alongside `/Readme.md`) fall through
+                // to Branch 2 leaf promotion, matching TS `computeNewSubpagePlan`.
+                if is_winning_folder_landing_in_manifest(manifest, &normalized_parent) {
+                    let parent_dir = normalized_parent
+                        .rsplit_once('/')
+                        .map_or("", |(d, _)| if d.is_empty() { "" } else { d });
+                    let subpage_path = validate_and_normalize_wiki_path(&format!(
+                        "{parent_dir}/{subpage_filename}"
+                    ))?;
+                    if manifest_has_case_insensitive_path(manifest, &subpage_path)
+                        || manifest_has_file_prefix_collision(manifest, &subpage_path)
+                    {
+                        return Err(DesktopError::Conflict(
+                            "target wiki subpage already exists".to_owned(),
+                        ));
+                    }
+                    return Ok(SubpagePlan::DirectInFolder { subpage_path });
+                }
+
+                // Branch 2: Atomic leaf promotion `Guide.md` -> `Guide/Readme.md` + `Guide/<subpage>`.
+                let parent_res_str = manifest
+                    .custom_attributes
+                    .get(&manifest_resource_attr_key(&normalized_parent))
+                    .ok_or_else(|| {
+                        DesktopError::Config(
+                            "parent wiki page is missing its resource_id binding in workspace manifest"
+                                .to_owned(),
+                        )
+                    })?;
+                let parent_resource_id = ResourceId::new(parent_res_str)?;
+                let parent_dir_prefix = normalized_parent.rsplit_once('/').map_or("", |(d, _)| d);
+                let stem = strip_markdown_extension(parent_leaf);
+                let promoted_folder = format!("{parent_dir_prefix}/{stem}");
+                let promoted_readme_path =
+                    validate_and_normalize_wiki_path(&format!("{promoted_folder}/Readme.md"))?;
+                let subpage_path = validate_and_normalize_wiki_path(&format!(
+                    "{promoted_folder}/{subpage_filename}"
+                ))?;
+
+                if promoted_readme_path.eq_ignore_ascii_case(&subpage_path) {
+                    return Err(DesktopError::InvalidInput(
+                        "subpage title cannot collide with promoted folder landing page `Readme.md`"
                             .to_owned(),
-                    )
-                })?;
-            let parent_resource_id = ResourceId::new(parent_res_str)?;
-            let parent_dir_prefix = normalized_parent.rsplit_once('/').map_or("", |(d, _)| d);
-            let stem = strip_markdown_extension(parent_leaf);
-            let promoted_folder = format!("{parent_dir_prefix}/{stem}");
-            let promoted_readme_path =
-                validate_and_normalize_wiki_path(&format!("{promoted_folder}/Readme.md"))?;
-            let subpage_path =
-                validate_and_normalize_wiki_path(&format!("{promoted_folder}/{subpage_filename}"))?;
+                    ));
+                }
+                if manifest_has_case_insensitive_path(manifest, &promoted_readme_path)
+                    || manifest_has_file_prefix_collision(manifest, &promoted_readme_path)
+                    || manifest_has_case_insensitive_path(manifest, &subpage_path)
+                    || manifest_has_file_prefix_collision(manifest, &subpage_path)
+                {
+                    return Err(DesktopError::Conflict(
+                        "promoted folder landing page or target subpage already exists".to_owned(),
+                    ));
+                }
 
-            if promoted_readme_path.eq_ignore_ascii_case(&subpage_path) {
-                return Err(DesktopError::InvalidInput(
-                    "subpage title cannot collide with promoted folder landing page `Readme.md`"
-                        .to_owned(),
-                ));
+                Ok(SubpagePlan::PromoteLeaf {
+                    leaf_path: normalized_parent.clone(),
+                    parent_blob_name,
+                    parent_resource_id,
+                    promoted_readme_path,
+                    subpage_path,
+                })
+            } else {
+                // Virtual folder path (e.g., `/Engineering`): create `/Engineering/<subpage>`.
+                let subpage_path = validate_and_normalize_wiki_path(&format!(
+                    "{normalized_parent}/{subpage_filename}"
+                ))?;
+                if manifest_has_case_insensitive_path(manifest, &subpage_path)
+                    || manifest_has_file_prefix_collision(manifest, &subpage_path)
+                {
+                    return Err(DesktopError::Conflict(
+                        "target wiki subpage or conflicting path already exists".to_owned(),
+                    ));
+                }
+                Ok(SubpagePlan::DirectInFolder { subpage_path })
             }
-            if manifest_has_case_insensitive_path(manifest, &promoted_readme_path)
-                || manifest_has_file_prefix_collision(manifest, &promoted_readme_path)
-                || manifest_has_case_insensitive_path(manifest, &subpage_path)
-                || manifest_has_file_prefix_collision(manifest, &subpage_path)
-            {
-                return Err(DesktopError::Conflict(
-                    "promoted folder landing page or target subpage already exists".to_owned(),
-                ));
-            }
-
-            Ok(SubpagePlan::PromoteLeaf {
-                leaf_path: normalized_parent.clone(),
-                parent_blob_name,
-                parent_resource_id,
-                promoted_readme_path,
-                subpage_path,
-            })
-        } else {
-            // Virtual folder path (e.g., `/Engineering`): create `/Engineering/<subpage>`.
-            let subpage_path = validate_and_normalize_wiki_path(&format!(
-                "{normalized_parent}/{subpage_filename}"
-            ))?;
-            if manifest_has_case_insensitive_path(manifest, &subpage_path)
-                || manifest_has_file_prefix_collision(manifest, &subpage_path)
-            {
-                return Err(DesktopError::Conflict(
-                    "target wiki subpage or conflicting path already exists".to_owned(),
-                ));
-            }
-            Ok(SubpagePlan::DirectInFolder { subpage_path })
-        }
-    })?;
-    snapshot_handle.purge_now();
+        },
+    )
+    .await?;
 
     match plan {
         SubpagePlan::DirectInFolder { subpage_path } => {
@@ -4341,6 +4334,7 @@ pub async fn wiki_create_subpage_inner(
                     })
                 })
             })?;
+            let blob_sha256 = sha256_bytes(&ciphertext);
             content_handle.purge_now();
             meta_handle.purge_now();
             dek_key_handle.purge_now();
@@ -4399,6 +4393,58 @@ pub async fn wiki_create_subpage_inner(
                     )
                 };
             dek_buf_handle.purge_now();
+            scrub_stack_frame();
+
+            let (_, caller_coords) = resolve_caller_commitment_signer_coords_desktop(
+                state,
+                &dpop_api,
+                &session_handle,
+                &core_ws_id,
+                &device_id,
+                resolved_keypair.handle(),
+                mctx.verified_authority.as_ref(),
+                false,
+                now,
+                || {
+                    state.verify_workspace_mutation_continuity(
+                        active_session_id,
+                        initial_switch_epoch,
+                        initial_display_purge_epoch,
+                        initial_display_guard.as_ref(),
+                    )
+                },
+            )
+            .await?;
+            let create_blob_commitment: Option<(
+                BlobFreshnessCommitmentInputDto,
+                ResourceCommitmentPinV2,
+            )> = if let Some(coords) = caller_coords {
+                let caller_user_id = session_handle.with_lock(|s| s.user_id.clone());
+                let signed = build_signed_blob_commitment(
+                    resolved_keypair.handle(),
+                    &core_ws_id,
+                    &resource_id,
+                    1,
+                    1,
+                    blob_name.as_str(),
+                    blob_sha256,
+                    [0u8; 32],
+                    &caller_user_id,
+                    &device_id,
+                    coords,
+                )
+                .map_err(DesktopError::from)?;
+                let dto = BlobFreshnessCommitmentInputDto::from_signed(&signed, None);
+                let pin = ResourceCommitmentPinV2 {
+                    highest_revision: 1,
+                    last_blob_sha256_hex: hex::encode(blob_sha256),
+                    last_commitment_authority_seq: Some(signed.authority_seq),
+                    last_key_version: Some(1),
+                };
+                Some((dto, pin))
+            } else {
+                None
+            };
 
             state.verify_workspace_mutation_continuity(
                 active_session_id,
@@ -4420,6 +4466,7 @@ pub async fn wiki_create_subpage_inner(
                 initial_display_purge_epoch,
                 initial_display_guard.as_ref(),
             ) {
+                resolved_keypair.release_if_ephemeral();
                 rollback_uncommitted_blob(
                     backend.as_ref(),
                     &blob_addr,
@@ -4431,10 +4478,10 @@ pub async fn wiki_create_subpage_inner(
             }
 
             let create_env_res = {
-                let session_snapshot = session_handle.with_lock(|s| s.clone());
+                let mut session_snapshot = session_handle.with_lock(|s| s.clone());
                 let res = if let Some(ref wwd) = workspace_wrapped_dek {
                     dpop_api
-                        .create_workspace_wrapped_resource(
+                        .create_workspace_wrapped_resource_with_blob_commitment(
                             &session_snapshot.access_token,
                             session_snapshot.step_up_token.as_ref(),
                             &core_ws_id,
@@ -4444,11 +4491,12 @@ pub async fn wiki_create_subpage_inner(
                             &[],
                             &device_id,
                             wwd,
+                            create_blob_commitment.as_ref().map(|(dto, _)| dto),
                         )
                         .await
                 } else {
                     dpop_api
-                        .create_resource_envelopes(
+                        .create_resource_envelopes_with_blob_commitment(
                             &session_snapshot.access_token,
                             session_snapshot.step_up_token.as_ref(),
                             &core_ws_id,
@@ -4458,32 +4506,74 @@ pub async fn wiki_create_subpage_inner(
                             &[],
                             &device_id,
                             &wrapped_envelopes,
+                            None,
+                            create_blob_commitment.as_ref().map(|(dto, _)| dto),
                         )
                         .await
                 };
-                drop(session_snapshot);
+                session_snapshot.purge();
                 res
             };
             if let Err(err) = create_env_res {
                 resolved_keypair.release_if_ephemeral();
-                rollback_uncommitted_blob(
-                    backend.as_ref(),
-                    &blob_addr,
-                    &committed_meta.version,
-                    Some(&mctx),
+                if err.is_definitive_server_rejection() {
+                    rollback_uncommitted_blob(
+                        backend.as_ref(),
+                        &blob_addr,
+                        &committed_meta.version,
+                        Some(&mctx),
+                    )
+                    .await;
+                } else {
+                    mctx.purge_now();
+                    tracing::warn!(
+                        workspace_id = %core_ws_id,
+                        resource_id = %resource_id,
+                        opaque_blob_id = %blob_name,
+                        "preserving staged wiki subpage blob after ambiguous server registration outcome"
+                    );
+                }
+                return Err(map_dpop_missing_to_vault_locked(err));
+            }
+
+            if let Some((_, subpage_pin)) = create_blob_commitment
+                && let Err(persist_err) = persist_resource_commitment_pin_blocking(
+                    state.session_store(),
+                    &core_ws_id,
+                    resource_id.as_str(),
+                    subpage_pin,
+                    None,
+                    now,
                 )
-                .await;
-                return Err(err.into());
+                .await
+            {
+                tracing::warn!(
+                    workspace_id = %core_ws_id,
+                    resource_id = %resource_id,
+                    error = %persist_err,
+                    "post-commit subpage commitment pin persistence failed"
+                );
             }
 
             let manifest_rev_res = update_workspace_manifest_with_retry(
+                state,
+                &dpop_api,
+                &session_handle,
                 backend.as_ref(),
                 &op_registry,
                 &crypto_ws_id,
-                &mctx,
+                &mut mctx,
                 resolved_keypair.handle(),
                 state.keystore_memory_lock_policy(),
                 now,
+                || {
+                    state.verify_workspace_mutation_continuity(
+                        active_session_id,
+                        initial_switch_epoch,
+                        initial_display_purge_epoch,
+                        initial_display_guard.as_ref(),
+                    )
+                },
                 |manifest| {
                     if manifest_has_case_insensitive_path(manifest, &subpage_path)
                         || manifest_has_file_prefix_collision(manifest, &subpage_path)
@@ -4509,21 +4599,23 @@ pub async fn wiki_create_subpage_inner(
             )
             .await;
             resolved_keypair.release_if_ephemeral();
+            mctx.purge_now();
+            session_handle.purge_now();
 
+            // Server registration ALREADY succeeded; NEVER delete `blob_addr` on manifest failure.
             let manifest_revision = match manifest_rev_res {
                 Ok(rev) => rev,
                 Err(err) => {
-                    rollback_uncommitted_blob(
-                        backend.as_ref(),
-                        &blob_addr,
-                        &committed_meta.version,
-                        Some(&mctx),
-                    )
-                    .await;
+                    tracing::warn!(
+                        workspace_id = %core_ws_id,
+                        resource_id = %resource_id,
+                        opaque_blob_id = %blob_name,
+                        error = %err,
+                        "workspace manifest update failed after subpage server registration; preserving registered blob"
+                    );
                     return Err(err);
                 }
             };
-            mctx.purge_now();
 
             Ok(CreateWikiPageResponseDto {
                 workspace_id: core_ws_id.as_str().to_owned(),
@@ -4637,6 +4729,64 @@ pub async fn wiki_create_subpage_inner(
             )?;
             let (parent_ct_bytes, parent_orig_blob_meta) = parent_bytes_res?;
 
+            // Step B1.5: Verify fetched parent blob freshness commitment STRICTLY BEFORE
+            // unwrapping parent DEK or calling `SealedBlob::open`!
+            let (parent_verified_outcome, _) = verify_fetched_blob_commitment_desktop(
+                state,
+                &dpop_api,
+                &session_handle,
+                &core_ws_id,
+                &parent_resource_id,
+                &parent_ct_bytes,
+                &parent_retrieved.current_blob_id,
+                parent_orig_blob_meta.id.as_str(),
+                &parent_retrieved,
+                mctx.verified_authority.as_ref(),
+                None,
+                false,
+                || {
+                    state.verify_workspace_mutation_continuity(
+                        active_session_id,
+                        initial_switch_epoch,
+                        initial_display_purge_epoch,
+                        initial_display_guard.as_ref(),
+                    )
+                },
+            )
+            .await?;
+            if let Some(parent_read_pin) = parent_verified_outcome.verified_commitment_pin.clone() {
+                state.verify_workspace_mutation_continuity(
+                    active_session_id,
+                    initial_switch_epoch,
+                    initial_display_purge_epoch,
+                    initial_display_guard.as_ref(),
+                )?;
+                let persist_res = persist_resource_commitment_pin_blocking(
+                    state.session_store(),
+                    &core_ws_id,
+                    parent_resource_id.as_str(),
+                    parent_read_pin,
+                    None,
+                    state.now(),
+                )
+                .await;
+                state.verify_workspace_mutation_continuity(
+                    active_session_id,
+                    initial_switch_epoch,
+                    initial_display_purge_epoch,
+                    initial_display_guard.as_ref(),
+                )?;
+                persist_res?;
+            }
+            let parent_expected_revision = parent_verified_outcome.expected_server_revision;
+            let parent_expected_sha_hex =
+                parent_expected_revision.map(|_| parent_verified_outcome.blob_sha256_hex.clone());
+            let parent_prev_sha256: [u8; 32] = if parent_expected_revision.is_some() {
+                sha256_bytes(&parent_ct_bytes)
+            } else {
+                [0u8; 32]
+            };
+
             // Step B2: Unwrap parent DEK via desktop §3.2.3 Path A ActiveWrite verification gate.
             let desktop_parent_unwrapped =
                 match Box::pin(crate::verification_adapter::unwrap_document_dek_desktop(
@@ -4693,9 +4843,16 @@ pub async fn wiki_create_subpage_inner(
             let parent_is_workspace_wrapped = parent_unwrapped.mode.is_workspace_wrapped();
             let parent_cipher = parent_unwrapped.cipher_suite;
 
-            // Step B3 (100% synchronous, ZERO `.await`): Decrypt parent blob, pre-seal BOTH
-            // promoted metadata ciphertext AND compensating rollback ciphertext with fresh CSPRNG
-            // nonces, then IMMEDIATELY purge `parent_dek_handle` & `parent_pt_handle`.
+            // Step B3 (100% synchronous, ZERO `.await`): Decrypt parent blob, seal promoted
+            // metadata ciphertext under a fresh immutable `OpaqueBlobName::random()` (keeping
+            // `parent_blob_addr` completely untouched on blind storage until Step E4 succeeds —
+            // ZERO compensating in-place `IfMatch` rollback!), then IMMEDIATELY purge
+            // `parent_dek_handle` & `parent_pt_handle`.
+            let new_parent_blob_name = OpaqueBlobName::random();
+            let new_parent_blob_addr = BlobAddress::new(
+                storage_ws_id.clone(),
+                BlobId::new(new_parent_blob_name.as_str())?,
+            );
             let parent_dek = PayloadKey::from_secret_buffer(parent_unwrapped.dek)?;
             let parent_dek_handle = op_registry.register_secret(parent_dek);
             let sealed_parent = SealedBlob {
@@ -4704,15 +4861,13 @@ pub async fn wiki_create_subpage_inner(
                 bytes: parent_ct_bytes,
             };
             let now = state.now();
-            let (promoted_parent_ct, rollback_parent_ct) = {
-                let res: Result<(Vec<u8>, Vec<u8>), DesktopError> = (|| {
+            let (promoted_parent_ct, promoted_meta_rev) = {
+                let res: Result<(Vec<u8>, u64), DesktopError> = (|| {
                     let (parent_orig_meta, parent_plaintext) =
                         parent_dek_handle.with_lock(|key| {
                             sealed_parent.open(key, parent_resource_id.as_str().as_bytes())
                         })?;
                     let parent_pt_handle = op_registry.register_secret(parent_plaintext);
-                    let rollback_meta_handle =
-                        op_registry.register_secret(parent_orig_meta.clone());
 
                     let parent_pt_len = parent_pt_handle.with_lock(|pt| {
                         pt.try_as_slice()
@@ -4728,17 +4883,17 @@ pub async fn wiki_create_subpage_inner(
                             .max(promoted_meta.created_at),
                         Some(parent_pt_len),
                     )?;
+                    let meta_rev = promoted_meta.version;
                     let promoted_meta_handle = op_registry.register_secret(promoted_meta);
 
                     let mut promoted_ct = Vec::new();
-                    let mut rollback_ct = Vec::new();
                     let seal_res = parent_pt_handle.with_lock(|pt| {
                         let slice = pt.try_as_slice().map_err(DesktopError::from)?;
                         promoted_meta_handle.with_lock(|meta| {
                             parent_dek_handle.with_lock(|key| {
                                 seal_blob_stream(
                                     &crypto_ws_id,
-                                    &parent_blob_name,
+                                    &new_parent_blob_name,
                                     meta,
                                     parent_cipher,
                                     key,
@@ -4749,33 +4904,20 @@ pub async fn wiki_create_subpage_inner(
                                 )
                             })
                         })?;
-                        rollback_meta_handle.with_lock(|meta| {
-                            parent_dek_handle.with_lock(|key| {
-                                seal_blob_stream(
-                                    &crypto_ws_id,
-                                    &parent_blob_name,
-                                    meta,
-                                    parent_cipher,
-                                    key,
-                                    parent_resource_id.as_str().as_bytes(),
-                                    DEFAULT_CHUNK_SIZE,
-                                    Cursor::new(slice),
-                                    &mut rollback_ct,
-                                )
-                            })
-                        })?;
                         Ok::<(), DesktopError>(())
                     });
                     promoted_meta_handle.purge_now();
-                    rollback_meta_handle.purge_now();
                     parent_pt_handle.purge_now();
                     seal_res?;
-                    Ok((promoted_ct, rollback_ct))
+                    Ok((promoted_ct, meta_rev))
                 })();
                 parent_dek_handle.purge_now();
                 scrub_stack_frame();
                 res?
             };
+            let promoted_parent_sha256 = sha256_bytes(&promoted_parent_ct);
+            let parent_new_revision = parent_expected_revision
+                .map_or_else(|| promoted_meta_rev.max(1), |r| r.saturating_add(1));
 
             if let Some((pin_updates, pin_now)) = deferred_parent_pin_updates {
                 state.verify_workspace_mutation_continuity(
@@ -4897,6 +5039,7 @@ pub async fn wiki_create_subpage_inner(
                     })
                 })
             })?;
+            let subpage_sha256 = sha256_bytes(&subpage_ct);
             content_handle.purge_now();
             subpage_meta_handle.purge_now();
             sub_dek_key_handle.purge_now();
@@ -4959,8 +5102,108 @@ pub async fn wiki_create_subpage_inner(
                 )
             };
             sub_dek_buf_handle.purge_now();
+            scrub_stack_frame();
 
-            // Step E1: Commit new subpage blob (`IfNotExists`).
+            // Resolve caller commitment signer coords & build signed commitments for both the new
+            // subpage (Step E2) and the promoted parent blob (Step E3).
+            let (local_ws_for_promote, signer_coords) =
+                resolve_caller_commitment_signer_coords_desktop(
+                    state,
+                    &dpop_api,
+                    &session_handle,
+                    &core_ws_id,
+                    &device_id,
+                    resolved_keypair.handle(),
+                    mctx.verified_authority.as_ref(),
+                    false,
+                    now,
+                    || {
+                        state.verify_workspace_mutation_continuity(
+                            active_session_id,
+                            initial_switch_epoch,
+                            initial_display_purge_epoch,
+                            initial_display_guard.as_ref(),
+                        )
+                    },
+                )
+                .await?;
+            let caller_user_id = session_handle.with_lock(|s| s.user_id.clone());
+            let (subpage_blob_commitment, parent_commit_req, parent_committed_auth_seq) =
+                if let Some(coords) = signer_coords {
+                    let signed_subpage = build_signed_blob_commitment(
+                        resolved_keypair.handle(),
+                        &core_ws_id,
+                        &subpage_resource_id,
+                        1,
+                        1,
+                        subpage_blob_name.as_str(),
+                        subpage_sha256,
+                        [0u8; 32],
+                        &caller_user_id,
+                        &device_id,
+                        coords,
+                    )
+                    .map_err(DesktopError::from)?;
+                    let sub_dto =
+                        BlobFreshnessCommitmentInputDto::from_signed(&signed_subpage, None);
+                    let sub_pin = ResourceCommitmentPinV2 {
+                        highest_revision: 1,
+                        last_blob_sha256_hex: hex::encode(subpage_sha256),
+                        last_commitment_authority_seq: Some(signed_subpage.authority_seq),
+                        last_key_version: Some(1),
+                    };
+
+                    let signed_parent = build_signed_blob_commitment(
+                        resolved_keypair.handle(),
+                        &core_ws_id,
+                        &parent_resource_id,
+                        parent_retrieved.current_key_version,
+                        parent_new_revision,
+                        new_parent_blob_name.as_str(),
+                        promoted_parent_sha256,
+                        parent_prev_sha256,
+                        &caller_user_id,
+                        &device_id,
+                        coords,
+                    )
+                    .map_err(DesktopError::from)?;
+                    let parent_req = CommitResourceBlobRequestDto::signed(
+                        parent_blob_name.as_str(),
+                        parent_retrieved.current_key_version,
+                        parent_expected_sha_hex,
+                        parent_expected_revision,
+                        &signed_parent,
+                    );
+                    (
+                        Some((sub_dto, sub_pin)),
+                        parent_req,
+                        Some(signed_parent.authority_seq),
+                    )
+                } else {
+                    if parent_retrieved.has_any_blob_commitment_field()
+                        || local_ws_for_promote
+                            .as_ref()
+                            .is_some_and(|w| w.security_pin.has_any_signed_pin())
+                    {
+                        resolved_keypair.release_if_ephemeral();
+                        mctx.purge_now();
+                        return Err(DesktopError::security_verification(
+                            ERR_BLOB_ROLLBACK_DETECTED,
+                            "cannot promote leaf page without signed blob commitment on a signed workspace".to_owned(),
+                        ));
+                    }
+                    (
+                        None,
+                        CommitResourceBlobRequestDto::legacy_unsigned_cas(
+                            parent_blob_name.as_str(),
+                            parent_retrieved.current_key_version,
+                            new_parent_blob_name.as_str(),
+                        ),
+                        None,
+                    )
+                };
+
+            // Step E1: Stage new subpage blob (`WriteCondition::IfNotExists`).
             state.verify_workspace_mutation_continuity(
                 active_session_id,
                 initial_switch_epoch,
@@ -4975,54 +5218,6 @@ pub async fn wiki_create_subpage_inner(
                 )
                 .await?;
 
-            // Step E2: Register subpage wrapped DEK on veil-server (rollback subpage blob on failure).
-            let create_sub_env_res = {
-                let session_snapshot = session_handle.with_lock(|s| s.clone());
-                let res = if let Some(ref wwd) = subpage_workspace_wrapped_dek {
-                    dpop_api
-                        .create_workspace_wrapped_resource(
-                            &session_snapshot.access_token,
-                            session_snapshot.step_up_token.as_ref(),
-                            &core_ws_id,
-                            &subpage_resource_id,
-                            subpage_blob_name.as_str(),
-                            1,
-                            &[],
-                            &device_id,
-                            wwd,
-                        )
-                        .await
-                } else {
-                    dpop_api
-                        .create_resource_envelopes(
-                            &session_snapshot.access_token,
-                            session_snapshot.step_up_token.as_ref(),
-                            &core_ws_id,
-                            &subpage_resource_id,
-                            subpage_blob_name.as_str(),
-                            1,
-                            &[],
-                            &device_id,
-                            &subpage_envelopes,
-                        )
-                        .await
-                };
-                drop(session_snapshot);
-                res
-            };
-            if let Err(err) = create_sub_env_res {
-                resolved_keypair.release_if_ephemeral();
-                rollback_uncommitted_blob(
-                    backend.as_ref(),
-                    &subpage_blob_addr,
-                    &committed_subpage_meta.version,
-                    Some(&mctx),
-                )
-                .await;
-                return Err(err.into());
-            }
-
-            // Step E3: Update parent blob's inner DocumentMetadata atomically via `IfMatch`.
             if let Err(err) = state.verify_workspace_mutation_continuity(
                 active_session_id,
                 initial_switch_epoch,
@@ -5039,17 +5234,49 @@ pub async fn wiki_create_subpage_inner(
                 .await;
                 return Err(err);
             }
-            let promoted_parent_blob_meta = match backend
-                .put_blob_atomic(
-                    &parent_blob_addr,
-                    BlobStream::from_bytes(promoted_parent_ct),
-                    WriteCondition::IfMatch(parent_orig_blob_meta.version),
-                )
-                .await
-            {
-                Ok(meta) => meta,
-                Err(err) => {
-                    resolved_keypair.release_if_ephemeral();
+
+            // Step E2: Register subpage wrapped DEK + signed commitment on veil-server.
+            // Delete staged subpage blob ONLY on definitive 4xx server rejection (excluding 408/429).
+            let create_sub_env_res = {
+                let mut session_snapshot = session_handle.with_lock(|s| s.clone());
+                let res = if let Some(ref wwd) = subpage_workspace_wrapped_dek {
+                    dpop_api
+                        .create_workspace_wrapped_resource_with_blob_commitment(
+                            &session_snapshot.access_token,
+                            session_snapshot.step_up_token.as_ref(),
+                            &core_ws_id,
+                            &subpage_resource_id,
+                            subpage_blob_name.as_str(),
+                            1,
+                            &[],
+                            &device_id,
+                            wwd,
+                            subpage_blob_commitment.as_ref().map(|(dto, _)| dto),
+                        )
+                        .await
+                } else {
+                    dpop_api
+                        .create_resource_envelopes_with_blob_commitment(
+                            &session_snapshot.access_token,
+                            session_snapshot.step_up_token.as_ref(),
+                            &core_ws_id,
+                            &subpage_resource_id,
+                            subpage_blob_name.as_str(),
+                            1,
+                            &[],
+                            &device_id,
+                            &subpage_envelopes,
+                            None,
+                            subpage_blob_commitment.as_ref().map(|(dto, _)| dto),
+                        )
+                        .await
+                };
+                session_snapshot.purge();
+                res
+            };
+            if let Err(err) = create_sub_env_res {
+                resolved_keypair.release_if_ephemeral();
+                if err.is_definitive_server_rejection() {
                     rollback_uncommitted_blob(
                         backend.as_ref(),
                         &subpage_blob_addr,
@@ -5057,19 +5284,181 @@ pub async fn wiki_create_subpage_inner(
                         Some(&mctx),
                     )
                     .await;
+                } else {
+                    mctx.purge_now();
+                    tracing::warn!(
+                        workspace_id = %core_ws_id,
+                        resource_id = %subpage_resource_id,
+                        opaque_blob_id = %subpage_blob_name,
+                        "preserving staged subpage blob after ambiguous Step E2 server outcome"
+                    );
+                }
+                return Err(map_dpop_missing_to_vault_locked(err));
+            }
+
+            if let Some((_, subpage_pin)) = subpage_blob_commitment
+                && let Err(persist_err) = persist_resource_commitment_pin_blocking(
+                    state.session_store(),
+                    &core_ws_id,
+                    subpage_resource_id.as_str(),
+                    subpage_pin,
+                    None,
+                    now,
+                )
+                .await
+            {
+                tracing::warn!(
+                    workspace_id = %core_ws_id,
+                    resource_id = %subpage_resource_id,
+                    error = %persist_err,
+                    "post-commit subpage commitment pin persistence failed after Step E2"
+                );
+            }
+
+            // INVARIANT AFTER STEP E2 SUCCEEDS: `subpage_resource_id` is durably registered on
+            // veil-server referencing `subpage_blob_addr` — NEVER delete `subpage_blob_addr` on
+            // any Step E3 or Step E4 error!
+
+            // Step E3: Stage promoted parent blob under fresh `new_parent_blob_addr` (`IfNotExists`)
+            // and atomically swing `parent_resource_id` via `POST .../commitment` CAS while leaving
+            // `parent_blob_addr` 100% untouched on blind storage until Step E4 commits!
+            if let Err(err) = state.verify_workspace_mutation_continuity(
+                active_session_id,
+                initial_switch_epoch,
+                initial_display_purge_epoch,
+                initial_display_guard.as_ref(),
+            ) {
+                resolved_keypair.release_if_ephemeral();
+                mctx.purge_now();
+                session_handle.purge_now();
+                return Err(err);
+            }
+            let staged_parent_meta = match backend
+                .put_blob_atomic(
+                    &new_parent_blob_addr,
+                    BlobStream::from_bytes(promoted_parent_ct),
+                    WriteCondition::IfNotExists,
+                )
+                .await
+            {
+                Ok(meta) => meta,
+                Err(err) => {
+                    resolved_keypair.release_if_ephemeral();
+                    mctx.purge_now();
+                    session_handle.purge_now();
                     return Err(DesktopError::Storage(err));
                 }
             };
 
-            // Step E4: Commit BOTH manifest updates in ONE atomic `WorkspaceManifest` CAS revision.
+            if let Err(err) = state.verify_workspace_mutation_continuity(
+                active_session_id,
+                initial_switch_epoch,
+                initial_display_purge_epoch,
+                initial_display_guard.as_ref(),
+            ) {
+                resolved_keypair.release_if_ephemeral();
+                rollback_uncommitted_blob(
+                    backend.as_ref(),
+                    &new_parent_blob_addr,
+                    &staged_parent_meta.version,
+                    Some(&mctx),
+                )
+                .await;
+                session_handle.purge_now();
+                return Err(err);
+            }
+
+            let commit_parent_res = {
+                let mut session_snapshot = session_handle.with_lock(|s| s.clone());
+                let res = dpop_api
+                    .commit_resource_blob(
+                        &session_snapshot.access_token,
+                        session_snapshot.step_up_token.as_ref(),
+                        &core_ws_id,
+                        &parent_resource_id,
+                        &parent_commit_req,
+                    )
+                    .await;
+                session_snapshot.purge();
+                res
+            };
+            let committed_parent_resp = match commit_parent_res {
+                Ok(resp) => resp,
+                Err(cli_err) => {
+                    resolved_keypair.release_if_ephemeral();
+                    if cli_err.is_definitive_server_rejection() {
+                        rollback_uncommitted_blob(
+                            backend.as_ref(),
+                            &new_parent_blob_addr,
+                            &staged_parent_meta.version,
+                            Some(&mctx),
+                        )
+                        .await;
+                    } else {
+                        mctx.purge_now();
+                        tracing::warn!(
+                            workspace_id = %core_ws_id,
+                            resource_id = %parent_resource_id,
+                            opaque_blob_id = %new_parent_blob_name,
+                            "preserving staged promoted parent blob after ambiguous Step E3 commitment outcome"
+                        );
+                    }
+                    session_handle.purge_now();
+                    return Err(map_dpop_missing_to_vault_locked(cli_err));
+                }
+            };
+
+            let committed_parent_pin = verify_commit_resource_blob_response(
+                &core_ws_id,
+                &parent_resource_id,
+                &committed_parent_resp,
+                new_parent_blob_name.as_str(),
+                parent_retrieved.current_key_version,
+                parent_new_revision,
+                &promoted_parent_sha256,
+                parent_committed_auth_seq,
+            )
+            .map_err(DesktopError::from)?;
+            if parent_committed_auth_seq.is_some()
+                && let Err(persist_err) = persist_resource_commitment_pin_blocking(
+                    state.session_store(),
+                    &core_ws_id,
+                    parent_resource_id.as_str(),
+                    committed_parent_pin,
+                    None,
+                    now,
+                )
+                .await
+            {
+                tracing::warn!(
+                    workspace_id = %core_ws_id,
+                    resource_id = %parent_resource_id,
+                    error = %persist_err,
+                    "post-commit parent commitment pin persistence failed after Step E3"
+                );
+            }
+
+            // Step E4: Commit BOTH manifest updates in ONE atomic fresh-blob `WorkspaceManifest`
+            // CAS revision, pointing `promoted_readme_path` to `new_parent_blob_name`.
             let manifest_rev_res = update_workspace_manifest_with_retry(
+                state,
+                &dpop_api,
+                &session_handle,
                 backend.as_ref(),
                 &op_registry,
                 &crypto_ws_id,
-                &mctx,
+                &mut mctx,
                 resolved_keypair.handle(),
                 state.keystore_memory_lock_policy(),
                 now,
+                || {
+                    state.verify_workspace_mutation_continuity(
+                        active_session_id,
+                        initial_switch_epoch,
+                        initial_display_purge_epoch,
+                        initial_display_guard.as_ref(),
+                    )
+                },
                 |manifest| {
                     if manifest.entries.get(&leaf_path) != Some(&parent_blob_name) {
                         return Err(DesktopError::Conflict(
@@ -5091,7 +5480,7 @@ pub async fn wiki_create_subpage_inner(
                     manifest
                         .custom_attributes
                         .remove(&manifest_resource_attr_key(&leaf_path));
-                    manifest.record_entry(&promoted_readme_path, parent_blob_name.clone())?;
+                    manifest.record_entry(&promoted_readme_path, new_parent_blob_name.clone())?;
                     manifest.custom_attributes.insert(
                         manifest_resource_attr_key(&promoted_readme_path),
                         parent_resource_id.as_str().to_owned(),
@@ -5113,31 +5502,40 @@ pub async fn wiki_create_subpage_inner(
             )
             .await;
             resolved_keypair.release_if_ephemeral();
+            mctx.purge_now();
+            session_handle.purge_now();
 
+            // ADR-005 §3.5.2 Step 2: ZERO in-place compensating `IfMatch` rollback and ZERO
+            // deletion of committed `new_parent_blob_addr`, `parent_blob_addr`, or registered
+            // `subpage_blob_addr` on Step E4 failure!
             let manifest_revision = match manifest_rev_res {
                 Ok(rev) => rev,
                 Err(err) => {
-                    // Best-effort compensating rollback using pre-sealed rollback ciphertext
-                    // (ZERO plaintext DEK/document held across `.await`).
-                    let _ = backend
-                        .put_blob_atomic(
-                            &parent_blob_addr,
-                            BlobStream::from_bytes(rollback_parent_ct),
-                            WriteCondition::IfMatch(promoted_parent_blob_meta.version),
-                        )
-                        .await;
-                    rollback_uncommitted_blob(
-                        backend.as_ref(),
-                        &subpage_blob_addr,
-                        &committed_subpage_meta.version,
-                        Some(&mctx),
-                    )
-                    .await;
+                    tracing::warn!(
+                        workspace_id = %core_ws_id,
+                        promoted_resource_id = %parent_resource_id,
+                        subpage_resource_id = %subpage_resource_id,
+                        error = %err,
+                        "workspace manifest update failed after Step E2/E3 promotion commits; preserving all committed blobs"
+                    );
                     return Err(err);
                 }
             };
 
-            mctx.purge_now();
+            // ONLY AFTER Step E4 succeeds: best-effort delete superseded `parent_blob_addr`.
+            if let Err(del_err) = backend
+                .delete_blob(&parent_blob_addr, Some(&parent_orig_blob_meta.version))
+                .await
+                && !matches!(del_err, StorageError::NotFound { .. })
+            {
+                tracing::warn!(
+                    workspace_id = %core_ws_id,
+                    promoted_resource_id = %parent_resource_id,
+                    old_parent_blob_id = %parent_blob_name,
+                    error = %del_err,
+                    "superseded old parent blob deletion failed after leaf promotion commit"
+                );
+            }
 
             // Step E5: Close & purge any stale open Rust document session for the promoted resource
             // so no stale `virtual_path` or `blob_version` lingers in RAM!

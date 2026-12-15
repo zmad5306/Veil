@@ -157,6 +157,15 @@ pub struct CapabilityClaimsDto {
     /// Anti-replay retrieval nonce bound to the ephemeral exchange session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retrieval_nonce: Option<String>,
+    /// Current opaque encrypted blob identifier in blind storage bound to this retrieval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_blob_id: Option<String>,
+    /// Lowercase 64-hex SHA-256 of the committed ciphertext blob (`None` on uncommitted legacy rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_blob_sha256_hex: Option<String>,
+    /// Unified strictly monotonic revision counter (`None` whenever `current_blob_sha256_hex` is `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_revision: Option<u64>,
 }
 
 impl CapabilityClaimsDto {
@@ -289,6 +298,34 @@ impl SignedCapabilityClaimDto {
             ));
         }
 
+        // ADR-005 §3.5.1 structural freshness invariants on signed CapabilityClaims.
+        if self.claims.current_blob_id.as_deref() == Some("") {
+            return Err(CliError::CapabilityDenied(
+                "capability claim current_blob_id must not be empty".to_owned(),
+            ));
+        }
+        if self.claims.current_blob_sha256_hex.is_some() != self.claims.current_revision.is_some() {
+            return Err(CliError::CapabilityDenied(
+                "capability claim must emit both current_blob_sha256_hex and current_revision or neither"
+                    .to_owned(),
+            ));
+        }
+        if self.claims.current_revision == Some(0) {
+            return Err(CliError::CapabilityDenied(
+                "capability claim current_revision must be >= 1 when present".to_owned(),
+            ));
+        }
+        if let Some(ref sha_hex) = self.claims.current_blob_sha256_hex
+            && (sha_hex.len() != 64
+                || !sha_hex
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        {
+            return Err(CliError::CapabilityDenied(
+                "capability claim current_blob_sha256_hex must be 64-char lowercase hex".to_owned(),
+            ));
+        }
+
         Ok(())
     }
 }
@@ -305,7 +342,7 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Deterministic canonical JSON encoder matching `veil-server::audit::canonical_json_bytes`.
-fn canonical_json_bytes(value: &serde_json::Value) -> Vec<u8> {
+pub(crate) fn canonical_json_bytes(value: &serde_json::Value) -> Vec<u8> {
     let mut out = Vec::new();
     write_canonical_json(value, &mut out);
     out
@@ -587,6 +624,7 @@ pub async fn ephemeral_retrieve_verified(
         .verify_strict(&server_key, &expected, now);
     exchange.retrieval_nonce.purge();
     verify_res?;
+    response.verify_capability_freshness_consistency()?;
 
     Ok(response)
 }
@@ -694,6 +732,9 @@ mod tests {
             expires_at,
             server_key_id,
             retrieval_nonce: Some("nonce_abc123".to_owned()),
+            current_blob_id: None,
+            current_blob_sha256_hex: None,
+            current_revision: None,
         };
 
         let msg = claims.canonical_signing_bytes().unwrap();
@@ -831,5 +872,130 @@ mod tests {
         pin_store
             .verify_and_pin("http://127.0.0.1:8443", &key_b, None, now)
             .unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn capability_claim_enforces_adr005_structural_freshness_and_response_consistency() {
+        let issued = Utc.timestamp_opt(1_750_000_000, 0).single().unwrap();
+        let expires = issued + TimeDelta::seconds(300);
+        let kp = Ed25519KeyPair::from_seed_unchecked(&[0x55; 32]).unwrap();
+        let pub_bytes = kp.public_key().as_ref();
+        let fp = hex::encode(Sha256::digest(pub_bytes));
+        let server_key_id = format!("cap_ed25519_{}", &fp[..16]);
+        let pubkey = CapabilityPublicKeyDto {
+            server_key_id: server_key_id.clone(),
+            algorithm: CAPABILITY_SIGNATURE_ALGORITHM.to_owned(),
+            public_key_b64: BASE64_STANDARD.encode(pub_bytes),
+            fingerprint_sha256: fp,
+        };
+        let expected = ExpectedCapabilityContext {
+            user_id: "usr_alice",
+            device_id: "dev_alice_01",
+            workspace_id: "ws_test",
+            resource_id: "res_doc_01",
+            key_version: 1,
+            retrieval_nonce: "nonce_abc123",
+        };
+        let sign_claims = |blob_id: Option<&str>, sha: Option<&str>, rev: Option<u64>| {
+            let claims = CapabilityClaimsDto {
+                claim_id: Uuid::new_v4(),
+                user_id: "usr_alice".to_owned(),
+                device_id: "dev_alice_01".to_owned(),
+                workspace_id: "ws_test".to_owned(),
+                resource_id: "res_doc_01".to_owned(),
+                key_version: 1,
+                access_mode: CapabilityAccessMode::Editable,
+                watermark_required: false,
+                watermark_label: None,
+                issued_at: issued,
+                expires_at: expires,
+                server_key_id: server_key_id.clone(),
+                retrieval_nonce: Some("nonce_abc123".to_owned()),
+                current_blob_id: blob_id.map(str::to_owned),
+                current_blob_sha256_hex: sha.map(str::to_owned),
+                current_revision: rev,
+            };
+            let msg = claims.canonical_signing_bytes().unwrap();
+            let sig = kp.sign(&msg);
+            SignedCapabilityClaimDto {
+                claims,
+                signature_algorithm: CAPABILITY_SIGNATURE_ALGORITHM.to_owned(),
+                signature_b64: BASE64_STANDARD.encode(sig.as_ref()),
+            }
+        };
+
+        let valid_sha = "ab".repeat(32);
+
+        // Valid committed claim passes verify_strict.
+        let valid_comm = sign_claims(Some("blob_1"), Some(&valid_sha), Some(1));
+        assert!(valid_comm.verify_strict(&pubkey, &expected, issued).is_ok());
+
+        // Partial legacy emission (sha without rev, or rev without sha) fails closed.
+        assert!(
+            sign_claims(Some("blob_1"), Some(&valid_sha), None)
+                .verify_strict(&pubkey, &expected, issued)
+                .is_err()
+        );
+        assert!(
+            sign_claims(Some("blob_1"), None, Some(1))
+                .verify_strict(&pubkey, &expected, issued)
+                .is_err()
+        );
+        // Zero revision fails closed.
+        assert!(
+            sign_claims(Some("blob_1"), Some(&valid_sha), Some(0))
+                .verify_strict(&pubkey, &expected, issued)
+                .is_err()
+        );
+        // Empty current_blob_id fails closed.
+        assert!(
+            sign_claims(Some(""), None, None)
+                .verify_strict(&pubkey, &expected, issued)
+                .is_err()
+        );
+        // Uppercase / malformed hex fails closed.
+        assert!(
+            sign_claims(Some("blob_1"), Some(&"AB".repeat(32)), Some(1))
+                .verify_strict(&pubkey, &expected, issued)
+                .is_err()
+        );
+
+        // Response consistency check rejects MITM stripping of commitment fields from response.
+        let stripped_resp = KeyEnvelopeAccessResponseDto {
+            workspace_id: "ws_test".to_owned(),
+            resource_id: "res_doc_01".to_owned(),
+            current_blob_id: "blob_1".to_owned(),
+            current_key_version: 1,
+            user_id: "usr_alice".to_owned(),
+            device_id: "dev_alice_01".to_owned(),
+            totp_verified: true,
+            totp_verified_at: issued,
+            envelopes: Vec::new(),
+            workspace_wrapped_dek: None,
+            current_wk_version: Some(1),
+            wkek_epoch_status: Some("active".to_owned()),
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
+            capability_claim: valid_comm,
+            active_recipient_user_ids: Vec::new(),
+            all_active_envelopes_pq_hybrid: Some(true),
+            wkek_commitment: None,
+            current_blob_sha256_hex: None,
+            prev_blob_sha256_hex: None,
+            current_revision: None,
+            commitment_signature_algorithm: None,
+            commitment_authority_seq: None,
+            commitment_signer_user_id: None,
+            commitment_signer_root_generation: None,
+            commitment_signer_roster_seq: None,
+            commitment_signer_device_id: None,
+            commitment_signature_b64: None,
+            commitment_pq_signature_b64: None,
+        };
+        let err = stripped_resp
+            .verify_capability_freshness_consistency()
+            .unwrap_err();
+        assert!(err.has_error_code(crate::error::ERR_BLOB_ROLLBACK_DETECTED));
     }
 }

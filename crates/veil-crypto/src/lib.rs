@@ -8,6 +8,10 @@
 
 pub mod aead;
 #[forbid(unsafe_code)]
+pub mod audit_checkpoint;
+#[forbid(unsafe_code)]
+pub mod blob_commitment;
+#[forbid(unsafe_code)]
 pub mod draft;
 pub mod envelope;
 pub mod error;
@@ -29,6 +33,19 @@ pub use aead::{
     encrypt_bytes, encrypt_bytes_chunked, encrypt_bytes_pinned, encrypt_bytes_with_policy,
     encrypt_stream, generate_nonce, inspect_header, reencrypt_with_nonce_rotation,
     rotate_payload_key, rotate_stream,
+};
+pub use audit_checkpoint::{
+    AUDIT_CHECKPOINT_DOMAIN, AUDIT_CHECKPOINT_FORMAT_VERSION, AUDIT_CHECKPOINT_HASH_DOMAIN,
+    SignedAuditCheckpoint, UnsignedAuditCheckpoint, compute_audit_checkpoint_hash,
+    decode_audit_checkpoint_transcript, encode_audit_checkpoint_transcript, sign_audit_checkpoint,
+    verify_audit_checkpoint, verify_audit_checkpoint_transition,
+};
+pub use blob_commitment::{
+    BLOB_FRESHNESS_COMMITMENT_DOMAIN, BLOB_FRESHNESS_COMMITMENT_FORMAT_VERSION,
+    SignedBlobFreshnessCommitment, UnsignedBlobFreshnessCommitment,
+    decode_blob_freshness_commitment_transcript, encode_blob_freshness_commitment_transcript,
+    sign_blob_freshness_commitment, sign_blob_freshness_commitment_with_packed_v3,
+    verify_blob_freshness_commitment,
 };
 pub use draft::{
     DRAFT_AAD_DOMAIN, DraftDeviceKeyPair, DraftEditorKind, DraftHeader, DraftMetadata,

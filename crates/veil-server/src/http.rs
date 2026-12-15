@@ -46,7 +46,11 @@ use veil_core::{
     WORKSPACE_MANIFEST_RESOURCE_ID, WorkspaceId, is_workspace_manifest_resource_id,
 };
 
-use crate::audit::{AuditLogEntry, NewAuditEvent};
+use crate::audit::{AuditLogEntry, GENESIS_AUDIT_HASH, NewAuditEvent, verify_audit_chain_segment};
+use crate::audit_checkpoint::{
+    AUDIT_ROLLBACK_DETECTED_CODE, AuditCheckpointCoordinator, AuditCheckpointSink,
+    AuditCheckpointSnapshotResponse,
+};
 use crate::auth::{
     AccountRole, AccountStatus, AccountSummary, AuthService, CredentialRotationResult,
     IssuedSession, SessionClaims,
@@ -65,14 +69,16 @@ use crate::dpop::{
 use crate::error::ServerError;
 use crate::health::HealthStatus;
 use crate::keys::{
-    DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceTrustPosture,
-    HardwareIsolationPosture, OpaqueResourceRecord, WRAP_NONCE_LEN, WRAP_TAG_LEN, WkekEpochStatus,
-    WorkspaceWrappedDekRecord, WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord,
-    decode_and_validate_ed25519_b64, decode_and_validate_kem_ciphertext_b64,
-    decode_and_validate_mlkem768_b64, decode_and_validate_x25519_b64, parse_cipher_suite_input,
-    parse_device_algorithm_input, parse_symmetric_wrap_algorithm_input, parse_wrap_algorithm_input,
-    validate_classification_tags, validate_device_label, validate_workspace_wrapped_dek,
-    validate_wrapped_envelope,
+    BlobCommitmentRecord, BlobCommitmentSubmission, CommitResourceBlobInput,
+    CommitResourceBlobLegacyCasInput, DeviceKeyStatus, DevicePublicKeyAlgorithm,
+    DevicePublicKeyRecord, DeviceTrustPosture, HardwareIsolationPosture, OpaqueResourceRecord,
+    WRAP_NONCE_LEN, WRAP_TAG_LEN, WkekEpochStatus, WorkspaceWrappedDekRecord,
+    WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord, decode_and_validate_ed25519_b64,
+    decode_and_validate_kem_ciphertext_b64, decode_and_validate_mlkem768_b64,
+    decode_and_validate_x25519_b64, decode_blob_commitment_signature_b64, decode_blob_sha256_hex,
+    parse_blob_commitment_algorithm, parse_cipher_suite_input, parse_device_algorithm_input,
+    parse_symmetric_wrap_algorithm_input, parse_wrap_algorithm_input, validate_classification_tags,
+    validate_device_label, validate_workspace_wrapped_dek, validate_wrapped_envelope,
 };
 use crate::policy::{
     AbacCondition, AbacEffect, AbacRule, AccessMode, CapabilityConstraints, EvaluationContext,
@@ -154,6 +160,10 @@ pub const API_ROUTES: &[(&str, &str)] = &[
         "POST",
         "/v1/workspaces/{workspace_id}/resources/{resource_id}/revoke",
     ),
+    (
+        "POST",
+        "/v1/workspaces/{workspace_id}/resources/{resource_id}/commitment",
+    ),
     // Admin account lifecycle, break-glass root reset & audit
     ("POST", "/v1/identity/root/reset"),
     ("POST", "/v1/admin/accounts"),
@@ -164,6 +174,7 @@ pub const API_ROUTES: &[(&str, &str)] = &[
     ("PUT", "/v1/admin/devices/{device_id}/posture"),
     ("PUT", "/v1/admin/devices/{device_id}/hardware-posture"),
     ("GET", "/v1/admin/audit-log"),
+    ("GET", "/v1/admin/audit-log/checkpoint"),
     // Admin RBAC/ABAC policy management
     ("GET", "/v1/policies/{workspace_id}"),
     ("PUT", "/v1/policies/{workspace_id}"),
@@ -385,6 +396,8 @@ pub struct AppState {
     pub key_vault: Arc<dyn KeyVaultStore>,
     /// Tamper-evident hash-chained audit log persistence backend.
     pub audit_store: Arc<dyn AuditStore>,
+    /// Two-phase persist-then-anchor audit checkpoint coordinator (ADR-005 §3.5.4).
+    pub audit_checkpoints: Arc<AuditCheckpointCoordinator>,
     /// Clock source (`SystemClock` or `TestClock`).
     pub clock: Arc<dyn Clock>,
     /// Identity and session service.
@@ -411,6 +424,7 @@ impl fmt::Debug for AppState {
             .field("policy_store", &self.policy_store)
             .field("key_vault", &self.key_vault)
             .field("audit_store", &self.audit_store)
+            .field("audit_checkpoints", &self.audit_checkpoints)
             .field("clock", &self.clock)
             .field("auth", &self.auth)
             .field("totp", &self.totp)
@@ -534,6 +548,11 @@ impl AppState {
             Arc::clone(&clock),
         )?);
         let capability_signer = Arc::new(CapabilitySigner::from_config(&config)?);
+        let audit_checkpoints = Arc::new(AuditCheckpointCoordinator::from_config(
+            &config,
+            Arc::clone(&audit_store),
+            Arc::clone(&clock),
+        )?);
         let auth_rate_limiter = Arc::new(BoundedWindowLimiter::new(
             config.auth_rate_limit_max_requests,
             config.auth_rate_limit_window_secs,
@@ -552,6 +571,7 @@ impl AppState {
             policy_store,
             key_vault,
             audit_store,
+            audit_checkpoints,
             clock,
             auth,
             totp,
@@ -561,6 +581,31 @@ impl AppState {
             auth_rate_limiter,
             audit_denial_throttler,
         })
+    }
+
+    /// Overrides the external [`AuditCheckpointSink`] attached to [`Self::audit_checkpoints`]
+    /// (primarily for deterministic integration tests injecting custom sinks).
+    #[must_use]
+    pub fn with_audit_checkpoint_sink(
+        mut self,
+        sink: Option<Arc<dyn AuditCheckpointSink>>,
+    ) -> Self {
+        self.audit_checkpoints = Arc::new(self.audit_checkpoints.with_sink(sink));
+        self
+    }
+
+    /// Appends an audit event to the SHA-256 hash chain and evaluates Phase A
+    /// audit-checkpoint triggers (DB-only, zero external I/O inside advisory lock).
+    pub(crate) async fn record_audit_event(
+        &self,
+        event: NewAuditEvent,
+    ) -> Result<AuditLogEntry, ServerError> {
+        let is_high_severity = is_high_severity_audit_event(&event);
+        let entry = self.audit_store.append_audit_event(event).await?;
+        self.audit_checkpoints
+            .on_audit_event_appended(entry.seq, is_high_severity)
+            .await?;
+        Ok(entry)
     }
 
     /// Constructs a production PostgreSQL-backed [`AppState`] sharing the
@@ -597,6 +642,29 @@ impl AppState {
             clock,
         )
     }
+}
+
+fn is_high_severity_audit_event(event: &NewAuditEvent) -> bool {
+    event.decision == "allow"
+        && matches!(
+            event.action.as_str(),
+            "admin_bootstrap"
+                | "account_revoke"
+                | "device_revoke"
+                | "device_posture_update"
+                | "device_hardware_posture_update"
+                | "policy_replace"
+                | "policy_role_assign"
+                | "policy_role_revoke"
+                | "policy_rule_create"
+                | "policy_rule_update"
+                | "policy_rule_delete"
+                | "key_revoke"
+                | "identity_root_register"
+                | "identity_roster_append"
+                | "identity_root_reset"
+                | "workspace_authority_append"
+        )
 }
 
 /// Canonicalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) into their IPv4 equivalent so
@@ -1146,6 +1214,22 @@ struct CreateResourceEnvelopesRequest {
     workspace_wrapped_dek: Option<WorkspaceWrappedDekInput>,
     #[serde(default)]
     wkek_commitment: Option<WkekEpochCommitmentInput>,
+    #[serde(default)]
+    blob_ciphertext_sha256_hex: Option<String>,
+    #[serde(default)]
+    revision: Option<u64>,
+    #[serde(default)]
+    commitment_signature_algorithm: Option<String>,
+    #[serde(default)]
+    commitment_authority_seq: Option<u64>,
+    #[serde(default)]
+    commitment_signer_root_generation: Option<u64>,
+    #[serde(default)]
+    commitment_signer_roster_seq: Option<u64>,
+    #[serde(default)]
+    commitment_signature_b64: Option<String>,
+    #[serde(default)]
+    commitment_pq_signature_b64: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1164,7 +1248,87 @@ struct CreateResourceEnvelopesResponse {
     wk_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wkek_commitment: Option<WkekEpochCommitmentDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_blob_sha256_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_blob_sha256_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signature_algorithm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_authority_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signer_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signer_root_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signer_roster_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signer_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signature_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_pq_signature_b64: Option<String>,
     created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CommitResourceBlobRequest {
+    expected_blob_id: String,
+    expected_key_version: u32,
+    #[serde(default)]
+    expected_blob_sha256_hex: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    new_blob_id: String,
+    #[serde(default)]
+    new_blob_sha256_hex: Option<String>,
+    #[serde(default)]
+    new_revision: Option<u64>,
+    #[serde(default)]
+    commitment_signature_algorithm: Option<String>,
+    #[serde(default)]
+    commitment_authority_seq: Option<u64>,
+    #[serde(default)]
+    commitment_signer_root_generation: Option<u64>,
+    #[serde(default)]
+    commitment_signer_roster_seq: Option<u64>,
+    #[serde(default)]
+    commitment_signature_b64: Option<String>,
+    #[serde(default)]
+    commitment_pq_signature_b64: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CommitResourceBlobResponse {
+    workspace_id: String,
+    resource_id: String,
+    current_blob_id: String,
+    current_key_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_blob_sha256_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_blob_sha256_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signature_algorithm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_authority_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signer_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signer_root_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signer_roster_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signer_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signature_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_pq_signature_b64: Option<String>,
+    updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1268,6 +1432,24 @@ struct KeyRotateRequest {
     require_pq: bool,
     #[serde(default)]
     wkek_commitment: Option<WkekEpochCommitmentInput>,
+    #[serde(default)]
+    new_blob_ciphertext_sha256_hex: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    new_revision: Option<u64>,
+    #[serde(default)]
+    commitment_signature_algorithm: Option<String>,
+    #[serde(default)]
+    commitment_authority_seq: Option<u64>,
+    #[serde(default)]
+    commitment_signer_root_generation: Option<u64>,
+    #[serde(default)]
+    commitment_signer_roster_seq: Option<u64>,
+    #[serde(default)]
+    commitment_signature_b64: Option<String>,
+    #[serde(default)]
+    commitment_pq_signature_b64: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1286,6 +1468,28 @@ struct KeyRotateResponse {
     wk_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wkek_commitment: Option<WkekEpochCommitmentDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_blob_sha256_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_blob_sha256_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signature_algorithm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_authority_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signer_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signer_root_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signer_roster_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signer_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signature_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_pq_signature_b64: Option<String>,
     updated_at: DateTime<Utc>,
 }
 
@@ -1599,6 +1803,67 @@ struct KeyEnvelopeAccessResponse {
     all_active_envelopes_pq_hybrid: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wkek_commitment: Option<WkekEpochCommitmentDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_blob_sha256_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_blob_sha256_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signature_algorithm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_authority_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signer_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signer_root_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signer_roster_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signer_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_signature_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commitment_pq_signature_b64: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct OptionalBlobCommitmentWireFields {
+    current_blob_sha256_hex: Option<String>,
+    prev_blob_sha256_hex: Option<String>,
+    current_revision: Option<u64>,
+    commitment_signature_algorithm: Option<String>,
+    commitment_authority_seq: Option<u64>,
+    commitment_signer_user_id: Option<String>,
+    commitment_signer_root_generation: Option<u64>,
+    commitment_signer_roster_seq: Option<u64>,
+    commitment_signer_device_id: Option<String>,
+    commitment_signature_b64: Option<String>,
+    commitment_pq_signature_b64: Option<String>,
+}
+
+impl OptionalBlobCommitmentWireFields {
+    fn from_record(record: Option<&BlobCommitmentRecord>) -> Self {
+        let Some(comm) = record else {
+            return Self::default();
+        };
+        Self {
+            current_blob_sha256_hex: Some(hex::encode(comm.current_blob_sha256)),
+            prev_blob_sha256_hex: Some(hex::encode(comm.prev_blob_sha256)),
+            current_revision: Some(comm.current_revision),
+            commitment_signature_algorithm: Some(comm.signature_algorithm.as_str().to_owned()),
+            commitment_authority_seq: Some(comm.authority_seq),
+            commitment_signer_user_id: Some(comm.signer_user_id.as_str().to_owned()),
+            commitment_signer_root_generation: Some(comm.signer_root_generation),
+            commitment_signer_roster_seq: Some(comm.signer_roster_seq),
+            commitment_signer_device_id: Some(comm.signer_device_id.as_str().to_owned()),
+            commitment_signature_b64: Some(BASE64_STANDARD.encode(comm.signature)),
+            commitment_pq_signature_b64: comm
+                .pq_signature
+                .as_deref()
+                .map(|pq| BASE64_STANDARD.encode(pq)),
+        }
+    }
 }
 
 fn default_ed25519_sig_alg() -> String {
@@ -1818,9 +2083,17 @@ fn admin_routes(state: &AppState) -> Router<AppState> {
         )
         .route("/v1/admin/audit-log", get(admin_list_audit_log_handler))
         .route(
+            "/v1/admin/audit-log/checkpoint",
+            get(admin_get_audit_checkpoint_handler),
+        )
+        .route(
             "/v1/identity/root/reset",
             post(admin_reset_identity_root_handler),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_audit_anchoring_grace_window,
+        ))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_device_pop,
@@ -1864,6 +2137,10 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
             post(revoke_resource_envelopes_handler),
         )
         .route(
+            "/v1/workspaces/{workspace_id}/resources/{resource_id}/commitment",
+            post(commit_resource_blob_handler),
+        )
+        .route(
             "/v1/keys/exchange/session",
             post(create_exchange_session_handler),
         )
@@ -1886,6 +2163,10 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
+            enforce_audit_anchoring_grace_window,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
             require_device_pop,
         ))
         .route_layer(middleware::from_fn_with_state(
@@ -1903,6 +2184,10 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
         .route("/v1/identity/roster", post(append_device_roster_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
+            enforce_audit_anchoring_grace_window,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
             require_device_pop_for_identity_roster,
         ))
         .route_layer(middleware::from_fn_with_state(
@@ -1918,6 +2203,10 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
     // because the newly enrolling device has no `device_public_keys` row yet.
     let enroll_device_routes = Router::new()
         .route("/v1/devices/enroll", post(enroll_device_handler))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_audit_anchoring_grace_window,
+        ))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_totp_step_up,
@@ -1942,6 +2231,10 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
             "/v1/policies/{workspace_id}/roles/{user_id}",
             delete(revoke_workspace_role_delete_handler),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_audit_anchoring_grace_window,
+        ))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_device_pop,
@@ -1971,6 +2264,10 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
+            enforce_audit_anchoring_grace_window,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
             require_device_pop,
         ))
         .route_layer(middleware::from_fn_with_state(
@@ -1989,6 +2286,30 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
         .merge(enroll_device_routes)
         .merge(sensitive_workspace_role_routes)
         .merge(sensitive_policy_routes)
+}
+
+/// Innermost fail-closed middleware enforcing the external audit checkpoint anchoring grace
+/// window (ADR-005 §3.5.4) on audit-protected write mutations while keeping all read routes,
+/// `GET /v1/admin/audit-log/checkpoint`, and read-only key-retrieval POSTs accessible.
+async fn enforce_audit_anchoring_grace_window(
+    State(state): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Result<Response, ServerError> {
+    let is_mutation = matches!(
+        *request.method(),
+        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+    );
+    let path = request.uri().path();
+    let is_read_only_post =
+        path == "/v1/keys/exchange/session" || path == "/v1/keys/envelopes/retrieve";
+    if is_mutation && !is_read_only_post {
+        state
+            .audit_checkpoints
+            .ensure_anchoring_within_grace()
+            .await?;
+    }
+    Ok(next.run(request).await)
 }
 
 // ---------------------------------------------------------------------------
@@ -2178,7 +2499,7 @@ async fn append_denied_audit_event(
         );
         return Ok(false);
     }
-    state.audit_store.append_audit_event(event).await?;
+    state.record_audit_event(event).await?;
     Ok(true)
 }
 
@@ -2219,9 +2540,25 @@ async fn bootstrap_admin_handler(
         ));
     }
 
+    state
+        .audit_checkpoints
+        .ensure_anchoring_within_grace()
+        .await?;
+
     let summary = state
         .auth
         .bootstrap_initial_admin(&payload.username, &payload.password)
+        .await?;
+    let actor_user_id = UserId::new(summary.user_id.clone())?;
+    state
+        .record_audit_event(NewAuditEvent::new(
+            state.clock.now(),
+            actor_user_id,
+            "admin_bootstrap",
+            "allow",
+            "BOOTSTRAPPED",
+            json!({ "role": "admin" }),
+        ))
         .await?;
     Ok((StatusCode::CREATED, Json(summary)))
 }
@@ -2618,8 +2955,7 @@ async fn admin_revoke_account_handler(
     );
 
     state
-        .audit_store
-        .append_audit_event(NewAuditEvent::new(
+        .record_audit_event(NewAuditEvent::new(
             now,
             actor.user_id,
             "account_revoke",
@@ -2684,6 +3020,117 @@ async fn admin_list_audit_log_handler(
     }))
 }
 
+#[derive(Debug, Deserialize)]
+struct AuditCheckpointQuery {
+    #[serde(default)]
+    since_seq: Option<i64>,
+    #[serde(default)]
+    anchor_checkpoint_id: Option<u64>,
+    #[serde(default)]
+    since_checkpoint_id: Option<u64>,
+}
+
+async fn admin_get_audit_checkpoint_handler(
+    State(state): State<AppState>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
+    Query(query): Query<AuditCheckpointQuery>,
+) -> Result<Json<AuditCheckpointSnapshotResponse>, ServerError> {
+    // ADR-005 §3.5.4 & §3.6: mandatory active per-request Ed25519 DPoP proof.
+    let Some(Extension(pop)) = verified_pop else {
+        return Err(ServerError::DpopProofMissing);
+    };
+    if pop.device.status != DeviceKeyStatus::Active {
+        return Err(ServerError::DpopDeviceRevoked);
+    }
+
+    if query.since_seq.is_some_and(|s| s < 0) {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_QUERY_PARAM",
+            message: "since_seq must be >= 0".to_owned(),
+        });
+    }
+    if query
+        .anchor_checkpoint_id
+        .is_some_and(|id| id == 0 || i64::try_from(id).is_err())
+    {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_QUERY_PARAM",
+            message: "anchor_checkpoint_id must be >= 1 and fit in 64-bit signed integer"
+                .to_owned(),
+        });
+    }
+    if query
+        .since_checkpoint_id
+        .is_some_and(|id| id == 0 || i64::try_from(id).is_err())
+    {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_QUERY_PARAM",
+            message: "since_checkpoint_id must be >= 1 and fit in 64-bit signed integer".to_owned(),
+        });
+    }
+
+    let snapshot = state
+        .audit_store
+        .read_audit_checkpoint_snapshot(
+            query.since_seq,
+            query.anchor_checkpoint_id,
+            query.since_checkpoint_id,
+        )
+        .await?;
+
+    let effective_since_seq = query.since_seq.unwrap_or(0);
+    if effective_since_seq == 0 {
+        verify_audit_chain_segment(&snapshot.chain_entries_segment, 1, GENESIS_AUDIT_HASH)
+            .map_err(|violation| ServerError::Conflict {
+                code: AUDIT_ROLLBACK_DETECTED_CODE,
+                message: format!("audit chain segment verification failed: {violation}"),
+            })?;
+    } else if effective_since_seq <= snapshot.head_seq {
+        let Some(boundary_hash) = snapshot.segment_boundary_prev_hash else {
+            return Err(ServerError::Conflict {
+                code: AUDIT_ROLLBACK_DETECTED_CODE,
+                message: format!(
+                    "audit log missing boundary entry at since_seq {effective_since_seq}"
+                ),
+            });
+        };
+        let start_seq =
+            effective_since_seq
+                .checked_add(1)
+                .ok_or_else(|| ServerError::BadRequest {
+                    code: "INVALID_QUERY_PARAM",
+                    message: "since_seq overflowed i64".to_owned(),
+                })?;
+        verify_audit_chain_segment(&snapshot.chain_entries_segment, start_seq, boundary_hash)
+            .map_err(|violation| ServerError::Conflict {
+                code: AUDIT_ROLLBACK_DETECTED_CODE,
+                message: format!("audit chain segment verification failed: {violation}"),
+            })?;
+    }
+
+    let signer = state.audit_checkpoints.signer();
+    Ok(Json(AuditCheckpointSnapshotResponse {
+        checkpoint_verifying_key_b64: signer.verifying_key_b64(),
+        signer_key_id: signer.key_id().to_owned(),
+        head_seq: snapshot.head_seq,
+        latest_checkpoint: snapshot
+            .latest_checkpoint
+            .as_ref()
+            .map(crate::audit_checkpoint::AuditCheckpointRecord::to_dto),
+        anchor_checkpoint: snapshot
+            .anchor_checkpoint
+            .as_ref()
+            .map(crate::audit_checkpoint::AuditCheckpointRecord::to_dto),
+        anchor_head_entry_hash_hex: snapshot.anchor_head_entry_hash.map(hex::encode),
+        checkpoints: snapshot
+            .checkpoints
+            .iter()
+            .map(crate::audit_checkpoint::AuditCheckpointRecord::to_dto)
+            .collect(),
+        chain_entries_segment: snapshot.chain_entries_segment,
+    }))
+}
+
 async fn admin_update_device_posture_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
@@ -2698,8 +3145,7 @@ async fn admin_update_device_posture_handler(
         .await?;
 
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 actor.user_id,
@@ -2733,8 +3179,7 @@ async fn admin_update_device_hardware_posture_handler(
         .await?;
 
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 actor.user_id,
@@ -3027,8 +3472,7 @@ async fn enroll_device_handler(
     }
 
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 claims.user_id,
@@ -3180,8 +3624,7 @@ async fn revoke_device_handler(
         .collect();
 
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 claims.user_id,
@@ -3256,8 +3699,7 @@ async fn replace_workspace_policy_handler(
     let rule_ids: Vec<Uuid> = persisted.iter().map(|r| r.rule_id).collect();
 
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 actor.user_id,
@@ -3444,8 +3886,7 @@ async fn assign_workspace_role_handler(
         })
         .await?;
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 actor.user_id,
@@ -3781,8 +4222,7 @@ async fn execute_role_revocation(
     };
 
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 actor.user_id.clone(),
@@ -3823,8 +4263,7 @@ async fn create_abac_rule_handler(
     let persisted = state.policy_store.create_abac_rule(rule).await?;
 
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 actor.user_id,
@@ -3878,8 +4317,7 @@ async fn update_abac_rule_handler(
     let persisted = state.policy_store.update_abac_rule(rule).await?;
 
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 actor.user_id,
@@ -3919,8 +4357,7 @@ async fn delete_abac_rule_handler(
 
     let now = state.clock.now();
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 actor.user_id,
@@ -4588,6 +5025,31 @@ async fn execute_envelope_retrieval(
         ));
     };
 
+    if state.config.require_blob_commitments && !resource.is_blob_committed() {
+        append_denied_audit_event(
+            state,
+            NewAuditEvent::new(
+                now,
+                claims.user_id.clone(),
+                action_name,
+                "deny",
+                "BLOB_COMMITMENT_REQUIRED",
+                json!({
+                    "matched_rule_ids": matched_rule_ids,
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
+            )
+            .with_device(Some(params.device_id.clone()))
+            .with_workspace(Some(params.workspace_id.clone()))
+            .with_resource(Some(params.resource_id.clone())),
+        )
+        .await?;
+        return Err(ServerError::Conflict {
+            code: "BLOB_COMMITMENT_REQUIRED",
+            message: "VEIL_REQUIRE_BLOB_COMMITMENTS=true rejects key envelope retrieval for uncommitted legacy resources; backfill a BlobFreshnessCommitment first".to_owned(),
+        });
+    }
+
     let claim_id = Uuid::new_v4();
 
     // Step 7 (part A, strictly AFTER PolicyDecision::Allow): Fetch recipient's active per-device
@@ -4672,8 +5134,7 @@ async fn execute_envelope_retrieval(
     // Step 5 (Allow): Record allow decision in tamper-evident AuditStore BEFORE releasing key material.
     // Never log key ciphertext, nonces, tags, or capability signatures.
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 claims.user_id.clone(),
@@ -4771,6 +5232,13 @@ async fn execute_envelope_retrieval(
             (Vec::new(), None)
         };
 
+    // ADR-005 §3.5.1 Pre-ADR-005 Legacy Row Emission Invariant:
+    // Whenever `current_blob_sha256 IS NULL`, emit BOTH `current_blob_sha256_hex = None` AND
+    // `current_revision = None` (NEVER the uninitialized Migration `0013` default `Some(1)`!).
+    let (claim_blob_sha256_hex, claim_revision) = resource.capability_freshness_fields();
+    let blob_comm_wire =
+        OptionalBlobCommitmentWireFields::from_record(resource.blob_commitment()?.as_ref());
+
     let capability_claim = state.capability_signer.issue_signed_claim(
         CapabilityClaimInput {
             claim_id,
@@ -4780,6 +5248,9 @@ async fn execute_envelope_retrieval(
             resource_id: params.resource_id.clone(),
             key_version: resource.current_key_version,
             retrieval_nonce: Some(retrieval_nonce),
+            current_blob_id: Some(resource.current_blob_id.as_str().to_owned()),
+            current_blob_sha256_hex: claim_blob_sha256_hex,
+            current_revision: claim_revision,
         },
         &capabilities,
         now,
@@ -4819,6 +5290,17 @@ async fn execute_envelope_retrieval(
         active_recipient_user_ids,
         all_active_envelopes_pq_hybrid,
         wkek_commitment,
+        current_blob_sha256_hex: blob_comm_wire.current_blob_sha256_hex,
+        prev_blob_sha256_hex: blob_comm_wire.prev_blob_sha256_hex,
+        current_revision: blob_comm_wire.current_revision,
+        commitment_signature_algorithm: blob_comm_wire.commitment_signature_algorithm,
+        commitment_authority_seq: blob_comm_wire.commitment_authority_seq,
+        commitment_signer_user_id: blob_comm_wire.commitment_signer_user_id,
+        commitment_signer_root_generation: blob_comm_wire.commitment_signer_root_generation,
+        commitment_signer_roster_seq: blob_comm_wire.commitment_signer_roster_seq,
+        commitment_signer_device_id: blob_comm_wire.commitment_signer_device_id,
+        commitment_signature_b64: blob_comm_wire.commitment_signature_b64,
+        commitment_pq_signature_b64: blob_comm_wire.commitment_pq_signature_b64,
     }))
 }
 
@@ -4970,8 +5452,7 @@ async fn create_exchange_session_handler(
         .await?;
 
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 claims.user_id,
@@ -5260,6 +5741,24 @@ async fn create_resource_envelopes_handler(
         .await?);
     }
 
+    let blob_commitment_submission = parse_optional_blob_commitment_submission(
+        payload.blob_ciphertext_sha256_hex.as_deref(),
+        None,
+        payload.revision,
+        payload.commitment_signature_algorithm.as_deref(),
+        payload.commitment_authority_seq,
+        payload.commitment_signer_root_generation,
+        payload.commitment_signer_roster_seq,
+        payload.commitment_signature_b64.as_deref(),
+        payload.commitment_pq_signature_b64.as_deref(),
+        true,
+        state.config.require_blob_commitments,
+        &claims.user_id,
+        pop_ref,
+        &workspace_id,
+        &resource_id,
+    )?;
+
     let resource = OpaqueResourceRecord {
         workspace_id: workspace_id.clone(),
         resource_id: resource_id.clone(),
@@ -5272,6 +5771,17 @@ async fn create_resource_envelopes_handler(
         wkek_epoch_status: WkekEpochStatus::Active,
         wkek_stale_reason: None,
         wkek_stale_since: None,
+        current_blob_sha256: None,
+        prev_blob_sha256: None,
+        current_revision: 1,
+        commitment_authority_seq: None,
+        commitment_signer_user_id: None,
+        commitment_signer_root_generation: None,
+        commitment_signer_roster_seq: None,
+        commitment_signer_device_id: None,
+        commitment_signature_algorithm: None,
+        commitment_signature: None,
+        commitment_pq_signature: None,
     };
 
     if let Some(raw_wrapped_dek) = payload.workspace_wrapped_dek {
@@ -5310,32 +5820,39 @@ async fn create_resource_envelopes_handler(
         }
         let (created_resource, persisted_dek) = state
             .key_vault
-            .create_resource_with_workspace_wrapped_dek(
+            .create_resource_with_workspace_wrapped_dek_and_commitment(
                 resource,
                 parsed_dek,
                 state.config.require_pq_hybrid_kem,
                 state.config.enforce_stale_wkek_on_revocation,
+                blob_commitment_submission,
+                state.config.require_blob_commitments,
             )
             .await?;
 
+        let blob_comm_wire = OptionalBlobCommitmentWireFields::from_record(
+            created_resource.blob_commitment()?.as_ref(),
+        );
+        let mut audit_meta = json!({
+            "key_mode": "workspace_wrapped_dek",
+            "key_version": created_resource.current_key_version,
+            "wk_version": persisted_dek.wk_version,
+            "workspace_wrapped_dek_id": persisted_dek.wrapped_dek_id,
+            "stored_envelopes": 0,
+            "matched_rule_ids": matched_rule_ids,
+            "client_ip": client_ip.map(|ip| ip.to_string()),
+        });
+        enrich_audit_with_blob_commitment(&mut audit_meta, &blob_comm_wire);
+
         state
-            .audit_store
-            .append_audit_event(
+            .record_audit_event(
                 NewAuditEvent::new(
                     now,
                     claims.user_id,
                     "key_wrap_create",
                     "allow",
                     "CREATED",
-                    json!({
-                        "key_mode": "workspace_wrapped_dek",
-                        "key_version": created_resource.current_key_version,
-                        "wk_version": persisted_dek.wk_version,
-                        "workspace_wrapped_dek_id": persisted_dek.wrapped_dek_id,
-                        "stored_envelopes": 0,
-                        "matched_rule_ids": matched_rule_ids,
-                        "client_ip": client_ip.map(|ip| ip.to_string()),
-                    }),
+                    audit_meta,
                 )
                 .with_device(Some(caller_device.device_id))
                 .with_workspace(Some(workspace_id))
@@ -5357,6 +5874,17 @@ async fn create_resource_envelopes_handler(
                 workspace_wrapped_dek_id: Some(persisted_dek.wrapped_dek_id),
                 wk_version: Some(persisted_dek.wk_version),
                 wkek_commitment: None,
+                current_blob_sha256_hex: blob_comm_wire.current_blob_sha256_hex,
+                prev_blob_sha256_hex: blob_comm_wire.prev_blob_sha256_hex,
+                current_revision: blob_comm_wire.current_revision,
+                commitment_signature_algorithm: blob_comm_wire.commitment_signature_algorithm,
+                commitment_authority_seq: blob_comm_wire.commitment_authority_seq,
+                commitment_signer_user_id: blob_comm_wire.commitment_signer_user_id,
+                commitment_signer_root_generation: blob_comm_wire.commitment_signer_root_generation,
+                commitment_signer_roster_seq: blob_comm_wire.commitment_signer_roster_seq,
+                commitment_signer_device_id: blob_comm_wire.commitment_signer_device_id,
+                commitment_signature_b64: blob_comm_wire.commitment_signature_b64,
+                commitment_pq_signature_b64: blob_comm_wire.commitment_pq_signature_b64,
                 created_at: created_resource.created_at,
             }),
         ));
@@ -5376,7 +5904,7 @@ async fn create_resource_envelopes_handler(
         .transpose()?;
 
     // For manifest targets, active account status and active workspace-level membership are
-    // validated atomically inside `create_resource_with_envelopes_and_commitment` under the
+    // validated atomically inside `create_resource_with_envelopes_and_blob_commitment` under the
     // ADR-005 §3.4.1 Level 1 -> Level 2 -> Level 3b -> Level 4 -> Level 5 lock hierarchy (H-2).
     let envelopes = parse_and_verify_envelope_batch(
         &state,
@@ -5391,11 +5919,13 @@ async fn create_resource_envelopes_handler(
     .await?;
     let (created_resource, persisted_envelopes, persisted_commitment) = state
         .key_vault
-        .create_resource_with_envelopes_and_commitment(
+        .create_resource_with_envelopes_and_blob_commitment(
             resource,
             envelopes,
             commitment_submission,
             state.config.require_signed_rosters,
+            blob_commitment_submission,
+            state.config.require_blob_commitments,
         )
         .await?;
     let envelope_ids: Vec<Uuid> = persisted_envelopes.iter().map(|e| e.envelope_id).collect();
@@ -5404,6 +5934,8 @@ async fn create_resource_envelopes_handler(
         .as_ref()
         .map(WkekEpochCommitmentDto::from_record)
         .transpose()?;
+    let blob_comm_wire =
+        OptionalBlobCommitmentWireFields::from_record(created_resource.blob_commitment()?.as_ref());
 
     let mut audit_meta = json!({
         "key_mode": "device_envelopes",
@@ -5418,10 +5950,10 @@ async fn create_resource_envelopes_handler(
             serde_json::Value::String(comm.commitment_hash_hex.clone()),
         );
     }
+    enrich_audit_with_blob_commitment(&mut audit_meta, &blob_comm_wire);
 
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 claims.user_id,
@@ -5450,9 +5982,619 @@ async fn create_resource_envelopes_handler(
             workspace_wrapped_dek_id: None,
             wk_version: None,
             wkek_commitment: commitment_dto,
+            current_blob_sha256_hex: blob_comm_wire.current_blob_sha256_hex,
+            prev_blob_sha256_hex: blob_comm_wire.prev_blob_sha256_hex,
+            current_revision: blob_comm_wire.current_revision,
+            commitment_signature_algorithm: blob_comm_wire.commitment_signature_algorithm,
+            commitment_authority_seq: blob_comm_wire.commitment_authority_seq,
+            commitment_signer_user_id: blob_comm_wire.commitment_signer_user_id,
+            commitment_signer_root_generation: blob_comm_wire.commitment_signer_root_generation,
+            commitment_signer_roster_seq: blob_comm_wire.commitment_signer_roster_seq,
+            commitment_signer_device_id: blob_comm_wire.commitment_signer_device_id,
+            commitment_signature_b64: blob_comm_wire.commitment_signature_b64,
+            commitment_pq_signature_b64: blob_comm_wire.commitment_pq_signature_b64,
             created_at: created_resource.created_at,
         }),
     ))
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn parse_optional_blob_commitment_submission(
+    raw_sha256_hex: Option<&str>,
+    expected_revision: Option<u64>,
+    revision: Option<u64>,
+    raw_sig_alg: Option<&str>,
+    authority_seq: Option<u64>,
+    signer_root_generation: Option<u64>,
+    signer_roster_seq: Option<u64>,
+    raw_signature_b64: Option<&str>,
+    raw_pq_signature_b64: Option<&str>,
+    is_create: bool,
+    require_blob_commitments: bool,
+    caller_user_id: &UserId,
+    pop_ref: Option<&VerifiedDevicePop>,
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+) -> Result<Option<BlobCommitmentSubmission>, ServerError> {
+    let any_present = raw_sha256_hex.is_some()
+        || expected_revision.is_some()
+        || revision.is_some()
+        || raw_sig_alg.is_some()
+        || authority_seq.is_some()
+        || signer_root_generation.is_some()
+        || signer_roster_seq.is_some()
+        || raw_signature_b64.is_some()
+        || raw_pq_signature_b64.is_some();
+
+    if !any_present {
+        if require_blob_commitments {
+            return Err(ServerError::Conflict {
+                code: "BLOB_COMMITMENT_REQUIRED",
+                message:
+                    "VEIL_REQUIRE_BLOB_COMMITMENTS=true requires a signed BlobFreshnessCommitment"
+                        .to_owned(),
+            });
+        }
+        tracing::info!(
+            event = "legacy_commitment_absent",
+            workspace_id = %workspace_id,
+            resource_id = %resource_id,
+            user_id = %caller_user_id,
+            is_create,
+            "processing request without BlobFreshnessCommitment (VEIL_REQUIRE_BLOB_COMMITMENTS=false)"
+        );
+        return Ok(None);
+    }
+
+    let pop = pop_ref.ok_or(ServerError::DpopProofMissing)?;
+    if pop.device.status != DeviceKeyStatus::Active {
+        return Err(ServerError::DpopDeviceRevoked);
+    }
+
+    let sha_hex = raw_sha256_hex.ok_or_else(|| ServerError::BadRequest {
+        code: "BLOB_COMMITMENT_INVALID",
+        message: "blob ciphertext sha256 hex is required when submitting a BlobFreshnessCommitment"
+            .to_owned(),
+    })?;
+    let rev = revision.ok_or_else(|| ServerError::BadRequest {
+        code: "BLOB_COMMITMENT_INVALID",
+        message: "revision is required when submitting a BlobFreshnessCommitment".to_owned(),
+    })?;
+    if is_create && rev != 1 {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "initial resource create BlobFreshnessCommitment must specify revision = 1"
+                .to_owned(),
+        });
+    }
+    if rev == 0 || i64::try_from(rev).is_err() {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "revision must be >= 1 and fit in 64-bit signed integer".to_owned(),
+        });
+    }
+    if let Some(exp_rev) = expected_revision
+        && (exp_rev == 0 || i64::try_from(exp_rev).is_err())
+    {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message:
+                "expected_revision must be >= 1 and fit in 64-bit signed integer when provided"
+                    .to_owned(),
+        });
+    }
+    let auth_seq = authority_seq.ok_or_else(|| ServerError::BadRequest {
+        code: "BLOB_COMMITMENT_INVALID",
+        message: "commitment_authority_seq is required when submitting a BlobFreshnessCommitment"
+            .to_owned(),
+    })?;
+    let root_gen = signer_root_generation.ok_or_else(|| ServerError::BadRequest {
+        code: "BLOB_COMMITMENT_INVALID",
+        message: "commitment_signer_root_generation is required when submitting a BlobFreshnessCommitment".to_owned(),
+    })?;
+    let roster_seq = signer_roster_seq.ok_or_else(|| ServerError::BadRequest {
+        code: "BLOB_COMMITMENT_INVALID",
+        message:
+            "commitment_signer_roster_seq is required when submitting a BlobFreshnessCommitment"
+                .to_owned(),
+    })?;
+    let sig_b64 = raw_signature_b64.ok_or_else(|| ServerError::BadRequest {
+        code: "BLOB_COMMITMENT_INVALID",
+        message: "commitment_signature_b64 is required when submitting a BlobFreshnessCommitment"
+            .to_owned(),
+    })?;
+    if auth_seq == 0
+        || i64::try_from(auth_seq).is_err()
+        || root_gen == 0
+        || i64::try_from(root_gen).is_err()
+        || roster_seq == 0
+        || i64::try_from(roster_seq).is_err()
+    {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "commitment_authority_seq, commitment_signer_root_generation, and commitment_signer_roster_seq must all be >= 1 and fit in 64-bit signed integer".to_owned(),
+        });
+    }
+
+    let blob_sha256 = decode_blob_sha256_hex(sha_hex, "blob_ciphertext_sha256_hex")?;
+    let (signature_algorithm, pq_signature) = parse_blob_commitment_algorithm(
+        raw_sig_alg.unwrap_or(SigningAlgorithm::Ed25519.as_str()),
+        raw_pq_signature_b64,
+    )?;
+    let signature = decode_blob_commitment_signature_b64(sig_b64)?;
+
+    Ok(Some(BlobCommitmentSubmission {
+        expected_revision,
+        revision: rev,
+        blob_sha256,
+        authority_seq: auth_seq,
+        signer_user_id: caller_user_id.clone(),
+        signer_root_generation: root_gen,
+        signer_roster_seq: roster_seq,
+        signer_device_id: pop.device.device_id.clone(),
+        signature_algorithm,
+        signature,
+        pq_signature,
+    }))
+}
+
+fn enrich_audit_with_blob_commitment(
+    audit_meta: &mut serde_json::Value,
+    wire: &OptionalBlobCommitmentWireFields,
+) {
+    if let (Some(rev), Some(sha), Some(auth_seq), Some(obj)) = (
+        wire.current_revision,
+        wire.current_blob_sha256_hex.as_ref(),
+        wire.commitment_authority_seq,
+        audit_meta.as_object_mut(),
+    ) {
+        obj.insert("current_revision".to_owned(), serde_json::Value::from(rev));
+        obj.insert(
+            "current_blob_sha256_hex".to_owned(),
+            serde_json::Value::String(sha.clone()),
+        );
+        obj.insert(
+            "commitment_authority_seq".to_owned(),
+            serde_json::Value::from(auth_seq),
+        );
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn commit_resource_blob_handler(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Extension(step_up): Extension<StepUpClaims>,
+    verified_pop: Option<Extension<VerifiedDevicePop>>,
+    observed_ip: ObservedClientIp,
+    Path((raw_workspace_id, raw_resource_id)): Path<(String, String)>,
+    Json(payload): Json<CommitResourceBlobRequest>,
+) -> Result<Json<CommitResourceBlobResponse>, ServerError> {
+    let has_any_commitment = payload.new_blob_sha256_hex.is_some()
+        || payload.new_revision.is_some()
+        || payload.commitment_signature_algorithm.is_some()
+        || payload.commitment_authority_seq.is_some()
+        || payload.commitment_signer_root_generation.is_some()
+        || payload.commitment_signer_roster_seq.is_some()
+        || payload.commitment_signature_b64.is_some()
+        || payload.commitment_pq_signature_b64.is_some();
+
+    let pop_opt: Option<VerifiedDevicePop> = if has_any_commitment {
+        // ADR-005 §3.5.2: mandatory per-request Ed25519 DPoP proof (unconditional even while
+        // VEIL_REQUIRE_DEVICE_POP=false) binding the commitment signer strictly to the active caller device.
+        let pop = verified_pop.ok_or(ServerError::DpopProofMissing)?.0;
+        if pop.device.status != DeviceKeyStatus::Active {
+            return Err(ServerError::DpopDeviceRevoked);
+        }
+        Some(pop)
+    } else {
+        // Rolling-compatibility unsigned legacy CAS mode (strictly gated by 5 conditions):
+        // Condition 1 & 2: both require_blob_commitments and require_signed_rosters MUST be false.
+        if state.config.require_blob_commitments || state.config.require_signed_rosters {
+            return Err(ServerError::Conflict {
+                code: "BLOB_COMMITMENT_REQUIRED",
+                message: "signed BlobFreshnessCommitment is required for resource blob updates"
+                    .to_owned(),
+            });
+        }
+        if let Some(Extension(pop)) = verified_pop {
+            if pop.device.status != DeviceKeyStatus::Active {
+                return Err(ServerError::DpopDeviceRevoked);
+            }
+            Some(pop)
+        } else {
+            if state.config.require_device_pop {
+                return Err(ServerError::DpopProofMissing);
+            }
+            None
+        }
+    };
+    let pop_device = pop_opt.as_ref().map(|p| &p.device);
+
+    let client_ip = observed_ip.abac_client_ip();
+    let workspace_id = WorkspaceId::new(raw_workspace_id)?;
+    let resource_id = ResourceId::new(raw_resource_id)?;
+    let is_manifest = is_workspace_manifest_resource_id(resource_id.as_str());
+    let scope = manifest_or_resource_scope(&workspace_id, &resource_id, is_manifest);
+    let now = state.clock.now();
+
+    let maybe_resource = state
+        .key_vault
+        .find_opaque_resource(&workspace_id, &resource_id)
+        .await?;
+    let resource_tags = maybe_resource
+        .as_ref()
+        .map_or_else(Vec::new, |r| r.classification_tags.clone());
+
+    let matched_rule_ids = if is_manifest {
+        // Workspace manifest same-key CAS: allow workspace-level Editor/Admin/Owner via
+        // KeyWrapCreate, falling back to WorkspaceManage ONLY when KeyWrapCreate was denied
+        // solely due to an ABAC allowlist (`ABAC_POLICY_NOT_SATISFIED`) — strictly rejecting
+        // Viewers, resource-only guests, VIEW_ONLY_CONSTRAINT, and explicit ABAC Deny rules.
+        let policy_inputs = load_request_policy_inputs(
+            &state,
+            &claims,
+            &step_up,
+            client_ip,
+            pop_device,
+            &scope,
+            resource_tags,
+            now,
+        )
+        .await?;
+        match evaluate_policy(
+            &policy_inputs.principal,
+            &policy_inputs.context,
+            PolicyAction::KeyWrapCreate,
+            &scope,
+            &policy_inputs.role_assignments,
+            &policy_inputs.abac_rules,
+        ) {
+            PolicyDecision::Allow {
+                capabilities,
+                matched_rule_ids,
+            } => {
+                if capabilities.access_mode == AccessMode::ViewOnly {
+                    return Err(audit_policy_denial(
+                        &state,
+                        &claims,
+                        pop_device,
+                        &scope,
+                        PolicyAction::KeyWrapCreate,
+                        "VIEW_ONLY_CONSTRAINT",
+                        &matched_rule_ids,
+                        client_ip,
+                        now,
+                    )
+                    .await?);
+                }
+                matched_rule_ids
+            }
+            PolicyDecision::Deny {
+                reason: "ABAC_POLICY_NOT_SATISFIED",
+                ..
+            } => match evaluate_policy(
+                &policy_inputs.principal,
+                &policy_inputs.context,
+                PolicyAction::WorkspaceManage,
+                &scope,
+                &policy_inputs.role_assignments,
+                &policy_inputs.abac_rules,
+            ) {
+                PolicyDecision::Allow {
+                    capabilities,
+                    matched_rule_ids,
+                } => {
+                    if capabilities.access_mode == AccessMode::ViewOnly {
+                        return Err(audit_policy_denial(
+                            &state,
+                            &claims,
+                            pop_device,
+                            &scope,
+                            PolicyAction::WorkspaceManage,
+                            "VIEW_ONLY_CONSTRAINT",
+                            &matched_rule_ids,
+                            client_ip,
+                            now,
+                        )
+                        .await?);
+                    }
+                    matched_rule_ids
+                }
+                PolicyDecision::Deny {
+                    reason,
+                    matched_rule_ids,
+                } => {
+                    return Err(audit_policy_denial(
+                        &state,
+                        &claims,
+                        pop_device,
+                        &scope,
+                        PolicyAction::WorkspaceManage,
+                        reason,
+                        &matched_rule_ids,
+                        client_ip,
+                        now,
+                    )
+                    .await?);
+                }
+            },
+            PolicyDecision::Deny {
+                reason,
+                matched_rule_ids,
+            } => {
+                return Err(audit_policy_denial(
+                    &state,
+                    &claims,
+                    pop_device,
+                    &scope,
+                    PolicyAction::KeyWrapCreate,
+                    reason,
+                    &matched_rule_ids,
+                    client_ip,
+                    now,
+                )
+                .await?);
+            }
+        }
+    } else {
+        let (_, matched) = enforce_policy_allow(
+            &state,
+            &claims,
+            &step_up,
+            client_ip,
+            pop_device,
+            PolicyAction::KeyUnwrapEdit,
+            &scope,
+            resource_tags,
+            now,
+        )
+        .await?;
+        matched
+    };
+
+    let expected_blob_id = parse_blob_id(payload.expected_blob_id, "expected_blob_id")?;
+    ensure_nonzero_key_version(payload.expected_key_version, "expected_key_version")?;
+    let new_blob_id = parse_blob_id(payload.new_blob_id, "new_blob_id")?;
+
+    if !has_any_commitment {
+        if payload.expected_blob_sha256_hex.is_some() || payload.expected_revision.is_some() {
+            return Err(ServerError::Conflict {
+                code: "COMMITMENT_CONFLICT",
+                message: "unsigned legacy CAS cannot assert expected_blob_sha256_hex or expected_revision".to_owned(),
+            });
+        }
+        let updated = state
+            .key_vault
+            .commit_resource_blob_legacy_unsigned(CommitResourceBlobLegacyCasInput {
+                workspace_id: workspace_id.clone(),
+                resource_id: resource_id.clone(),
+                expected_blob_id,
+                expected_key_version: payload.expected_key_version,
+                new_blob_id,
+                now,
+            })
+            .await?;
+
+        state
+            .record_audit_event(
+                NewAuditEvent::new(
+                    now,
+                    claims.user_id,
+                    "resource_blob_commitment_commit",
+                    "allow",
+                    "COMMITTED_LEGACY_UNSIGNED",
+                    json!({
+                        "is_manifest": is_manifest,
+                        "legacy_unsigned_cas": true,
+                        "key_version": updated.current_key_version,
+                        "current_blob_id": updated.current_blob_id.as_str(),
+                        "matched_rule_ids": matched_rule_ids,
+                        "client_ip": client_ip.map(|ip| ip.to_string()),
+                    }),
+                )
+                .with_device(pop_opt.map(|p| p.device.device_id))
+                .with_workspace(Some(workspace_id))
+                .with_resource(Some(resource_id)),
+            )
+            .await?;
+
+        return Ok(Json(CommitResourceBlobResponse {
+            workspace_id: updated.workspace_id.as_str().to_owned(),
+            resource_id: updated.resource_id.as_str().to_owned(),
+            current_blob_id: updated.current_blob_id.as_str().to_owned(),
+            current_key_version: updated.current_key_version,
+            current_revision: None,
+            current_blob_sha256_hex: None,
+            prev_blob_sha256_hex: None,
+            commitment_signature_algorithm: None,
+            commitment_authority_seq: None,
+            commitment_signer_user_id: None,
+            commitment_signer_root_generation: None,
+            commitment_signer_roster_seq: None,
+            commitment_signer_device_id: None,
+            commitment_signature_b64: None,
+            commitment_pq_signature_b64: None,
+            updated_at: updated.updated_at,
+        }));
+    }
+
+    let pop = pop_opt.ok_or(ServerError::DpopProofMissing)?;
+    let expected_blob_sha256 = payload
+        .expected_blob_sha256_hex
+        .as_deref()
+        .map(|h| decode_blob_sha256_hex(h, "expected_blob_sha256_hex"))
+        .transpose()?;
+    if let Some(exp_rev) = payload.expected_revision
+        && (exp_rev == 0 || i64::try_from(exp_rev).is_err())
+    {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message:
+                "expected_revision must be >= 1 and fit in 64-bit signed integer when provided"
+                    .to_owned(),
+        });
+    }
+    let raw_new_sha =
+        payload
+            .new_blob_sha256_hex
+            .as_deref()
+            .ok_or_else(|| ServerError::BadRequest {
+                code: "BLOB_COMMITMENT_INVALID",
+                message:
+                    "new_blob_sha256_hex is required when submitting a BlobFreshnessCommitment"
+                        .to_owned(),
+            })?;
+    let new_blob_sha256 = decode_blob_sha256_hex(raw_new_sha, "new_blob_sha256_hex")?;
+    let new_revision = payload
+        .new_revision
+        .ok_or_else(|| ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "new_revision is required when submitting a BlobFreshnessCommitment"
+                .to_owned(),
+        })?;
+    let commitment_authority_seq =
+        payload
+            .commitment_authority_seq
+            .ok_or_else(|| ServerError::BadRequest {
+                code: "BLOB_COMMITMENT_INVALID",
+                message:
+                    "commitment_authority_seq is required when submitting a BlobFreshnessCommitment"
+                        .to_owned(),
+            })?;
+    let commitment_signer_root_generation =
+        payload
+            .commitment_signer_root_generation
+            .ok_or_else(|| ServerError::BadRequest {
+                code: "BLOB_COMMITMENT_INVALID",
+                message: "commitment_signer_root_generation is required when submitting a BlobFreshnessCommitment".to_owned(),
+            })?;
+    let commitment_signer_roster_seq =
+        payload
+            .commitment_signer_roster_seq
+            .ok_or_else(|| {
+                ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message:
+                "commitment_signer_roster_seq is required when submitting a BlobFreshnessCommitment"
+                    .to_owned(),
+        }
+            })?;
+    let raw_signature_b64 =
+        payload
+            .commitment_signature_b64
+            .as_deref()
+            .ok_or_else(|| ServerError::BadRequest {
+                code: "BLOB_COMMITMENT_INVALID",
+                message:
+                    "commitment_signature_b64 is required when submitting a BlobFreshnessCommitment"
+                        .to_owned(),
+            })?;
+    if new_revision == 0
+        || i64::try_from(new_revision).is_err()
+        || commitment_authority_seq == 0
+        || i64::try_from(commitment_authority_seq).is_err()
+        || commitment_signer_root_generation == 0
+        || i64::try_from(commitment_signer_root_generation).is_err()
+        || commitment_signer_roster_seq == 0
+        || i64::try_from(commitment_signer_roster_seq).is_err()
+    {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "new_revision, commitment_authority_seq, commitment_signer_root_generation, and commitment_signer_roster_seq must all be >= 1 and fit in 64-bit signed integer".to_owned(),
+        });
+    }
+    let raw_sig_alg = payload
+        .commitment_signature_algorithm
+        .as_deref()
+        .unwrap_or("ed25519");
+    let (signature_algorithm, pq_signature) = parse_blob_commitment_algorithm(
+        raw_sig_alg,
+        payload.commitment_pq_signature_b64.as_deref(),
+    )?;
+    let signature = decode_blob_commitment_signature_b64(raw_signature_b64)?;
+
+    let updated = state
+        .key_vault
+        .commit_resource_blob(CommitResourceBlobInput {
+            workspace_id: workspace_id.clone(),
+            resource_id: resource_id.clone(),
+            expected_blob_id,
+            expected_key_version: payload.expected_key_version,
+            expected_blob_sha256,
+            expected_revision: payload.expected_revision,
+            new_blob_id,
+            new_blob_sha256,
+            new_revision,
+            authority_seq: commitment_authority_seq,
+            signer_user_id: claims.user_id.clone(),
+            signer_root_generation: commitment_signer_root_generation,
+            signer_roster_seq: commitment_signer_roster_seq,
+            signer_device_id: pop.device.device_id.clone(),
+            signature_algorithm,
+            signature,
+            pq_signature,
+            now,
+        })
+        .await?;
+
+    let comm = updated.blob_commitment()?.ok_or_else(|| {
+        ServerError::Internal("commit_resource_blob returned uncommitted resource".to_owned())
+    })?;
+    let current_blob_sha256_hex = hex::encode(comm.current_blob_sha256);
+    let prev_blob_sha256_hex = hex::encode(comm.prev_blob_sha256);
+    let commitment_signature_b64 = BASE64_STANDARD.encode(comm.signature);
+    let commitment_pq_signature_b64 = comm
+        .pq_signature
+        .as_deref()
+        .map(|pq| BASE64_STANDARD.encode(pq));
+
+    state
+        .record_audit_event(
+            NewAuditEvent::new(
+                now,
+                claims.user_id,
+                "resource_blob_commitment_commit",
+                "allow",
+                "COMMITTED",
+                json!({
+                    "is_manifest": is_manifest,
+                    "key_version": updated.current_key_version,
+                    "current_revision": comm.current_revision,
+                    "current_blob_id": updated.current_blob_id.as_str(),
+                    "current_blob_sha256_hex": current_blob_sha256_hex,
+                    "prev_blob_sha256_hex": prev_blob_sha256_hex,
+                    "commitment_authority_seq": comm.authority_seq,
+                    "commitment_signer_root_generation": comm.signer_root_generation,
+                    "commitment_signer_roster_seq": comm.signer_roster_seq,
+                    "matched_rule_ids": matched_rule_ids,
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
+            )
+            .with_device(Some(pop.device.device_id))
+            .with_workspace(Some(workspace_id))
+            .with_resource(Some(resource_id)),
+        )
+        .await?;
+
+    Ok(Json(CommitResourceBlobResponse {
+        workspace_id: updated.workspace_id.as_str().to_owned(),
+        resource_id: updated.resource_id.as_str().to_owned(),
+        current_blob_id: updated.current_blob_id.as_str().to_owned(),
+        current_key_version: updated.current_key_version,
+        current_revision: Some(comm.current_revision),
+        current_blob_sha256_hex: Some(current_blob_sha256_hex),
+        prev_blob_sha256_hex: Some(prev_blob_sha256_hex),
+        commitment_signature_algorithm: Some(comm.signature_algorithm.as_str().to_owned()),
+        commitment_authority_seq: Some(comm.authority_seq),
+        commitment_signer_user_id: Some(comm.signer_user_id.as_str().to_owned()),
+        commitment_signer_root_generation: Some(comm.signer_root_generation),
+        commitment_signer_roster_seq: Some(comm.signer_roster_seq),
+        commitment_signer_device_id: Some(comm.signer_device_id.as_str().to_owned()),
+        commitment_signature_b64: Some(commitment_signature_b64),
+        commitment_pq_signature_b64,
+        updated_at: updated.updated_at,
+    }))
 }
 
 fn manifest_or_resource_scope(
@@ -5557,8 +6699,7 @@ async fn share_resource_envelopes_handler(
     let shared_envelopes = u64::try_from(envelope_ids.len()).unwrap_or(u64::MAX);
 
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 claims.user_id,
@@ -5754,6 +6895,24 @@ async fn rotate_keys_handler(
         .await?);
     }
 
+    let blob_commitment_submission = parse_optional_blob_commitment_submission(
+        payload.new_blob_ciphertext_sha256_hex.as_deref(),
+        payload.expected_revision,
+        payload.new_revision,
+        payload.commitment_signature_algorithm.as_deref(),
+        payload.commitment_authority_seq,
+        payload.commitment_signer_root_generation,
+        payload.commitment_signer_roster_seq,
+        payload.commitment_signature_b64.as_deref(),
+        payload.commitment_pq_signature_b64.as_deref(),
+        false,
+        state.config.require_blob_commitments,
+        &claims.user_id,
+        pop_ref,
+        &workspace_id,
+        &resource_id,
+    )?;
+
     let strict_pq = state.config.require_pq_hybrid_kem || payload.require_pq;
     let (result, persisted_commitment, key_mode) = if let Some(raw_wrapped_dek) =
         payload.workspace_wrapped_dek
@@ -5793,7 +6952,7 @@ async fn rotate_keys_handler(
         }
         let rotated = match state
             .key_vault
-            .rotate_resource_workspace_wrapped_dek(
+            .rotate_resource_workspace_wrapped_dek_and_commitment(
                 &workspace_id,
                 &resource_id,
                 new_blob_id,
@@ -5803,6 +6962,8 @@ async fn rotate_keys_handler(
                 strict_pq,
                 state.config.enforce_stale_wkek_on_revocation,
                 parsed_dek,
+                blob_commitment_submission,
+                state.config.require_blob_commitments,
                 now,
             )
             .await
@@ -5846,7 +7007,7 @@ async fn rotate_keys_handler(
         // (`409 CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION`), hybrid-wrap enforcement
         // (`400 PQ_HYBRID_KEM_REQUIRED`), and 100% roster completeness
         // (`409 ROTATION_ROSTER_INCOMPLETE`) are validated atomically inside
-        // `rotate_resource_keys_with_commitment` under L1 -> L2 -> L3b -> L4 -> L5.
+        // `rotate_resource_keys_with_blob_commitment` under L1 -> L2 -> L3b -> L4 -> L5.
         let envelopes = parse_and_verify_envelope_batch(
             &state,
             &workspace_id,
@@ -5861,7 +7022,7 @@ async fn rotate_keys_handler(
 
         let (rotated, persisted_comm) = state
             .key_vault
-            .rotate_resource_keys_with_commitment(
+            .rotate_resource_keys_with_blob_commitment(
                 &workspace_id,
                 &resource_id,
                 new_blob_id,
@@ -5871,6 +7032,8 @@ async fn rotate_keys_handler(
                 strict_pq,
                 commitment_submission,
                 state.config.require_signed_rosters,
+                blob_commitment_submission,
+                state.config.require_blob_commitments,
                 now,
             )
             .await?;
@@ -5893,6 +7056,8 @@ async fn rotate_keys_handler(
         .as_ref()
         .map(WkekEpochCommitmentDto::from_record)
         .transpose()?;
+    let blob_comm_wire =
+        OptionalBlobCommitmentWireFields::from_record(result.resource.blob_commitment()?.as_ref());
 
     let mut audit_meta = json!({
         "key_mode": key_mode,
@@ -5912,10 +7077,10 @@ async fn rotate_keys_handler(
             serde_json::Value::String(comm.commitment_hash_hex.clone()),
         );
     }
+    enrich_audit_with_blob_commitment(&mut audit_meta, &blob_comm_wire);
 
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 claims.user_id,
@@ -5941,6 +7106,17 @@ async fn rotate_keys_handler(
         workspace_wrapped_dek_id,
         wk_version,
         wkek_commitment: commitment_dto,
+        current_blob_sha256_hex: blob_comm_wire.current_blob_sha256_hex,
+        prev_blob_sha256_hex: blob_comm_wire.prev_blob_sha256_hex,
+        current_revision: blob_comm_wire.current_revision,
+        commitment_signature_algorithm: blob_comm_wire.commitment_signature_algorithm,
+        commitment_authority_seq: blob_comm_wire.commitment_authority_seq,
+        commitment_signer_user_id: blob_comm_wire.commitment_signer_user_id,
+        commitment_signer_root_generation: blob_comm_wire.commitment_signer_root_generation,
+        commitment_signer_roster_seq: blob_comm_wire.commitment_signer_roster_seq,
+        commitment_signer_device_id: blob_comm_wire.commitment_signer_device_id,
+        commitment_signature_b64: blob_comm_wire.commitment_signature_b64,
+        commitment_pq_signature_b64: blob_comm_wire.commitment_pq_signature_b64,
         updated_at: result.resource.updated_at,
     }))
 }
@@ -6032,8 +7208,7 @@ async fn revoke_resource_envelopes_handler(
 
     let is_manifest = is_workspace_manifest_resource_id(resource_id.as_str());
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 claims.user_id,
@@ -6331,8 +7506,7 @@ async fn register_identity_root_handler(
     let stmt_dto = DeviceRosterStatementDto::from_record(&res.genesis_statement)?;
 
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 claims.user_id,
@@ -6424,8 +7598,7 @@ async fn append_device_roster_handler(
         .map(|d| d.as_str().to_owned());
 
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 claims.user_id,
@@ -6499,8 +7672,7 @@ async fn admin_reset_identity_root_handler(
         .collect();
 
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 actor.user_id,
@@ -6733,8 +7905,7 @@ async fn append_workspace_authority_handler(
         .collect();
 
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 actor.user_id,
@@ -6841,8 +8012,7 @@ async fn publish_wkek_commitment_handler(
     let dto = WkekEpochCommitmentDto::from_record(&persisted)?;
 
     state
-        .audit_store
-        .append_audit_event(
+        .record_audit_event(
             NewAuditEvent::new(
                 now,
                 actor.user_id,

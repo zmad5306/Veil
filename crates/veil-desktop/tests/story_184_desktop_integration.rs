@@ -2119,10 +2119,10 @@ async fn t10_path_b_open_document_session_stale_revoked_signer_valid_and_forged_
     let crypto_ws = core_ws.to_crypto_id().unwrap();
     nc.mount_workspace(&storage_ws).await.unwrap();
     let manifest_addr = BlobAddress::new(
-        storage_ws,
+        storage_ws.clone(),
         veil_storage::BlobId::new(&manifest_resp.current_blob_id).unwrap(),
     );
-    let (raw_manifest, manifest_meta) = nc
+    let (raw_manifest, _manifest_meta) = nc
         .get_blob(&manifest_addr)
         .await
         .unwrap()
@@ -2137,8 +2137,13 @@ async fn t10_path_b_open_document_session_stale_revoked_signer_valid_and_forged_
             veil_cli::envelope_codec::WORKSPACE_MANIFEST_AAD_CONTEXT,
         )
         .unwrap();
-    // Forge/strip `key_chain` so continuity back to pinned v1 is broken!
+    // Forge/strip `key_chain` so continuity back to pinned v1 is broken, and commit it with a
+    // valid Story 4 `BlobFreshnessCommitment` so blob freshness passes and Story 3 Path B's
+    // `key_chain` continuity check catches the forgery with `WKEK_COMMITMENT_INVALID`!
     manifest.key_chain.clear();
+    let effective_ts = h.clock.now().max(manifest.created_at);
+    manifest.bump_revision(effective_ts).unwrap();
+    let forged_rev = manifest.revision;
     let forged_manifest_bytes = EncryptedWorkspaceManifest::seal(
         &crypto_ws,
         &manifest,
@@ -2149,13 +2154,86 @@ async fn t10_path_b_open_document_session_stale_revoked_signer_valid_and_forged_
     .unwrap()
     .to_bytes()
     .unwrap();
+    let forged_blob_name = veil_crypto::OpaqueBlobName::random();
+    let forged_manifest_addr = BlobAddress::new(
+        storage_ws,
+        veil_storage::BlobId::new(forged_blob_name.as_str()).unwrap(),
+    );
     nc.put_blob_atomic(
-        &manifest_addr,
-        BlobStream::from_bytes(forged_manifest_bytes),
-        WriteCondition::IfMatch(manifest_meta.version),
+        &forged_manifest_addr,
+        BlobStream::from_bytes(forged_manifest_bytes.clone()),
+        WriteCondition::IfNotExists,
     )
     .await
     .unwrap();
+    h.advance_totp();
+    let step_a = api_a
+        .totp_verify(
+            &sess_a.access_token,
+            &SecretText::new(h.totp_code(&alice.totp_secret)),
+        )
+        .await
+        .unwrap();
+    let auth_chain = api_a
+        .get_workspace_authority(&sess_a.access_token, &core_ws, None)
+        .await
+        .unwrap();
+    let latest_auth_seq = auth_chain.statements.last().unwrap().authority_seq;
+    let alice_dev_id = DeviceId::new(&alice.device_id).unwrap();
+    let roster_resp = api_a
+        .get_all_user_device_public_keys_with_roster(
+            &sess_a.access_token,
+            Some(&step_a.step_up_token),
+            &UserId::new(&alice.user_id).unwrap(),
+            Some(&core_ws),
+            None,
+            Some(&alice_dev_id),
+            None,
+        )
+        .await
+        .unwrap();
+    let latest_roster = roster_resp.roster_statements.last().unwrap();
+    let prev_sha = if manifest_resp.current_revision.is_some() {
+        veil_cli::sha256_bytes(&raw_manifest)
+    } else {
+        [0u8; 32]
+    };
+    let forged_sha = veil_cli::sha256_bytes(&forged_manifest_bytes);
+    let signed_comm = veil_cli::build_signed_blob_commitment(
+        &kp_a,
+        &core_ws,
+        &veil_core::ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap(),
+        manifest_resp.current_key_version,
+        forged_rev,
+        forged_blob_name.as_str(),
+        forged_sha,
+        prev_sha,
+        &alice.user_id,
+        &DeviceId::new(&alice.device_id).unwrap(),
+        veil_cli::CallerCommitmentSignerCoords {
+            authority_seq: latest_auth_seq,
+            signer_root_generation: latest_roster.root_generation,
+            signer_roster_seq: latest_roster.roster_seq,
+        },
+    )
+    .unwrap();
+    let commit_req = veil_cli::CommitResourceBlobRequestDto::signed(
+        &manifest_resp.current_blob_id,
+        manifest_resp.current_key_version,
+        manifest_resp.current_blob_sha256_hex.clone(),
+        manifest_resp.current_revision,
+        &signed_comm,
+    );
+    api_a
+        .commit_resource_blob(
+            &sess_a.access_token,
+            Some(&step_a.step_up_token),
+            &core_ws,
+            &veil_core::ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap(),
+            &commit_req,
+        )
+        .await
+        .unwrap();
 
     // Opening the document MUST now fail closed with `WKEK_COMMITMENT_INVALID`!
     let err_forged = desktop_alice

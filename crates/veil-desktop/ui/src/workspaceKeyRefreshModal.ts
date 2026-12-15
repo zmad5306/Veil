@@ -16,6 +16,7 @@ import {
   extractStaleRevokedSignerWarning,
   formatDpopError,
   formatStory3SecurityError,
+  formatStory4SecurityError,
   isDpopDeviceRevokedError,
   isDpopError,
   isForbiddenError,
@@ -138,6 +139,10 @@ export function formatFriendlyKeyRefreshError(err: unknown): string {
   const story3Msg = formatStory3SecurityError(err);
   if (story3Msg) {
     return story3Msg;
+  }
+  const story4Msg = formatStory4SecurityError(err);
+  if (story4Msg) {
+    return story4Msg;
   }
   if (isForbiddenError(err)) {
     return "Only workspace owners and admins can refresh workspace encryption keys.";

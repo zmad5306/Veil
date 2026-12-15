@@ -12,6 +12,7 @@
 pub mod capability;
 pub mod client;
 pub mod commands;
+pub mod commitment;
 pub mod envelope_codec;
 pub mod error;
 pub mod identity_pins;
@@ -49,7 +50,9 @@ pub use crate::capability::{
 };
 pub use crate::client::{
     AccountRootIdentitySummaryDto, AccountSummaryDto, AppendDeviceRosterResponseDto,
-    AppendWorkspaceAuthorityResponseDto, CreateExchangeSessionResponseDto,
+    AppendWorkspaceAuthorityResponseDto, AuditCheckpointDto, AuditCheckpointSnapshotResponseDto,
+    AuditLogEntryDto, BlobFreshnessCommitmentInputDto, CommitResourceBlobRequestDto,
+    CommitResourceBlobResponseDto, CreateExchangeSessionResponseDto,
     CreateResourceEnvelopesResponseDto, DEVICE_ID_HEADER, DPOP_HEADER, DeviceKeyDto, DeviceListDto,
     DeviceRevokeDto, DeviceRosterEntryDto, DeviceRosterStatementDto, DeviceRosterStatementInputDto,
     DeviceSelfPopProof, HistoricalSignerRosterResponseDto, IssuedSessionDto,
@@ -66,7 +69,22 @@ pub use crate::client::{
     WorkspaceRoleAssignmentDto, WorkspaceRolesListDto, WorkspaceWrappedDekDto,
     WorkspaceWrappedDekInputDto, WrappedEnvelopeInputDto, WrappedKeyEnvelopeDto,
 };
+pub use crate::commands::admin::{
+    AUDIT_CHECKPOINT_PIN_FILENAME, AUDIT_CHECKPOINT_PIN_SCHEMA_VERSION, AUDIT_HASH_DOMAIN,
+    AuditCheckpointPinFile, AuditCheckpointVerifyOutput, GENESIS_AUDIT_HASH,
+    audit_checkpoint_dto_to_signed, checkpoints_equal_ct, compute_audit_entry_hash,
+    verify_audit_chain_segment, verify_audit_checkpoint_snapshot_against_anchor,
+};
 pub use crate::commands::{CliClock, CommandContext};
+pub use crate::commitment::{
+    CallerCommitmentSignerCoords, ExtractedBlobCommitment, PrefetchedBlobVerificationInputs,
+    VerifiedBlobCommitmentOutcome, build_signed_blob_commitment,
+    extract_and_cross_check_blob_commitment, persist_resource_commitment_pin,
+    prefetch_commitment_verification_inputs, resolve_caller_commitment_signer_coords, sha256_bytes,
+    sha256_hex_lowercase, verify_commit_resource_blob_response, verify_fetched_blob_commitment,
+    verify_fetched_blob_commitment_sync, verify_opened_manifest_commitment,
+    verify_opened_manifest_commitment_sync,
+};
 pub use crate::envelope_codec::{
     DekWrappingMode, PreUnlockedWorkspaceKey, RecipientDevicePublicKey, UnwrappedDocumentDek,
     WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
@@ -76,10 +94,13 @@ pub use crate::envelope_codec::{
     wrap_algorithm_for_recipient, wrap_dek_with_workspace_key_for_server,
 };
 pub use crate::error::{
-    CliError, ERR_DEVICE_PAIRING_SAS_MISMATCH, ERR_DEVICE_ROSTER_EQUIVOCATION,
+    CliError, ERR_AUDIT_ANCHORING_UNAVAILABLE, ERR_AUDIT_ROLLBACK_DETECTED,
+    ERR_BLOB_COMMITMENT_INVALID, ERR_BLOB_COMMITMENT_REQUIRED, ERR_BLOB_ROLLBACK_DETECTED,
+    ERR_COMMITMENT_CONFLICT, ERR_DEVICE_PAIRING_SAS_MISMATCH, ERR_DEVICE_ROSTER_EQUIVOCATION,
     ERR_DEVICE_ROSTER_ROLLBACK, ERR_DEVICE_ROSTER_UNVERIFIED, ERR_IDENTITY_KEY_MISMATCH,
-    ERR_PQ_HYBRID_KEM_REQUIRED, ERR_SIGNED_AUTHORITY_REQUIRED, ERR_WKEK_COMMITMENT_INVALID,
-    ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED, ERR_WORKSPACE_AUTHORITY_INVALID,
+    ERR_MANIFEST_ROLLBACK_DETECTED, ERR_PQ_HYBRID_KEM_REQUIRED, ERR_SIGNED_AUTHORITY_REQUIRED,
+    ERR_WKEK_COMMITMENT_INVALID, ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED,
+    ERR_WORKSPACE_AUTHORITY_INVALID,
 };
 pub use crate::identity_pins::{
     DirectoryDeviceView, IDENTITY_PINS_FILENAME, IDENTITY_PINS_SCHEMA_VERSION, IdentityPin,
@@ -115,7 +136,7 @@ pub use crate::verification_gate::{
     verify_and_unwrap_prefetched_epoch, verify_recipient_devices_against_roster,
 };
 pub use crate::workspace_state::{
-    LocalWorkspaceState, LocalWorkspaceStateV2, WORKSPACE_STATE_VERSION,
+    LocalWorkspaceState, LocalWorkspaceStateV2, ResourceCommitmentPinV2, WORKSPACE_STATE_VERSION,
     WORKSPACE_STATE_VERSION_V1, WORKSPACE_STATE_VERSION_V2, WORKSPACES_SUBDIR,
     WorkspaceSecurityPinV2, WorkspaceStateStore,
 };
@@ -215,7 +236,7 @@ impl fmt::Debug for CliStorageConfig {
 )]
 pub struct Cli {
     /// Base URL of the Veil Orchestration Server.
-    #[arg(long, env = "VEIL_SERVER_URL", global = true)]
+    #[arg(long, alias = "server", env = "VEIL_SERVER_URL", global = true)]
     pub server_url: Option<String>,
 
     /// Directory for storing owner-only CLI session state and encrypted device keystores.
@@ -342,8 +363,108 @@ pub enum Commands {
     /// Client-side re-wrap a document or workspace key for another authorized user's active device key(s).
     Share(ShareArgs),
 
+    /// Administrative audit-log checkpoint verification and pinning commands (ADR-005 §3.5.4).
+    Admin(AdminArgs),
+
     /// Display configured endpoints and supported cryptographic suites.
     Status,
+}
+
+/// Arguments for `veil admin`.
+#[derive(Debug, Args)]
+pub struct AdminArgs {
+    /// Administrative subcommand to execute.
+    #[command(subcommand)]
+    pub command: AdminCommand,
+}
+
+/// Subcommands under `veil admin`.
+#[derive(Debug, Subcommand)]
+pub enum AdminCommand {
+    /// Verify or locally pin server audit-log checkpoints (ADR-005 §3.5.4).
+    AuditCheckpoint(AdminAuditCheckpointArgs),
+
+    /// Shorthand alias for `veil admin audit-checkpoint verify` (ADR-005 §3.5.4).
+    #[command(name = "audit-verify")]
+    AuditVerify(AdminAuditCheckpointVerifyArgs),
+}
+
+/// Arguments for `veil admin audit-checkpoint`.
+#[derive(Debug, Args)]
+pub struct AdminAuditCheckpointArgs {
+    /// Audit checkpoint verification or pinning action.
+    #[command(subcommand)]
+    pub command: AdminAuditCheckpointCommand,
+}
+
+/// Subcommands under `veil admin audit-checkpoint`.
+#[derive(Debug, Subcommand)]
+pub enum AdminAuditCheckpointCommand {
+    /// Verify server audit-log checkpoints and hash-chain continuity against local pin and/or external anchor.
+    Verify(AdminAuditCheckpointVerifyArgs),
+
+    /// Verify server audit-log checkpoints and initialize/update the local owner-only pin file.
+    Pin(AdminAuditCheckpointPinArgs),
+}
+
+/// Arguments for `veil admin audit-checkpoint verify` and `veil admin audit-verify`.
+#[derive(Debug, Args)]
+pub struct AdminAuditCheckpointVerifyArgs {
+    /// Optional path to the local owner-only audit checkpoint pin file (defaults to `<config-dir>/audit-checkpoint-pin.json`).
+    #[arg(long)]
+    pub pin_file: Option<PathBuf>,
+
+    /// Optional path to an external WORM anchor JSON file (`SignedAuditCheckpoint`, `AuditCheckpointDto`, or `AuditCheckpointPinFile`).
+    #[arg(long)]
+    pub anchor_file: Option<PathBuf>,
+
+    /// Optional out-of-band Base64-encoded 32-byte Ed25519 audit checkpoint verifying key.
+    #[arg(long, alias = "checkpoint-verifying-key-b64")]
+    pub verifying_key_b64: Option<String>,
+
+    /// Verify without writing or advancing the local audit checkpoint pin file.
+    #[arg(long, default_value_t = false)]
+    pub no_update_pin: bool,
+
+    /// Optional active local v3 device identifier used for mandatory `DPoP` authentication.
+    #[arg(long)]
+    pub device_id: Option<String>,
+
+    /// Read the local device keystore passphrase from stdin instead of a hidden interactive prompt.
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
+    /// Read a fresh 6-digit RFC 6238 TOTP code from stdin when step-up verification is required.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
+/// Arguments for `veil admin audit-checkpoint pin`.
+#[derive(Debug, Args)]
+pub struct AdminAuditCheckpointPinArgs {
+    /// Optional path to the local owner-only audit checkpoint pin file (defaults to `<config-dir>/audit-checkpoint-pin.json`).
+    #[arg(long)]
+    pub pin_file: Option<PathBuf>,
+
+    /// Optional path to an external WORM anchor JSON file to cross-verify before pinning.
+    #[arg(long)]
+    pub anchor_file: Option<PathBuf>,
+
+    /// Optional out-of-band Base64-encoded 32-byte Ed25519 audit checkpoint verifying key.
+    #[arg(long, alias = "checkpoint-verifying-key-b64")]
+    pub verifying_key_b64: Option<String>,
+
+    /// Optional active local v3 device identifier used for mandatory `DPoP` authentication.
+    #[arg(long)]
+    pub device_id: Option<String>,
+
+    /// Read the local device keystore passphrase from stdin instead of a hidden interactive prompt.
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
+    /// Read a fresh 6-digit RFC 6238 TOTP code from stdin when step-up verification is required.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
 }
 
 /// CLI selector for supported payload AEAD cipher suites.
@@ -2142,6 +2263,28 @@ where
         Commands::Share(args) => {
             let _ = Box::pin(commands::documents::share(&mut ctx, args)).await?;
         }
+        Commands::Admin(admin_args) => match &admin_args.command {
+            AdminCommand::AuditCheckpoint(ckpt_args) => match &ckpt_args.command {
+                AdminAuditCheckpointCommand::Verify(verify_args) => {
+                    let _ = Box::pin(commands::admin::audit_checkpoint_verify(
+                        &mut ctx,
+                        verify_args,
+                    ))
+                    .await?;
+                }
+                AdminAuditCheckpointCommand::Pin(pin_args) => {
+                    let _ =
+                        Box::pin(commands::admin::audit_checkpoint_pin(&mut ctx, pin_args)).await?;
+                }
+            },
+            AdminCommand::AuditVerify(verify_args) => {
+                let _ = Box::pin(commands::admin::audit_checkpoint_verify(
+                    &mut ctx,
+                    verify_args,
+                ))
+                .await?;
+            }
+        },
         Commands::Status => {}
     }
 
@@ -2174,6 +2317,31 @@ mod tests {
         assert!(
             Cli::try_parse_from(["veil", "login", "--email", "a@b.com", "--totp", "123456"])
                 .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "veil",
+                "admin",
+                "audit-checkpoint",
+                "verify",
+                "--passphrase",
+                "leak"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "veil",
+                "admin",
+                "audit-checkpoint",
+                "pin",
+                "--password",
+                "leak"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["veil", "admin", "audit-verify", "--passphrase", "leak"]).is_err()
         );
         assert!(
             Cli::try_parse_from([

@@ -166,9 +166,9 @@ impl<B: StorageBackend + Send + Sync> StorageBackend for SpyStorageBackend<B> {
         stream: BlobStream,
         condition: WriteCondition,
     ) -> BoxFuture<'a, Result<BlobMetadata, StorageError>> {
-        self.put_calls.fetch_add(1, Ordering::SeqCst);
-        if matches!(condition, WriteCondition::IfMatch(_))
-            && self.fail_if_match_with_conflict.load(Ordering::SeqCst)
+        let call_num = self.put_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_if_match_with_conflict.load(Ordering::SeqCst)
+            && (matches!(condition, WriteCondition::IfMatch(_)) || call_num >= 2)
         {
             let ws_id = address.workspace_id.as_str().to_owned();
             let blob_id = address.blob_id.as_str().to_owned();

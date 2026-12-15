@@ -11,6 +11,7 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 use veil_server::{
     AppState, HealthStatus, PostgresIdentityStore, ServerConfig, SystemClock, build_router,
+    spawn_audit_checkpoint_worker,
 };
 
 #[tokio::main]
@@ -64,6 +65,13 @@ async fn main() -> ExitCode {
         );
     }
 
+    if !config.has_external_audit_sink() {
+        tracing::warn!(
+            "no external audit checkpoint sink (S3 Object Lock WORM or transparency witness webhook) is configured; \
+             local audit_log_checkpoints rows alone do not protect against a compromised database writer truncating audit_log"
+        );
+    }
+
     if let Err(err) = Box::pin(run_server(Arc::new(config))).await {
         tracing::error!(error = %err, "veil-server exited with error");
         return ExitCode::FAILURE;
@@ -72,6 +80,7 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[allow(clippy::too_many_lines)]
 fn print_help() {
     println!("veil-server — Veil Zero-Knowledge Orchestration & Key Management Server");
     println!();
@@ -168,6 +177,50 @@ fn print_help() {
     println!(
         "    VEIL_REQUIRE_SIGNED_ROSTERS             Require signed device rosters, workspace authority chains, and WKEK commitments (default: false)"
     );
+    println!(
+        "    VEIL_REQUIRE_BLOB_COMMITMENTS           Require signed BlobFreshnessCommitment on blob creates, rotations, and retrievals (default: false)"
+    );
+    println!(
+        "    VEIL_AUDIT_CHECKPOINT_SIGNING_KEY       Optional 64-hex-char dedicated Ed25519 seed for signed audit checkpoints (ephemeral when unset)"
+    );
+    println!(
+        "    VEIL_AUDIT_CHECKPOINT_KEY_ID            Key identifier bound into signed audit checkpoints (default: audit-ckpt-v1)"
+    );
+    println!(
+        "    VEIL_AUDIT_CHECKPOINT_INTERVAL_EVENTS   Audit events between automatic checkpoints (default: 100)"
+    );
+    println!(
+        "    VEIL_AUDIT_CHECKPOINT_INTERVAL_SECS     Seconds between automatic checkpoints (default: 300)"
+    );
+    println!(
+        "    VEIL_AUDIT_CHECKPOINT_FAIL_CLOSED       Return 503 AUDIT_ANCHORING_UNAVAILABLE on writes if anchoring grace expires (default: false)"
+    );
+    println!(
+        "    VEIL_AUDIT_CHECKPOINT_GRACE_SECS        Grace window in seconds for unanchored external checkpoints (default: 60)"
+    );
+    println!(
+        "    VEIL_AUDIT_CHECKPOINT_S3_ENDPOINT       S3 Object Lock WORM endpoint URL (https://, or http:// strictly on loopback)"
+    );
+    println!("    VEIL_AUDIT_CHECKPOINT_S3_BUCKET         S3 Object Lock WORM bucket name");
+    println!("    VEIL_AUDIT_CHECKPOINT_S3_REGION         S3 SigV4 signing region");
+    println!(
+        "    VEIL_AUDIT_CHECKPOINT_S3_ACCESS_KEY_ID  S3 access key ID for audit checkpoint anchoring"
+    );
+    println!(
+        "    VEIL_AUDIT_CHECKPOINT_S3_SECRET_ACCESS_KEY S3 secret access key for audit checkpoint anchoring"
+    );
+    println!(
+        "    VEIL_AUDIT_CHECKPOINT_S3_OBJECT_LOCK_MODE S3 Object Lock mode: COMPLIANCE or GOVERNANCE (default: COMPLIANCE)"
+    );
+    println!(
+        "    VEIL_AUDIT_CHECKPOINT_S3_RETENTION_DAYS S3 Object Lock retention period in days (default: 365)"
+    );
+    println!(
+        "    VEIL_AUDIT_CHECKPOINT_WITNESS_URL       Transparency witness webhook URL (https://, or http:// strictly on loopback)"
+    );
+    println!(
+        "    VEIL_AUDIT_CHECKPOINT_WITNESS_BEARER_TOKEN Optional Bearer token for transparency witness webhook"
+    );
 }
 
 fn init_tracing() {
@@ -196,6 +249,9 @@ async fn run_server(config: Arc<ServerConfig>) -> Result<(), veil_server::Server
     let bind_addr = config.bind_addr;
     let tls_terminated_by_proxy = config.behind_tls_proxy;
     let state = AppState::with_postgres(config, store, Arc::new(SystemClock))?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let checkpoint_worker =
+        spawn_audit_checkpoint_worker(Arc::clone(&state.audit_checkpoints), shutdown_rx);
     let router = build_router(state);
 
     let listener = TcpListener::bind(bind_addr).await.map_err(|err| {
@@ -209,13 +265,25 @@ async fn run_server(config: Arc<ServerConfig>) -> Result<(), veil_server::Server
         "veil-server listening"
     );
 
-    axum::serve(
+    let serve_result = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await
-    .map_err(|err| veil_server::ServerError::Internal(format!("HTTP server error: {err}")))
+    .map_err(|err| veil_server::ServerError::Internal(format!("HTTP server error: {err}")));
+
+    let _ = shutdown_tx.send(true);
+    if tokio::time::timeout(Duration::from_secs(5), checkpoint_worker)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            "audit checkpoint outbox worker did not finish final flush within 5s timeout"
+        );
+    }
+
+    serve_result
 }
 
 async fn shutdown_signal() {

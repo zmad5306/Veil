@@ -148,6 +148,16 @@ pub struct CapabilityClaims {
     /// Anti-replay retrieval nonce bound to the ephemeral exchange session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retrieval_nonce: Option<String>,
+    /// Current opaque encrypted blob identifier in blind storage bound to this retrieval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_blob_id: Option<String>,
+    /// Lowercase 64-hex SHA-256 of the committed ciphertext blob (`None` on uncommitted legacy rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_blob_sha256_hex: Option<String>,
+    /// Unified strictly monotonic revision counter (`None` whenever `current_blob_sha256_hex` is `None`,
+    /// never emitting the uninitialized Migration `0013` default `Some(1)` on legacy rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_revision: Option<u64>,
 }
 
 impl CapabilityClaims {
@@ -245,6 +255,12 @@ pub struct CapabilityClaimInput {
     pub key_version: u32,
     /// Optional anti-replay retrieval nonce bound into the signed claim.
     pub retrieval_nonce: Option<String>,
+    /// Current opaque encrypted blob identifier bound into the signed claim.
+    pub current_blob_id: Option<String>,
+    /// Lowercase 64-hex SHA-256 of the committed ciphertext blob (`None` iff uncommitted legacy row).
+    pub current_blob_sha256_hex: Option<String>,
+    /// Unified monotonic revision counter (`None` iff `current_blob_sha256_hex` is `None`).
+    pub current_revision: Option<u64>,
 }
 
 /// RFC 8032 Ed25519 capability-signing service held in [`crate::AppState`].
@@ -355,6 +371,23 @@ impl CapabilitySigner {
             .max(1);
         let ttl_i64 = i64::try_from(effective_ttl).unwrap_or(default_ttl_secs.max(1));
 
+        // Fail-closed defense-in-depth for ADR-005 §3.5.1 Pre-ADR-005 Legacy Row Emission Invariant:
+        // `current_blob_sha256_hex` and `current_revision` MUST be both `Some` (committed) or both `None`
+        // (uncommitted legacy row), never leaking the Migration `0013` default `Some(1)` when uncommitted.
+        match (&input.current_blob_sha256_hex, input.current_revision) {
+            (None, Some(_)) | (Some(_), None) => {
+                return Err(ServerError::Internal(
+                    "capability claim freshness fields inconsistent: current_blob_sha256_hex and current_revision must both be Some or both None".to_owned(),
+                ));
+            }
+            (Some(_), Some(0)) => {
+                return Err(ServerError::Internal(
+                    "capability claim current_revision must be >= 1 when present".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+
         let issued_at = truncate_to_micros(now);
         let expires_at = truncate_to_micros(issued_at + TimeDelta::seconds(ttl_i64));
 
@@ -372,6 +405,9 @@ impl CapabilitySigner {
             expires_at,
             server_key_id: self.server_key_id.clone(),
             retrieval_nonce: input.retrieval_nonce,
+            current_blob_id: input.current_blob_id,
+            current_blob_sha256_hex: input.current_blob_sha256_hex,
+            current_revision: input.current_revision,
         };
 
         self.sign_claims(claims)
@@ -775,6 +811,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn signed_capability_claim_verifies_and_detects_tampering() {
         let seed = SecretBytes32::new([0x42; 32]);
         let signer = CapabilitySigner::from_seed(&seed).unwrap();
@@ -800,6 +837,9 @@ mod tests {
                     resource_id: ResourceId::new("res_01").unwrap(),
                     key_version: 3,
                     retrieval_nonce: Some("nonce_abc_123".to_owned()),
+                    current_blob_id: Some("blob_0123456789abcdef0123456789abcdef".to_owned()),
+                    current_blob_sha256_hex: Some("ab".repeat(32)),
+                    current_revision: Some(4),
                 },
                 &caps,
                 now,
@@ -809,6 +849,11 @@ mod tests {
 
         assert_eq!(claim.claims.expires_at, now + TimeDelta::seconds(120));
         assert_eq!(claim.claims.server_key_id, pub_info.server_key_id);
+        assert_eq!(
+            claim.claims.current_blob_id.as_deref(),
+            Some("blob_0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(claim.claims.current_revision, Some(4));
         assert!(claim.verify(signer.verifying_key()).is_ok());
         assert!(
             claim
@@ -822,10 +867,71 @@ mod tests {
                 .is_err()
         );
 
-        // Tampering any claim field MUST fail verification.
-        let mut tampered = claim;
+        // Tampering any claim field (including blob freshness fields) MUST fail verification.
+        let mut tampered = claim.clone();
         tampered.claims.access_mode = AccessMode::Editable;
         assert!(tampered.verify(signer.verifying_key()).is_err());
+
+        let mut tampered_blob = claim.clone();
+        tampered_blob.claims.current_blob_id =
+            Some("blob_ffffffffffffffffffffffffffffffff".to_owned());
+        assert!(tampered_blob.verify(signer.verifying_key()).is_err());
+
+        let mut tampered_sha = claim.clone();
+        tampered_sha.claims.current_blob_sha256_hex = Some("cd".repeat(32));
+        assert!(tampered_sha.verify(signer.verifying_key()).is_err());
+
+        let mut tampered_rev = claim;
+        tampered_rev.claims.current_revision = Some(3);
+        assert!(tampered_rev.verify(signer.verifying_key()).is_err());
+
+        // Legacy uncommitted claim: current_blob_id = Some, both sha256 & revision = None (omitted in JSON).
+        let legacy_claim = signer
+            .issue_signed_claim(
+                CapabilityClaimInput {
+                    claim_id: Uuid::new_v4(),
+                    user_id: UserId::new("usr_alice").unwrap(),
+                    device_id: DeviceId::new("dev_laptop_01").unwrap(),
+                    workspace_id: WorkspaceId::new("ws_board").unwrap(),
+                    resource_id: ResourceId::new("res_01").unwrap(),
+                    key_version: 1,
+                    retrieval_nonce: Some("nonce_legacy".to_owned()),
+                    current_blob_id: Some("blob_legacy".to_owned()),
+                    current_blob_sha256_hex: None,
+                    current_revision: None,
+                },
+                &caps,
+                now,
+                300,
+            )
+            .unwrap();
+        let legacy_json = serde_json::to_value(&legacy_claim.claims).unwrap();
+        assert_eq!(legacy_json["current_blob_id"], "blob_legacy");
+        assert!(legacy_json.get("current_blob_sha256_hex").is_none());
+        assert!(legacy_json.get("current_revision").is_none());
+        assert!(legacy_claim.verify(signer.verifying_key()).is_ok());
+
+        // Mismatched (None, Some(1)) MUST fail closed (preventing default-1 leakage!).
+        let mismatch_err = signer
+            .issue_signed_claim(
+                CapabilityClaimInput {
+                    claim_id: Uuid::new_v4(),
+                    user_id: UserId::new("usr_alice").unwrap(),
+                    device_id: DeviceId::new("dev_laptop_01").unwrap(),
+                    workspace_id: WorkspaceId::new("ws_board").unwrap(),
+                    resource_id: ResourceId::new("res_01").unwrap(),
+                    key_version: 1,
+                    retrieval_nonce: Some("nonce_bad".to_owned()),
+                    current_blob_id: Some("blob_legacy".to_owned()),
+                    current_blob_sha256_hex: None,
+                    current_revision: Some(1),
+                },
+                &caps,
+                now,
+                300,
+            )
+            .unwrap_err();
+        assert!(matches!(mismatch_err, ServerError::Internal(_)));
     }
 
     #[tokio::test]

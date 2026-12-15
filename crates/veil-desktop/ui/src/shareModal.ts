@@ -2,6 +2,7 @@ import { createNavIcon } from "./icons.ts";
 import {
   formatDpopError,
   formatStory3SecurityError,
+  formatStory4SecurityError,
   isDpopDeviceRevokedError,
   isDpopError,
   isForbiddenError,
@@ -197,6 +198,10 @@ export function formatFriendlyShareError(
     const story3Msg = formatStory3SecurityError(err);
     if (story3Msg) {
       return story3Msg;
+    }
+    const story4Msg = formatStory4SecurityError(err);
+    if (story4Msg) {
+      return story4Msg;
     }
     if (parsed.code === "RECIPIENT_ACCOUNT_INACTIVE") {
       return "This account is currently inactive and cannot be granted access.";

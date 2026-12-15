@@ -1,5 +1,6 @@
-//! CLI subcommand implementations (`auth`, `totp`, `identity`, `device`, `workspace`, `documents`).
+//! CLI subcommand implementations (`admin`, `auth`, `totp`, `identity`, `device`, `workspace`, `documents`).
 
+pub mod admin;
 pub mod auth;
 pub mod device;
 pub mod documents;
@@ -762,7 +763,7 @@ pub(crate) async fn read_blob_bounded_read_only(
     workspace_id: &WorkspaceId,
     blob_id: &BlobId,
     max_bytes: usize,
-) -> Result<Option<Vec<u8>>, CliError> {
+) -> Result<Option<(Vec<u8>, String)>, CliError> {
     let storage_ws = workspace_id.to_storage_id()?;
     match &ctx.storage {
         CliStorageConfig::NextcloudLocal { .. } => {
@@ -772,15 +773,19 @@ pub(crate) async fn read_blob_bounded_read_only(
             let addr = BlobAddress::new(storage_ws, blob_id.clone());
             match mounted.as_dyn().get_blob(&addr).await {
                 Ok(blob) => {
-                    let (bytes, _meta) = blob.into_bytes_bounded(max_bytes).await?;
-                    Ok(Some(bytes))
+                    let (bytes, meta) = blob.into_bytes_bounded(max_bytes).await?;
+                    Ok(Some((bytes, meta.id.as_str().to_owned())))
                 }
                 Err(StorageError::NotFound { .. }) => Ok(None),
                 Err(err) => Err(CliError::Storage(err)),
             }
         }
         CliStorageConfig::NextcloudWebDav(config) => {
-            read_webdav_blob_bounded_read_only(config, &storage_ws, blob_id, max_bytes).await
+            Ok(
+                read_webdav_blob_bounded_read_only(config, &storage_ws, blob_id, max_bytes)
+                    .await?
+                    .map(|bytes| (bytes, blob_id.as_str().to_owned())),
+            )
         }
         CliStorageConfig::Unconfigured => Ok(None),
     }

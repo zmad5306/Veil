@@ -3435,79 +3435,80 @@ async fn t18_rotate_wkek_remove_member_preflight_blocks_authority_mutation_on_fo
         .unwrap()
         .to_owned();
 
-    h.revoke_device_via_signed_roster(&bob, "dev_bob_2").await;
-
-    // Tamper the v2 manifest blob in blind storage so its `key_chain` wraps a FAKE `wkek_v1_fake`
-    // under the real `wkek_v2` (so HKDF for v2 & manifest decryption PASS, and ONLY `key_chain` fails!).
-    let alice_sess = alice_store.load_for_server(&h.proxy_url).unwrap();
-    let mut alice_api = veil_cli::VeilApiClient::new(&h.server_url)
+    // Simulate compromised `dev_bob_2` (still active!) signing a valid `BlobFreshnessCommitment`
+    // over a v2 manifest whose `key_chain` wraps a FAKE `wkek_v1_fake` under the real `wkek_v2`,
+    // and THEN revoking `dev_bob_2` (making v2 `stale`!). That way Story 4's `BlobFreshnessCommitment`,
+    // HKDF confirmation for v2, and manifest decryption ALL PASS, and ONLY Story 3's Path B
+    // `key_chain` continuity check catches the fabricated `WKEK(1)` link (`WKEK_COMMITMENT_INVALID`)!
+    let _ = &v2_manifest_blob_id;
+    let bob_store = SessionStore::new(bob_dev2_cfg.clone());
+    let bob_sess = bob_store.load_for_server(&h.proxy_url).unwrap();
+    let mut bob_api = veil_cli::VeilApiClient::new(&h.server_url)
         .unwrap()
         .with_clock(h.cli_clock());
     let reg = veil_crypto::PurgeRegistry::new();
-    let alice_kp_handle = reg.register_secret(
-        alice_ks
-            .unlock(&veil_cli::SecretText::new(&alice.dev_passphrase), &reg)
+    let bob_dev2_id = DeviceId::new("dev_bob_2").unwrap();
+    let bob_ks =
+        EncryptedDeviceKeystore::load(&bob_store.device_keystore_path(&bob_dev2_id)).unwrap();
+    let bob_kp_handle = reg.register_secret(
+        bob_ks
+            .unlock(&veil_cli::SecretText::new("BobDev2Pass-T18!"), &reg)
             .unwrap(),
     );
-    alice_api.set_dpop_signer(
-        DeviceId::new(&alice.device_id).unwrap(),
-        alice_kp_handle.clone(),
-    );
+    bob_api.set_dpop_signer(bob_dev2_id.clone(), bob_kp_handle.clone());
     h.advance_totp_window();
-    let step_code = h.generate_totp_code(&alice.totp_secret);
-    let step_resp = alice_api
+    let step_code = h.generate_totp_code(&bob.totp_secret);
+    let step_resp = bob_api
         .totp_verify(
-            &alice_sess.access_token,
+            &bob_sess.access_token,
             &veil_cli::SecretText::new(&step_code),
         )
         .await
         .unwrap();
     let ws_b_core = WorkspaceId::new(&ws_b).unwrap();
     let manifest_res = veil_core::ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap();
-    let alice_dev = DeviceId::new(&alice.device_id).unwrap();
-    let exch = alice_api
+    let exch = bob_api
         .create_exchange_session(
-            &alice_sess.access_token,
+            &bob_sess.access_token,
             Some(&step_resp.step_up_token),
             &ws_b_core,
             &manifest_res,
-            &alice_dev,
+            &bob_dev2_id,
             None,
         )
         .await
         .unwrap();
-    let retrieved_v2 = alice_api
+    let retrieved_v2 = bob_api
         .retrieve_key_envelopes(
-            &alice_sess.access_token,
+            &bob_sess.access_token,
             Some(&step_resp.step_up_token),
             &ws_b_core,
             &manifest_res,
-            &alice_dev,
+            &bob_dev2_id,
             exch.exchange_session_id,
             &exch.retrieval_nonce,
             None,
         )
         .await
         .unwrap();
-    let alice_v2_env = veil_cli::envelope_codec::find_active_device_envelope(
+    let bob_v2_env = veil_cli::envelope_codec::find_active_device_envelope(
         &retrieved_v2.envelopes,
-        &alice.device_id,
+        "dev_bob_2",
         2,
     )
     .unwrap();
-    let (real_wkek2, cipher2) = alice_kp_handle
+    let (real_wkek2, cipher2) = bob_kp_handle
         .with_lock(|kp| {
             veil_cli::envelope_codec::unwrap_workspace_key_from_server(
-                alice_v2_env,
+                bob_v2_env,
                 kp,
                 &ws_b,
-                &alice.device_id,
+                "dev_bob_2",
                 2,
                 MemoryLockPolicy::BestEffort,
             )
         })
         .unwrap();
-    alice_kp_handle.purge_now();
 
     let crypto_ws_b = WorkspaceId::new(&ws_b).unwrap().to_crypto_id().unwrap();
     let fake_wkek1 = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
@@ -3515,9 +3516,14 @@ async fn t18_rotate_wkek_remove_member_preflight_blocks_authority_mutation_on_fo
         veil_crypto::WrappedWorkspaceKeyLink::wrap(&fake_wkek1, &real_wkek2, &ws_b, 1, 2, cipher2)
             .unwrap();
     let now_ts = h.clock.now();
+    let old_rev = retrieved_v2.current_revision.unwrap();
+    let old_sha_hex = retrieved_v2.current_blob_sha256_hex.as_deref().unwrap();
+    let prev_sha: [u8; 32] = hex::decode(old_sha_hex).unwrap().try_into().unwrap();
+    let new_rev = old_rev + 1;
     let mut forged_manifest =
         veil_crypto::WorkspaceManifest::new(crypto_ws_b.clone(), "Tampered", 2, now_ts, now_ts)
             .unwrap();
+    forged_manifest.revision = new_rev;
     forged_manifest.record_wkek_link(fake_link).unwrap();
     let wkek2_pk = veil_crypto::PayloadKey::from_secret_buffer(real_wkek2).unwrap();
     let forged_manifest_bytes = veil_crypto::EncryptedWorkspaceManifest::seal(
@@ -3530,18 +3536,60 @@ async fn t18_rotate_wkek_remove_member_preflight_blocks_authority_mutation_on_fo
     .unwrap()
     .to_bytes()
     .unwrap();
-    let manifest_blob_path = h
+    let forged_blob_name = veil_crypto::OpaqueBlobName::random();
+    let forged_blob_path = h
         .sync_root
         .path()
         .join("Veil")
         .join(&ws_b)
-        .join(&v2_manifest_blob_id);
-    assert!(
-        manifest_blob_path.is_file(),
-        "expected manifest blob at {}",
-        manifest_blob_path.display()
+        .join(forged_blob_name.as_str());
+    fs::write(&forged_blob_path, &forged_manifest_bytes).unwrap();
+    let coords = veil_cli::commitment::resolve_caller_commitment_signer_coords(
+        &bob_api,
+        &bob_store,
+        &bob_sess,
+        &ws_b_core,
+        &bob_dev2_id,
+        None,
+        now_ts,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let signed_comm = veil_cli::commitment::build_signed_blob_commitment(
+        &bob_kp_handle,
+        &ws_b_core,
+        &manifest_res,
+        2,
+        new_rev,
+        forged_blob_name.as_str(),
+        veil_cli::commitment::sha256_bytes(&forged_manifest_bytes),
+        prev_sha,
+        &bob_sess.user_id,
+        &bob_dev2_id,
+        coords,
+    )
+    .unwrap();
+    let commit_req = veil_cli::CommitResourceBlobRequestDto::signed(
+        &retrieved_v2.current_blob_id,
+        2,
+        Some(old_sha_hex.to_owned()),
+        Some(old_rev),
+        &signed_comm,
     );
-    fs::write(&manifest_blob_path, &forged_manifest_bytes).unwrap();
+    bob_api
+        .commit_resource_blob(
+            &bob_sess.access_token,
+            Some(&step_resp.step_up_token),
+            &ws_b_core,
+            &manifest_res,
+            &commit_req,
+        )
+        .await
+        .unwrap();
+    bob_kp_handle.purge_now();
+
+    h.revoke_device_via_signed_roster(&bob, "dev_bob_2").await;
 
     // Alice runs `rotate-wkek --remove-member carol --confirm-revoked-signer`:
     // MUST fail closed `WKEK_COMMITMENT_INVALID` with 0 POST .../authority AND 0 POST /v1/keys/rotate!

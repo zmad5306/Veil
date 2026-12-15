@@ -3957,6 +3957,75 @@ impl DesktopAppState {
             }
         };
 
+        // ADR-005 §3.5.3: Verify fetched document ciphertext SHA-256, blob_id, monotonic pin,
+        // single-step fork detection, writer role, historical signer roster, and Ed25519 signature
+        // STRICTLY BEFORE unwrapping DEK or calling `SealedBlob::open`!
+        let (doc_commitment_outcome, _) =
+            match crate::verification_adapter::verify_fetched_blob_commitment_desktop(
+                self,
+                &dpop_api,
+                &session_handle,
+                &core_ws_id,
+                &resource_id,
+                &ciphertext_bytes,
+                &retrieved.current_blob_id,
+                blob_meta.id.as_str(),
+                &retrieved,
+                None,
+                None,
+                false,
+                || {
+                    if !self.is_authenticated_session(expected_session_id)
+                        || resolved_keypair.handle().is_purged()
+                    {
+                        return Err(DesktopError::SessionLocked(
+                            "desktop session locked, logged out, or switched during document open"
+                                .to_owned(),
+                        ));
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    resolved_keypair.release_if_ephemeral();
+                    return Err(err);
+                }
+            };
+
+        if let Some(doc_pin) = doc_commitment_outcome.verified_commitment_pin {
+            if !self.is_authenticated_session(expected_session_id) {
+                resolved_keypair.release_if_ephemeral();
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked, logged out, or switched during document open"
+                        .to_owned(),
+                ));
+            }
+            let persist_res =
+                crate::verification_adapter::persist_resource_commitment_pin_blocking(
+                    &self.store,
+                    &core_ws_id,
+                    resource_id.as_str(),
+                    doc_pin,
+                    None,
+                    self.now(),
+                )
+                .await;
+            if !self.is_authenticated_session(expected_session_id) {
+                resolved_keypair.release_if_ephemeral();
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked, logged out, or switched during document open"
+                        .to_owned(),
+                ));
+            }
+            if let Err(err) = persist_res {
+                resolved_keypair.release_if_ephemeral();
+                return Err(err);
+            }
+        }
+
         let desktop_unwrapped = match crate::verification_adapter::unwrap_document_dek_desktop(
             self,
             &dpop_api,
@@ -12715,6 +12784,9 @@ mod tests {
                             expires_at: now + chrono::Duration::seconds(120),
                             server_key_id: key_id,
                             retrieval_nonce: Some(nonce),
+                            current_blob_id: None,
+                            current_blob_sha256_hex: None,
+                            current_revision: None,
                         };
                         let signing_bytes = claims.canonical_signing_bytes().unwrap();
                         let kp = Ed25519KeyPair::from_seed_unchecked(&cfg.cap_seed).unwrap();
