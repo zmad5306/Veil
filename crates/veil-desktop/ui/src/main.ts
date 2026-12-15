@@ -4610,36 +4610,20 @@ function syncWatermarkForDocument(
   return watermarkCoordinator.syncWatermarkForDocument(doc, forceRefresh);
 }
 
-async function refreshSnapshot(
-  skipAutoWatermarkSync?: Set<string>,
-): Promise<void> {
+async function refreshSnapshot(skipAutoWatermarkSync?: Set<string>): Promise<void> {
   const prevSessionId = state.session?.session_id;
   const [status, session] = await Promise.all([appStatus(), sessionState()]);
-  state.status = status;
-  state.session = session;
-  if (
-    session.status !== "authenticated" ||
-    session.session_id !== prevSessionId
-  ) {
-    state.sessionRefreshFailed = false;
-  }
+  state.status = status; state.session = session;
+  if (session.status !== "authenticated" || session.session_id !== prevSessionId) state.sessionRefreshFailed = false;
   if (session.status !== "authenticated") {
-    contextualModal.close(); shareModal.close("session_inactive"); moveModal.close("session_inactive");
-    keyRefreshModal.close("session_inactive"); devicesSettingsPanel.teardown("session_inactive");
-    draftConflictModal.close(false); overwriteConflictModal.close("session_inactive", false); editLeaseModal.close("session_inactive", false);
-    workspaceBrowser.purgeUiState(session.status === "unauthenticated");
-    destroyAllWatermarks(true);
+    contextualModal.close(); shareModal.close("session_inactive"); moveModal.close("session_inactive"); keyRefreshModal.close("session_inactive");
+    devicesSettingsPanel.teardown("session_inactive"); draftConflictModal.close(false); overwriteConflictModal.close("session_inactive", false); editLeaseModal.close("session_inactive", false);
+    workspaceBrowser.purgeUiState(session.status === "unauthenticated"); destroyAllWatermarks(true);
     await purgeAllTabsAndExitFocusMode("session_inactive");
   } else {
     if (prevSessionId && session.session_id !== prevSessionId) {
-      contextualModal.close();
-      shareModal.close("session_changed");
-      moveModal.close("session_changed");
-      keyRefreshModal.close("session_changed");
-      devicesSettingsPanel.teardown("session_changed");
-      draftConflictModal.close(false);
-      overwriteConflictModal.close("session_changed", false);
-      editLeaseModal.close("session_changed", false);
+      contextualModal.close(); shareModal.close("session_changed"); moveModal.close("session_changed"); keyRefreshModal.close("session_changed");
+      devicesSettingsPanel.teardown("session_changed"); draftConflictModal.close(false); overwriteConflictModal.close("session_changed", false); editLeaseModal.close("session_changed", false);
       draftAutosave.cancelAll("session_changed");
       inFlightDraftRestores.clear();
       inFlightDraftDiscards.clear();
