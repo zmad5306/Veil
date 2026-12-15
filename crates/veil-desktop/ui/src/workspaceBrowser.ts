@@ -28,6 +28,7 @@ import {
   isSessionEndedError,
   isWorkspaceKeysStaleError,
   listRecoverableDrafts,
+  listWorkspaceEditLeases,
   moveWorkspaceItem,
   parseIpcError,
   RECIPIENT_NOT_IN_WORKSPACE_ERROR_MESSAGE,
@@ -46,9 +47,11 @@ import {
   type RenameWorkspaceItemResponseDto,
   type SessionStateDto,
   type UploadWorkspaceFilesResponseDto,
+  type WorkspaceEditLeaseEntryDto,
   type WorkspaceItemKind,
 } from "./ipc.ts";
 import { formatDraftSavedTime } from "./draftAutosave.ts";
+import { formatEditLeaseHolderLabel } from "./editLeaseModal.ts";
 import {
   isJitAuthCancelledError,
   type ContextualModalConfig,
@@ -517,6 +520,8 @@ export class WorkspaceBrowserController {
   private draftRefreshGeneration = 0;
   private draftActionBusyResourceId: string | null = null;
   private draftUnlockBusy = false;
+  private editLeasesByResource = new Map<string, WorkspaceEditLeaseEntryDto>();
+  private editLeaseRefreshGeneration = 0;
 
   constructor(host: WorkspaceBrowserHostCallbacks) {
     this.host = host;
@@ -564,6 +569,41 @@ export class WorkspaceBrowserController {
     this.draftUnlockBusy = false;
     this.draftActionBusyResourceId = null;
     this.updateDraftRecoveryBannerDom();
+  }
+
+  public getWorkspaceEditLeases(): ReadonlyMap<string, WorkspaceEditLeaseEntryDto> {
+    return this.editLeasesByResource;
+  }
+
+  public getEditLeaseForResource(
+    resourceId: string,
+  ): WorkspaceEditLeaseEntryDto | undefined {
+    return this.editLeasesByResource.get(resourceId);
+  }
+
+  public async refreshEditLeases(): Promise<void> {
+    const wsId = this.tree?.workspace_id;
+    const sess = this.host.getSession();
+    if (
+      !wsId ||
+      !sess ||
+      sess.status !== "authenticated" ||
+      this.host.isDisplayProtectionBlocked?.()
+    ) {
+      this.editLeaseRefreshGeneration += 1;
+      this.editLeasesByResource.clear();
+      this.updateFilesPaneDom();
+      this.updateDetailsDrawerDom();
+      return;
+    }
+    await this.fetchWorkspaceEditLeasesForWorkspace(wsId, sess.session_id);
+  }
+
+  public resetEditLeases(): void {
+    this.editLeaseRefreshGeneration += 1;
+    this.editLeasesByResource.clear();
+    this.updateFilesPaneDom();
+    this.updateDetailsDrawerDom();
   }
 
   public getDiscoveredWorkspaces(): DiscoveredWorkspaceDto[] {
@@ -790,6 +830,8 @@ export class WorkspaceBrowserController {
    */
   public purgeUiState(clearWorkspaceSelection = false): void {
     this.draftRefreshGeneration += 1;
+    this.editLeaseRefreshGeneration += 1;
+    this.editLeasesByResource.clear();
     this.recoverableDrafts = [];
     this.draftNoticeDismissedWorkspaceId = null;
     this.draftActionBusyResourceId = null;
@@ -2949,6 +2991,22 @@ export class WorkspaceBrowserController {
       if (item.hasConflict) {
         nameWrap.appendChild(el("span", "hub-conflict-pill", "Conflict"));
       }
+      const activeLease =
+        item.kind === "file" && item.resourceId
+          ? this.editLeasesByResource.get(item.resourceId)
+          : undefined;
+      if (activeLease && !activeLease.is_self && item.resourceId) {
+        const holder = this.formatHubEditLeaseHolder(activeLease);
+        const leasePill = el(
+          "span",
+          "hub-lease-pill",
+          `Being edited by ${holder}`,
+        );
+        leasePill.setAttribute("data-hub-edit-lease-pill", item.resourceId);
+        leasePill.setAttribute("data-lease-holder", activeLease.holder_user_id);
+        leasePill.title = `Being edited by ${holder}`;
+        nameWrap.appendChild(leasePill);
+      }
       nameTd.appendChild(nameWrap);
       tr.appendChild(nameTd);
 
@@ -3135,6 +3193,25 @@ export class WorkspaceBrowserController {
       accessPill.title = item.accessTooltip;
       metaRow.appendChild(accessPill);
       card.appendChild(metaRow);
+
+      const gridLease =
+        item.kind === "file" && item.resourceId
+          ? this.editLeasesByResource.get(item.resourceId)
+          : undefined;
+      if (gridLease && !gridLease.is_self && item.resourceId) {
+        const holder = this.formatHubEditLeaseHolder(gridLease);
+        const leaseRow = el("div", "hub-grid-card-lease");
+        const leasePill = el(
+          "span",
+          "hub-lease-pill",
+          `Being edited by ${holder}`,
+        );
+        leasePill.setAttribute("data-hub-edit-lease-pill", item.resourceId);
+        leasePill.setAttribute("data-lease-holder", gridLease.holder_user_id);
+        leasePill.title = `Being edited by ${holder}`;
+        leaseRow.appendChild(leasePill);
+        card.appendChild(leaseRow);
+      }
 
       grid.appendChild(card);
     }
@@ -3483,6 +3560,11 @@ export class WorkspaceBrowserController {
       : undefined;
     const model = buildDetailsInspectorModel(selected, tree, openDoc, sess);
 
+    const activeLease =
+      !model.isFolder && selected.resourceId
+        ? this.editLeasesByResource.get(selected.resourceId)
+        : undefined;
+
     const hero = el("div", "hub-details-hero");
     hero.appendChild(createFileTypeIcon(model.iconKind, "veil-file-icon-xl"));
     hero.appendChild(el("p", "hub-details-filename", model.name));
@@ -3490,10 +3572,22 @@ export class WorkspaceBrowserController {
     e2ePill.appendChild(createNavIcon("shield", "hub-e2e-icon"));
     e2ePill.appendChild(el("span", undefined, "End-to-end encrypted"));
     hero.appendChild(e2ePill);
+    if (activeLease && !activeLease.is_self) {
+      const holder = this.formatHubEditLeaseHolder(activeLease);
+      const leasePill = el(
+        "span",
+        "hub-lease-pill",
+        `Being edited by ${holder}`,
+      );
+      leasePill.setAttribute("data-details-edit-lease-pill", "true");
+      leasePill.setAttribute("data-lease-holder", activeLease.holder_user_id);
+      leasePill.title = `Being edited by ${holder}`;
+      hero.appendChild(leasePill);
+    }
     drawer.appendChild(hero);
 
     const metaList = el("dl", "hub-details-meta");
-    const rows: Array<[string, string]> = [
+    const rows: Array<[string, string, boolean?]> = [
       ["Size", model.sizeText],
       ["Last edited", model.lastEditedText],
       ["Version", model.versionText],
@@ -3502,8 +3596,20 @@ export class WorkspaceBrowserController {
       ["Location", model.virtualPath],
       ["Sync", model.syncLabel],
     ];
-    for (const [k, v] of rows) {
+    if (activeLease) {
+      rows.push([
+        "Editing",
+        activeLease.is_self
+          ? "You (this device)"
+          : `Being edited by ${this.formatHubEditLeaseHolder(activeLease)}`,
+        true,
+      ]);
+    }
+    for (const [k, v, isLeaseRow] of rows) {
       const row = el("div", "hub-details-row");
+      if (isLeaseRow) {
+        row.setAttribute("data-details-edit-lease", "true");
+      }
       row.appendChild(el("dt", "hub-details-key", k));
       row.appendChild(el("dd", "hub-details-val", v));
       metaList.appendChild(row);
@@ -3821,6 +3927,91 @@ export class WorkspaceBrowserController {
       // Quietly degrade if local drafts cannot be listed (preserves Hub browse flow).
       this.recoverableDrafts = [];
       this.updateDraftRecoveryBannerDom();
+    }
+  }
+
+  private formatHubEditLeaseHolder(entry: WorkspaceEditLeaseEntryDto): string {
+    const sess = this.host.getSession();
+    return formatEditLeaseHolderLabel(entry, {
+      currentUserId: sess?.user_id,
+      currentUsername: sess?.username,
+    });
+  }
+
+  private async fetchWorkspaceEditLeasesForWorkspace(
+    workspaceId: string,
+    expectedSessionId: string | undefined,
+  ): Promise<void> {
+    const gen = ++this.editLeaseRefreshGeneration;
+    if (
+      !this.tree ||
+      this.tree.workspace_id !== workspaceId ||
+      this.host.isDisplayProtectionBlocked?.()
+    ) {
+      return;
+    }
+    try {
+      const response = await listWorkspaceEditLeases({
+        workspace_id: workspaceId,
+        ...(expectedSessionId !== undefined
+          ? { expected_session_id: expectedSessionId }
+          : {}),
+      });
+      const currentSession = this.host.getSession();
+      const sessionInvalid =
+        !currentSession ||
+        currentSession.status !== "authenticated" ||
+        (expectedSessionId !== undefined &&
+          currentSession.session_id !== expectedSessionId);
+      if (
+        gen !== this.editLeaseRefreshGeneration ||
+        this.tree?.workspace_id !== workspaceId
+      ) {
+        return;
+      }
+      if (sessionInvalid || this.host.isDisplayProtectionBlocked?.()) {
+        this.purgeUiState(sessionInvalid);
+        return;
+      }
+      const nextMap = new Map<string, WorkspaceEditLeaseEntryDto>();
+      for (const entry of response.leases ?? []) {
+        if (
+          entry &&
+          typeof entry.resource_id === "string" &&
+          entry.resource_id.length > 0
+        ) {
+          nextMap.set(entry.resource_id, entry);
+        }
+      }
+      this.editLeasesByResource = nextMap;
+      this.updateFilesPaneDom();
+      this.updateDetailsDrawerDom();
+    } catch (err) {
+      if (gen !== this.editLeaseRefreshGeneration) {
+        return;
+      }
+      const currentSession = this.host.getSession();
+      const sessionInvalid =
+        !currentSession ||
+        currentSession.status !== "authenticated" ||
+        (expectedSessionId !== undefined &&
+          currentSession.session_id !== expectedSessionId);
+      if (sessionInvalid || this.host.isDisplayProtectionBlocked?.()) {
+        this.purgeUiState(sessionInvalid);
+        return;
+      }
+      if (isSessionEndedError(err) || isDpopDeviceRevokedError(err)) {
+        this.purgeUiState(true);
+        void this.host.refreshSnapshot().catch(() => undefined);
+        return;
+      }
+      if (this.tree?.workspace_id !== workspaceId) {
+        return;
+      }
+      // Quietly degrade if workspace edit leases cannot be listed (never disrupts Hub browsing).
+      this.editLeasesByResource.clear();
+      this.updateFilesPaneDom();
+      this.updateDetailsDrawerDom();
     }
   }
 
@@ -4216,6 +4407,8 @@ export class WorkspaceBrowserController {
       this.manualWorkspaceIdInput = "";
       if (previousWs !== tree.workspace_id) {
         this.draftNoticeDismissedWorkspaceId = null;
+        this.editLeaseRefreshGeneration += 1;
+        this.editLeasesByResource.clear();
       }
       const desiredFolderPath =
         options?.nextFolderPath !== undefined
@@ -4249,10 +4442,16 @@ export class WorkspaceBrowserController {
         return;
       }
 
-      await this.fetchRecoverableDraftsForWorkspace(
-        tree.workspace_id,
-        expectedSessionId,
-      );
+      await Promise.all([
+        this.fetchRecoverableDraftsForWorkspace(
+          tree.workspace_id,
+          expectedSessionId,
+        ),
+        this.fetchWorkspaceEditLeasesForWorkspace(
+          tree.workspace_id,
+          expectedSessionId,
+        ),
+      ]);
       if (this.host.isDisplayProtectionBlocked?.() || this.tree !== tree) {
         return;
       }

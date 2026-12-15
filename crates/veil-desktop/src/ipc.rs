@@ -152,6 +152,14 @@ pub struct OpenDocumentSessionRequest {
     /// [`DesktopError::VaultLocked`].
     #[serde(default)]
     pub passphrase: Option<SecretText>,
+    /// When `true`, explicitly requests a `ViewOnly` read-only document open without
+    /// acquiring an edit lease or starting a renewal heartbeat.
+    #[serde(default)]
+    pub read_only: bool,
+    /// When `true` ("Edit Anyway"), opens editable without acquiring or stealing another
+    /// collaborator's edit lease and without starting a renewal heartbeat.
+    #[serde(default)]
+    pub skip_edit_lease: bool,
 }
 
 impl fmt::Debug for OpenDocumentSessionRequest {
@@ -164,6 +172,8 @@ impl fmt::Debug for OpenDocumentSessionRequest {
                 "passphrase",
                 &self.passphrase.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("read_only", &self.read_only)
+            .field("skip_edit_lease", &self.skip_edit_lease)
             .finish()
     }
 }
@@ -319,6 +329,9 @@ pub struct OpenDocumentSessionDto {
     /// Workspace key (`WKEK`) version under which the document DEK is wrapped (team-pool docs only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wk_version: Option<u32>,
+    /// Optional non-secret advisory edit-lease summary obtained on editable document open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_lease: Option<crate::edit_lease::DocumentEditLeaseDto>,
 }
 
 /// Non-secret session lifecycle snapshot returned by `session_state`, `login`, `verify_totp`,
@@ -853,7 +866,7 @@ pub async fn approve_window_close(
     validate_fullscreen_window_label(window.label())?;
     exit_main_window_fullscreen_best_effort(window.app_handle());
     state.approve_window_close();
-    let summary = state.purge_all_for_window_close();
+    let summary = state.purge_all_for_window_close_with_lease_release().await;
     let _ = window.emit(
         EVENT_SESSION_PURGED,
         SessionPurgeEventDto {
@@ -1014,6 +1027,8 @@ mod tests {
             resource_id: "res_01".to_owned(),
             device_id: None,
             passphrase: Some(SecretText::new("AnotherSecretPassphrase!42")),
+            read_only: false,
+            skip_edit_lease: false,
         };
         let open_dbg = format!("{open_req:?}");
         assert!(!open_dbg.contains("AnotherSecretPassphrase"));
@@ -1432,6 +1447,201 @@ mod tests {
                 "revoked_current_device",
                 "revoked_envelopes",
                 "status",
+            ])
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn story_194_edit_lease_dtos_deny_unknown_fields_and_omit_secrets() {
+        use std::collections::BTreeSet;
+
+        use crate::edit_lease::{
+            AcquireDocumentEditLeaseRequest, DocumentEditLeaseDto, ListWorkspaceEditLeasesRequest,
+            ReleaseDocumentEditLeaseRequest, ReleaseDocumentEditLeaseResponseDto,
+            WorkspaceEditLeaseEntryDto, WorkspaceEditLeasesDto,
+        };
+        use crate::editor_io::EditorIoOpenRequest;
+        use crate::lok_bridge::LokOpenDocumentRequest;
+
+        let sid = Uuid::new_v4();
+
+        // Backwards-compatible defaults for `read_only` & `skip_edit_lease`.
+        let open_legacy: OpenDocumentSessionRequest =
+            serde_json::from_str(r#"{"workspace_id":"ws_1","resource_id":"res_1"}"#)
+                .expect("legacy open req");
+        assert!(!open_legacy.read_only);
+        assert!(!open_legacy.skip_edit_lease);
+
+        let editor_legacy: EditorIoOpenRequest =
+            serde_json::from_str(r#"{"workspace_id":"ws_1","resource_id":"res_1"}"#)
+                .expect("legacy editor io req");
+        assert!(!editor_legacy.read_only);
+        assert!(!editor_legacy.skip_edit_lease);
+
+        let lok_legacy: LokOpenDocumentRequest =
+            serde_json::from_str(r#"{"workspace_id":"ws_1","resource_id":"res_1"}"#)
+                .expect("legacy lok req");
+        assert!(!lok_legacy.read_only);
+        assert!(!lok_legacy.skip_edit_lease);
+
+        // Valid minimal + full edit-lease request payloads.
+        let acq_min: AcquireDocumentEditLeaseRequest =
+            serde_json::from_str(r#"{"workspace_id":"ws_1","resource_id":"res_1"}"#)
+                .expect("acquire min");
+        assert!(acq_min.ttl_secs.is_none());
+        assert!(acq_min.expected_session_id.is_none());
+
+        let acq_full: AcquireDocumentEditLeaseRequest = serde_json::from_str(&format!(
+            r#"{{"workspace_id":"ws_1","resource_id":"res_1","ttl_secs":120,"expected_session_id":"{sid}"}}"#
+        ))
+        .expect("acquire full");
+        assert_eq!(acq_full.ttl_secs, Some(120));
+        assert_eq!(acq_full.expected_session_id, Some(sid));
+        assert!(format!("{acq_full:?}").contains("AcquireDocumentEditLeaseRequest"));
+
+        let rel_min: ReleaseDocumentEditLeaseRequest =
+            serde_json::from_str(r#"{"workspace_id":"ws_1","resource_id":"res_1"}"#)
+                .expect("release min");
+        assert!(!rel_min.force);
+        assert!(rel_min.expected_session_id.is_none());
+
+        let rel_force: ReleaseDocumentEditLeaseRequest = serde_json::from_str(&format!(
+            r#"{{"workspace_id":"ws_1","resource_id":"res_1","force":true,"expected_session_id":"{sid}"}}"#
+        ))
+        .expect("release force");
+        assert!(rel_force.force);
+        assert_eq!(rel_force.expected_session_id, Some(sid));
+        assert!(format!("{rel_force:?}").contains("ReleaseDocumentEditLeaseRequest"));
+
+        let list_min: ListWorkspaceEditLeasesRequest =
+            serde_json::from_str(r#"{"workspace_id":"ws_1"}"#).expect("list min");
+        assert!(list_min.limit.is_none());
+        assert!(list_min.expected_session_id.is_none());
+        assert!(format!("{list_min:?}").contains("ListWorkspaceEditLeasesRequest"));
+
+        // `deny_unknown_fields` MUST reject inline `passphrase` and extra keys on all 3 requests.
+        assert!(
+            serde_json::from_str::<AcquireDocumentEditLeaseRequest>(
+                r#"{"workspace_id":"ws_1","resource_id":"res_1","passphrase":"secret"}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<AcquireDocumentEditLeaseRequest>(
+                r#"{"workspace_id":"ws_1","resource_id":"res_1","extra":true}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ReleaseDocumentEditLeaseRequest>(
+                r#"{"workspace_id":"ws_1","resource_id":"res_1","passphrase":"secret"}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ReleaseDocumentEditLeaseRequest>(
+                r#"{"workspace_id":"ws_1","resource_id":"res_1","unknown":1}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ListWorkspaceEditLeasesRequest>(
+                r#"{"workspace_id":"ws_1","passphrase":"secret"}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ListWorkspaceEditLeasesRequest>(
+                r#"{"workspace_id":"ws_1","unknown":1}"#,
+            )
+            .is_err()
+        );
+
+        // Response DTOs MUST NEVER contain `lease_token` or `holder_device_id`.
+        let ts = DateTime::<Utc>::from_timestamp(1_797_169_800, 0).expect("ts");
+        let lease_dto = DocumentEditLeaseDto {
+            acquired: true,
+            workspace_id: "ws_1".to_owned(),
+            resource_id: "res_1".to_owned(),
+            holder_user_id: "usr_alice".to_owned(),
+            is_self: true,
+            acquired_at: ts,
+            expires_at: ts + chrono::Duration::seconds(120),
+        };
+        let lease_val = serde_json::to_value(&lease_dto).expect("serialize lease dto");
+        let lease_keys: BTreeSet<&str> = lease_val
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            lease_keys,
+            BTreeSet::from([
+                "acquired",
+                "acquired_at",
+                "expires_at",
+                "holder_user_id",
+                "is_self",
+                "resource_id",
+                "workspace_id",
+            ])
+        );
+        assert!(lease_val.get("lease_token").is_none());
+        assert!(lease_val.get("holder_device_id").is_none());
+
+        let list_dto = WorkspaceEditLeasesDto {
+            workspace_id: "ws_1".to_owned(),
+            leases: vec![WorkspaceEditLeaseEntryDto {
+                resource_id: "res_1".to_owned(),
+                holder_user_id: "usr_bob".to_owned(),
+                is_self: false,
+                acquired_at: ts,
+                expires_at: ts + chrono::Duration::seconds(120),
+            }],
+            truncated: false,
+        };
+        let list_val = serde_json::to_value(&list_dto).expect("serialize list dto");
+        let entry_keys: BTreeSet<&str> = list_val["leases"][0]
+            .as_object()
+            .expect("entry object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            entry_keys,
+            BTreeSet::from([
+                "acquired_at",
+                "expires_at",
+                "holder_user_id",
+                "is_self",
+                "resource_id",
+            ])
+        );
+
+        let rel_dto = ReleaseDocumentEditLeaseResponseDto {
+            released: true,
+            forced: true,
+            workspace_id: "ws_1".to_owned(),
+            resource_id: "res_1".to_owned(),
+            previous_holder_user_id: Some("usr_bob".to_owned()),
+        };
+        let rel_val = serde_json::to_value(&rel_dto).expect("serialize release dto");
+        let rel_keys: BTreeSet<&str> = rel_val
+            .as_object()
+            .expect("rel object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            rel_keys,
+            BTreeSet::from([
+                "forced",
+                "previous_holder_user_id",
+                "released",
+                "resource_id",
+                "workspace_id",
             ])
         );
     }

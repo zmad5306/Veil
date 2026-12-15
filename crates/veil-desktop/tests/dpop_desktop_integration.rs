@@ -642,6 +642,8 @@ async fn desktop_v3_dpop_enforced_ram_unlocked_vault_zero_extra_prompts_and_vaul
             resource_id: res_id.clone(),
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -697,6 +699,8 @@ async fn desktop_v3_dpop_enforced_ram_unlocked_vault_zero_extra_prompts_and_vaul
             resource_id: res_id.clone(),
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1282,6 +1286,8 @@ async fn desktop_strict_dpop_stale_wkek_device_list_revoke_rotate_and_self_revok
             resource_id: handbook_res_id.clone(),
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .expect("Owner Alice must still open existing documents while workspace is stale");
@@ -1293,6 +1299,8 @@ async fn desktop_strict_dpop_stale_wkek_device_list_revoke_rotate_and_self_revok
             resource_id: handbook_res_id.clone(),
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .expect("Viewer Carol must still open existing documents while workspace is stale");
@@ -1359,6 +1367,8 @@ async fn desktop_strict_dpop_stale_wkek_device_list_revoke_rotate_and_self_revok
             resource_id: handbook_res_id.clone(),
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .expect("Viewer Carol must open historical v1 doc after WKEK v1->v2 rotation");
@@ -1378,6 +1388,8 @@ async fn desktop_strict_dpop_stale_wkek_device_list_revoke_rotate_and_self_revok
             resource_id: handbook_res_id,
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();

@@ -104,6 +104,7 @@ const DEFAULT_EDITOR_IPC: EditorViewportIpcDeps = {
 };
 
 export interface OpenInEmbeddedEditorOptions {
+  readOnly?: boolean;
   watermarkRequired?: boolean;
   isTamperLocked?: boolean;
   tamperReason?: string;
@@ -117,6 +118,7 @@ export interface OpenInEmbeddedEditorOptions {
 
 interface EditorUiState {
   activeBuffer: EditorBufferDto | null;
+  readOnly: boolean;
   pendingOpenDocumentId: string | null;
   watermarkBlockedDocId: string | null;
   hasOpenRustEditorSession: boolean;
@@ -226,6 +228,7 @@ export class EditorViewportController {
   private printDlpLease: DlpLeaseHandle | null = null;
   private readonly state: EditorUiState = {
     activeBuffer: null,
+    readOnly: false,
     pendingOpenDocumentId: null,
     watermarkBlockedDocId: null,
     hasOpenRustEditorSession: false,
@@ -329,6 +332,10 @@ export class EditorViewportController {
     return this.printDlpLease !== null;
   }
 
+  isReadOnly(): boolean {
+    return this.state.readOnly;
+  }
+
   getSaveControls(): EditorSaveControlsController {
     return this.saveControls;
   }
@@ -381,7 +388,7 @@ export class EditorViewportController {
     const host = this.saveControlsHostEl;
     const ctx = this.lastSaveBarContext;
     const buffer = this.state.activeBuffer;
-    if (!host || !ctx || !buffer) {
+    if (this.state.readOnly || !host || !ctx || !buffer) {
       return;
     }
     const disabled =
@@ -787,18 +794,20 @@ export class EditorViewportController {
         requiredByDocument || spec.watermark_required;
       this.state.watermarkError = null;
       this.state.watermarkBlockedDocId = null;
+      this.state.readOnly = opened.document.access_mode !== "editable";
       this.state.activeBuffer = {
         ...opened.buffer,
-        dirty: true,
+        dirty: !this.state.readOnly,
       };
       this.acquirePrintGuardLease(onRender);
       this.saveControls.syncDocument(docId);
       this.state.health = opened.buffer.runtime;
       this.state.activeSheetIndex = 0;
       this.state.activeSlideIndex = 0;
-      this.state.notice =
-        "Local draft restored. Review your changes and click Save when ready.";
-      this.state.onDirtyChanged?.(docId, true);
+      this.state.notice = this.state.readOnly
+        ? `Opened "${opened.buffer.original_filename}" in read-only mode.`
+        : "Local draft restored. Review your changes and click Save when ready.";
+      this.state.onDirtyChanged?.(docId, !this.state.readOnly);
       options?.onWatermarkSpecLoaded?.(spec);
       return true;
     } catch (wmErr) {
@@ -998,6 +1007,7 @@ export class EditorViewportController {
     this.destroyWatermark(true);
     this.wipeTrackedDomControls();
     this.state.activeBuffer = null;
+    this.state.readOnly = false;
     this.state.pendingOpenDocumentId = null;
     this.state.hasOpenRustEditorSession = false;
     this.state.ipc = DEFAULT_EDITOR_IPC;
@@ -1349,6 +1359,7 @@ export class EditorViewportController {
       const buffer = await ipc.editorOpenSession({
         document_session_id: documentSessionId,
         expected_session_id: expectedSessionId,
+        ...(options?.readOnly ? { read_only: true } : {}),
       });
       if (
         generation !== this.purgeGeneration ||
@@ -1374,14 +1385,20 @@ export class EditorViewportController {
       this.state.watermarkError = null;
       this.state.watermarkBlockedDocId = null;
       this.state.hasOpenRustEditorSession = true;
+      this.state.readOnly = Boolean(options?.readOnly);
       this.state.activeBuffer = buffer;
       this.acquirePrintGuardLease(onRender);
       this.saveControls.syncDocument(buffer.document_session_id);
       this.state.health = buffer.runtime;
       this.state.activeSheetIndex = 0;
       this.state.activeSlideIndex = 0;
-      this.state.notice = `Opened "${buffer.original_filename}" in the document editor.`;
-      this.state.onDirtyChanged?.(buffer.document_session_id, buffer.dirty);
+      this.state.notice = this.state.readOnly
+        ? `Opened "${buffer.original_filename}" in read-only mode.`
+        : `Opened "${buffer.original_filename}" in the document editor.`;
+      this.state.onDirtyChanged?.(
+        buffer.document_session_id,
+        this.state.readOnly ? false : buffer.dirty,
+      );
       options?.onWatermarkSpecLoaded?.(spec);
     } catch (err) {
       if (
@@ -1567,16 +1584,23 @@ export class EditorViewportController {
         requiredByDocument || spec.watermark_required;
       this.state.watermarkError = null;
       this.state.watermarkBlockedDocId = null;
+      this.state.readOnly = Boolean(
+        request.read_only ||
+          options?.readOnly ||
+          opened.document.access_mode !== "editable",
+      );
       this.state.activeBuffer = opened.buffer;
       this.acquirePrintGuardLease(onRender);
       this.saveControls.syncDocument(opened.buffer.document_session_id);
       this.state.health = opened.buffer.runtime;
       this.state.activeSheetIndex = 0;
       this.state.activeSlideIndex = 0;
-      this.state.notice = `Opened "${opened.buffer.original_filename}" in the document editor.`;
+      this.state.notice = this.state.readOnly
+        ? `Opened "${opened.buffer.original_filename}" in read-only mode.`
+        : `Opened "${opened.buffer.original_filename}" in the document editor.`;
       this.state.onDirtyChanged?.(
         opened.buffer.document_session_id,
-        opened.buffer.dirty,
+        this.state.readOnly ? false : opened.buffer.dirty,
       );
       options?.onWatermarkSpecLoaded?.(spec);
       return opened;
@@ -1598,6 +1622,7 @@ export class EditorViewportController {
     onRender: () => void,
   ): Promise<void> {
     if (
+      this.state.readOnly ||
       this.state.busy ||
       this.saveControls.isBusy() ||
       this.state.watermarkTamperLocked ||
@@ -1707,6 +1732,7 @@ export class EditorViewportController {
     buffer: EditorBufferDto,
     text: string,
     disabled: boolean,
+    readOnly: boolean,
     onRender: () => void,
   ): HTMLElement {
     const container = createEl("div");
@@ -1716,22 +1742,28 @@ export class EditorViewportController {
     textarea.value = text;
     textarea.spellcheck = false;
     textarea.disabled = disabled;
-    textarea.setAttribute("aria-label", "Plain text document editor");
+    textarea.readOnly = readOnly;
+    textarea.setAttribute(
+      "aria-label",
+      readOnly ? "Plain text document (read-only)" : "Plain text document editor",
+    );
     container.appendChild(textarea);
 
-    const footer = createEl("div", "editor-surface-footer");
-    const applyBtn = createEl("button", "btn btn-primary btn-sm", "Apply Changes");
-    applyBtn.type = "button";
-    applyBtn.disabled = disabled;
-    applyBtn.addEventListener("click", () => {
-      void this.dispatchEdit(
-        buffer.document_session_id,
-        { op: "replace_text", text: textarea.value },
-        onRender,
-      );
-    });
-    footer.appendChild(applyBtn);
-    container.appendChild(footer);
+    if (!readOnly) {
+      const footer = createEl("div", "editor-surface-footer");
+      const applyBtn = createEl("button", "btn btn-primary btn-sm", "Apply Changes");
+      applyBtn.type = "button";
+      applyBtn.disabled = disabled;
+      applyBtn.addEventListener("click", () => {
+        void this.dispatchEdit(
+          buffer.document_session_id,
+          { op: "replace_text", text: textarea.value },
+          onRender,
+        );
+      });
+      footer.appendChild(applyBtn);
+      container.appendChild(footer);
+    }
     return container;
   }
 
@@ -1739,6 +1771,7 @@ export class EditorViewportController {
     buffer: EditorBufferDto,
     doc: DocxDocument,
     disabled: boolean,
+    readOnly: boolean,
     onRender: () => void,
   ): HTMLElement {
     const container = createEl("div", "editor-docx-list");
@@ -1762,61 +1795,66 @@ export class EditorViewportController {
       const head = createEl("div", "editor-docx-row-head");
       head.appendChild(createEl("span", "mono", `Paragraph ${index + 1}`));
 
-      const actions = createEl("div", "editor-row-actions");
       const input = this.trackLiveControl(
         createEl("textarea", "editor-docx-input"),
       );
       input.value = paragraph;
       input.disabled = disabled;
+      input.readOnly = readOnly;
       input.setAttribute("aria-label", `Paragraph ${index + 1}`);
 
-      const saveBtn = createEl("button", "btn btn-primary btn-sm", "Apply");
-      saveBtn.type = "button";
-      saveBtn.disabled = disabled;
-      saveBtn.addEventListener("click", () => {
-        void this.dispatchEdit(
-          buffer.document_session_id,
-          { op: "update_docx_paragraph", index, text: input.value },
-          onRender,
-        );
-      });
-      actions.appendChild(saveBtn);
+      if (!readOnly) {
+        const actions = createEl("div", "editor-row-actions");
+        const saveBtn = createEl("button", "btn btn-primary btn-sm", "Apply");
+        saveBtn.type = "button";
+        saveBtn.disabled = disabled;
+        saveBtn.addEventListener("click", () => {
+          void this.dispatchEdit(
+            buffer.document_session_id,
+            { op: "update_docx_paragraph", index, text: input.value },
+            onRender,
+          );
+        });
+        actions.appendChild(saveBtn);
 
-      const delBtn = createEl("button", "btn btn-danger btn-sm", "Delete");
-      delBtn.type = "button";
-      delBtn.disabled = disabled;
-      delBtn.addEventListener("click", () => {
-        void this.dispatchEdit(
-          buffer.document_session_id,
-          { op: "delete_docx_paragraph", index },
-          onRender,
-        );
-      });
-      actions.appendChild(delBtn);
+        const delBtn = createEl("button", "btn btn-danger btn-sm", "Delete");
+        delBtn.type = "button";
+        delBtn.disabled = disabled;
+        delBtn.addEventListener("click", () => {
+          void this.dispatchEdit(
+            buffer.document_session_id,
+            { op: "delete_docx_paragraph", index },
+            onRender,
+          );
+        });
+        actions.appendChild(delBtn);
 
-      head.appendChild(actions);
+        head.appendChild(actions);
+      }
       row.appendChild(head);
       row.appendChild(input);
       container.appendChild(row);
     });
 
-    const footer = createEl("div", "editor-surface-footer");
-    const addBtn = createEl(
-      "button",
-      "btn btn-secondary btn-sm",
-      "+ Add Paragraph",
-    );
-    addBtn.type = "button";
-    addBtn.disabled = disabled;
-    addBtn.addEventListener("click", () => {
-      void this.dispatchEdit(
-        buffer.document_session_id,
-        { op: "append_docx_paragraph", text: "" },
-        onRender,
+    if (!readOnly) {
+      const footer = createEl("div", "editor-surface-footer");
+      const addBtn = createEl(
+        "button",
+        "btn btn-secondary btn-sm",
+        "+ Add Paragraph",
       );
-    });
-    footer.appendChild(addBtn);
-    container.appendChild(footer);
+      addBtn.type = "button";
+      addBtn.disabled = disabled;
+      addBtn.addEventListener("click", () => {
+        void this.dispatchEdit(
+          buffer.document_session_id,
+          { op: "append_docx_paragraph", text: "" },
+          onRender,
+        );
+      });
+      footer.appendChild(addBtn);
+      container.appendChild(footer);
+    }
     return container;
   }
 
@@ -1824,6 +1862,7 @@ export class EditorViewportController {
     buffer: EditorBufferDto,
     wb: XlsxDocument,
     disabled: boolean,
+    readOnly: boolean,
     onRender: () => void,
   ): HTMLElement {
     const container = createEl("div");
@@ -1849,36 +1888,38 @@ export class EditorViewportController {
       tabs.appendChild(tabBtn);
     });
 
-    const addForm = createEl("form", "editor-xlsx-add-form");
-    const nameInput = this.trackLiveControl(
-      createEl("input", "editor-xlsx-sheet-input"),
-    );
-    nameInput.type = "text";
-    nameInput.placeholder = "New sheet name";
-    nameInput.disabled = disabled;
-    const addSheetBtn = createEl(
-      "button",
-      "btn btn-secondary btn-sm",
-      "+ Add Sheet",
-    );
-    addSheetBtn.type = "submit";
-    addSheetBtn.disabled = disabled;
-    addForm.appendChild(nameInput);
-    addForm.appendChild(addSheetBtn);
-    addForm.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const sheetName = nameInput.value.trim();
-      nameInput.value = "";
-      if (!sheetName) {
-        return;
-      }
-      void this.dispatchEdit(
-        buffer.document_session_id,
-        { op: "add_xlsx_sheet", name: sheetName },
-        onRender,
+    if (!readOnly) {
+      const addForm = createEl("form", "editor-xlsx-add-form");
+      const nameInput = this.trackLiveControl(
+        createEl("input", "editor-xlsx-sheet-input"),
       );
-    });
-    tabs.appendChild(addForm);
+      nameInput.type = "text";
+      nameInput.placeholder = "New sheet name";
+      nameInput.disabled = disabled;
+      const addSheetBtn = createEl(
+        "button",
+        "btn btn-secondary btn-sm",
+        "+ Add Sheet",
+      );
+      addSheetBtn.type = "submit";
+      addSheetBtn.disabled = disabled;
+      addForm.appendChild(nameInput);
+      addForm.appendChild(addSheetBtn);
+      addForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const sheetName = nameInput.value.trim();
+        nameInput.value = "";
+        if (!sheetName) {
+          return;
+        }
+        void this.dispatchEdit(
+          buffer.document_session_id,
+          { op: "add_xlsx_sheet", name: sheetName },
+          onRender,
+        );
+      });
+      tabs.appendChild(addForm);
+    }
     container.appendChild(tabs);
 
     const activeSheet = wb.sheets[safeSheetIdx];
@@ -1937,11 +1978,15 @@ export class EditorViewportController {
         cellInput.type = "text";
         cellInput.value = existingRow?.[c] ?? "";
         cellInput.disabled = disabled;
+        cellInput.readOnly = readOnly;
         cellInput.setAttribute(
           "aria-label",
           `${activeSheet.name} ${columnLetters(c)}${r + 1}`,
         );
         cellInput.addEventListener("change", () => {
+          if (readOnly) {
+            return;
+          }
           void this.dispatchEdit(
             buffer.document_session_id,
             {
@@ -1969,6 +2014,7 @@ export class EditorViewportController {
     buffer: EditorBufferDto,
     deck: PptxDocument,
     disabled: boolean,
+    readOnly: boolean,
     onRender: () => void,
   ): HTMLElement {
     const layout = createEl("div", "editor-pptx-layout");
@@ -1997,26 +2043,28 @@ export class EditorViewportController {
       sidebar.appendChild(btn);
     });
 
-    const addSlideBtn = createEl(
-      "button",
-      "btn btn-secondary btn-sm",
-      "+ Add Slide",
-    );
-    addSlideBtn.type = "button";
-    addSlideBtn.disabled = disabled;
-    addSlideBtn.addEventListener("click", () => {
-      this.state.activeSlideIndex = deck.slides.length;
-      void this.dispatchEdit(
-        buffer.document_session_id,
-        {
-          op: "add_pptx_slide",
-          title: `Slide ${deck.slides.length + 1}`,
-          body: "",
-        },
-        onRender,
+    if (!readOnly) {
+      const addSlideBtn = createEl(
+        "button",
+        "btn btn-secondary btn-sm",
+        "+ Add Slide",
       );
-    });
-    sidebar.appendChild(addSlideBtn);
+      addSlideBtn.type = "button";
+      addSlideBtn.disabled = disabled;
+      addSlideBtn.addEventListener("click", () => {
+        this.state.activeSlideIndex = deck.slides.length;
+        void this.dispatchEdit(
+          buffer.document_session_id,
+          {
+            op: "add_pptx_slide",
+            title: `Slide ${deck.slides.length + 1}`,
+            body: "",
+          },
+          onRender,
+        );
+      });
+      sidebar.appendChild(addSlideBtn);
+    }
     layout.appendChild(sidebar);
 
     const stage = createEl("div", "editor-pptx-stage");
@@ -2026,7 +2074,9 @@ export class EditorViewportController {
         createEl(
           "p",
           "empty-state",
-          "This presentation has no slides. Click + Add Slide.",
+          readOnly
+            ? "This presentation has no slides."
+            : "This presentation has no slides. Click + Add Slide.",
         ),
       );
     } else {
@@ -2037,6 +2087,7 @@ export class EditorViewportController {
       titleInput.value = activeSlide.title;
       titleInput.placeholder = "Slide title";
       titleInput.disabled = disabled;
+      titleInput.readOnly = readOnly;
       titleInput.setAttribute("aria-label", "Slide title");
       stage.appendChild(titleInput);
 
@@ -2046,47 +2097,50 @@ export class EditorViewportController {
       bodyInput.value = activeSlide.body;
       bodyInput.placeholder = "Slide content";
       bodyInput.disabled = disabled;
+      bodyInput.readOnly = readOnly;
       bodyInput.setAttribute("aria-label", "Slide body");
       stage.appendChild(bodyInput);
 
-      const actions = createEl("div", "editor-surface-footer");
-      const delBtn = createEl(
-        "button",
-        "btn btn-danger btn-sm",
-        "Delete Slide",
-      );
-      delBtn.type = "button";
-      delBtn.disabled = disabled;
-      delBtn.addEventListener("click", () => {
-        void this.dispatchEdit(
-          buffer.document_session_id,
-          { op: "delete_pptx_slide", slide_index: safeSlideIdx },
-          onRender,
+      if (!readOnly) {
+        const actions = createEl("div", "editor-surface-footer");
+        const delBtn = createEl(
+          "button",
+          "btn btn-danger btn-sm",
+          "Delete Slide",
         );
-      });
-      actions.appendChild(delBtn);
+        delBtn.type = "button";
+        delBtn.disabled = disabled;
+        delBtn.addEventListener("click", () => {
+          void this.dispatchEdit(
+            buffer.document_session_id,
+            { op: "delete_pptx_slide", slide_index: safeSlideIdx },
+            onRender,
+          );
+        });
+        actions.appendChild(delBtn);
 
-      const applyBtn = createEl(
-        "button",
-        "btn btn-primary btn-sm",
-        "Apply Slide Changes",
-      );
-      applyBtn.type = "button";
-      applyBtn.disabled = disabled;
-      applyBtn.addEventListener("click", () => {
-        void this.dispatchEdit(
-          buffer.document_session_id,
-          {
-            op: "set_pptx_slide",
-            slide_index: safeSlideIdx,
-            title: titleInput.value,
-            body: bodyInput.value,
-          },
-          onRender,
+        const applyBtn = createEl(
+          "button",
+          "btn btn-primary btn-sm",
+          "Apply Slide Changes",
         );
-      });
-      actions.appendChild(applyBtn);
-      stage.appendChild(actions);
+        applyBtn.type = "button";
+        applyBtn.disabled = disabled;
+        applyBtn.addEventListener("click", () => {
+          void this.dispatchEdit(
+            buffer.document_session_id,
+            {
+              op: "set_pptx_slide",
+              slide_index: safeSlideIdx,
+              title: titleInput.value,
+              body: bodyInput.value,
+            },
+            onRender,
+          );
+        });
+        actions.appendChild(applyBtn);
+        stage.appendChild(actions);
+      }
     }
 
     layout.appendChild(stage);
@@ -2140,17 +2194,27 @@ export class EditorViewportController {
           `.${buffer.format.toUpperCase()}`,
         ),
       );
-      statusBar.appendChild(
-        createEl(
+      if (this.state.readOnly) {
+        const readOnlyPill = createEl(
           "span",
-          buffer.dirty
-            ? "editor-pill editor-dirty-badge"
-            : "editor-pill editor-clean-badge",
-          buffer.dirty
-            ? `Rev ${buffer.revision} · Unsaved changes`
-            : `Rev ${buffer.revision} · Saved`,
-        ),
-      );
+          "editor-pill editor-readonly-badge",
+          "Read-Only",
+        );
+        readOnlyPill.setAttribute("data-editor-readonly", "true");
+        statusBar.appendChild(readOnlyPill);
+      } else {
+        statusBar.appendChild(
+          createEl(
+            "span",
+            buffer.dirty
+              ? "editor-pill editor-dirty-badge"
+              : "editor-pill editor-clean-badge",
+            buffer.dirty
+              ? `Rev ${buffer.revision} · Unsaved changes`
+              : `Rev ${buffer.revision} · Saved`,
+          ),
+        );
+      }
     }
 
     const specForActiveDoc =
@@ -2262,6 +2326,7 @@ export class EditorViewportController {
         ) !== null) ||
       (this.state.watermarkSpec === null && this.state.watermarkRequired);
 
+    const readOnly = this.state.readOnly;
     if (buffer && !isFailClosed) {
       card.appendChild(
         createEl(
@@ -2270,19 +2335,45 @@ export class EditorViewportController {
           `${buffer.virtual_path} · ${buffer.plaintext_bytes} B · Zero local disk writes`,
         ),
       );
-      const saveControlsHost = createEl("div", "editor-save-controls-host");
-      this.saveControlsHostEl = saveControlsHost;
-      this.lastSaveBarContext = {
-        parentBusy,
-        onRender,
-        saveOptions,
-      };
-      this.renderSaveControlsIntoHost();
-      card.appendChild(saveControlsHost);
+      if (!readOnly) {
+        const saveControlsHost = createEl("div", "editor-save-controls-host");
+        this.saveControlsHostEl = saveControlsHost;
+        this.lastSaveBarContext = {
+          parentBusy,
+          onRender,
+          saveOptions,
+        };
+        this.renderSaveControlsIntoHost();
+        card.appendChild(saveControlsHost);
+      }
     }
 
     const surface = createEl("div", "editor-viewport-surface");
     surface.setAttribute("data-editor-viewport-surface", "true");
+    if (readOnly) {
+      surface.setAttribute("data-editor-readonly-surface", "true");
+      const blockClipboardOrContext = (event: Event): void => {
+        const clipboardEvt = event as ClipboardEvent;
+        if (clipboardEvt.clipboardData && typeof clipboardEvt.clipboardData.setData === "function") {
+          try {
+            clipboardEvt.clipboardData.setData("text/plain", "");
+          } catch {
+            // Ignore read-only clipboardData errors in synthetic test environments.
+          }
+        }
+        event.preventDefault();
+        if (typeof event.stopImmediatePropagation === "function") {
+          event.stopImmediatePropagation();
+        }
+      };
+      surface.addEventListener("copy", blockClipboardOrContext, true);
+      surface.addEventListener("cut", blockClipboardOrContext, true);
+      surface.addEventListener("paste", blockClipboardOrContext, true);
+      surface.addEventListener("dragstart", blockClipboardOrContext, true);
+      surface.addEventListener("dragover", blockClipboardOrContext, true);
+      surface.addEventListener("drop", blockClipboardOrContext, true);
+      surface.addEventListener("contextmenu", blockClipboardOrContext, true);
+    }
     this.activeSurfaceEl = surface;
 
     if (buffer && !isFailClosed) {
@@ -2290,22 +2381,46 @@ export class EditorViewportController {
         case "txt":
         case "markdown":
           surface.appendChild(
-            this.renderTxtSurface(buffer, buffer.content.text, disabled, onRender),
+            this.renderTxtSurface(
+              buffer,
+              buffer.content.text,
+              disabled,
+              readOnly,
+              onRender,
+            ),
           );
           break;
         case "docx":
           surface.appendChild(
-            this.renderDocxSurface(buffer, buffer.content, disabled, onRender),
+            this.renderDocxSurface(
+              buffer,
+              buffer.content,
+              disabled,
+              readOnly,
+              onRender,
+            ),
           );
           break;
         case "xlsx":
           surface.appendChild(
-            this.renderXlsxSurface(buffer, buffer.content, disabled, onRender),
+            this.renderXlsxSurface(
+              buffer,
+              buffer.content,
+              disabled,
+              readOnly,
+              onRender,
+            ),
           );
           break;
         case "pptx":
           surface.appendChild(
-            this.renderPptxSurface(buffer, buffer.content, disabled, onRender),
+            this.renderPptxSurface(
+              buffer,
+              buffer.content,
+              disabled,
+              readOnly,
+              onRender,
+            ),
           );
           break;
       }
@@ -2325,7 +2440,7 @@ export class EditorViewportController {
     rotateKey = false,
   ): Promise<boolean> {
     const buffer = this.state.activeBuffer;
-    if (!buffer || this.state.busy || this.saveControls.isBusy()) {
+    if (this.state.readOnly || !buffer || this.state.busy || this.saveControls.isBusy()) {
       return false;
     }
     if (
@@ -2350,7 +2465,7 @@ export class EditorViewportController {
     rotateKey = false,
   ): boolean {
     const buffer = this.state.activeBuffer;
-    if (!buffer || this.state.busy || this.saveControls.isBusy()) {
+    if (this.state.readOnly || !buffer || this.state.busy || this.saveControls.isBusy()) {
       return false;
     }
     if (

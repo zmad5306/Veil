@@ -892,6 +892,8 @@ async fn upload_single_and_multi_file_happy_path_team_pool_and_restricted() {
                 resource_id: res_id.clone(),
                 device_id: Some(device_id.to_owned()),
                 passphrase: None,
+                read_only: false,
+                skip_edit_lease: false,
             })
             .await
             .unwrap();
@@ -1999,6 +2001,8 @@ async fn create_office_document_round_trips_docx_xlsx_pptx_and_validates_ooxml_a
                 resource_id: res_id.clone(),
                 device_id: Some(device_id.to_owned()),
                 passphrase: None,
+                read_only: false,
+                skip_edit_lease: false,
             })
             .await
             .unwrap();
@@ -2257,6 +2261,8 @@ async fn upload_handles_file_larger_than_one_megabyte_end_to_end() {
             resource_id: res.uploaded[0].resource_id.clone(),
             device_id: Some(device_id.to_owned()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();

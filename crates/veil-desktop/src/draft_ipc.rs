@@ -1755,6 +1755,8 @@ pub async fn restore_document_draft_inner(
                 resource_id: resource_id.as_str().to_owned(),
                 device_id: Some(identity.device_id.as_str().to_owned()),
                 passphrase: None,
+                read_only: false,
+                skip_edit_lease: false,
             },
             Some(CapabilityAccessMode::Editable),
             Some(identity.active_session_id),
@@ -2476,20 +2478,22 @@ pub async fn lock_session_with_bounded_draft_flush(
     editor: &EditorRuntimeManager,
     lok_bridge: &LokBridgeManager,
 ) -> LockSessionResponseDto {
-    if state
+    let flush_drafts = state
         .ensure_display_capture_protection_for_document_access()
         .is_ok()
-        && state.ensure_sandbox_allowed().is_ok()
-    {
+        && state.ensure_sandbox_allowed().is_ok();
+    if flush_drafts {
         let deadline = tokio::time::Instant::now() + IDLE_LOCK_DRAFT_FLUSH_TIMEOUT;
-        let _ = tokio::time::timeout(
-            IDLE_LOCK_DRAFT_FLUSH_TIMEOUT,
-            flush_dirty_sessions_best_effort(state, editor, lok_bridge, deadline),
-        )
+        let _ = tokio::time::timeout(IDLE_LOCK_DRAFT_FLUSH_TIMEOUT, async {
+            tokio::join!(
+                flush_dirty_sessions_best_effort(state, editor, lok_bridge, deadline),
+                state.release_active_edit_leases_best_effort(deadline),
+            );
+        })
         .await;
     }
 
-    // Unconditionally purge 100% of RAM regardless of flush outcome or timeout.
+    // Unconditionally purge 100% of RAM regardless of flush/release outcome or timeout.
     state.lock_session()
 }
 
@@ -2879,6 +2883,7 @@ mod tests {
             claim_expires_at: now,
             key_wrapping_mode: None,
             wk_version: None,
+            edit_lease: None,
         };
         let resp = RestoreDocumentDraftResponseDto {
             document: doc,

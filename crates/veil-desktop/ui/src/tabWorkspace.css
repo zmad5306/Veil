@@ -440,6 +440,49 @@
   border: 1px solid var(--border);
 }
 
+.doc-badge-read-only {
+  background: var(--surface-alt);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-strong);
+}
+
+.doc-tab-presence-host:empty {
+  display: none;
+}
+
+.doc-tab-presence-host {
+  padding: 6px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.doc-tab-presence-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text-secondary);
+}
+
+.doc-tab-presence-edit-anyway {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.doc-tab-presence-read-only {
+  border-color: var(--border-strong);
+  background: var(--surface-alt);
+  color: var(--text-secondary);
+}
+
 .doc-tab-search-wrap {
   display: flex;
   align-items: center;
@@ -672,6 +715,8 @@
   .doc-tab-pane,
   .doc-split-container,
   .doc-tab-header,
+  .doc-tab-presence-host,
+  .doc-tab-presence-banner,
   .doc-tab-recovery-host,
   .doc-tab-body,
   .doc-tab-status-bar,

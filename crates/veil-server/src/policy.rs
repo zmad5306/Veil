@@ -853,6 +853,52 @@ impl AbacCondition {
             Self::ScopeKind { kind } => scope.kind() == *kind,
         }
     }
+
+    /// Returns `true` if this condition tree inspects `context.resource_tags`.
+    #[must_use]
+    pub fn references_resource_tags(&self) -> bool {
+        match self {
+            Self::ResourceHasAnyTag { .. } | Self::ResourceHasAllTags { .. } => true,
+            Self::All { conditions } | Self::Any { conditions } => {
+                conditions.iter().any(Self::references_resource_tags)
+            }
+            Self::Not { condition } => condition.references_resource_tags(),
+            Self::Always
+            | Self::ActionIn { .. }
+            | Self::DeviceStatusIs { .. }
+            | Self::DevicePostureIn { .. }
+            | Self::MinDevicePosture { .. }
+            | Self::HardwareIsolationIn { .. }
+            | Self::IpInCidrs { .. }
+            | Self::IpNotInCidrs { .. }
+            | Self::UtcTimeWindow(_)
+            | Self::MfaFreshWithinSecs { .. }
+            | Self::ScopeKind { .. } => false,
+        }
+    }
+
+    /// Returns `true` if this condition tree inspects the requested action or scope kind.
+    #[must_use]
+    pub fn references_resource_scope_or_action(&self) -> bool {
+        match self {
+            Self::ActionIn { .. } | Self::ScopeKind { .. } => true,
+            Self::All { conditions } | Self::Any { conditions } => conditions
+                .iter()
+                .any(Self::references_resource_scope_or_action),
+            Self::Not { condition } => condition.references_resource_scope_or_action(),
+            Self::Always
+            | Self::DeviceStatusIs { .. }
+            | Self::DevicePostureIn { .. }
+            | Self::MinDevicePosture { .. }
+            | Self::HardwareIsolationIn { .. }
+            | Self::IpInCidrs { .. }
+            | Self::IpNotInCidrs { .. }
+            | Self::UtcTimeWindow(_)
+            | Self::ResourceHasAnyTag { .. }
+            | Self::ResourceHasAllTags { .. }
+            | Self::MfaFreshWithinSecs { .. } => false,
+        }
+    }
 }
 
 /// Persisted workspace- or resource-level RBAC role assignment.

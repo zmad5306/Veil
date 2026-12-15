@@ -52,9 +52,11 @@ pub use crate::client::{
     AppendWorkspaceAuthorityResponseDto, CreateExchangeSessionResponseDto,
     CreateResourceEnvelopesResponseDto, DEVICE_ID_HEADER, DPOP_HEADER, DeviceKeyDto, DeviceListDto,
     DeviceRevokeDto, DeviceRosterEntryDto, DeviceRosterStatementDto, DeviceRosterStatementInputDto,
-    DeviceSelfPopProof, HistoricalSignerRosterResponseDto, IssuedSessionDto,
-    KeyEnvelopeAccessResponseDto, KeyRotateResponseDto, MAX_DEVICE_KEY_PAGES,
-    RegisterIdentityRootResponseDto, ResetIdentityRootResponseDto, RoleRevokeResponseDto,
+    DeviceSelfPopProof, DocumentEditLeaseResponseDto, EditLeaseEntryDto, GetEditLeaseResponseDto,
+    HistoricalSignerRosterResponseDto, IssuedSessionDto, KeyEnvelopeAccessResponseDto,
+    KeyRotateResponseDto, MAX_DEVICE_KEY_PAGES, PreparedAcquireEditLeaseRequest,
+    PreparedReleaseEditLeaseRequest, PresignedEditLeaseRelease, RegisterIdentityRootResponseDto,
+    ReleaseEditLeaseResponseDto, ResetIdentityRootResponseDto, RoleRevokeResponseDto,
     STEP_UP_HEADER, SessionProfileDto, ShareResourceEnvelopesResponseDto,
     SignedUserDevicePublicKeysResponseDto, StepUpAssertionDto, TotpEnrollmentDto,
     UserDevicePublicKeyDto, UserDevicePublicKeysResponseDto, VeilApiClient,
@@ -63,8 +65,9 @@ pub use crate::client::{
     WKEK_STALE_REASON_MEMBER_ROLE_REVOKED, WkekEpochCommitmentDto, WkekEpochCommitmentInputDto,
     WorkspaceAuthorityChainResponseDto, WorkspaceAuthorityMemberDto,
     WorkspaceAuthorityStatementDto, WorkspaceAuthorityStatementInputDto,
-    WorkspaceRoleAssignmentDto, WorkspaceRolesListDto, WorkspaceWrappedDekDto,
-    WorkspaceWrappedDekInputDto, WrappedEnvelopeInputDto, WrappedKeyEnvelopeDto,
+    WorkspaceEditLeasesResponseDto, WorkspaceRoleAssignmentDto, WorkspaceRolesListDto,
+    WorkspaceWrappedDekDto, WorkspaceWrappedDekInputDto, WrappedEnvelopeInputDto,
+    WrappedKeyEnvelopeDto,
 };
 pub use crate::commands::{CliClock, CommandContext};
 pub use crate::envelope_codec::{

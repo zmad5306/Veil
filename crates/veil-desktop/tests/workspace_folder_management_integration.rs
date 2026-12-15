@@ -1394,6 +1394,8 @@ async fn open_document_session_stays_synced_on_rename_and_move_and_saves_to_new_
                 passphrase: None,
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2704,6 +2706,8 @@ async fn pr186_b1_zero_copy_rename_move_reopen_heals_metadata_syncs_editor_and_r
                 passphrase: None,
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2812,6 +2816,8 @@ async fn pr186_b1_zero_copy_rename_move_reopen_heals_metadata_syncs_editor_and_r
                 passphrase: None,
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2890,6 +2896,8 @@ async fn pr186_h1_delete_open_file_and_folder_purges_rust_sessions_and_blocks_st
                 passphrase: None,
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2958,6 +2966,8 @@ async fn pr186_h1_delete_open_file_and_folder_purges_rust_sessions_and_blocks_st
                 passphrase: None,
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4528,6 +4538,8 @@ async fn story_183_iter2_self_revocation_races_and_device_directory_user_id_isol
                 passphrase: None,
                 expected_session_id: Some(sid1),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await

@@ -1229,6 +1229,94 @@
             "items": { "$ref": "#/components/schemas/DeviceRosterStatement" }
           }
         }
+      },
+      "AcquireEditLeaseRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "ttl_secs": {
+            "type": "integer",
+            "minimum": 30,
+            "maximum": 300,
+            "default": 120,
+            "description": "Requested advisory edit-lease TTL in seconds (default 120, min 30, max 300)."
+          }
+        }
+      },
+      "DocumentEditLeaseResponse": {
+        "type": "object",
+        "required": [
+          "acquired",
+          "workspace_id",
+          "resource_id",
+          "holder_user_id",
+          "is_self",
+          "acquired_at",
+          "expires_at"
+        ],
+        "properties": {
+          "acquired": { "type": "boolean" },
+          "workspace_id": { "type": "string" },
+          "resource_id": { "type": "string" },
+          "holder_user_id": { "type": "string" },
+          "is_self": { "type": "boolean" },
+          "lease_token": {
+            "type": "string",
+            "description": "Opaque lease token returned strictly to the active holder when acquired == true; omitted when acquired == false."
+          },
+          "acquired_at": { "type": "string", "format": "date-time" },
+          "expires_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ReleaseEditLeaseResponse": {
+        "type": "object",
+        "required": ["released", "forced", "workspace_id", "resource_id"],
+        "properties": {
+          "released": { "type": "boolean" },
+          "forced": { "type": "boolean" },
+          "workspace_id": { "type": "string" },
+          "resource_id": { "type": "string" },
+          "previous_holder_user_id": { "type": "string" }
+        }
+      },
+      "WorkspaceEditLeaseEntry": {
+        "type": "object",
+        "required": [
+          "resource_id",
+          "holder_user_id",
+          "is_self",
+          "acquired_at",
+          "expires_at"
+        ],
+        "properties": {
+          "resource_id": { "type": "string" },
+          "holder_user_id": { "type": "string" },
+          "is_self": { "type": "boolean" },
+          "acquired_at": { "type": "string", "format": "date-time" },
+          "expires_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "GetEditLeaseResponse": {
+        "type": "object",
+        "required": ["workspace_id", "resource_id", "active"],
+        "properties": {
+          "workspace_id": { "type": "string" },
+          "resource_id": { "type": "string" },
+          "active": { "type": "boolean" },
+          "lease": { "$ref": "#/components/schemas/WorkspaceEditLeaseEntry" }
+        }
+      },
+      "WorkspaceEditLeasesResponse": {
+        "type": "object",
+        "required": ["workspace_id", "leases", "truncated"],
+        "properties": {
+          "workspace_id": { "type": "string" },
+          "leases": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/WorkspaceEditLeaseEntry" }
+          },
+          "truncated": { "type": "boolean" }
+        }
       }
     }
   },
@@ -1998,6 +2086,305 @@
           "403": { "description": "Policy denied KeyRotate or missing TOTP step-up" },
           "404": { "description": "Opaque resource not found" },
           "409": { "description": "Key version rollback/duplicate, revoked recipient device, stale team-pool WKEK (WKEK_EPOCH_STALE), non-member recipient (RECIPIENT_NOT_IN_WORKSPACE), active classical device blocking strict PQ rotation (CLASSICAL_DEVICE_BLOCKS_STRICT_PQ_ROTATION), incomplete active roster (ROTATION_ROSTER_INCOMPLETE), missing signed workspace authority (SIGNED_AUTHORITY_REQUIRED), missing required inline WKEK commitment (WKEK_COMMITMENT_REQUIRED), or conflicting WKEK commitment (WKEK_COMMITMENT_CONFLICT)" }
+        }
+      }
+    },
+    "/v1/workspaces/{workspace_id}/resources/{resource_id}/edit-lease": {
+      "post": {
+        "summary": "Atomically acquire or renew a zero-knowledge advisory edit lease for a non-manifest document resource",
+        "description": "Requires bearer session authentication, mandatory Ed25519 DPoP proof, and ABAC KeyUnwrapEdit authorization. If another active (user_id, device_id) holds the lease, returns 200 OK with acquired=false and omits lease_token.",
+        "security": [{ "bearerAuth": [], "deviceId": [], "deviceDpop": [] }],
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "resource_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/AcquireEditLeaseRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Lease acquired, renewed, or advisory conflict holder reported",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DocumentEditLeaseResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Reserved manifest resource_id (RESERVED_MANIFEST_RESOURCE_ID), out-of-range ttl_secs (INVALID_EDIT_LEASE_TTL), or malformed/unknown request body (INVALID_REQUEST)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid session or DPoP proof (DPOP_PROOF_MISSING, DPOP_PROOF_INVALID, SESSION_INVALID)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "403": {
+            "description": "Policy denied KeyUnwrapEdit or revoked DPoP device (DPOP_DEVICE_REVOKED)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "404": {
+            "description": "Opaque resource not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds 4 KiB maximum (PAYLOAD_TOO_LARGE)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-device edit-lease rate limit exceeded (EDIT_LEASE_RATE_LIMITED)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Release caller's active edit lease or force-release another user's lease (Workspace Owner/Admin with TOTP step-up)",
+        "description": "When force=false (default), requires KeyUnwrapEdit and releases only if held by caller's (user_id, device_id). When force=true, requires fresh X-Veil-Step-Up TOTP assertion and active workspace-level Owner or Admin role passing ABAC WorkspaceManage, and emits an opaque edit_lease.force_release audit log entry.",
+        "security": [
+          { "bearerAuth": [], "deviceId": [], "deviceDpop": [] },
+          { "bearerAuth": [], "totpStepUp": [], "deviceId": [], "deviceDpop": [] }
+        ],
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "resource_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean", "default": false },
+            "description": "When true, force-releases any active lease (requires active workspace Owner/Admin and fresh X-Veil-Step-Up)."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lease release outcome",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ReleaseEditLeaseResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Reserved manifest resource_id (RESERVED_MANIFEST_RESOURCE_ID) or invalid query parameters (INVALID_QUERY)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid session or DPoP proof (DPOP_PROOF_MISSING, DPOP_PROOF_INVALID, SESSION_INVALID)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "403": {
+            "description": "Policy denied, non-Owner/Admin force=true (ROLE_INSUFFICIENT, NO_ROLE_ASSIGNMENT), or missing/invalid/expired X-Veil-Step-Up (TOTP_STEP_UP_REQUIRED, TOTP_STEP_UP_INVALID, TOTP_STEP_UP_EXPIRED)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "404": {
+            "description": "Opaque resource not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-device edit-lease rate limit exceeded (EDIT_LEASE_RATE_LIMITED)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "Check the active zero-knowledge advisory edit lease for a single non-manifest document resource",
+        "description": "Requires bearer session authentication, mandatory Ed25519 DPoP proof, and ABAC KeyUnwrapRead authorization. Never returns lease_token.",
+        "security": [{ "bearerAuth": [], "deviceId": [], "deviceDpop": [] }],
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "resource_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active edit-lease status (lease omitted when inactive)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/GetEditLeaseResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Reserved manifest resource_id (RESERVED_MANIFEST_RESOURCE_ID)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid session or DPoP proof",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "403": {
+            "description": "Policy denied KeyUnwrapRead",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "404": {
+            "description": "Opaque resource not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-device edit-lease rate limit exceeded (EDIT_LEASE_RATE_LIMITED)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{workspace_id}/edit-leases": {
+      "get": {
+        "summary": "List active non-expired zero-knowledge edit leases in a workspace for presence badges",
+        "description": "Requires bearer session authentication, mandatory Ed25519 DPoP proof, and active workspace membership (ABAC WorkspaceRead). Returns strictly opaque identifiers ordered by resource_id ASC and never returns lease_token.",
+        "security": [{ "bearerAuth": [], "deviceId": [], "deviceDpop": [] }],
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 200 },
+            "description": "Maximum number of active leases to return (default 200, max 500)."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bounded list of active workspace edit leases",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WorkspaceEditLeasesResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameter (INVALID_QUERY) or out-of-range limit (INVALID_PAGINATION)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid session or DPoP proof",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "403": {
+            "description": "Policy denied WorkspaceRead",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-device edit-lease rate limit exceeded (EDIT_LEASE_RATE_LIMITED)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          }
         }
       }
     },

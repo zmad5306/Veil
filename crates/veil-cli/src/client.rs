@@ -2,9 +2,9 @@
 //!
 //! # Security Guarantees
 //! - All secret fields returned by the server (`access_token`, `refresh_token`,
-//!   `otpauth_uri`, `secret_base32`, `step_up_token`) are immediately deserialized
-//!   into [`SecretText`] (zeroized on drop, redacted in `Debug`, non-`Display`,
-//!   non-`Serialize`).
+//!   `otpauth_uri`, `secret_base32`, `step_up_token`, `lease_token`) are
+//!   immediately deserialized into [`SecretText`] (zeroized on drop, redacted in
+//!   `Debug`, non-`Display`, non-`Serialize`).
 //! - Outgoing request bodies containing credentials or TOTP codes are serialized
 //!   into [`Zeroizing<Vec<u8>>`] buffers and `Authorization` / `X-Veil-Step-Up`
 //!   headers are marked sensitive.
@@ -41,7 +41,7 @@ use veil_crypto::{
     X25519_PUBLIC_KEY_LEN, constant_time_eq_digest, hash_device_roster_statement,
     hash_wkek_epoch_commitment, hash_workspace_authority_statement,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, ZeroizeOnDrop, Zeroizing};
 
 use crate::capability::{CapabilityAccessMode, CapabilityPublicKeyDto, SignedCapabilityClaimDto};
 use crate::commands::CliClock;
@@ -1663,6 +1663,172 @@ pub struct SignedUserDevicePublicKeysResponseDto {
     pub roster_statements: Vec<DeviceRosterStatementDto>,
 }
 
+/// Response returned by `POST /v1/workspaces/{workspace_id}/resources/{resource_id}/edit-lease`.
+///
+/// Intentionally omits `Serialize` so `lease_token` can never be accidentally emitted into
+/// stdout JSON or `WebView` IPC payloads; stores `lease_token` in [`SecretText`] (zeroized on
+/// drop) and redacts it in [`fmt::Debug`].
+#[derive(Clone, Deserialize)]
+pub struct DocumentEditLeaseResponseDto {
+    /// `true` if the caller's `(user_id, device_id)` acquired or renewed the advisory lease;
+    /// `false` if another active `(user_id, device_id)` currently holds it.
+    pub acquired: bool,
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Opaque non-manifest resource identifier.
+    pub resource_id: String,
+    /// Opaque user identifier of the active lease holder.
+    pub holder_user_id: String,
+    /// `true` iff the active lease is held by the caller's own `(user_id, device_id)`.
+    pub is_self: bool,
+    /// Opaque server-issued lease token returned strictly when `acquired == true`;
+    /// omitted by `veil-server` when `acquired == false`.
+    #[serde(default)]
+    pub lease_token: Option<SecretText>,
+    /// UTC timestamp when the active lease was initially acquired.
+    pub acquired_at: DateTime<Utc>,
+    /// UTC timestamp when the active lease expires unless renewed.
+    pub expires_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for DocumentEditLeaseResponseDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DocumentEditLeaseResponseDto")
+            .field("acquired", &self.acquired)
+            .field("workspace_id", &self.workspace_id)
+            .field("resource_id", &self.resource_id)
+            .field("holder_user_id", &self.holder_user_id)
+            .field("is_self", &self.is_self)
+            .field(
+                "lease_token",
+                &self.lease_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("acquired_at", &self.acquired_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Response returned by `DELETE /v1/workspaces/{workspace_id}/resources/{resource_id}/edit-lease`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseEditLeaseResponseDto {
+    /// `true` if an active lease was deleted by this request.
+    pub released: bool,
+    /// Echoes whether administrative `force=true` release was requested.
+    pub forced: bool,
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Opaque non-manifest resource identifier.
+    pub resource_id: String,
+    /// Opaque user identifier of the previous active lease holder, when `released == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_holder_user_id: Option<String>,
+}
+
+/// Opaque active edit-lease presence entry returned by `GET .../edit-lease` and
+/// `GET .../edit-leases`. Structurally never includes `lease_token` or `holder_device_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditLeaseEntryDto {
+    /// Opaque non-manifest resource identifier.
+    pub resource_id: String,
+    /// Opaque user identifier of the active lease holder.
+    pub holder_user_id: String,
+    /// `true` iff the active lease is held by the caller's own `(user_id, device_id)`.
+    pub is_self: bool,
+    /// UTC timestamp when the active lease was initially acquired.
+    pub acquired_at: DateTime<Utc>,
+    /// UTC timestamp when the active lease expires unless renewed.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Response returned by `GET /v1/workspaces/{workspace_id}/resources/{resource_id}/edit-lease`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetEditLeaseResponseDto {
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Opaque non-manifest resource identifier.
+    pub resource_id: String,
+    /// `true` iff a non-expired edit lease currently exists for this resource.
+    pub active: bool,
+    /// Active opaque lease metadata when `active == true`; omitted when inactive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<EditLeaseEntryDto>,
+}
+
+/// Response returned by `GET /v1/workspaces/{workspace_id}/edit-leases`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceEditLeasesResponseDto {
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Active non-expired edit leases ordered by `resource_id ASC`.
+    pub leases: Vec<EditLeaseEntryDto>,
+    /// `true` if more active leases exist beyond the requested `limit`.
+    pub truncated: bool,
+}
+
+/// Single-use pre-signed `DELETE /v1/workspaces/{workspace_id}/resources/{resource_id}/edit-lease`
+/// `DPoP` authorization material produced synchronously before an immediate private-key purge.
+///
+/// Stores ONLY the canonical target path, opaque `device_id`, and single-use `DPoP` proof header
+/// value (zeroized on drop and redacted in [`fmt::Debug`]) — NEVER private keys or bearer tokens.
+pub struct PresignedEditLeaseRelease {
+    target_path: String,
+    device_id: DeviceId,
+    dpop_proof: Zeroizing<String>,
+}
+
+impl fmt::Debug for PresignedEditLeaseRelease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PresignedEditLeaseRelease")
+            .field("target_path", &self.target_path)
+            .field("device_id", &self.device_id)
+            .field("dpop_proof", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for PresignedEditLeaseRelease {
+    fn drop(&mut self) {
+        self.dpop_proof.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for PresignedEditLeaseRelease {}
+
+/// Pre-built, DPoP-signed HTTP `POST .../edit-lease` request constructed synchronously
+/// inside a session-handle lock so callers never retain a bare `SecretText` bearer token
+/// copy across `.await` (`M-5`).
+pub struct PreparedAcquireEditLeaseRequest {
+    target_path: String,
+    request: reqwest::Request,
+}
+
+impl fmt::Debug for PreparedAcquireEditLeaseRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedAcquireEditLeaseRequest")
+            .field("target_path", &self.target_path)
+            .field("request", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Pre-built, DPoP-signed HTTP `DELETE .../edit-lease` request constructed synchronously
+/// inside a session-handle lock so callers never retain a bare `SecretText` bearer token
+/// copy across `.await` (`M-5`).
+pub struct PreparedReleaseEditLeaseRequest {
+    target_path: String,
+    request: reqwest::Request,
+}
+
+impl fmt::Debug for PreparedReleaseEditLeaseRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedReleaseEditLeaseRequest")
+            .field("target_path", &self.target_path)
+            .field("request", &"[REDACTED]")
+            .finish()
+    }
+}
+
 fn decode_hex_32(raw: &str, code: &'static str, field: &str) -> Result<[u8; 32], CliError> {
     let bytes = hex::decode(raw.trim())
         .map_err(|_| CliError::security_code(code, format!("invalid hex encoding in `{field}`")))?;
@@ -1822,6 +1988,12 @@ struct RevokeWorkspaceRolePayload<'a> {
     resource_id: Option<&'a str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     workspace_only: bool,
+}
+
+#[derive(Serialize)]
+struct AcquireDocumentEditLeasePayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -3506,6 +3678,423 @@ impl VeilApiClient {
         parse_json_response(resp).await
     }
 
+    /// Atomically acquires or renews an advisory zero-knowledge document edit lease via
+    /// `POST /v1/workspaces/{workspace_id}/resources/{resource_id}/edit-lease`.
+    ///
+    /// Requires an attached v3 Ed25519 `DPoP` signer ([`Self::with_dpop_signer`]).
+    /// If another active `(user_id, device_id)` holds the lease, returns `Ok` with
+    /// `acquired == false` and `lease_token == None`.
+    pub async fn acquire_document_edit_lease(
+        &self,
+        access_token: &SecretText,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        ttl_secs: Option<u64>,
+    ) -> Result<DocumentEditLeaseResponseDto, CliError> {
+        let path = format!(
+            "/v1/workspaces/{}/resources/{}/edit-lease",
+            workspace_id.as_str(),
+            resource_id.as_str()
+        );
+        let payload = AcquireDocumentEditLeasePayload { ttl_secs };
+        let resp = self
+            .send_json(Method::POST, &path, Some(access_token), None, &payload)
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Releases the caller's own active edit lease (`force == false`) or administratively
+    /// force-releases another user's lease (`force == true`, requiring Workspace `Owner`/`Admin`
+    /// and a fresh `step_up_token` sent via `X-Veil-Step-Up`) via
+    /// `DELETE /v1/workspaces/{workspace_id}/resources/{resource_id}/edit-lease`.
+    ///
+    /// Requires an attached v3 Ed25519 `DPoP` signer ([`Self::with_dpop_signer`]).
+    pub async fn release_document_edit_lease(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        force: bool,
+    ) -> Result<ReleaseEditLeaseResponseDto, CliError> {
+        let path = format!(
+            "/v1/workspaces/{}/resources/{}/edit-lease",
+            workspace_id.as_str(),
+            resource_id.as_str()
+        );
+        let mut query_pairs: Vec<(&str, String)> = Vec::new();
+        if force {
+            query_pairs.push(("force", "true".to_owned()));
+        }
+        let resp = self
+            .send_request(
+                Method::DELETE,
+                &path,
+                &query_pairs,
+                Some(access_token),
+                step_up_token,
+                true,
+                None,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Checks the active advisory edit lease (if any) for a single non-manifest document via
+    /// `GET /v1/workspaces/{workspace_id}/resources/{resource_id}/edit-lease`.
+    ///
+    /// Requires an attached v3 Ed25519 `DPoP` signer ([`Self::with_dpop_signer`]).
+    pub async fn get_document_edit_lease(
+        &self,
+        access_token: &SecretText,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+    ) -> Result<GetEditLeaseResponseDto, CliError> {
+        let path = format!(
+            "/v1/workspaces/{}/resources/{}/edit-lease",
+            workspace_id.as_str(),
+            resource_id.as_str()
+        );
+        let resp = self
+            .send_empty(Method::GET, &path, Some(access_token), None)
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Lists active non-expired zero-knowledge edit leases in a workspace for presence badges via
+    /// `GET /v1/workspaces/{workspace_id}/edit-leases`.
+    ///
+    /// Requires an attached v3 Ed25519 `DPoP` signer ([`Self::with_dpop_signer`]).
+    pub async fn list_workspace_edit_leases(
+        &self,
+        access_token: &SecretText,
+        workspace_id: &WorkspaceId,
+        limit: Option<u32>,
+    ) -> Result<WorkspaceEditLeasesResponseDto, CliError> {
+        let path = format!("/v1/workspaces/{}/edit-leases", workspace_id.as_str());
+        let mut query_pairs: Vec<(&str, String)> = Vec::new();
+        if let Some(limit_val) = limit {
+            query_pairs.push(("limit", limit_val.to_string()));
+        }
+        let resp = self
+            .send_request(
+                Method::GET,
+                &path,
+                &query_pairs,
+                Some(access_token),
+                None,
+                true,
+                None,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Synchronously pre-signs a single-use `DPoP` proof for `DELETE .../edit-lease` (`force=false`)
+    /// so callers performing an immediate private-key RAM purge (such as display-protection loss)
+    /// can zeroize the device signing keypair synchronously before dispatching the best-effort HTTP
+    /// release via [`Self::send_presigned_release_edit_lease`].
+    pub fn presign_release_edit_lease(
+        &self,
+        access_token: &SecretText,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+    ) -> Result<PresignedEditLeaseRelease, CliError> {
+        let Some(ref dpop) = self.dpop else {
+            return Err(CliError::InvalidInput(
+                "DPoP signing key is required to pre-sign edit lease release".to_owned(),
+            ));
+        };
+        let path = format!(
+            "/v1/workspaces/{}/resources/{}/edit-lease",
+            workspace_id.as_str(),
+            resource_id.as_str()
+        );
+        let canonical_target = canonicalize_dpop_path_and_query(&path, None)?;
+        let raw_access_token: &[u8] = access_token
+            .expose_secret()
+            .trim_matches(|c| c == ' ' || c == '\t')
+            .as_bytes();
+        let ts_unix_secs = self.now_adjusted_unix_secs().max(0);
+        let ts_ascii = ts_unix_secs.to_string();
+        let mut nonce = [0u8; DPOP_NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce);
+        let nonce_b64url = encode_b64url_nopad(&nonce);
+
+        let proof: Zeroizing<String> = dpop.keypair.with_lock(|kp| {
+            if kp.is_purged() {
+                return Err(CliError::Crypto(CryptoError::SecretPurged));
+            }
+            if !kp.has_signing_key() {
+                return Err(CliError::InvalidInput(
+                    "DPoP signing key is required to pre-sign edit lease release".to_owned(),
+                ));
+            }
+            let transcript = build_http_dpop_transcript(
+                Method::DELETE.as_str(),
+                &canonical_target,
+                dpop.device_id.as_str(),
+                &ts_ascii,
+                &nonce_b64url,
+                raw_access_token,
+                b"",
+                b"",
+            );
+            let signature = kp.sign_ed25519(&transcript)?;
+            let header = format_dpop_proof_header(ts_unix_secs, &nonce, &signature)?;
+            Ok(Zeroizing::new(header))
+        })?;
+
+        Ok(PresignedEditLeaseRelease {
+            target_path: canonical_target,
+            device_id: dpop.device_id.clone(),
+            dpop_proof: proof,
+        })
+    }
+
+    /// Dispatches a single-shot `DELETE .../edit-lease` request authenticated by a pre-signed
+    /// [`PresignedEditLeaseRelease`] without accessing any device private key material.
+    pub async fn send_presigned_release_edit_lease(
+        &self,
+        access_token: &SecretText,
+        presigned: &PresignedEditLeaseRelease,
+    ) -> Result<ReleaseEditLeaseResponseDto, CliError> {
+        let url = format!("{}{}", self.base_url, presigned.target_path);
+        let mut headers = build_auth_headers(Some(access_token), None)?;
+        let device_id_val = HeaderValue::from_str(presigned.device_id.as_str()).map_err(|_| {
+            CliError::InvalidInput("device_id contains invalid HTTP header characters".to_owned())
+        })?;
+        let mut dpop_val = HeaderValue::from_str(presigned.dpop_proof.as_str()).map_err(|_| {
+            CliError::InvalidInput("DPoP proof contains invalid HTTP header characters".to_owned())
+        })?;
+        dpop_val.set_sensitive(true);
+        headers.insert(HeaderName::from_static(DEVICE_ID_HEADER), device_id_val);
+        headers.insert(HeaderName::from_static(DPOP_HEADER), dpop_val);
+
+        let resp = self
+            .http
+            .request(Method::DELETE, &url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|err| sanitize_reqwest_error(&presigned.target_path, &err))?;
+
+        tracing::debug!(
+            method = "DELETE",
+            path = presigned.target_path.as_str(),
+            status = resp.status().as_u16(),
+            "received server response"
+        );
+
+        parse_json_response(resp).await
+    }
+
+    /// Synchronously builds and DPoP-signs a `POST .../edit-lease` request inside a
+    /// session-handle lock so callers never retain a bare `SecretText` bearer token copy
+    /// across `.await` (`M-5`).
+    pub fn prepare_acquire_document_edit_lease(
+        &self,
+        access_token: &SecretText,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        ttl_secs: Option<u64>,
+    ) -> Result<PreparedAcquireEditLeaseRequest, CliError> {
+        let path = format!(
+            "/v1/workspaces/{}/resources/{}/edit-lease",
+            workspace_id.as_str(),
+            resource_id.as_str()
+        );
+        let canonical_target = canonicalize_dpop_path_and_query(&path, None)?;
+        let url = format!("{}{canonical_target}", self.base_url);
+        let payload = AcquireDocumentEditLeasePayload { ttl_secs };
+        let body_bytes = Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| {
+            CliError::Serialization(format!("failed to encode request body for {path}"))
+        })?);
+        let mut headers = build_auth_headers(Some(access_token), None)?;
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let _ = self.maybe_attach_dpop_headers(
+            &mut headers,
+            Method::POST.as_str(),
+            &canonical_target,
+            Some(access_token),
+            None,
+            body_bytes.as_slice(),
+        )?;
+        let request = self
+            .http
+            .request(Method::POST, &url)
+            .headers(headers)
+            .body(body_bytes.as_slice().to_vec())
+            .build()
+            .map_err(|err| sanitize_reqwest_error(&canonical_target, &err))?;
+        Ok(PreparedAcquireEditLeaseRequest {
+            target_path: canonical_target,
+            request,
+        })
+    }
+
+    /// Executes a pre-built, DPoP-signed `POST .../edit-lease` request without holding any
+    /// `SecretText` bearer copy across `.await`. Calibrates server clock offset if the server
+    /// responds with `401 DPOP_CLOCK_SKEW_EXCEEDED`.
+    pub async fn execute_prepared_acquire_document_edit_lease(
+        &self,
+        prepared: PreparedAcquireEditLeaseRequest,
+    ) -> Result<DocumentEditLeaseResponseDto, CliError> {
+        let target_path = prepared.target_path;
+        let resp = self
+            .http
+            .execute(prepared.request)
+            .await
+            .map_err(|err| sanitize_reqwest_error(&target_path, &err))?;
+
+        tracing::debug!(
+            method = "POST",
+            path = target_path.as_str(),
+            status = resp.status().as_u16(),
+            "received server response"
+        );
+
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            let status = resp.status().as_u16();
+            let fallback_reason = resp
+                .status()
+                .canonical_reason()
+                .unwrap_or("request failed")
+                .to_owned();
+            let date_header_time = resp
+                .headers()
+                .get(header::DATE)
+                .and_then(|val| val.to_str().ok())
+                .and_then(|raw| DateTime::parse_from_rfc2822(raw.trim()).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            let Ok(bytes) = read_bounded_response_bytes(resp, MAX_API_ERROR_RESPONSE_BYTES).await
+            else {
+                return Err(CliError::Server {
+                    status,
+                    code: "HTTP_ERROR".to_owned(),
+                    message: fallback_reason,
+                    retry_after_seconds: None,
+                });
+            };
+            if let Ok(env) = serde_json::from_slice::<ServerErrorEnvelope>(bytes.as_slice()) {
+                if env.error.code == "DPOP_CLOCK_SKEW_EXCEEDED"
+                    && let Some(server_time) = env.error.server_time_utc.or(date_header_time)
+                {
+                    self.record_server_time_utc(server_time);
+                }
+                return Err(CliError::Server {
+                    status,
+                    code: env.error.code,
+                    message: env.error.message,
+                    retry_after_seconds: env.error.retry_after_seconds,
+                });
+            }
+            return Err(CliError::Server {
+                status,
+                code: "HTTP_ERROR".to_owned(),
+                message: fallback_reason,
+                retry_after_seconds: None,
+            });
+        }
+
+        parse_json_response(resp).await
+    }
+
+    /// Synchronously builds and DPoP-signs a `DELETE .../edit-lease` (`force=false`) request
+    /// inside a session-handle lock so callers never retain a bare `SecretText` bearer copy
+    /// across `.await` (`M-5`).
+    pub fn prepare_release_document_edit_lease(
+        &self,
+        access_token: &SecretText,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+    ) -> Result<PreparedReleaseEditLeaseRequest, CliError> {
+        let path = format!(
+            "/v1/workspaces/{}/resources/{}/edit-lease",
+            workspace_id.as_str(),
+            resource_id.as_str()
+        );
+        let canonical_target = canonicalize_dpop_path_and_query(&path, None)?;
+        let url = format!("{}{canonical_target}", self.base_url);
+        let mut headers = build_auth_headers(Some(access_token), None)?;
+        let _ = self.maybe_attach_dpop_headers(
+            &mut headers,
+            Method::DELETE.as_str(),
+            &canonical_target,
+            Some(access_token),
+            None,
+            b"",
+        )?;
+        let request = self
+            .http
+            .request(Method::DELETE, &url)
+            .headers(headers)
+            .build()
+            .map_err(|err| sanitize_reqwest_error(&canonical_target, &err))?;
+        Ok(PreparedReleaseEditLeaseRequest {
+            target_path: canonical_target,
+            request,
+        })
+    }
+
+    /// Synchronously builds a `DELETE .../edit-lease` request from a pre-signed
+    /// [`PresignedEditLeaseRelease`] inside a session-handle lock so callers never retain a
+    /// bare `SecretText` bearer copy across `.await` (`M-5`).
+    pub fn prepare_presigned_release_edit_lease(
+        &self,
+        access_token: &SecretText,
+        presigned: &PresignedEditLeaseRelease,
+    ) -> Result<PreparedReleaseEditLeaseRequest, CliError> {
+        let url = format!("{}{}", self.base_url, presigned.target_path);
+        let mut headers = build_auth_headers(Some(access_token), None)?;
+        let device_id_val = HeaderValue::from_str(presigned.device_id.as_str()).map_err(|_| {
+            CliError::InvalidInput("device_id contains invalid HTTP header characters".to_owned())
+        })?;
+        let mut dpop_val = HeaderValue::from_str(presigned.dpop_proof.as_str()).map_err(|_| {
+            CliError::InvalidInput("DPoP proof contains invalid HTTP header characters".to_owned())
+        })?;
+        dpop_val.set_sensitive(true);
+        headers.insert(HeaderName::from_static(DEVICE_ID_HEADER), device_id_val);
+        headers.insert(HeaderName::from_static(DPOP_HEADER), dpop_val);
+
+        let request = self
+            .http
+            .request(Method::DELETE, &url)
+            .headers(headers)
+            .build()
+            .map_err(|err| sanitize_reqwest_error(&presigned.target_path, &err))?;
+        Ok(PreparedReleaseEditLeaseRequest {
+            target_path: presigned.target_path.clone(),
+            request,
+        })
+    }
+
+    /// Executes a pre-built `DELETE .../edit-lease` request without holding any `SecretText`
+    /// bearer copy across `.await`.
+    pub async fn execute_prepared_release_document_edit_lease(
+        &self,
+        prepared: PreparedReleaseEditLeaseRequest,
+    ) -> Result<ReleaseEditLeaseResponseDto, CliError> {
+        let target_path = prepared.target_path;
+        let resp = self
+            .http
+            .execute(prepared.request)
+            .await
+            .map_err(|err| sanitize_reqwest_error(&target_path, &err))?;
+
+        tracing::debug!(
+            method = "DELETE",
+            path = target_path.as_str(),
+            status = resp.status().as_u16(),
+            "received server response"
+        );
+
+        parse_json_response(resp).await
+    }
+
     async fn send_empty(
         &self,
         method: Method,
@@ -4963,5 +5552,651 @@ mod tests {
         );
 
         server_handle.abort();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn document_edit_lease_dtos_deserialize_and_redact_lease_token() {
+        let acquired_json = serde_json::json!({
+            "acquired": true,
+            "workspace_id": "ws_alpha",
+            "resource_id": "res_doc_1",
+            "holder_user_id": "usr_alice",
+            "is_self": true,
+            "lease_token": "tok_super_secret_lease_999",
+            "acquired_at": "2026-12-14T16:50:00Z",
+            "expires_at": "2026-12-14T16:52:00Z"
+        });
+        let acquired: DocumentEditLeaseResponseDto = serde_json::from_value(acquired_json).unwrap();
+        assert!(acquired.acquired);
+        assert!(acquired.is_self);
+        assert_eq!(
+            acquired.lease_token.as_ref().map(SecretText::expose_secret),
+            Some("tok_super_secret_lease_999")
+        );
+        let dbg_acquired = format!("{acquired:?}");
+        assert!(dbg_acquired.contains("[REDACTED]"));
+        assert!(!dbg_acquired.contains("tok_super_secret_lease_999"));
+
+        let conflict_omitted_json = serde_json::json!({
+            "acquired": false,
+            "workspace_id": "ws_alpha",
+            "resource_id": "res_doc_1",
+            "holder_user_id": "usr_bob",
+            "is_self": false,
+            "acquired_at": "2026-12-14T16:50:00Z",
+            "expires_at": "2026-12-14T16:52:00Z"
+        });
+        let conflict_omitted: DocumentEditLeaseResponseDto =
+            serde_json::from_value(conflict_omitted_json).unwrap();
+        assert!(!conflict_omitted.acquired);
+        assert!(!conflict_omitted.is_self);
+        assert!(conflict_omitted.lease_token.is_none());
+        assert!(format!("{conflict_omitted:?}").contains("lease_token: None"));
+
+        let conflict_null_json = serde_json::json!({
+            "acquired": false,
+            "workspace_id": "ws_alpha",
+            "resource_id": "res_doc_1",
+            "holder_user_id": "usr_bob",
+            "is_self": false,
+            "lease_token": null,
+            "acquired_at": "2026-12-14T16:50:00Z",
+            "expires_at": "2026-12-14T16:52:00Z"
+        });
+        let conflict_null: DocumentEditLeaseResponseDto =
+            serde_json::from_value(conflict_null_json).unwrap();
+        assert!(conflict_null.lease_token.is_none());
+
+        let release_with_prev: ReleaseEditLeaseResponseDto =
+            serde_json::from_value(serde_json::json!({
+                "released": true,
+                "forced": true,
+                "workspace_id": "ws_alpha",
+                "resource_id": "res_doc_1",
+                "previous_holder_user_id": "usr_bob"
+            }))
+            .unwrap();
+        assert!(release_with_prev.released);
+        assert!(release_with_prev.forced);
+        assert_eq!(
+            release_with_prev.previous_holder_user_id.as_deref(),
+            Some("usr_bob")
+        );
+
+        let release_noop: ReleaseEditLeaseResponseDto = serde_json::from_value(serde_json::json!({
+            "released": false,
+            "forced": false,
+            "workspace_id": "ws_alpha",
+            "resource_id": "res_doc_1"
+        }))
+        .unwrap();
+        assert!(!release_noop.released);
+        assert!(release_noop.previous_holder_user_id.is_none());
+        let noop_val = serde_json::to_value(&release_noop).unwrap();
+        assert!(noop_val.get("previous_holder_user_id").is_none());
+
+        let get_active: GetEditLeaseResponseDto = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws_alpha",
+            "resource_id": "res_doc_1",
+            "active": true,
+            "lease": {
+                "resource_id": "res_doc_1",
+                "holder_user_id": "usr_bob",
+                "is_self": false,
+                "acquired_at": "2026-12-14T16:50:00Z",
+                "expires_at": "2026-12-14T16:52:00Z"
+            }
+        }))
+        .unwrap();
+        assert!(get_active.active);
+        assert_eq!(
+            get_active.lease.as_ref().map(|l| l.holder_user_id.as_str()),
+            Some("usr_bob")
+        );
+
+        let get_inactive: GetEditLeaseResponseDto = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws_alpha",
+            "resource_id": "res_doc_1",
+            "active": false
+        }))
+        .unwrap();
+        assert!(!get_inactive.active);
+        assert!(get_inactive.lease.is_none());
+
+        let listed: WorkspaceEditLeasesResponseDto = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws_alpha",
+            "leases": [
+                {
+                    "resource_id": "res_doc_1",
+                    "holder_user_id": "usr_alice",
+                    "is_self": true,
+                    "acquired_at": "2026-12-14T16:50:00Z",
+                    "expires_at": "2026-12-14T16:52:00Z"
+                }
+            ],
+            "truncated": true
+        }))
+        .unwrap();
+        assert_eq!(listed.leases.len(), 1);
+        assert!(listed.truncated);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn edit_lease_client_methods_sign_dpop_canonicalize_queries_bind_step_up_and_presign() {
+        use std::net::Ipv4Addr;
+        use std::sync::{Arc, Mutex};
+        use veil_core::dpop::parse_dpop_proof_header;
+        use veil_crypto::{MemoryLockPolicy, PurgeRegistry};
+
+        use crate::keystore::HybridSignedDeviceKeypair;
+
+        #[derive(Debug, Clone)]
+        struct CapturedReq {
+            method: String,
+            path_and_query: String,
+            has_step_up: bool,
+            body_text: String,
+        }
+
+        let mut raw_128 = [0u8; 128];
+        OsRng.fill_bytes(&mut raw_128);
+        let secret_buf =
+            veil_crypto::SecretBuffer::with_policy(raw_128, MemoryLockPolicy::BestEffort).unwrap();
+        let kp = HybridSignedDeviceKeypair::from_packed_secret_buffer(secret_buf).unwrap();
+        let verifying_key = *kp.ed25519_verifying_key();
+        let registry = PurgeRegistry::new();
+        let kp_handle = registry.register_secret(UnlockedDeviceKeypair::HybridSigned(Box::new(kp)));
+        let device_id = DeviceId::new("dev_lease_test").unwrap();
+
+        let captured: Arc<Mutex<Vec<CapturedReq>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let captured_clone = Arc::clone(&captured_clone);
+            async move {
+                let method = req.method().as_str().to_owned();
+                let uri = req.uri().clone();
+                let headers = req.headers().clone();
+                let body_bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap();
+                let bearer = auth.strip_prefix("Bearer ").unwrap().trim();
+                let step_up = headers
+                    .get(STEP_UP_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .map_or("", str::trim);
+                let dev_hdr = headers
+                    .get(DEVICE_ID_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap();
+                assert_eq!(dev_hdr, "dev_lease_test");
+
+                let dpop_hdr = headers
+                    .get(DPOP_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap();
+                let parsed = parse_dpop_proof_header(dpop_hdr).unwrap();
+                let canonical = canonicalize_dpop_path_and_query(uri.path(), uri.query()).unwrap();
+                let transcript = build_http_dpop_transcript(
+                    &method,
+                    &canonical,
+                    dev_hdr,
+                    &parsed.timestamp_ascii,
+                    &parsed.nonce_b64url,
+                    bearer.as_bytes(),
+                    step_up.as_bytes(),
+                    &body_bytes,
+                );
+                verifying_key
+                    .verify_strict(&transcript, &parsed.signature)
+                    .unwrap();
+
+                let pq = uri
+                    .path_and_query()
+                    .map(|p| p.as_str().to_owned())
+                    .unwrap_or_default();
+                let body_text = String::from_utf8(body_bytes.to_vec()).unwrap();
+                captured_clone.lock().unwrap().push(CapturedReq {
+                    method: method.clone(),
+                    path_and_query: pq.clone(),
+                    has_step_up: !step_up.is_empty(),
+                    body_text,
+                });
+
+                match (method.as_str(), uri.path()) {
+                    ("POST", "/v1/workspaces/ws_lease/resources/res_doc/edit-lease") => {
+                        axum::Json(serde_json::json!({
+                            "acquired": true,
+                            "workspace_id": "ws_lease",
+                            "resource_id": "res_doc",
+                            "holder_user_id": "usr_alice",
+                            "is_self": true,
+                            "lease_token": "tok_wire_secret_xyz",
+                            "acquired_at": "2026-12-14T16:50:00Z",
+                            "expires_at": "2026-12-14T16:52:00Z"
+                        }))
+                    }
+                    ("DELETE", "/v1/workspaces/ws_lease/resources/res_doc/edit-lease") => {
+                        let forced = uri.query() == Some("force=true");
+                        axum::Json(serde_json::json!({
+                            "released": true,
+                            "forced": forced,
+                            "workspace_id": "ws_lease",
+                            "resource_id": "res_doc",
+                            "previous_holder_user_id": if forced { "usr_bob" } else { "usr_alice" }
+                        }))
+                    }
+                    ("GET", "/v1/workspaces/ws_lease/resources/res_doc/edit-lease") => {
+                        axum::Json(serde_json::json!({
+                            "workspace_id": "ws_lease",
+                            "resource_id": "res_doc",
+                            "active": true,
+                            "lease": {
+                                "resource_id": "res_doc",
+                                "holder_user_id": "usr_alice",
+                                "is_self": true,
+                                "acquired_at": "2026-12-14T16:50:00Z",
+                                "expires_at": "2026-12-14T16:52:00Z"
+                            }
+                        }))
+                    }
+                    ("GET", "/v1/workspaces/ws_lease/edit-leases") => {
+                        axum::Json(serde_json::json!({
+                            "workspace_id": "ws_lease",
+                            "leases": [
+                                {
+                                    "resource_id": "res_doc",
+                                    "holder_user_id": "usr_alice",
+                                    "is_self": true,
+                                    "acquired_at": "2026-12-14T16:50:00Z",
+                                    "expires_at": "2026-12-14T16:52:00Z"
+                                }
+                            ],
+                            "truncated": false
+                        }))
+                    }
+                    _ => panic!("unexpected request: {method} {pq}"),
+                }
+            }
+        });
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = VeilApiClient::new(&format!("http://{addr}"))
+            .unwrap()
+            .with_dpop_signer(device_id, kp_handle.clone());
+        let access = SecretText::new("acc_tok_lease_test");
+        let step_up = SecretText::new("step_up_tok_admin");
+        let ws_id = WorkspaceId::new("ws_lease").unwrap();
+        let res_id = ResourceId::new("res_doc").unwrap();
+
+        let acq1 = client
+            .acquire_document_edit_lease(&access, &ws_id, &res_id, None)
+            .await
+            .unwrap();
+        assert!(acq1.acquired);
+        assert!(!format!("{acq1:?}").contains("tok_wire_secret_xyz"));
+
+        let acq2 = client
+            .acquire_document_edit_lease(&access, &ws_id, &res_id, Some(180))
+            .await
+            .unwrap();
+        assert!(acq2.acquired);
+
+        let rel_self = client
+            .release_document_edit_lease(&access, None, &ws_id, &res_id, false)
+            .await
+            .unwrap();
+        assert!(rel_self.released);
+        assert!(!rel_self.forced);
+
+        let rel_force = client
+            .release_document_edit_lease(&access, Some(&step_up), &ws_id, &res_id, true)
+            .await
+            .unwrap();
+        assert!(rel_force.released);
+        assert!(rel_force.forced);
+        assert_eq!(
+            rel_force.previous_holder_user_id.as_deref(),
+            Some("usr_bob")
+        );
+
+        let single = client
+            .get_document_edit_lease(&access, &ws_id, &res_id)
+            .await
+            .unwrap();
+        assert!(single.active);
+
+        let list_default = client
+            .list_workspace_edit_leases(&access, &ws_id, None)
+            .await
+            .unwrap();
+        assert_eq!(list_default.leases.len(), 1);
+
+        let list_limited = client
+            .list_workspace_edit_leases(&access, &ws_id, Some(50))
+            .await
+            .unwrap();
+        assert_eq!(list_limited.leases.len(), 1);
+
+        // Pre-sign release BEFORE purging the private keypair, verify Debug redaction,
+        // purge keypair synchronously, then dispatch pre-signed release successfully!
+        let presigned = client
+            .presign_release_edit_lease(&access, &ws_id, &res_id)
+            .unwrap();
+        let presigned_dbg = format!("{presigned:?}");
+        assert!(presigned_dbg.contains("[REDACTED]"));
+        assert!(!presigned_dbg.contains(presigned.dpop_proof.as_str()));
+
+        kp_handle.purge_now();
+        assert!(kp_handle.is_purged());
+
+        let presigned_resp = client
+            .send_presigned_release_edit_lease(&access, &presigned)
+            .await
+            .unwrap();
+        assert!(presigned_resp.released);
+        assert!(!presigned_resp.forced);
+
+        let seen = captured.lock().unwrap().clone();
+        assert_eq!(seen.len(), 8);
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[0].body_text, "{}");
+        assert_eq!(seen[1].body_text, "{\"ttl_secs\":180}");
+        assert_eq!(
+            seen[2].path_and_query,
+            "/v1/workspaces/ws_lease/resources/res_doc/edit-lease"
+        );
+        assert!(!seen[2].has_step_up);
+        assert_eq!(
+            seen[3].path_and_query,
+            "/v1/workspaces/ws_lease/resources/res_doc/edit-lease?force=true"
+        );
+        assert!(seen[3].has_step_up);
+        assert_eq!(
+            seen[4].path_and_query,
+            "/v1/workspaces/ws_lease/resources/res_doc/edit-lease"
+        );
+        assert_eq!(
+            seen[5].path_and_query,
+            "/v1/workspaces/ws_lease/edit-leases"
+        );
+        assert_eq!(
+            seen[6].path_and_query,
+            "/v1/workspaces/ws_lease/edit-leases?limit=50"
+        );
+        assert_eq!(seen[7].method, "DELETE");
+        assert_eq!(
+            seen[7].path_and_query,
+            "/v1/workspaces/ws_lease/resources/res_doc/edit-lease"
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn edit_lease_client_retries_clock_skew_propagates_errors_and_enforces_bounded_reads() {
+        use std::net::Ipv4Addr;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use veil_crypto::{MemoryLockPolicy, PurgeRegistry};
+
+        use crate::keystore::HybridSignedDeviceKeypair;
+
+        let mut raw_128 = [0u8; 128];
+        OsRng.fill_bytes(&mut raw_128);
+        let secret_buf =
+            veil_crypto::SecretBuffer::with_policy(raw_128, MemoryLockPolicy::BestEffort).unwrap();
+        let kp = HybridSignedDeviceKeypair::from_packed_secret_buffer(secret_buf).unwrap();
+        let registry = PurgeRegistry::new();
+        let kp_handle = registry.register_secret(UnlockedDeviceKeypair::HybridSigned(Box::new(kp)));
+        let device_id = DeviceId::new("dev_skew_test").unwrap();
+
+        let post_attempts = Arc::new(AtomicUsize::new(0));
+        let post_attempts_clone = Arc::clone(&post_attempts);
+
+        let app = axum::Router::new()
+            .route(
+                "/v1/workspaces/{ws}/resources/{res}/edit-lease",
+                axum::routing::post(move || {
+                    let post_attempts_clone = Arc::clone(&post_attempts_clone);
+                    async move {
+                        let attempt = post_attempts_clone.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            (
+                                axum::http::StatusCode::UNAUTHORIZED,
+                                axum::Json(serde_json::json!({
+                                    "error": {
+                                        "code": "DPOP_CLOCK_SKEW_EXCEEDED",
+                                        "message": "clock skew exceeded",
+                                        "server_time_utc": Utc::now()
+                                    }
+                                })),
+                            )
+                        } else if attempt == 1 {
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(serde_json::json!({
+                                    "acquired": true,
+                                    "workspace_id": "ws_err",
+                                    "resource_id": "res_err",
+                                    "holder_user_id": "usr_alice",
+                                    "is_self": true,
+                                    "lease_token": "tok_retry_ok",
+                                    "acquired_at": "2026-12-14T16:50:00Z",
+                                    "expires_at": "2026-12-14T16:52:00Z"
+                                })),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                                axum::Json(serde_json::json!({
+                                    "error": {
+                                        "code": "EDIT_LEASE_RATE_LIMITED",
+                                        "message": "too many requests",
+                                        "retry_after_seconds": 17
+                                    }
+                                })),
+                            )
+                        }
+                    }
+                })
+                .delete(|| async {
+                    (
+                        axum::http::StatusCode::FORBIDDEN,
+                        axum::Json(serde_json::json!({
+                            "error": {
+                                "code": "TOTP_STEP_UP_REQUIRED",
+                                "message": "fresh step-up required"
+                            }
+                        })),
+                    )
+                })
+                .get(|| async {
+                    (
+                        axum::http::StatusCode::NOT_FOUND,
+                        axum::Json(serde_json::json!({
+                            "error": {
+                                "code": "NOT_FOUND",
+                                "message": "resource not found"
+                            }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/workspaces/{ws}/edit-leases",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(serde_json::json!({
+                            "error": {
+                                "code": "INVALID_PAGINATION",
+                                "message": "limit out of bounds"
+                            }
+                        })),
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = VeilApiClient::new(&format!("http://{addr}"))
+            .unwrap()
+            .with_dpop_signer(device_id.clone(), kp_handle.clone());
+        let access = SecretText::new("acc_tok_err_test");
+        let ws_id = WorkspaceId::new("ws_err").unwrap();
+        let res_id = ResourceId::new("res_err").unwrap();
+
+        // 401 DPOP_CLOCK_SKEW_EXCEEDED transparently retries once.
+        let retried = client
+            .acquire_document_edit_lease(&access, &ws_id, &res_id, None)
+            .await
+            .unwrap();
+        assert!(retried.acquired);
+        assert_eq!(post_attempts.load(Ordering::SeqCst), 2);
+
+        // 429 preserves retry_after_seconds.
+        let err_429 = client
+            .acquire_document_edit_lease(&access, &ws_id, &res_id, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_429,
+            CliError::Server {
+                status: 429,
+                ref code,
+                retry_after_seconds: Some(17),
+                ..
+            } if code == "EDIT_LEASE_RATE_LIMITED"
+        ));
+
+        // 403 TOTP_STEP_UP_REQUIRED propagates cleanly.
+        let err_403 = client
+            .release_document_edit_lease(&access, None, &ws_id, &res_id, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_403,
+            CliError::Server {
+                status: 403,
+                ref code,
+                ..
+            } if code == "TOTP_STEP_UP_REQUIRED"
+        ));
+
+        // 404 NOT_FOUND propagates cleanly.
+        let err_404 = client
+            .get_document_edit_lease(&access, &ws_id, &res_id)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_404,
+            CliError::Server {
+                status: 404,
+                ref code,
+                ..
+            } if code == "NOT_FOUND"
+        ));
+
+        // 400 INVALID_PAGINATION propagates cleanly.
+        let err_400 = client
+            .list_workspace_edit_leases(&access, &ws_id, Some(0))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_400,
+            CliError::Server {
+                status: 400,
+                ref code,
+                ..
+            } if code == "INVALID_PAGINATION"
+        ));
+
+        server_handle.abort();
+
+        // Bounded JSON response read (> 4 MiB rejected cleanly).
+        let raw_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let raw_addr = raw_listener.local_addr().unwrap();
+        let raw_server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = raw_listener.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let _ = socket.read(&mut req_buf).await;
+                let oversized_len = MAX_API_JSON_RESPONSE_BYTES + 128;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+            }
+        });
+
+        let bounded_client = VeilApiClient::new(&format!("http://{raw_addr}"))
+            .unwrap()
+            .with_dpop_signer(device_id.clone(), kp_handle.clone());
+        let bounded_err = bounded_client
+            .list_workspace_edit_leases(&access, &ws_id, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(bounded_err, CliError::Transport(ref m) if m.contains("exceeded maximum allowed size")),
+            "expected bounded size error, got {bounded_err:?}"
+        );
+        raw_server.abort();
+
+        // Bounded error response read (> 64 KiB error response degrades safely to HTTP_ERROR).
+        let raw_err_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let raw_err_addr = raw_err_listener.local_addr().unwrap();
+        let raw_err_server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = raw_err_listener.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let _ = socket.read(&mut req_buf).await;
+                let oversized_err = MAX_API_ERROR_RESPONSE_BYTES + 128;
+                let header = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {oversized_err}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+            }
+        });
+        let bounded_err_client = VeilApiClient::new(&format!("http://{raw_err_addr}"))
+            .unwrap()
+            .with_dpop_signer(device_id, kp_handle);
+        let err_500 = bounded_err_client
+            .get_document_edit_lease(&access, &ws_id, &res_id)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_500,
+            CliError::Server {
+                status: 500,
+                ref code,
+                ..
+            } if code == "HTTP_ERROR"
+        ));
+        raw_err_server.abort();
     }
 }

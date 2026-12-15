@@ -148,6 +148,15 @@ pub fn is_workspace_manifest_resource_id(resource_id: &str) -> bool {
     )
 }
 
+/// Default advisory document edit-lease TTL in seconds (2 minutes).
+pub const DEFAULT_EDIT_LEASE_TTL_SECS: u64 = 120;
+
+/// Minimum permitted advisory document edit-lease TTL in seconds (30 seconds).
+pub const MIN_EDIT_LEASE_TTL_SECS: u64 = 30;
+
+/// Maximum permitted advisory document edit-lease TTL in seconds (5 minutes).
+pub const MAX_EDIT_LEASE_TTL_SECS: u64 = 300;
+
 /// Server-storable metadata for a single `O(1)` `WKEK -> DEK` wrapped team-pool document key.
 ///
 /// Contains strictly opaque identifiers, algorithm/version metadata, and never plaintext
@@ -673,5 +682,22 @@ mod tests {
         assert_eq!(crate::crypto::WorkspaceAuthorityRole::Owner.wire_id(), 4);
         assert_eq!(crate::crypto::RosterDeviceStatus::Revoked.wire_id(), 2);
         assert_eq!(crate::crypto::RECOVERY_KEY_BECH32M_HRP, "veilrec");
+    }
+
+    #[test]
+    fn edit_lease_ttl_constants_have_valid_bounds_and_root_reexports() {
+        assert_eq!(MIN_EDIT_LEASE_TTL_SECS, 30);
+        assert_eq!(DEFAULT_EDIT_LEASE_TTL_SECS, 120);
+        assert_eq!(MAX_EDIT_LEASE_TTL_SECS, 300);
+        const {
+            assert!(MIN_EDIT_LEASE_TTL_SECS <= DEFAULT_EDIT_LEASE_TTL_SECS);
+            assert!(DEFAULT_EDIT_LEASE_TTL_SECS <= MAX_EDIT_LEASE_TTL_SECS);
+        }
+        assert_eq!(crate::MIN_EDIT_LEASE_TTL_SECS, MIN_EDIT_LEASE_TTL_SECS);
+        assert_eq!(
+            crate::DEFAULT_EDIT_LEASE_TTL_SECS,
+            DEFAULT_EDIT_LEASE_TTL_SECS
+        );
+        assert_eq!(crate::MAX_EDIT_LEASE_TTL_SECS, MAX_EDIT_LEASE_TTL_SECS);
     }
 }

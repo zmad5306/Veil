@@ -62,6 +62,12 @@
   color: var(--warn-text);
 }
 
+.lok-dirty-pill-readonly {
+  background: var(--surface-alt);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-strong);
+}
+
 .lok-save-controls-host {
   display: flex;
   flex-direction: column;
@@ -391,6 +397,10 @@
   min-height: 480px;
   outline: none;
   cursor: text;
+}
+
+.lok-canvas-viewport.lok-canvas-readonly {
+  cursor: default;
 }
 
 .lok-canvas-viewport:focus,
