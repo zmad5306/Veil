@@ -162,6 +162,13 @@
 .editor-pptx-body:read-only {
   background: var(--surface-alt);
   cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.editor-viewport-surface[data-editor-readonly-surface="true"] {
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .editor-surface-footer {

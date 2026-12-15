@@ -1719,9 +1719,9 @@ pub struct DesktopAppState {
     csp_enforced: bool,
     session_registry: PurgeRegistry,
     _termination_guard: TerminationPurgeGuard,
-    session: Mutex<SessionSlot>,
+    session: Arc<Mutex<SessionSlot>>,
     refresh_lock: tokio::sync::Mutex<()>,
-    active_documents: Mutex<ActiveDocumentsState>,
+    active_documents: Arc<Mutex<ActiveDocumentsState>>,
     custom_storage_backend: Mutex<Option<Arc<dyn StorageBackend>>>,
     configured_storage_backend: Mutex<Option<ConfiguredStorageBackend>>,
     display_protection: Mutex<Option<Arc<DisplayProtectionManager>>>,
@@ -1817,9 +1817,9 @@ impl DesktopAppState {
             csp_enforced: true,
             session_registry,
             _termination_guard: termination_guard,
-            session: Mutex::new(SessionSlot::Unauthenticated),
+            session: Arc::new(Mutex::new(SessionSlot::Unauthenticated)),
             refresh_lock: tokio::sync::Mutex::new(()),
-            active_documents: Mutex::new(ActiveDocumentsState::default()),
+            active_documents: Arc::new(Mutex::new(ActiveDocumentsState::default())),
             custom_storage_backend: Mutex::new(None),
             configured_storage_backend: Mutex::new(None),
             display_protection: Mutex::new(None),
@@ -3361,64 +3361,124 @@ impl DesktopAppState {
     /// Atomically clears the active session, purges all open document sessions,
     /// revokes the active server session (falling back to refresh-token-authenticated
     /// logout when access has expired), and scrubs all in-memory tokens (`logout`).
+    #[allow(clippy::too_many_lines)]
     pub async fn logout(&self) -> Result<LogoutResponseDto, DesktopError> {
         let op_registry = PurgeRegistry::new();
         let _purge_guard = ScopedFileCloseGuard::new(op_registry.clone());
+        let has_active_heartbeats = self.edit_leases.active_heartbeat_count() > 0;
+        let allow_network_lease_release = has_active_heartbeats
+            && self
+                .ensure_display_capture_protection_for_document_access()
+                .is_ok()
+            && self.ensure_sandbox_allowed().is_ok();
 
         // Atomically advance `login_generation`, transition `session` -> `Unauthenticated`,
         // and drain `active_documents` under canonical lock order (`session` -> `active_documents`).
-        let (token_for_revoke, had_local_session, logout_user_id, drained_docs) = {
+        let (
+            token_for_revoke,
+            had_local_session,
+            logout_user_id,
+            logout_session_id,
+            taken_vault,
+            drained_docs,
+        ) = {
             let mut slot = lock_unpoisoned(&self.session);
             let _ = self.bump_login_generation_locked(&slot);
             self.logout_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let (extracted, had_session, extracted_user_id) = match &*slot {
-                SessionSlot::PendingTotp {
-                    handle, user_id, ..
-                } => {
-                    let tokens = handle.with_lock(|s| RevokeSessionTokens {
-                        access_token: s.access_token.clone(),
-                        refresh_token: s.refresh_token.clone(),
-                        access_expires_at: s.access_expires_at,
-                    });
-                    handle.purge_now();
-                    (
-                        Some(op_registry.register_secret(tokens)),
-                        true,
-                        Some(user_id.clone()),
-                    )
-                }
-                SessionSlot::Authenticated {
-                    handle,
-                    user_id,
-                    unlocked_vault,
-                    ..
-                } => {
-                    let tokens = handle.with_lock(|s| RevokeSessionTokens {
-                        access_token: s.access_token.clone(),
-                        refresh_token: s.refresh_token.clone(),
-                        access_expires_at: s.access_expires_at,
-                    });
-                    handle.purge_now();
-                    if let Some((_, vault_handle)) = unlocked_vault {
-                        vault_handle.purge_now();
+            let (extracted, had_session, extracted_user_id, extracted_sid, vault_to_purge) =
+                match &mut *slot {
+                    SessionSlot::PendingTotp {
+                        handle, user_id, ..
+                    } => {
+                        let tokens = handle.with_lock(|s| RevokeSessionTokens {
+                            access_token: s.access_token.clone(),
+                            refresh_token: s.refresh_token.clone(),
+                            access_expires_at: s.access_expires_at,
+                        });
+                        handle.purge_now();
+                        (
+                            Some(op_registry.register_secret(tokens)),
+                            true,
+                            Some(user_id.clone()),
+                            None,
+                            None,
+                        )
                     }
-                    (
-                        Some(op_registry.register_secret(tokens)),
-                        true,
-                        Some(user_id.clone()),
-                    )
-                }
-                SessionSlot::Locked { user_id, .. } => (None, true, Some(user_id.clone())),
-                SessionSlot::Unauthenticated => (None, false, None),
-            };
+                    SessionSlot::Authenticated {
+                        handle,
+                        user_id,
+                        session_id,
+                        unlocked_vault,
+                        ..
+                    } => {
+                        let tokens = handle.with_lock(|s| RevokeSessionTokens {
+                            access_token: s.access_token.clone(),
+                            refresh_token: s.refresh_token.clone(),
+                            access_expires_at: s.access_expires_at,
+                        });
+                        handle.purge_now();
+                        let taken = unlocked_vault.take();
+                        (
+                            Some(op_registry.register_secret(tokens)),
+                            true,
+                            Some(user_id.clone()),
+                            Some(*session_id),
+                            taken,
+                        )
+                    }
+                    SessionSlot::Locked { user_id, .. } => {
+                        (None, true, Some(user_id.clone()), None, None)
+                    }
+                    SessionSlot::Unauthenticated => (None, false, None, None, None),
+                };
             *slot = SessionSlot::Unauthenticated;
             let mut docs = lock_unpoisoned(&self.active_documents);
             let drained = drain_active_documents_locked(&mut docs);
-            (extracted, had_session, extracted_user_id, drained)
+            (
+                extracted,
+                had_session,
+                extracted_user_id,
+                extracted_sid,
+                vault_to_purge,
+                drained,
+            )
         };
 
+        // Synchronously cancel all heartbeats, pre-sign single-use `DELETE .../edit-lease`
+        // proofs BEFORE zeroizing `taken_vault`, and immediately abort any prior pending
+        // release tasks. ZERO private keys or plaintexts survive past the synchronous scrub!
+        let taken_leases = self.edit_leases.cancel_all_and_take_unique_resources();
         self.edit_leases.cancel_all_and_abort_pending_releases();
+        let mut presigned_releases = Vec::new();
+        if allow_network_lease_release
+            && !taken_leases.is_empty()
+            && let (Some((dev_id, vault_handle)), Some(tok_handle), Some(active_sid)) =
+                (&taken_vault, &token_for_revoke, logout_session_id)
+            && !vault_handle.is_purged()
+            && !tok_handle.is_purged()
+        {
+            let dpop_api = self.api_client_for_keypair(dev_id, vault_handle);
+            tok_handle.with_lock(|tokens| {
+                if !tokens.access_token.is_empty() && self.now() < tokens.access_expires_at {
+                    for (lease_sid, ws_id, res_id) in taken_leases {
+                        if lease_sid != active_sid {
+                            continue;
+                        }
+                        if let Ok(presigned) = dpop_api.presign_release_edit_lease(
+                            &tokens.access_token,
+                            &ws_id,
+                            &res_id,
+                        ) {
+                            presigned_releases.push(presigned);
+                        }
+                    }
+                }
+            });
+        }
+        if let Some((_, vault_handle)) = taken_vault {
+            vault_handle.purge_now();
+        }
         let doc_purge = self.purge_drained_documents(drained_docs);
         // Immediately purge all registered session-scoped secrets and trigger subsystem
         // teardown hooks (including active sync watchers) BEFORE awaiting remote HTTP I/O.
@@ -3432,6 +3492,40 @@ impl DesktopAppState {
         }
 
         let session_revoked = if let Some(tok_handle) = token_for_revoke {
+            if !presigned_releases.is_empty() {
+                let prepared_releases = tok_handle.with_lock(|v| {
+                    if v.access_token.is_empty() {
+                        return Vec::new();
+                    }
+                    presigned_releases
+                        .iter()
+                        .filter_map(|item| {
+                            self.api
+                                .prepare_presigned_release_edit_lease(&v.access_token, item)
+                                .ok()
+                        })
+                        .collect::<Vec<_>>()
+                });
+                drop(presigned_releases);
+                if !prepared_releases.is_empty() {
+                    let deadline = tokio::time::Instant::now()
+                        + crate::edit_lease::WINDOW_CLOSE_LEASE_RELEASE_TIMEOUT;
+                    let mut join_set = tokio::task::JoinSet::new();
+                    for req in prepared_releases {
+                        let api_clone = self.api.clone();
+                        join_set.spawn(async move {
+                            let _ = api_clone
+                                .execute_prepared_release_document_edit_lease(req)
+                                .await;
+                        });
+                    }
+                    let _ = tokio::time::timeout_at(deadline, async {
+                        while join_set.join_next().await.is_some() {}
+                    })
+                    .await;
+                    join_set.abort_all();
+                }
+            }
             let tokens = tok_handle.with_lock(|v| RevokeSessionTokens {
                 access_token: v.access_token.clone(),
                 refresh_token: v.refresh_token.clone(),
@@ -4451,6 +4545,7 @@ impl DesktopAppState {
                                 vault_handle: live_vault_handle,
                                 clock: Arc::clone(&self.clock),
                                 display_protection,
+                                on_lease_updated: Some(self.make_edit_lease_update_callback()),
                             },
                         );
                         // Post-start TOCTOU check: cancel, release orphaned lease, and fail closed
@@ -5635,12 +5730,20 @@ impl DesktopAppState {
 
     /// Runs bounded best-effort edit-lease release (`WINDOW_CLOSE_LEASE_RELEASE_TIMEOUT`)
     /// strictly BEFORE synchronously scrubbing all open documents, session tokens, and
-    /// device keys on approved window close (`approve_window_close`).
+    /// device keys on approved window close (`approve_window_close`) — ONLY when display
+    /// capture protection and sandbox posture are compliant (`H-1`). When either posture
+    /// has failed, skips all network I/O and purges RAM immediately (`0 ms`).
     #[must_use]
     pub async fn purge_all_for_window_close_with_lease_release(&self) -> PurgeSummary {
-        let deadline =
-            tokio::time::Instant::now() + crate::edit_lease::WINDOW_CLOSE_LEASE_RELEASE_TIMEOUT;
-        self.release_active_edit_leases_best_effort(deadline).await;
+        if self
+            .ensure_display_capture_protection_for_document_access()
+            .is_ok()
+            && self.ensure_sandbox_allowed().is_ok()
+        {
+            let deadline =
+                tokio::time::Instant::now() + crate::edit_lease::WINDOW_CLOSE_LEASE_RELEASE_TIMEOUT;
+            self.release_active_edit_leases_best_effort(deadline).await;
+        }
         self.purge_all_for_window_close()
     }
 
@@ -6522,8 +6625,33 @@ impl DesktopAppState {
         cleared
     }
 
+    fn make_edit_lease_update_callback(&self) -> crate::edit_lease::EditLeaseUpdateCallback {
+        let weak_session = Arc::downgrade(&self.session);
+        let weak_docs = Arc::downgrade(&self.active_documents);
+        Arc::new(move |expected_session_id, doc_id, next_lease| {
+            let (Some(session_arc), Some(docs_arc)) = (weak_session.upgrade(), weak_docs.upgrade())
+            else {
+                return;
+            };
+            // Canonical lock order: `session` -> `active_documents`.
+            let slot = lock_unpoisoned(&session_arc);
+            if matches!(
+                &*slot,
+                SessionSlot::Authenticated { session_id, .. } if *session_id == expected_session_id
+            ) {
+                let mut docs = lock_unpoisoned(&docs_arc);
+                if let Some(doc) = docs.docs.get_mut(&doc_id) {
+                    doc.summary.edit_lease = next_lease;
+                }
+            }
+        })
+    }
+
     /// Bounded pre-purge best-effort `DELETE .../edit-lease` invoked strictly BEFORE
     /// synchronous RAM scrub on `lock_session_with_bounded_draft_flush` and `approve_window_close`.
+    ///
+    /// Signs all `DELETE` requests synchronously inside `session_handle.with_lock` (`M-5`) and
+    /// dispatches multi-tab releases concurrently within the single shared `deadline`.
     pub(crate) async fn release_active_edit_leases_best_effort(
         &self,
         deadline: tokio::time::Instant,
@@ -6532,10 +6660,8 @@ impl DesktopAppState {
         if unique_leases.is_empty() {
             return;
         }
-        let op_registry = PurgeRegistry::new();
-        let _purge_guard = ScopedFileCloseGuard::new(op_registry.clone());
         let now = self.now();
-        let live_snapshot = {
+        let prepared_batch = {
             let slot = lock_unpoisoned(&self.session);
             match &*slot {
                 SessionSlot::Authenticated {
@@ -6548,41 +6674,52 @@ impl DesktopAppState {
                     && !handle.is_purged()
                     && !vault_handle.is_purged() =>
                 {
-                    let tok = handle.with_lock(|s| {
-                        (!s.is_purged() && !s.access_token.is_empty())
-                            .then(|| s.access_token.clone())
+                    let active_sid = *session_id;
+                    let dpop_api = self.api_client_for_keypair(dev_id, vault_handle);
+                    let requests = handle.with_lock(|s| {
+                        if s.is_purged() || s.access_token.is_empty() {
+                            return Vec::new();
+                        }
+                        unique_leases
+                            .into_iter()
+                            .filter(|(lease_sid, _, _)| *lease_sid == active_sid)
+                            .filter_map(|(_, ws_id, res_id)| {
+                                dpop_api
+                                    .prepare_release_document_edit_lease(
+                                        &s.access_token,
+                                        &ws_id,
+                                        &res_id,
+                                    )
+                                    .ok()
+                            })
+                            .collect::<Vec<_>>()
                     });
-                    tok.map(|t| {
-                        (
-                            *session_id,
-                            self.api_client_for_keypair(dev_id, vault_handle),
-                            op_registry.register_secret(t),
-                        )
-                    })
+                    Some((dpop_api, requests))
                 }
                 _ => None,
             }
         };
-        let Some((active_sid, dpop_api, tok_handle)) = live_snapshot else {
+        let Some((dpop_api, prepared_requests)) = prepared_batch else {
             return;
         };
-        for (lease_sid, ws_id, res_id) in unique_leases {
-            if lease_sid != active_sid {
-                continue;
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let tok_copy = tok_handle.with_lock(|t| t.clone());
-            let _ = tokio::time::timeout(
-                remaining,
-                dpop_api.release_document_edit_lease(&tok_copy, None, &ws_id, &res_id, false),
-            )
-            .await;
-            drop(tok_copy);
+        if prepared_requests.is_empty() {
+            return;
         }
-        tok_handle.purge_now();
+        let mut join_set = tokio::task::JoinSet::new();
+        for prepared in prepared_requests {
+            let api = dpop_api.clone();
+            join_set.spawn(async move {
+                let _ = api
+                    .execute_prepared_release_document_edit_lease(prepared)
+                    .await;
+            });
+        }
+        let _ = tokio::time::timeout_at(deadline, async {
+            while join_set.join_next().await.is_some() {}
+        })
+        .await;
+        // Abort any remaining in-flight tasks immediately if `deadline` elapsed.
+        join_set.abort_all();
     }
 
     pub(crate) fn sync_edit_lease_for_open_documents(
@@ -6641,6 +6778,7 @@ impl DesktopAppState {
         };
         if let Some((live_session_handle, live_dpop_api, live_vault_handle)) = live_hb_handles {
             let display_protection = lock_unpoisoned(&self.display_protection).clone();
+            let on_lease_updated = self.make_edit_lease_update_callback();
             for doc_id in matching_doc_ids {
                 let hb_gen = self.edit_leases.start_heartbeat(
                     crate::edit_lease::StartEditLeaseHeartbeatParams {
@@ -6653,6 +6791,7 @@ impl DesktopAppState {
                         vault_handle: live_vault_handle.clone(),
                         clock: Arc::clone(&self.clock),
                         display_protection: display_protection.clone(),
+                        on_lease_updated: Some(Arc::clone(&on_lease_updated)),
                     },
                 );
                 let still_live = self.is_authenticated_session(expected_session_id)
@@ -6742,6 +6881,10 @@ impl DesktopAppState {
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        // H-2: Snapshot `purge_epoch` strictly BEFORE spawning so any concurrent
+        // emergency RAM purge (`cancel_all_and_abort_pending_releases`) causes
+        // `track_pending_release_if_epoch` to immediately abort the spawned task.
+        let start_epoch = self.edit_leases.current_purge_epoch();
         let now = self.now();
         let live_handles = {
             let slot = lock_unpoisoned(&self.session);
@@ -6757,54 +6900,50 @@ impl DesktopAppState {
                     && !handle.is_purged()
                     && !vault_handle.is_purged() =>
                 {
-                    let tok = handle.with_lock(|s| {
-                        (!s.is_purged() && !s.access_token.is_empty())
-                            .then(|| s.access_token.clone())
-                    });
-                    tok.map(|t| {
-                        (
-                            self.api_client_for_keypair(dev_id, vault_handle),
-                            vault_handle.clone(),
-                            // Register in `self.session_registry` so any concurrent lock/logout/exit
-                            // synchronously scrubs this token BEFORE returning!
-                            self.session_registry.register_secret(t),
-                        )
-                    })
+                    Some((
+                        self.api_client_for_keypair(dev_id, vault_handle),
+                        vault_handle.clone(),
+                        handle.clone(),
+                    ))
                 }
                 _ => None,
             }
         };
-        let Some((dpop_api, vault_handle, tok_handle)) = live_handles else {
+        let Some((dpop_api, vault_handle, session_handle)) = live_handles else {
             return;
         };
+        let session_handle_for_task = session_handle.clone();
         let join = rt.spawn(async move {
-            struct TokenPurgeGuard(SharedSecretHandle<SecretText>);
-            impl Drop for TokenPurgeGuard {
-                fn drop(&mut self) {
-                    self.0.purge_now();
-                }
-            }
-            let _guard = TokenPurgeGuard(tok_handle.clone());
-            if tok_handle.is_purged() || vault_handle.is_purged() {
+            if session_handle_for_task.is_purged() || vault_handle.is_purged() {
                 return;
             }
-            let tok_copy = tok_handle.with_lock(|t| t.clone());
-            if !tok_copy.is_empty() {
-                let _ = tokio::time::timeout(
-                    crate::edit_lease::LEASE_RELEASE_TIMEOUT,
-                    dpop_api.release_document_edit_lease(
-                        &tok_copy,
-                        None,
+            // M-5: Build and DPoP-sign synchronously inside `session_handle.with_lock`
+            // so ZERO bare `SecretText` bearer copies exist across `.await`.
+            let prepared = session_handle_for_task.with_lock(|s| {
+                if s.is_purged() || s.access_token.is_empty() || vault_handle.is_purged() {
+                    return None;
+                }
+                dpop_api
+                    .prepare_release_document_edit_lease(
+                        &s.access_token,
                         &workspace_id,
                         &resource_id,
-                        false,
-                    ),
+                    )
+                    .ok()
+            });
+            if let Some(req) = prepared {
+                let _ = tokio::time::timeout(
+                    crate::edit_lease::LEASE_RELEASE_TIMEOUT,
+                    dpop_api.execute_prepared_release_document_edit_lease(req),
                 )
                 .await;
             }
-            drop(tok_copy);
         });
-        self.edit_leases.track_pending_release(join.abort_handle());
+        let _ = self.edit_leases.track_pending_release_if_epoch(
+            join.abort_handle(),
+            start_epoch,
+            session_handle.is_purged(),
+        );
     }
 
     fn notify_document_path_synced(
@@ -9295,6 +9434,10 @@ impl DesktopAppState {
     #[allow(clippy::too_many_lines)]
     pub fn purge_documents_for_display_protection_loss(&self) -> PurgeSummary {
         let now = self.now();
+        // Check leaf mutex BEFORE acquiring `session` -> `active_documents` so we preserve
+        // strict lock hierarchy and skip touching the session handle/token entirely when
+        // no active edit leases are tracked.
+        let has_active_heartbeats = self.edit_leases.active_heartbeat_count() > 0;
         let (drained, purged_vault, live_session_release_ctx) = {
             // Canonical lock order: `session` -> `active_documents`.
             let mut session_guard = lock_unpoisoned(&self.session);
@@ -9307,16 +9450,12 @@ impl DesktopAppState {
                     ..
                 } => {
                     let taken_vault = unlocked_vault.take();
-                    let ctx = if taken_vault.is_some()
+                    let ctx = if has_active_heartbeats
+                        && taken_vault.is_some()
                         && now < *access_expires_at
                         && !handle.is_purged()
                     {
-                        handle
-                            .with_lock(|s| {
-                                (!s.is_purged() && !s.access_token.is_empty())
-                                    .then(|| s.access_token.clone())
-                            })
-                            .map(|tok| (*session_id, self.session_registry.register_secret(tok)))
+                        Some((*session_id, handle.clone()))
                     } else {
                         None
                     };
@@ -9337,26 +9476,27 @@ impl DesktopAppState {
         let taken_leases = self.edit_leases.cancel_all_and_take_unique_resources();
         let mut presigned_releases = Vec::new();
         if !taken_leases.is_empty()
-            && let (Some((dev_id, vault_handle)), Some((active_sid, tok_handle))) =
+            && let (Some((dev_id, vault_handle)), Some((active_sid, session_handle))) =
                 (&purged_vault, &live_session_release_ctx)
             && !vault_handle.is_purged()
-            && !tok_handle.is_purged()
+            && !session_handle.is_purged()
         {
             let dpop_api = self.api_client_for_keypair(dev_id, vault_handle);
-            let tok_copy = tok_handle.with_lock(|t| t.clone());
-            if !tok_copy.is_empty() {
+            session_handle.with_lock(|s| {
+                if s.is_purged() || s.access_token.is_empty() {
+                    return;
+                }
                 for (lease_sid, ws_id, res_id) in taken_leases {
                     if lease_sid != *active_sid {
                         continue;
                     }
                     if let Ok(presigned) =
-                        dpop_api.presign_release_edit_lease(&tok_copy, &ws_id, &res_id)
+                        dpop_api.presign_release_edit_lease(&s.access_token, &ws_id, &res_id)
                     {
                         presigned_releases.push(presigned);
                     }
                 }
-            }
-            drop(tok_copy);
+            });
         }
 
         // UNCONDITIONALLY zeroize the device keypair synchronously BEFORE returning.
@@ -9378,45 +9518,60 @@ impl DesktopAppState {
             .purged_secret_targets
             .saturating_add(cleared_subsystem_sessions);
 
-        if let Some((_, tok_handle)) = live_session_release_ctx {
-            if !presigned_releases.is_empty()
-                && let Ok(rt) = tokio::runtime::Handle::try_current()
-            {
-                let api = self.api.clone();
-                let join = rt.spawn(async move {
-                    struct TokenPurgeGuard(SharedSecretHandle<SecretText>);
-                    impl Drop for TokenPurgeGuard {
-                        fn drop(&mut self) {
-                            self.0.purge_now();
-                        }
+        if let Some((_, session_handle)) = live_session_release_ctx
+            && !presigned_releases.is_empty()
+            && !session_handle.is_purged()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            // H-2: Snapshot `purge_epoch` strictly BEFORE spawning so any concurrent
+            // emergency RAM purge aborts this detached task instead of leaking it.
+            let start_epoch = self.edit_leases.current_purge_epoch();
+            let api = self.api.clone();
+            let session_handle_for_task = session_handle.clone();
+            let join = rt.spawn(async move {
+                if session_handle_for_task.is_purged() {
+                    return;
+                }
+                // M-5: Build HTTP requests synchronously inside `session_handle.with_lock`
+                // so ZERO bare `SecretText` bearer copies exist across `.await`.
+                let prepared_requests = session_handle_for_task.with_lock(|s| {
+                    if s.is_purged() || s.access_token.is_empty() {
+                        return Vec::new();
                     }
-                    let _guard = TokenPurgeGuard(tok_handle.clone());
-                    let deadline =
-                        tokio::time::Instant::now() + crate::edit_lease::LEASE_RELEASE_TIMEOUT;
-                    for item in presigned_releases {
-                        if tok_handle.is_purged() {
-                            break;
-                        }
-                        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if rem.is_zero() {
-                            break;
-                        }
-                        let tok_copy = tok_handle.with_lock(|t| t.clone());
-                        if tok_copy.is_empty() {
-                            break;
-                        }
-                        let _ = tokio::time::timeout(
-                            rem,
-                            api.send_presigned_release_edit_lease(&tok_copy, &item),
-                        )
-                        .await;
-                        drop(tok_copy);
-                    }
+                    presigned_releases
+                        .iter()
+                        .filter_map(|item| {
+                            api.prepare_presigned_release_edit_lease(&s.access_token, item)
+                                .ok()
+                        })
+                        .collect::<Vec<_>>()
                 });
-                self.edit_leases.track_pending_release(join.abort_handle());
-            } else {
-                tok_handle.purge_now();
-            }
+                drop(presigned_releases);
+                if prepared_requests.is_empty() {
+                    return;
+                }
+                let deadline =
+                    tokio::time::Instant::now() + crate::edit_lease::LEASE_RELEASE_TIMEOUT;
+                let mut join_set = tokio::task::JoinSet::new();
+                for req in prepared_requests {
+                    let api_clone = api.clone();
+                    join_set.spawn(async move {
+                        let _ = api_clone
+                            .execute_prepared_release_document_edit_lease(req)
+                            .await;
+                    });
+                }
+                let _ = tokio::time::timeout_at(deadline, async {
+                    while join_set.join_next().await.is_some() {}
+                })
+                .await;
+                join_set.abort_all();
+            });
+            let _ = self.edit_leases.track_pending_release_if_epoch(
+                join.abort_handle(),
+                start_epoch,
+                session_handle.is_purged(),
+            );
         }
 
         tracing::warn!(

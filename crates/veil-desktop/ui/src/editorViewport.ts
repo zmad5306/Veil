@@ -1359,6 +1359,7 @@ export class EditorViewportController {
       const buffer = await ipc.editorOpenSession({
         document_session_id: documentSessionId,
         expected_session_id: expectedSessionId,
+        ...(options?.readOnly ? { read_only: true } : {}),
       });
       if (
         generation !== this.purgeGeneration ||
@@ -2368,6 +2369,8 @@ export class EditorViewportController {
       surface.addEventListener("copy", blockClipboardOrContext, true);
       surface.addEventListener("cut", blockClipboardOrContext, true);
       surface.addEventListener("paste", blockClipboardOrContext, true);
+      surface.addEventListener("dragstart", blockClipboardOrContext, true);
+      surface.addEventListener("dragover", blockClipboardOrContext, true);
       surface.addEventListener("drop", blockClipboardOrContext, true);
       surface.addEventListener("contextmenu", blockClipboardOrContext, true);
     }

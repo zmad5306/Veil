@@ -1453,6 +1453,7 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
             EditorOpenSessionRequest {
                 document_session_id: editable_doc_id,
                 expected_session_id: Some(expected_session_id),
+                read_only: false,
             },
         ),
         Err(DesktopError::SecurityPolicyViolation(_))

@@ -2531,6 +2531,11 @@ pub struct EditorOpenSessionRequest {
     /// Optional explicit session continuity guard (must match active authenticated `session_id`).
     #[serde(default)]
     pub expected_session_id: Option<Uuid>,
+    /// Optional explicit read-only posture (`M-10`). When `true`, allows opening an
+    /// authenticated `ViewOnly` document session strictly in read-only mode (mutations
+    /// remain rejected fail-closed). When `false` (default), `ViewOnly` sessions fail closed.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// Request payload for `editor_get_buffer`.
@@ -3251,9 +3256,10 @@ impl EditorRuntimeManager {
             Some(expected) => expected,
             None => state.active_authenticated_session_id()?,
         };
-        state.verify_authenticated_session_continuity(
+        state.verify_authenticated_document_session_continuity(
             precheck_session_id,
             Some(request.document_session_id),
+            !request.read_only,
         )?;
         let (_, precheck_summary) = state.document_session_summary(request.document_session_id)?;
         let _ = EditableDocumentFormat::detect(
@@ -3269,9 +3275,10 @@ impl EditorRuntimeManager {
         state.ensure_sandbox_allowed()?;
 
         let (summary, owner_session_id, doc_registry, (format, staged_bytes)) = state
-            .with_editable_document_plaintext(
+            .with_document_plaintext_for_editor(
                 request.document_session_id,
                 request.expected_session_id,
+                request.read_only,
                 |summary, plaintext| {
                     let format = EditableDocumentFormat::detect(
                         &summary.original_filename,
@@ -3286,6 +3293,9 @@ impl EditorRuntimeManager {
                     Ok((format, Zeroizing::new(plaintext.to_vec())))
                 },
             )?;
+
+        let is_read_only =
+            request.read_only || summary.access_mode != veil_cli::CapabilityAccessMode::Editable;
 
         // Re-verify mandatory `#44` server-verified watermark & fail-closed state after
         // staging copy in case a tamper latch raced with plaintext extraction.
@@ -3331,7 +3341,7 @@ impl EditorRuntimeManager {
             original_filename: summary.original_filename,
             virtual_path: summary.virtual_path,
             format,
-            read_only: false,
+            read_only: is_read_only,
             revision: 1,
             dirty: false,
             opened_at: now,
@@ -3346,12 +3356,14 @@ impl EditorRuntimeManager {
         let doc_id = summary.document_session_id;
         let doc_hook_fired = self.ensure_doc_close_hook_registered(doc_id, &doc_registry);
 
-        // Re-verify `DesktopAppState` authenticated session, Editable document continuity,
+        // Re-verify `DesktopAppState` authenticated session, document continuity,
         // and mandatory `#44` watermark state AFTER `ensure_healthy()` and hook registration
         // to close the TOCTOU window.
-        if let Err(err) =
-            state.verify_authenticated_session_continuity(owner_session_id, Some(doc_id))
-        {
+        if let Err(err) = state.verify_authenticated_document_session_continuity(
+            owner_session_id,
+            Some(doc_id),
+            !is_read_only,
+        ) {
             let _ = editor_session.purge_and_zeroize();
             return Err(err);
         }

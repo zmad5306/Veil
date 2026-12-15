@@ -157,6 +157,7 @@ struct EditLeaseTestServer {
     base_url: String,
     client: Client,
     clock: Arc<TestClock>,
+    identity_store: Arc<InMemoryIdentityStore>,
     policy_store: Arc<InMemoryPolicyStore>,
     key_vault: Arc<InMemoryKeyVaultStore>,
     audit_store: Arc<InMemoryAuditStore>,
@@ -196,7 +197,7 @@ impl EditLeaseTestServer {
 
         let state = AppState::with_all_stores_and_dpop(
             Arc::new(config),
-            identity_store as Arc<dyn IdentityStore>,
+            Arc::clone(&identity_store) as Arc<dyn IdentityStore>,
             Arc::clone(&policy_store) as Arc<dyn PolicyStore>,
             Arc::clone(&key_vault) as Arc<dyn KeyVaultStore>,
             Arc::clone(&audit_store) as Arc<dyn AuditStore>,
@@ -223,6 +224,7 @@ impl EditLeaseTestServer {
             base_url: format!("http://{addr}"),
             client: Client::new(),
             clock,
+            identity_store,
             policy_store,
             key_vault,
             audit_store,
@@ -4686,4 +4688,577 @@ async fn edit_lease_in_memory_concurrent_toctou_barrier_stress() {
             );
         }
     }
+}
+
+// ===========================================================================
+// PART D: Round-1 Review Regression Tests (M-1, M-2, M-3, 4 KiB DPoP Cap)
+// ===========================================================================
+
+#[tokio::test]
+async fn round1_in_memory_m1_m2_m3_sibling_session_eviction_abac_filter_and_4kib_dpop_cap() {
+    use veil_server::policy::{AbacCondition, AbacEffect, AbacRule, PolicyAction};
+
+    let server = EditLeaseTestServer::spawn(true, 100).await;
+    let now = server.clock.now();
+
+    // --- M-1 & M-2 (Store-level exact verification on linked InMemory stores) ---
+    let alice_uid = UserId::new(unique_id("usr_r1_m12")).unwrap();
+    server
+        .identity_store
+        .create_account(make_store_account(
+            alice_uid.as_str(),
+            "r1_m12@veil.test",
+            now,
+        ))
+        .await
+        .unwrap();
+    let dev1 = StoreTestDevice::generate(alice_uid.as_str(), &unique_id("dev_r1_1"), now);
+    let dev2 = StoreTestDevice::generate(alice_uid.as_str(), &unique_id("dev_r1_2"), now);
+    server
+        .key_vault
+        .register_device_key(dev1.record.clone())
+        .await
+        .unwrap();
+    server
+        .key_vault
+        .register_device_key(dev2.record.clone())
+        .await
+        .unwrap();
+
+    let ws_m12 = WorkspaceId::new(unique_id("ws_r1_m12")).unwrap();
+    let res1 = ResourceId::new("res_r1_doc_1").unwrap();
+    let res2 = ResourceId::new("res_r1_doc_2").unwrap();
+    server
+        .key_vault
+        .create_opaque_resource(make_store_resource(
+            ws_m12.as_str(),
+            res1.as_str(),
+            alice_uid.as_str(),
+            now,
+        ))
+        .await
+        .unwrap();
+    server
+        .key_vault
+        .create_opaque_resource(make_store_resource(
+            ws_m12.as_str(),
+            res2.as_str(),
+            alice_uid.as_str(),
+            now,
+        ))
+        .await
+        .unwrap();
+    server
+        .grant_role(
+            ws_m12.as_str(),
+            None,
+            alice_uid.as_str(),
+            WorkspaceRole::Editor,
+        )
+        .await;
+
+    // M-1: Two active sessions bound to the SAME `(alice, dev1)`.
+    let s1 = make_store_session(
+        alice_uid.as_str(),
+        Some(dev1.record.device_id.as_str()),
+        now,
+    );
+    let s2 = make_store_session(
+        alice_uid.as_str(),
+        Some(dev1.record.device_id.as_str()),
+        now + TimeDelta::seconds(1),
+    );
+    server
+        .identity_store
+        .create_session(s1.clone(), 1, TEST_SESSION_LIMITS)
+        .await
+        .unwrap();
+    server
+        .identity_store
+        .create_session(s2.clone(), 1, TEST_SESSION_LIMITS)
+        .await
+        .unwrap();
+
+    let acq1 = server
+        .key_vault
+        .acquire_edit_lease(
+            &ws_m12,
+            &res1,
+            &alice_uid,
+            &dev1.record.device_id,
+            s1.session_id,
+            120,
+            now + TimeDelta::seconds(2),
+        )
+        .await
+        .unwrap();
+    assert!(acq1.acquired);
+
+    // Revoking `s1` MUST preserve `res1`'s lease because `s2` is still active on `(alice, dev1)`.
+    server
+        .identity_store
+        .revoke_session(s1.session_id, now + TimeDelta::seconds(3))
+        .await
+        .unwrap();
+    assert!(
+        server
+            .key_vault
+            .get_edit_lease(&ws_m12, &res1, now + TimeDelta::seconds(3))
+            .await
+            .unwrap()
+            .is_some(),
+        "M-1: revoking one session must NOT delete edit leases while another active session exists on the same device"
+    );
+
+    // Revoking the final active session `s2` MUST cascade-delete `res1`'s lease.
+    server
+        .identity_store
+        .revoke_session(s2.session_id, now + TimeDelta::seconds(4))
+        .await
+        .unwrap();
+    assert!(
+        server
+            .key_vault
+            .get_edit_lease(&ws_m12, &res1, now + TimeDelta::seconds(4))
+            .await
+            .unwrap()
+            .is_none(),
+        "M-1: revoking the last active session on (user, device) must cascade-release its edit leases"
+    );
+
+    // M-2: Evicting oldest active session via `max_active_per_user = 2` cascade-releases
+    // evicted device's leases ONLY when that device has no remaining active session.
+    let evict_limits = SessionCreationLimits {
+        max_active_per_user: 2,
+        max_retained_per_user: 8,
+    };
+    let s_d1 = make_store_session(
+        alice_uid.as_str(),
+        Some(dev1.record.device_id.as_str()),
+        now + TimeDelta::seconds(10),
+    );
+    let s_d2 = make_store_session(
+        alice_uid.as_str(),
+        Some(dev2.record.device_id.as_str()),
+        now + TimeDelta::seconds(11),
+    );
+    server
+        .identity_store
+        .create_session(s_d1.clone(), 1, evict_limits)
+        .await
+        .unwrap();
+    server
+        .identity_store
+        .create_session(s_d2.clone(), 1, evict_limits)
+        .await
+        .unwrap();
+    assert!(
+        server
+            .key_vault
+            .acquire_edit_lease(
+                &ws_m12,
+                &res1,
+                &alice_uid,
+                &dev1.record.device_id,
+                s_d1.session_id,
+                120,
+                now + TimeDelta::seconds(12),
+            )
+            .await
+            .unwrap()
+            .acquired
+    );
+    assert!(
+        server
+            .key_vault
+            .acquire_edit_lease(
+                &ws_m12,
+                &res2,
+                &alice_uid,
+                &dev2.record.device_id,
+                s_d2.session_id,
+                120,
+                now + TimeDelta::seconds(12),
+            )
+            .await
+            .unwrap()
+            .acquired
+    );
+
+    // Creating a 3rd session (unbound) evicts oldest active session `s_d1` (`dev1`).
+    let s_new = make_store_session(alice_uid.as_str(), None, now + TimeDelta::seconds(13));
+    server
+        .identity_store
+        .create_session(s_new, 1, evict_limits)
+        .await
+        .unwrap();
+    assert!(
+        server
+            .key_vault
+            .get_edit_lease(&ws_m12, &res1, now + TimeDelta::seconds(13))
+            .await
+            .unwrap()
+            .is_none(),
+        "M-2: evicting dev1's sole active session via max_active_per_user must cascade-release dev1's lease"
+    );
+    assert!(
+        server
+            .key_vault
+            .get_edit_lease(&ws_m12, &res2, now + TimeDelta::seconds(13))
+            .await
+            .unwrap()
+            .is_some(),
+        "M-2: non-evicted dev2's lease must remain active"
+    );
+
+    // --- M-3 & 4 KiB DPoP cap (HTTP-level) ---
+    let editor = server
+        .provision_actor("r1_ed@veil.test", "R1Ed!Pass194", false, "dev_r1_ed")
+        .await;
+    let viewer = server
+        .provision_actor("r1_vw@veil.test", "R1Vw!Pass194", false, "dev_r1_vw")
+        .await;
+    let ws_abac = unique_id("ws_r1_abac");
+    let res_open = "res_abac_open";
+    let res_tagged = "res_abac_tagged";
+    let res_denied = "res_abac_denied";
+    server.seed_resource(&ws_abac, res_open).await;
+    server.seed_resource(&ws_abac, res_denied).await;
+    let mut tagged_rec = make_store_resource(&ws_abac, res_tagged, &editor.user_id, now);
+    tagged_rec.classification_tags = vec!["top-secret".to_owned()];
+    server
+        .key_vault
+        .create_opaque_resource(tagged_rec)
+        .await
+        .unwrap();
+
+    server
+        .grant_role(&ws_abac, None, &editor.user_id, WorkspaceRole::Editor)
+        .await;
+    server
+        .grant_role(&ws_abac, None, &viewer.user_id, WorkspaceRole::Viewer)
+        .await;
+
+    // Editor acquires leases on all 3 resources BEFORE ABAC deny rules are added.
+    for rid in [res_open, res_tagged, res_denied] {
+        let (st, body, _) = server
+            .dpop_request(
+                Method::POST,
+                &format!("/v1/workspaces/{ws_abac}/resources/{rid}/edit-lease"),
+                &editor.access_token,
+                &editor.device,
+                None,
+                Vec::new(),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "acquire {rid} failed: {body}");
+        assert_eq!(body["acquired"], true);
+    }
+
+    // Add (1) tag-conditioned Deny rule on `KeyUnwrapRead` for `top-secret` and
+    // (2) resource-scoped Deny rule on `res_abac_denied` for `KeyUnwrapRead`.
+    server
+        .policy_store
+        .create_abac_rule(AbacRule {
+            rule_id: Uuid::new_v4(),
+            workspace_id: WorkspaceId::new(&ws_abac).unwrap(),
+            resource_id: None,
+            effect: AbacEffect::Deny,
+            priority: 100,
+            condition: AbacCondition::All {
+                conditions: vec![
+                    AbacCondition::ActionIn {
+                        actions: vec![PolicyAction::KeyUnwrapRead],
+                    },
+                    AbacCondition::ResourceHasAnyTag {
+                        tags: vec!["top-secret".to_owned()],
+                    },
+                ],
+            },
+            capabilities: None,
+            enabled: true,
+            created_by: UserId::new(&editor.user_id).unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    server
+        .policy_store
+        .create_abac_rule(AbacRule {
+            rule_id: Uuid::new_v4(),
+            workspace_id: WorkspaceId::new(&ws_abac).unwrap(),
+            resource_id: Some(ResourceId::new(res_denied).unwrap()),
+            effect: AbacEffect::Deny,
+            priority: 100,
+            condition: AbacCondition::ActionIn {
+                actions: vec![PolicyAction::KeyUnwrapRead],
+            },
+            capabilities: None,
+            enabled: true,
+            created_by: UserId::new(&editor.user_id).unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    // Single-resource GET returns 403 on blocked resources and 200 on allowed resource.
+    for blocked in [res_tagged, res_denied] {
+        let (st, _, _) = server
+            .dpop_request(
+                Method::GET,
+                &format!("/v1/workspaces/{ws_abac}/resources/{blocked}/edit-lease"),
+                &viewer.access_token,
+                &viewer.device,
+                None,
+                Vec::new(),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "GET {blocked} must be denied");
+    }
+
+    // M-3: Workspace-level `GET /v1/workspaces/{ws}/edit-leases` MUST omit BOTH denied
+    // resources and return ONLY `res_abac_open`!
+    let (st, list_body, _) = server
+        .dpop_request(
+            Method::GET,
+            &format!("/v1/workspaces/{ws_abac}/edit-leases"),
+            &viewer.access_token,
+            &viewer.device,
+            None,
+            Vec::new(),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "list leases failed: {list_body}");
+    let listed_ids: Vec<&str> = list_body["leases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["resource_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        listed_ids,
+        vec![res_open],
+        "M-3: workspace lease listing must filter out tag-denied and resource-denied documents"
+    );
+
+    // Low polish: 4 KiB route body limit is enforced inside `require_device_pop` BEFORE
+    // DPoP verification (sending >4 KiB with NO DPoP header still fails closed 413).
+    let resp_413 = server
+        .client
+        .post(server.url(&format!(
+            "/v1/workspaces/{ws_abac}/resources/{res_open}/edit-lease"
+        )))
+        .bearer_auth(&editor.access_token)
+        .body(vec![b'x'; 5_000])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_413.status(),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "require_device_pop must enforce the 4 KiB edit-lease route cap before DPoP verification"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL via VEIL_TEST_DATABASE_URL"]
+async fn pg_round1_m1_m2_sibling_session_and_eviction_cascade_parity() {
+    let pool = connect_live_pg_pool(4).await;
+    let id_store = PostgresIdentityStore::new(pool.clone());
+    let policy_store = PostgresPolicyStore::new(pool.clone());
+    let kv_store = PostgresKeyVaultStore::new(pool.clone());
+    let now = Utc::now();
+
+    let uid = UserId::new(unique_id("usr_pg_r1")).unwrap();
+    id_store
+        .create_account(make_store_account(
+            uid.as_str(),
+            &format!("{}@veil.test", uid.as_str()),
+            now,
+        ))
+        .await
+        .unwrap();
+    let dev1 = StoreTestDevice::generate(uid.as_str(), &unique_id("dev_pg_r1_1"), now);
+    let dev2 = StoreTestDevice::generate(uid.as_str(), &unique_id("dev_pg_r1_2"), now);
+    kv_store
+        .register_device_key(dev1.record.clone())
+        .await
+        .unwrap();
+    kv_store
+        .register_device_key(dev2.record.clone())
+        .await
+        .unwrap();
+
+    let ws_id = WorkspaceId::new(unique_id("ws_pg_r1")).unwrap();
+    let res1 = ResourceId::new("res_pg_r1_1").unwrap();
+    let res2 = ResourceId::new("res_pg_r1_2").unwrap();
+    kv_store
+        .create_opaque_resource(make_store_resource(
+            ws_id.as_str(),
+            res1.as_str(),
+            uid.as_str(),
+            now,
+        ))
+        .await
+        .unwrap();
+    kv_store
+        .create_opaque_resource(make_store_resource(
+            ws_id.as_str(),
+            res2.as_str(),
+            uid.as_str(),
+            now,
+        ))
+        .await
+        .unwrap();
+    policy_store
+        .upsert_role_assignment(WorkspaceRoleAssignment {
+            workspace_id: ws_id.clone(),
+            resource_id: None,
+            user_id: uid.clone(),
+            role: WorkspaceRole::Editor,
+            granted_by: uid.clone(),
+            granted_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+    // M-1 on Postgres: 2 active sessions on `(uid, dev1)`.
+    let s1 = make_store_session(uid.as_str(), Some(dev1.record.device_id.as_str()), now);
+    let s2 = make_store_session(
+        uid.as_str(),
+        Some(dev1.record.device_id.as_str()),
+        now + TimeDelta::seconds(1),
+    );
+    id_store
+        .create_session(s1.clone(), 1, TEST_SESSION_LIMITS)
+        .await
+        .unwrap();
+    id_store
+        .create_session(s2.clone(), 1, TEST_SESSION_LIMITS)
+        .await
+        .unwrap();
+    assert!(
+        kv_store
+            .acquire_edit_lease(
+                &ws_id,
+                &res1,
+                &uid,
+                &dev1.record.device_id,
+                s1.session_id,
+                120,
+                now + TimeDelta::seconds(2),
+            )
+            .await
+            .unwrap()
+            .acquired
+    );
+
+    id_store
+        .revoke_session(s1.session_id, now + TimeDelta::seconds(3))
+        .await
+        .unwrap();
+    assert!(
+        kv_store
+            .get_edit_lease(&ws_id, &res1, now + TimeDelta::seconds(3))
+            .await
+            .unwrap()
+            .is_some(),
+        "PG M-1: sibling active session on same device must keep edit lease alive"
+    );
+
+    id_store
+        .revoke_session(s2.session_id, now + TimeDelta::seconds(4))
+        .await
+        .unwrap();
+    assert!(
+        kv_store
+            .get_edit_lease(&ws_id, &res1, now + TimeDelta::seconds(4))
+            .await
+            .unwrap()
+            .is_none(),
+        "PG M-1: revoking last active session on device must release edit lease"
+    );
+
+    // M-2 on Postgres: `max_active_per_user = 2` evicts `s_d1` (`dev1`) and releases `res1`
+    // while keeping `dev2`'s `res2` lease intact.
+    let evict_limits = SessionCreationLimits {
+        max_active_per_user: 2,
+        max_retained_per_user: 8,
+    };
+    let s_d1 = make_store_session(
+        uid.as_str(),
+        Some(dev1.record.device_id.as_str()),
+        now + TimeDelta::seconds(10),
+    );
+    let s_d2 = make_store_session(
+        uid.as_str(),
+        Some(dev2.record.device_id.as_str()),
+        now + TimeDelta::seconds(11),
+    );
+    id_store
+        .create_session(s_d1.clone(), 1, evict_limits)
+        .await
+        .unwrap();
+    id_store
+        .create_session(s_d2.clone(), 1, evict_limits)
+        .await
+        .unwrap();
+    assert!(
+        kv_store
+            .acquire_edit_lease(
+                &ws_id,
+                &res1,
+                &uid,
+                &dev1.record.device_id,
+                s_d1.session_id,
+                120,
+                now + TimeDelta::seconds(12),
+            )
+            .await
+            .unwrap()
+            .acquired
+    );
+    assert!(
+        kv_store
+            .acquire_edit_lease(
+                &ws_id,
+                &res2,
+                &uid,
+                &dev2.record.device_id,
+                s_d2.session_id,
+                120,
+                now + TimeDelta::seconds(12),
+            )
+            .await
+            .unwrap()
+            .acquired
+    );
+
+    let s_new = make_store_session(uid.as_str(), None, now + TimeDelta::seconds(13));
+    id_store
+        .create_session(s_new, 1, evict_limits)
+        .await
+        .unwrap();
+    assert!(
+        kv_store
+            .get_edit_lease(&ws_id, &res1, now + TimeDelta::seconds(13))
+            .await
+            .unwrap()
+            .is_none(),
+        "PG M-2: evicted dev1 session must cascade-release dev1 edit lease"
+    );
+    assert!(
+        kv_store
+            .get_edit_lease(&ws_id, &res2, now + TimeDelta::seconds(13))
+            .await
+            .unwrap()
+            .is_some(),
+        "PG M-2: non-evicted dev2 edit lease must remain active"
+    );
 }

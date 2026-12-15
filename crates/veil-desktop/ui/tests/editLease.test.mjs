@@ -2948,3 +2948,326 @@ test("[#194 G6-8] non-editable view-only opens skip edit-lease acquisition and r
     env.restore();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Group 7: Round-1 Review Regressions (M-8, M-9, M-10 & Low Polish)
+// ---------------------------------------------------------------------------
+
+test("[#194 R1 M-8] Read-only basic editor surface blocks dragstart/dragover in capture phase and sets user-select: none in CSS", async () => {
+  const env = createMockDomEnv();
+  try {
+    const docId = "doc-r1-m8-ro";
+    const editor = new EditorViewportController();
+    await editor.openEditableDocumentViaMemoryPipe(
+      {
+        workspace_id: "ws-1",
+        resource_id: "res-txt-m8",
+        close_previous_editor_sessions: false,
+        read_only: true,
+        skip_edit_lease: true,
+      },
+      () => {},
+      {
+        readOnly: true,
+        watermarkRequired: true,
+        ipc: {
+          editorIoOpenDocument: async () => ({
+            document: sampleOpenDoc(docId, "view_only", "SecretMemo.txt"),
+            buffer: {
+              document_session_id: docId,
+              workspace_id: "ws-1",
+              resource_id: "res-txt-m8",
+              original_filename: "SecretMemo.txt",
+              virtual_path: "/SecretMemo.txt",
+              format: "txt",
+              read_only: true,
+              revision: 1,
+              dirty: false,
+              plaintext_bytes: 21,
+              plaintext_sha256: "b".repeat(64),
+              opened_at: "2026-12-14T18:00:00Z",
+              modified_at: "2026-12-14T18:00:00Z",
+              content: { format: "txt", text: "Confidential read-only" },
+              runtime: {
+                health: "healthy",
+                transport: "in_process_memory_pipe",
+                active_editor_sessions: 1,
+                recovery_attempts: 0,
+                max_recovery_attempts: 3,
+                last_error: null,
+              },
+            },
+            watermark_spec: sampleWatermarkSpec(docId),
+            purged_previous_sessions: 0,
+          }),
+          editorIoCloseDocument: async () => ({}),
+          editorHealth: async () => ({
+            health: "healthy",
+            transport: "in_process_memory_pipe",
+            active_editor_sessions: 1,
+            recovery_attempts: 0,
+            max_recovery_attempts: 3,
+            last_error: null,
+          }),
+        },
+      },
+    );
+
+    const card = editor.renderCard(false, () => {});
+    const surface = card.querySelector('[data-editor-readonly-surface="true"]');
+    assert.ok(surface, "read-only editor surface must be rendered");
+
+    for (const evtType of [
+      "copy",
+      "cut",
+      "paste",
+      "dragstart",
+      "dragover",
+      "drop",
+      "contextmenu",
+    ]) {
+      let prevented = false;
+      let stopped = false;
+      surface.dispatchEvent({
+        type: evtType,
+        preventDefault() {
+          prevented = true;
+        },
+        stopImmediatePropagation() {
+          stopped = true;
+        },
+      });
+      assert.equal(
+        prevented,
+        true,
+        `M-8: read-only editor surface must preventDefault() on ${evtType}`,
+      );
+      assert.equal(
+        stopped,
+        true,
+        `M-8: read-only editor surface must stopImmediatePropagation() on ${evtType}`,
+      );
+    }
+
+    const cssSrc = fs.readFileSync(
+      path.join(UI_SRC_DIR, "editorViewport.css"),
+      "utf8",
+    );
+    assert.ok(
+      cssSrc.includes(".editor-txt-area:read-only") &&
+        cssSrc.includes("user-select: none;") &&
+        cssSrc.includes('[data-editor-readonly-surface="true"]'),
+      "M-8: editorViewport.css must enforce user-select: none on :read-only inputs and read-only surface",
+    );
+  } finally {
+    env.restore();
+  }
+});
+
+test("[#194 R1 M-9] Read-only LOK canvas does not focus-trap Tab, Shift+Tab, or Escape while preserving scroll & DLP shortcut blocks", async () => {
+  const env = createMockDomEnv();
+  try {
+    const docId = "doc-r1-m9-lok";
+    const lok = new LokEditorController({
+      ipc: {
+        lokRenderTile: async (req) => ({
+          width: req.width_px,
+          height: req.height_px,
+          rgba: new Uint8ClampedArray(req.width_px * req.height_px * 4),
+        }),
+        lokRenderPartPreview: async () => ({
+          width: 160,
+          height: 90,
+          rgba: new Uint8ClampedArray(160 * 90 * 4),
+        }),
+        lokSetPart: async () => ({
+          document_session_id: docId,
+          active_part: 0,
+          width_twips: 14400,
+          height_twips: 28800,
+          parts: [{ index: 0, name: "Page 1", hash: "h0" }],
+        }),
+        lokSetClientZoom: async () => {},
+        lokPostKey: async () => {},
+        lokPostMouse: async () => {},
+        lokPostUnoCommand: async () => {},
+        lokSetCellFormula: async () => {},
+        lokSaveDocument: async () => {
+          throw new Error("must not save");
+        },
+        lokCloseDocument: async () => ({}),
+        listenInvalidateTiles: async () => () => {},
+        listenCursor: async () => () => {},
+        listenSelection: async () => () => {},
+        listenStateChanged: async () => () => {},
+        listenCellFormula: async () => () => {},
+        listenCellAddress: async () => () => {},
+        listenDocumentSizeChanged: async () => () => {},
+        listenPartsChanged: async () => () => {},
+      },
+    });
+
+    const ok = await lok.openOpenedDocument(
+      {
+        document: sampleOpenDoc(docId, "view_only", "Contract.docx"),
+        metadata: {
+          doc_type: "text",
+          part_count: 1,
+          active_part: 0,
+          width_twips: 14400,
+          height_twips: 28800,
+          parts: [{ index: 0, name: "Page 1", hash: "h0" }],
+        },
+        format: "docx",
+        channel_id: "ch-lok-m9",
+        watermark_spec: sampleWatermarkSpec(docId),
+        sandbox_tier: "os_sandbox",
+        purged_previous_sessions: 0,
+      },
+      "sess-1",
+    );
+    assert.equal(ok, true);
+    assert.equal(lok.isReadOnly(), true);
+
+    const viewport = lok.getElement().querySelector(".lok-canvas-viewport");
+    assert.ok(viewport);
+
+    // Tab, Shift+Tab, and Escape MUST NOT call preventDefault() in read-only mode
+    for (const evtInit of [
+      { key: "Tab", code: "Tab", shiftKey: false },
+      { key: "Tab", code: "Tab", shiftKey: true },
+      { key: "Escape", code: "Escape", shiftKey: false },
+    ]) {
+      let prevented = false;
+      viewport.dispatchEvent({
+        type: "keydown",
+        ...evtInit,
+        preventDefault() {
+          prevented = true;
+        },
+      });
+      assert.equal(
+        prevented,
+        false,
+        `M-9: read-only LOK canvas must NOT call preventDefault() on ${evtInit.shiftKey ? "Shift+" : ""}${evtInit.key}`,
+      );
+    }
+
+    // Scroll keys (ArrowDown) and blocked DLP shortcuts (Ctrl+C) MUST still call preventDefault()
+    let arrowPrevented = false;
+    viewport.dispatchEvent({
+      type: "keydown",
+      key: "ArrowDown",
+      code: "ArrowDown",
+      preventDefault() {
+        arrowPrevented = true;
+      },
+    });
+    assert.equal(arrowPrevented, true, "M-9: ArrowDown scroll key must still preventDefault()");
+
+    let copyPrevented = false;
+    viewport.dispatchEvent({
+      type: "keydown",
+      key: "c",
+      code: "KeyC",
+      ctrlKey: true,
+      preventDefault() {
+        copyPrevented = true;
+      },
+    });
+    assert.equal(copyPrevented, true, "M-9: Ctrl+C DLP shortcut must still preventDefault()");
+  } finally {
+    env.restore();
+  }
+});
+
+test("[#194 R1 M-10 & Low Polish] openInEmbeddedEditor forwards read_only=true, openDocumentInEditor/focusOrMountExistingSession support view_only, Reload Latest refreshes leases, and preAcquiredSelfLease rebinds/releases", async () => {
+  const env = createMockDomEnv();
+  try {
+    const capturedOpenReqs = [];
+    const docId = "doc-r1-m10-ro";
+    const editor = new EditorViewportController();
+    await editor.openInEmbeddedEditor(docId, "sess-m10", () => {}, {
+      readOnly: true,
+      watermarkRequired: true,
+      ipc: {
+        getDocumentWatermarkSpec: async () => sampleWatermarkSpec(docId),
+        editorOpenSession: async (req) => {
+          capturedOpenReqs.push(req);
+          return {
+            document_session_id: docId,
+            workspace_id: "ws-1",
+            resource_id: "res-docx-m10",
+            original_filename: "Memo.docx",
+            virtual_path: "/Memo.docx",
+            format: "docx",
+            read_only: true,
+            revision: 1,
+            dirty: false,
+            plaintext_bytes: 16,
+            plaintext_sha256: "c".repeat(64),
+            opened_at: "2026-12-14T18:00:00Z",
+            modified_at: "2026-12-14T18:00:00Z",
+            content: { format: "docx", paragraphs: ["Read-only fallback paragraph"] },
+            runtime: {
+              health: "healthy",
+              transport: "in_process_memory_pipe",
+              active_editor_sessions: 1,
+              recovery_attempts: 0,
+              max_recovery_attempts: 3,
+              last_error: null,
+            },
+          };
+        },
+      },
+    });
+    assert.equal(capturedOpenReqs.length, 1);
+    assert.equal(
+      capturedOpenReqs[0].read_only,
+      true,
+      "M-10: openInEmbeddedEditor(readOnly: true) must forward read_only: true to editorOpenSession",
+    );
+    assert.equal(editor.isReadOnly(), true);
+  } finally {
+    env.restore();
+  }
+
+  const mainSrc = fs.readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8");
+  const openInEdStart = mainSrc.indexOf("async function openDocumentInEditor(");
+  assert.ok(openInEdStart > 0);
+  const openInEdBlock = mainSrc.slice(openInEdStart, openInEdStart + 2800);
+  assert.ok(
+    openInEdBlock.includes('const isReadOnly = doc.access_mode !== "editable";') &&
+      openInEdBlock.includes("readOnly: isReadOnly") &&
+      openInEdBlock.includes("openedReadOnly: isReadOnly"),
+    "M-10: openDocumentInEditor must forward readOnly and openedReadOnly from doc.access_mode !== 'editable'",
+  );
+
+  const focusStart = mainSrc.indexOf("async function focusOrMountExistingSession(");
+  assert.ok(focusStart > 0);
+  const focusBlock = mainSrc.slice(focusStart, focusStart + 1000);
+  assert.ok(
+    !focusBlock.includes('doc.access_mode === "editable"') &&
+      focusBlock.includes("isOfficeLokFilename(doc.original_filename)") &&
+      focusBlock.includes("handleOpenExistingInLok(doc)") &&
+      focusBlock.includes("isEditableDocumentFilename(doc.original_filename)"),
+    "M-10: focusOrMountExistingSession must allow view_only Office/editable sessions to remount in LOK and Basic Editor",
+  );
+
+  const reloadToastIdx = mainSrc.indexOf('showToast("Reloaded latest saved version", "success")');
+  assert.ok(reloadToastIdx > 0);
+  const reloadWindow = mainSrc.slice(reloadToastIdx - 220, reloadToastIdx);
+  assert.ok(
+    reloadWindow.includes("void workspaceBrowser.refreshEditLeases();"),
+    "Low polish: conflict Reload Latest must refresh Hub edit-lease presence badges",
+  );
+
+  const finallyIdx = mainSrc.indexOf("const hasRustBoundSelfLease = openDocsForResource.some(");
+  assert.ok(finallyIdx > 0, "Low polish: handleOpenDocument must reconcile preAcquiredSelfLease when open completes without Rust-bound self-lease");
+  const finallyBlock = mainSrc.slice(finallyIdx, finallyIdx + 1700);
+  assert.ok(
+    finallyBlock.includes("acquireDocumentEditLease(") &&
+      finallyBlock.includes("releaseDocumentEditLease("),
+    "Low polish: preAcquiredSelfLease must rebind editable docs missing edit_lease or release stranded leases",
+  );
+});

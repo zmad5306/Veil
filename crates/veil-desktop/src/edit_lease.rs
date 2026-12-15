@@ -33,6 +33,7 @@ use veil_cli::{
     ReleaseEditLeaseResponseDto, UnlockedDeviceKeypair, VeilApiClient,
     WorkspaceEditLeasesResponseDto,
 };
+use veil_core::crypto::sha256_digest;
 use veil_core::{
     MAX_EDIT_LEASE_TTL_SECS, MIN_EDIT_LEASE_TTL_SECS, ResourceId, WorkspaceId,
     is_workspace_manifest_resource_id,
@@ -332,9 +333,18 @@ impl ActiveLeaseEntry {
     }
 }
 
+/// Weak state-update callback invoked by a background heartbeat (with ZERO
+/// [`EditLeaseManager`] locks held) whenever `summary.edit_lease` changes due to
+/// renewal, takeover/conflict, or terminal `401`/`403`/`404` lease loss (`M-6`).
+pub(crate) type EditLeaseUpdateCallback =
+    Arc<dyn Fn(Uuid, Uuid, Option<DocumentEditLeaseDto>) + Send + Sync>;
+
 #[derive(Default)]
 struct EditLeaseManagerInner {
     next_generation: u64,
+    /// Monotonic counter incremented inside [`EditLeaseManager::cancel_all_and_abort_pending_releases`]
+    /// to close the track-after-spawn TOCTOU window (`H-2`).
+    purge_epoch: u64,
     active_by_doc: BTreeMap<Uuid, ActiveLeaseEntry>,
     pending_release_handles: Vec<tokio::task::AbortHandle>,
 }
@@ -351,6 +361,7 @@ pub(crate) struct StartEditLeaseHeartbeatParams {
     pub(crate) vault_handle: SharedSecretHandle<UnlockedDeviceKeypair>,
     pub(crate) clock: CliClock,
     pub(crate) display_protection: Option<Arc<DisplayProtectionManager>>,
+    pub(crate) on_lease_updated: Option<EditLeaseUpdateCallback>,
 }
 
 /// Leaf-mutex manager owned directly by [`DesktopAppState`] that drives quiet
@@ -390,6 +401,13 @@ impl EditLeaseManager {
     #[must_use]
     pub(crate) fn active_heartbeat_count(&self) -> usize {
         lock_unpoisoned(&self.inner).active_by_doc.len()
+    }
+
+    /// Snapshots the current monotonic emergency-purge epoch strictly BEFORE
+    /// spawning a detached best-effort release task (`H-2`).
+    #[must_use]
+    pub(crate) fn current_purge_epoch(&self) -> u64 {
+        lock_unpoisoned(&self.inner).purge_epoch
     }
 
     /// Starts (or replaces) a quiet background lease-renewal heartbeat for
@@ -432,107 +450,242 @@ impl EditLeaseManager {
             let vault_handle = params.vault_handle;
             let clock = params.clock;
             let display_protection = params.display_protection;
+            let on_lease_updated = params.on_lease_updated;
 
             let join_handle = rt.spawn(async move {
+                let mut immediate_retry = false;
+                let mut consecutive_immediate_retries: u8 = 0;
                 loop {
-                    tokio::select! {
-                        biased;
-                        _ = &mut cancel_rx => break,
-                        () = tokio::time::sleep(heartbeat_interval) => {
-                            let Some(mgr) = weak_mgr.upgrade() else {
-                                break;
+                    if immediate_retry {
+                        immediate_retry = false;
+                        if cancel_rx.try_recv().is_ok() {
+                            break;
+                        }
+                    } else {
+                        consecutive_immediate_retries = 0;
+                        tokio::select! {
+                            biased;
+                            _ = &mut cancel_rx => break,
+                            () = tokio::time::sleep(heartbeat_interval) => {}
+                        }
+                    }
+
+                    let Some(mgr) = weak_mgr.upgrade() else {
+                        break;
+                    };
+                    if !mgr.is_generation_current(doc_id, expected_session_id, my_generation) {
+                        break;
+                    }
+                    if display_protection.as_ref().is_some_and(|dp| {
+                        dp.ensure_sensitive_document_access_allowed().is_err()
+                    }) {
+                        mgr.clear_if_generation(doc_id, my_generation);
+                        if let Some(ref cb) = on_lease_updated {
+                            cb(expected_session_id, doc_id, None);
+                        }
+                        break;
+                    }
+                    if vault_handle.is_purged() {
+                        mgr.clear_if_generation(doc_id, my_generation);
+                        if let Some(ref cb) = on_lease_updated {
+                            cb(expected_session_id, doc_id, None);
+                        }
+                        break;
+                    }
+
+                    // M-5: Build and DPoP-sign the HTTP request synchronously inside
+                    // `session_handle.with_lock` so ZERO bare `SecretText` bearer token
+                    // copies exist across `.await` and no unhooked `PurgeRegistry` is created.
+                    let prepared_attempt = session_handle.with_lock(|sess| {
+                        if sess.is_purged()
+                            || sess.access_token.is_empty()
+                            || (clock)() >= sess.access_expires_at
+                        {
+                            None
+                        } else {
+                            let token_digest =
+                                sha256_digest(sess.access_token.expose_secret().as_bytes());
+                            let prepared = dpop_api.prepare_acquire_document_edit_lease(
+                                &sess.access_token,
+                                &workspace_id,
+                                &resource_id,
+                                None,
+                            );
+                            Some((token_digest, prepared))
+                        }
+                    });
+                    let Some((sent_token_digest, prepared_res)) = prepared_attempt else {
+                        mgr.clear_if_generation(doc_id, my_generation);
+                        if let Some(ref cb) = on_lease_updated {
+                            cb(expected_session_id, doc_id, None);
+                        }
+                        break;
+                    };
+                    let prepared = match prepared_res {
+                        Ok(req) => req,
+                        Err(CliError::Crypto(CryptoError::SecretPurged)) => {
+                            mgr.clear_if_generation(doc_id, my_generation);
+                            if let Some(ref cb) = on_lease_updated {
+                                cb(expected_session_id, doc_id, None);
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            tracing::debug!(
+                                document_session_id = %doc_id,
+                                workspace_id = %workspace_id,
+                                resource_id = %resource_id,
+                                "transient error preparing edit lease heartbeat; will retry next tick"
+                            );
+                            continue;
+                        }
+                    };
+
+                    let res = tokio::time::timeout(
+                        LEASE_HEARTBEAT_REQUEST_TIMEOUT,
+                        dpop_api.execute_prepared_acquire_document_edit_lease(prepared),
+                    )
+                    .await;
+
+                    if !mgr.is_generation_current(doc_id, expected_session_id, my_generation) {
+                        break;
+                    }
+                    if display_protection.as_ref().is_some_and(|dp| {
+                        dp.ensure_sensitive_document_access_allowed().is_err()
+                    }) || vault_handle.is_purged()
+                        || session_handle.is_purged()
+                    {
+                        mgr.clear_if_generation(doc_id, my_generation);
+                        if let Some(ref cb) = on_lease_updated {
+                            cb(expected_session_id, doc_id, None);
+                        }
+                        break;
+                    }
+
+                    match res {
+                        Ok(Ok(dto)) if dto.acquired && dto.is_self => {
+                            if let Some(ref cb) = on_lease_updated {
+                                cb(
+                                    expected_session_id,
+                                    doc_id,
+                                    Some(DocumentEditLeaseDto::from(dto)),
+                                );
+                            }
+                            tracing::debug!(
+                                document_session_id = %doc_id,
+                                workspace_id = %workspace_id,
+                                resource_id = %resource_id,
+                                "renewed advisory document edit lease"
+                            );
+                        }
+                        Ok(Ok(conflict)) => {
+                            // Lease lost (e.g., force-released by admin and acquired by
+                            // another collaborator): update local summary and stop cleanly.
+                            if let Some(ref cb) = on_lease_updated {
+                                cb(
+                                    expected_session_id,
+                                    doc_id,
+                                    Some(DocumentEditLeaseDto::from(conflict)),
+                                );
+                            }
+                            mgr.clear_if_generation(doc_id, my_generation);
+                            break;
+                        }
+                        Ok(Err(CliError::Server {
+                            status: 401,
+                            ref code,
+                            ..
+                        })) if code.eq_ignore_ascii_case("DPOP_CLOCK_SKEW_EXCEEDED") => {
+                            // `execute_prepared_acquire_document_edit_lease` calibrated clock
+                            // offset from server metadata; retry on next tick or once now.
+                            if consecutive_immediate_retries < 1 {
+                                consecutive_immediate_retries =
+                                    consecutive_immediate_retries.saturating_add(1);
+                                immediate_retry = true;
+                            }
+                        }
+                        Ok(Err(CliError::Server {
+                            status: 401,
+                            ref code,
+                            ..
+                        })) if code.eq_ignore_ascii_case("SESSION_INVALID")
+                            || code.eq_ignore_ascii_case("SESSION_EXPIRED") =>
+                        {
+                            // M-7: Distinguish benign concurrent `refresh_session()` token
+                            // rotation from genuine server-side session revocation/expiry.
+                            let token_rotated = |handle: &SharedSecretHandle<LocalSession>| -> bool {
+                                handle.with_lock(|sess| {
+                                    !sess.is_purged()
+                                        && !sess.access_token.is_empty()
+                                        && (clock)() < sess.access_expires_at
+                                        && sha256_digest(sess.access_token.expose_secret().as_bytes())
+                                            != sent_token_digest
+                                })
                             };
-                            if !mgr.is_generation_current(doc_id, expected_session_id, my_generation) {
-                                break;
-                            }
-                            if display_protection.as_ref().is_some_and(|dp| {
-                                dp.ensure_sensitive_document_access_allowed().is_err()
-                            }) {
-                                mgr.clear_if_generation(doc_id, my_generation);
-                                break;
-                            }
-                            if vault_handle.is_purged() {
-                                mgr.clear_if_generation(doc_id, my_generation);
-                                break;
-                            }
-
-                            let op_reg = PurgeRegistry::new();
-                            let _guard = ScopedPurgeGuard::new(op_reg.clone());
-                            let maybe_tok = session_handle.with_lock(|sess| {
-                                if sess.is_purged()
-                                    || sess.access_token.is_empty()
-                                    || (clock)() >= sess.access_expires_at
-                                {
-                                    None
-                                } else {
-                                    Some(op_reg.register_secret(sess.access_token.clone()))
-                                }
-                            });
-                            let Some(tok_handle) = maybe_tok else {
-                                mgr.clear_if_generation(doc_id, my_generation);
-                                break;
-                            };
-
-                            let tok_copy = tok_handle.with_lock(|t| t.clone());
-                            let res = tokio::time::timeout(
-                                LEASE_HEARTBEAT_REQUEST_TIMEOUT,
-                                dpop_api.acquire_document_edit_lease(
-                                    &tok_copy,
-                                    &workspace_id,
-                                    &resource_id,
-                                    None,
-                                ),
-                            )
-                            .await;
-                            drop(tok_copy);
-                            tok_handle.purge_now();
-
-                            if !mgr.is_generation_current(doc_id, expected_session_id, my_generation) {
-                                break;
-                            }
-                            if display_protection.as_ref().is_some_and(|dp| {
-                                dp.ensure_sensitive_document_access_allowed().is_err()
-                            }) || vault_handle.is_purged()
-                                || session_handle.is_purged()
+                            let mut rotated = token_rotated(&session_handle);
+                            if !rotated
+                                && session_handle.with_lock(|sess| {
+                                    !sess.is_purged()
+                                        && !sess.access_token.is_empty()
+                                        && (clock)() < sess.access_expires_at
+                                })
                             {
-                                mgr.clear_if_generation(doc_id, my_generation);
-                                break;
-                            }
-
-                            match res {
-                                Ok(Ok(dto)) if dto.acquired && dto.is_self => {
-                                    tracing::debug!(
-                                        document_session_id = %doc_id,
-                                        workspace_id = %workspace_id,
-                                        resource_id = %resource_id,
-                                        "renewed advisory document edit lease"
-                                    );
+                                // Allow an in-flight `refresh_session()` commit to land before
+                                // declaring the 401 terminal.
+                                tokio::select! {
+                                    biased;
+                                    _ = &mut cancel_rx => break,
+                                    () = tokio::time::sleep(Duration::from_millis(50)) => {}
                                 }
-                                Ok(Ok(_conflict)) => {
-                                    // Lease lost (e.g., force-released by admin and acquired by
-                                    // another collaborator): stop immediately without stealing.
-                                    mgr.clear_if_generation(doc_id, my_generation);
+                                if !mgr.is_generation_current(
+                                    doc_id,
+                                    expected_session_id,
+                                    my_generation,
+                                ) {
                                     break;
                                 }
-                                Ok(Err(
-                                    CliError::Server {
-                                        status: 401 | 403 | 404,
-                                        ..
-                                    }
-                                    | CliError::Crypto(CryptoError::SecretPurged),
-                                )) => {
-                                    mgr.clear_if_generation(doc_id, my_generation);
-                                    break;
-                                }
-                                Ok(Err(_)) | Err(_) => {
-                                    tracing::debug!(
-                                        document_session_id = %doc_id,
-                                        workspace_id = %workspace_id,
-                                        resource_id = %resource_id,
-                                        "transient error renewing edit lease; will retry next tick"
-                                    );
-                                }
+                                rotated = token_rotated(&session_handle);
                             }
+                            if rotated {
+                                tracing::debug!(
+                                    document_session_id = %doc_id,
+                                    workspace_id = %workspace_id,
+                                    resource_id = %resource_id,
+                                    "edit lease heartbeat raced session token rotation; retrying with fresh access token"
+                                );
+                                if consecutive_immediate_retries < 2 {
+                                    consecutive_immediate_retries =
+                                        consecutive_immediate_retries.saturating_add(1);
+                                    immediate_retry = true;
+                                }
+                                continue;
+                            }
+                            if let Some(ref cb) = on_lease_updated {
+                                cb(expected_session_id, doc_id, None);
+                            }
+                            mgr.clear_if_generation(doc_id, my_generation);
+                            break;
+                        }
+                        Ok(Err(
+                            CliError::Server {
+                                status: 401 | 403 | 404,
+                                ..
+                            }
+                            | CliError::Crypto(CryptoError::SecretPurged),
+                        )) => {
+                            if let Some(ref cb) = on_lease_updated {
+                                cb(expected_session_id, doc_id, None);
+                            }
+                            mgr.clear_if_generation(doc_id, my_generation);
+                            break;
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            tracing::debug!(
+                                document_session_id = %doc_id,
+                                workspace_id = %workspace_id,
+                                resource_id = %resource_id,
+                                "transient error renewing edit lease; will retry next tick"
+                            );
                         }
                     }
                 }
@@ -710,11 +863,13 @@ impl EditLeaseManager {
         unique
     }
 
-    /// Synchronously cancels ALL active heartbeats AND aborts ALL in-flight detached
-    /// release tasks (used during immediate session purge / emergency RAM scrub).
+    /// Synchronously cancels ALL active heartbeats, increments `purge_epoch` (`H-2`),
+    /// AND aborts ALL in-flight detached release tasks (used during immediate session
+    /// purge / emergency RAM scrub).
     pub(crate) fn cancel_all_and_abort_pending_releases(&self) {
         let (drained_entries, pending_handles) = {
             let mut guard = lock_unpoisoned(&self.inner);
+            guard.purge_epoch = guard.purge_epoch.saturating_add(1);
             let entries = std::mem::take(&mut guard.active_by_doc);
             let handles = std::mem::take(&mut guard.pending_release_handles);
             (entries, handles)
@@ -727,12 +882,26 @@ impl EditLeaseManager {
         }
     }
 
-    /// Tracks an in-flight detached release task's [`tokio::task::AbortHandle`] so
-    /// emergency session teardown can immediately abort it, pruning finished handles.
-    pub(crate) fn track_pending_release(&self, abort_handle: tokio::task::AbortHandle) {
+    /// Tracks an in-flight detached release task's [`tokio::task::AbortHandle`] ONLY IF
+    /// `purge_epoch` still equals `expected_epoch` AND `token_purged == false` (`H-2`).
+    ///
+    /// Otherwise immediately aborts `abort_handle` without storing it so a concurrent
+    /// emergency RAM purge between `rt.spawn` and tracking can never leak a detached task.
+    pub(crate) fn track_pending_release_if_epoch(
+        &self,
+        abort_handle: tokio::task::AbortHandle,
+        expected_epoch: u64,
+        token_purged: bool,
+    ) -> bool {
         let mut guard = lock_unpoisoned(&self.inner);
+        if token_purged || guard.purge_epoch != expected_epoch {
+            drop(guard);
+            abort_handle.abort();
+            return false;
+        }
         guard.pending_release_handles.retain(|h| !h.is_finished());
         guard.pending_release_handles.push(abort_handle);
+        true
     }
 }
 
@@ -875,24 +1044,41 @@ pub async fn release_document_edit_lease_inner(
     let dpop_api = api_res?;
 
     verify_continuity(state)?;
-    if !request.force {
-        // Cancel and drain any local renewal heartbeat strictly BEFORE dispatching `DELETE`
-        // so no background tick can race in-flight response latency and silently re-acquire
-        // the lease on `veil-server`.
-        let aborted_handles = state.cancel_edit_lease_heartbeats_for_resource(
+    if request.force {
+        let has_step_up = session_handle.with_lock(|s| s.step_up_token.is_some());
+        if !has_step_up {
+            return Err(DesktopError::TotpRequired(
+                "fresh TOTP step-up verification is required to release another user's edit lock"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    // Cancel and drain any local renewal heartbeat strictly BEFORE dispatching `DELETE`
+    // (on both `force == false` and `force == true` when this device also holds a matching
+    // local heartbeat) so no background tick can race in-flight response latency and
+    // silently re-acquire the lease on `veil-server`.
+    let aborted_handles = state.cancel_edit_lease_heartbeats_for_resource(
+        guard.active_session_id,
+        &core_ws_id,
+        &resource_id,
+    );
+    let canceled_local_heartbeat = !aborted_handles.is_empty();
+    if canceled_local_heartbeat {
+        let _ = tokio::time::timeout(Duration::from_millis(50), async {
+            for handle in aborted_handles {
+                let _ = handle.await;
+            }
+        })
+        .await;
+        // Reconcile local `summary.edit_lease` immediately once the local heartbeat has been
+        // stopped so `session_state()` never claims a live self-lease if `DELETE` fails.
+        state.clear_edit_lease_for_open_documents(
             guard.active_session_id,
             &core_ws_id,
             &resource_id,
         );
-        if !aborted_handles.is_empty() {
-            let _ = tokio::time::timeout(Duration::from_millis(50), async {
-                for handle in aborted_handles {
-                    let _ = handle.await;
-                }
-            })
-            .await;
-            verify_continuity(state)?;
-        }
+        verify_continuity(state)?;
     }
 
     let mut session_snapshot = snapshot_session(&session_handle)?;
@@ -925,7 +1111,7 @@ pub async fn release_document_edit_lease_inner(
     guard.verify_session_and_display(state)?;
 
     let resp = resp_res.map_err(map_dpop_missing_to_vault_locked)?;
-    if resp.released || !request.force {
+    if resp.released || !request.force || canceled_local_heartbeat {
         state.clear_edit_lease_for_open_documents(
             guard.active_session_id,
             &core_ws_id,
@@ -1013,4 +1199,71 @@ pub async fn list_workspace_edit_leases(
     request: ListWorkspaceEditLeasesRequest,
 ) -> Result<WorkspaceEditLeasesDto, DesktopError> {
     list_workspace_edit_leases_inner(state.as_ref(), request).await
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn track_pending_release_if_epoch_aborts_task_when_purge_races_spawn_h2() {
+        let mgr = EditLeaseManager::new(Duration::from_secs(45));
+        let start_epoch = mgr.current_purge_epoch();
+
+        // Spawn a detached release task that would stay alive across emergency purge if leaked.
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let join = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let _ = started_rx.await;
+
+        // Simulate emergency RAM purge racing BETWEEN `rt.spawn` and `track_pending_release_if_epoch`.
+        mgr.cancel_all_and_abort_pending_releases();
+        assert_eq!(mgr.current_purge_epoch(), start_epoch + 1);
+
+        // Tracking with the stale `start_epoch` MUST reject and immediately abort the spawned task!
+        let tracked = mgr.track_pending_release_if_epoch(join.abort_handle(), start_epoch, false);
+        assert!(
+            !tracked,
+            "stale purge_epoch must NOT store detached release task"
+        );
+        let err = join
+            .await
+            .expect_err("stale-epoch detached release task must be aborted immediately");
+        assert!(err.is_cancelled());
+
+        // Also verify `token_purged == true` immediately aborts even when epoch matches.
+        let current_epoch = mgr.current_purge_epoch();
+        let join2 = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let tracked2 =
+            mgr.track_pending_release_if_epoch(join2.abort_handle(), current_epoch, true);
+        assert!(
+            !tracked2,
+            "purged token must NOT store detached release task"
+        );
+        let err2 = join2
+            .await
+            .expect_err("purged-token detached release task must be aborted immediately");
+        assert!(err2.is_cancelled());
+
+        // Matching epoch + unpurged token stores and is aborted on subsequent emergency purge.
+        let join3 = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let tracked3 =
+            mgr.track_pending_release_if_epoch(join3.abort_handle(), current_epoch, false);
+        assert!(
+            tracked3,
+            "current epoch + live token must track pending release"
+        );
+        mgr.cancel_all_and_abort_pending_releases();
+        let err3 = join3
+            .await
+            .expect_err("tracked detached release task must be aborted on emergency purge");
+        assert!(err3.is_cancelled());
+    }
 }

@@ -810,6 +810,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
             EditorOpenSessionRequest {
                 document_session_id: Uuid::new_v4(),
                 expected_session_id: None,
+                read_only: false,
             }
         ),
         Err(DesktopError::NotAuthenticated(_))
@@ -863,6 +864,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
             EditorOpenSessionRequest {
                 document_session_id: txt_doc.document_session_id,
                 expected_session_id: Some(Uuid::new_v4()),
+                read_only: false,
             }
         ),
         Err(DesktopError::SessionLocked(_))
@@ -875,6 +877,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
             EditorOpenSessionRequest {
                 document_session_id: pdf_doc.document_session_id,
                 expected_session_id: Some(alice_session_id),
+                read_only: false,
             }
         ),
         Err(DesktopError::CapabilityDenied(_))
@@ -885,6 +888,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
             EditorOpenSessionRequest {
                 document_session_id: png_doc.document_session_id,
                 expected_session_id: Some(alice_session_id),
+                read_only: false,
             }
         ),
         Err(DesktopError::CapabilityDenied(_))
@@ -898,6 +902,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
             EditorOpenSessionRequest {
                 document_session_id: txt_doc.document_session_id,
                 expected_session_id: Some(alice_session_id),
+                read_only: false,
             },
         )
         .unwrap();
@@ -933,6 +938,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
             EditorOpenSessionRequest {
                 document_session_id: docx_doc.document_session_id,
                 expected_session_id: Some(alice_session_id),
+                read_only: false,
             },
         )
         .unwrap();
@@ -972,6 +978,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
             EditorOpenSessionRequest {
                 document_session_id: xlsx_doc.document_session_id,
                 expected_session_id: Some(alice_session_id),
+                read_only: false,
             },
         )
         .unwrap();
@@ -1021,6 +1028,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
             EditorOpenSessionRequest {
                 document_session_id: pptx_doc.document_session_id,
                 expected_session_id: Some(alice_session_id),
+                read_only: false,
             },
         )
         .unwrap();
@@ -1103,6 +1111,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
             EditorOpenSessionRequest {
                 document_session_id: reopened.document_session_id,
                 expected_session_id: None,
+                read_only: false,
             },
         )
         .unwrap();
@@ -1134,6 +1143,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
             EditorOpenSessionRequest {
                 document_session_id: reopened_2.document_session_id,
                 expected_session_id: None,
+                read_only: false,
             },
         )
         .unwrap();
@@ -1162,6 +1172,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
             EditorOpenSessionRequest {
                 document_session_id: reopened_3.document_session_id,
                 expected_session_id: None,
+                read_only: false,
             },
         )
         .unwrap();
@@ -1202,6 +1213,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
             EditorOpenSessionRequest {
                 document_session_id: bob_doc.document_session_id,
                 expected_session_id: None,
+                read_only: false,
             }
         ),
         Err(DesktopError::CapabilityDenied(_))
@@ -1509,6 +1521,7 @@ async fn open_session_toctou_lock_and_close_races_fail_closed_with_zero_stranded
         EditorOpenSessionRequest {
             document_session_id: doc.document_session_id,
             expected_session_id: session.session_id,
+            read_only: false,
         },
     );
     assert!(
@@ -1562,6 +1575,7 @@ async fn open_session_toctou_lock_and_close_races_fail_closed_with_zero_stranded
         EditorOpenSessionRequest {
             document_session_id: doc_b_id,
             expected_session_id: session_b.session_id,
+            read_only: false,
         },
     );
     assert!(
@@ -1923,6 +1937,7 @@ async fn direct_login_account_switch_purges_and_stops_prior_user_editor_backend(
             EditorOpenSessionRequest {
                 document_session_id: alice_doc.document_session_id,
                 expected_session_id: alice_sess.session_id,
+                read_only: false,
             },
         )
         .unwrap();
@@ -2403,6 +2418,7 @@ async fn editor_runtime_enforces_mandatory_watermark_and_fail_closed_across_open
             EditorOpenSessionRequest {
                 document_session_id: doc_id,
                 expected_session_id: Some(session_id),
+                read_only: false,
             },
         )
         .unwrap_err();
@@ -2432,6 +2448,7 @@ async fn editor_runtime_enforces_mandatory_watermark_and_fail_closed_across_open
             EditorOpenSessionRequest {
                 document_session_id: doc_id,
                 expected_session_id: Some(session_id),
+                read_only: false,
             },
         )
         .unwrap();
@@ -2593,6 +2610,7 @@ async fn expired_access_token_and_capability_claim_purge_and_fail_closed_in_edit
             EditorOpenSessionRequest {
                 document_session_id: doc1.document_session_id,
                 expected_session_id: Some(session_id),
+                read_only: false,
             },
         )
         .unwrap();
@@ -2602,6 +2620,7 @@ async fn expired_access_token_and_capability_claim_purge_and_fail_closed_in_edit
             EditorOpenSessionRequest {
                 document_session_id: doc2.document_session_id,
                 expected_session_id: Some(session_id),
+                read_only: false,
             },
         )
         .unwrap();
@@ -2648,6 +2667,7 @@ async fn expired_access_token_and_capability_claim_purge_and_fail_closed_in_edit
             EditorOpenSessionRequest {
                 document_session_id: doc2b.document_session_id,
                 expected_session_id: Some(session_id),
+                read_only: false,
             },
         )
         .unwrap();
@@ -2692,6 +2712,7 @@ async fn expired_access_token_and_capability_claim_purge_and_fail_closed_in_edit
             EditorOpenSessionRequest {
                 document_session_id: doc3.document_session_id,
                 expected_session_id: Some(session_id),
+                read_only: false,
             },
         )
         .unwrap();
@@ -2748,6 +2769,7 @@ async fn expired_access_token_and_capability_claim_purge_and_fail_closed_in_edit
             EditorOpenSessionRequest {
                 document_session_id: doc4.document_session_id,
                 expected_session_id: Some(relogin_session_id),
+                read_only: false,
             },
         )
         .unwrap();
@@ -3015,6 +3037,7 @@ async fn strict_sandbox_posture_fails_closed_and_deflate_docx_preserves_formatti
             EditorOpenSessionRequest {
                 document_session_id: doc.document_session_id,
                 expected_session_id: Some(session_id),
+                read_only: false,
             },
         )
         .unwrap();
@@ -3179,6 +3202,7 @@ async fn editor_runtime_attach_hooks_teardown_fail_closed_on_display_loss_and_wa
             EditorOpenSessionRequest {
                 document_session_id: doc1.document_session_id,
                 expected_session_id: Some(session_id),
+                read_only: false,
             },
         )
         .unwrap();
@@ -3188,6 +3212,7 @@ async fn editor_runtime_attach_hooks_teardown_fail_closed_on_display_loss_and_wa
             EditorOpenSessionRequest {
                 document_session_id: doc2.document_session_id,
                 expected_session_id: Some(session_id),
+                read_only: false,
             },
         )
         .unwrap();

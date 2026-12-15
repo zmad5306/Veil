@@ -3110,3 +3110,475 @@ async fn open_document_session_async_cancellation_mid_edit_lease_closes_session_
         "cancelled open_document_session must leave zero orphaned edit lease on veil-server"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Test 10 (Round-1 H-1): Zero Network Wait on Degraded-Security RAM Purge
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn round1_h1_degraded_security_lock_and_window_close_skip_network_wait() {
+    let harness = EditLeaseHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+    let alice = harness
+        .provision_user(
+            "alice_r1_h1",
+            "alice.r1.h1@veil.test",
+            "AliceLeasePw!R1H1",
+            "dev_alice_r1_h1",
+            "AliceVaultPass!R1H1",
+        )
+        .await;
+    let ws_id = harness
+        .create_workspace(&mut admin, &alice, "Round1 H1 WS")
+        .await;
+
+    let alice_stack = harness.build_desktop_stack_with_heartbeat(
+        &alice.config_dir,
+        true,
+        Duration::from_secs(45),
+    );
+    let protector = Arc::new(MockDisplayCaptureProtector::new_verified());
+    let dp_mgr = Arc::new(
+        DisplayProtectionManager::with_protector(
+            DisplayProtectionConfig {
+                mode: DisplayCaptureMode::ExcludeFromCapture,
+                enforcement: DisplayProtectionEnforcement::StrictFailClosed,
+                host_platform: "windows".to_owned(),
+            },
+            protector.clone(),
+        )
+        .unwrap(),
+    );
+    dp_mgr
+        .protect_synthetic("main", "win32", "window_created", Ok(()))
+        .unwrap();
+    alice_stack
+        .state
+        .attach_display_protection(Arc::clone(&dp_mgr));
+
+    let _sid1 = harness.login_and_unlock(&alice_stack.state, &alice).await;
+    let md_res_id = harness
+        .create_markdown_doc(&alice_stack, &alice, &ws_id, "H1Doc")
+        .await;
+    let _doc1 = alice_stack
+        .state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: md_res_id.clone(),
+            device_id: Some(alice.device_id.clone()),
+            passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(alice_stack.state.active_edit_lease_heartbeat_count(), 1);
+
+    // Arm 5s blackholed DELETE delay and degrade display protection (`!flush_drafts`).
+    harness.proxy_controls.reset_counts();
+    harness
+        .proxy_controls
+        .delay_delete_edit_lease_ms
+        .store(5_000, Ordering::SeqCst);
+    protector.queue_query_result(Ok(DisplayCaptureStatus::Unprotected));
+    let _ = dp_mgr.verify_synthetic_query("main", "win32", "capture_detected");
+
+    let t0 = Instant::now();
+    let lock_res = lock_session_with_bounded_draft_flush(
+        &alice_stack.state,
+        &alice_stack.editor,
+        &alice_stack.lok,
+    )
+    .await;
+    let lock_elapsed = t0.elapsed();
+    assert!(
+        lock_elapsed < Duration::from_millis(350),
+        "H-1: degraded-security lock_session_with_bounded_draft_flush must purge immediately (0ms network wait), took {lock_elapsed:?}"
+    );
+    assert_eq!(lock_res.purged_document_sessions, 1);
+    assert_eq!(alice_stack.state.open_document_session_count(), 0);
+    assert_eq!(alice_stack.state.active_edit_lease_heartbeat_count(), 0);
+    assert_eq!(
+        harness.proxy_controls.delete_count(),
+        0,
+        "H-1: degraded-security lock must skip network DELETE I/O"
+    );
+
+    // Restore display protection, re-open editable document, then degrade display protection
+    // again and verify `purge_all_for_window_close_with_lease_release` ALSO skips network wait.
+    harness
+        .proxy_controls
+        .delay_delete_edit_lease_ms
+        .store(0, Ordering::SeqCst);
+    dp_mgr
+        .protect_synthetic("main", "win32", "window_restored", Ok(()))
+        .unwrap();
+    let _sid2 = harness.login_and_unlock(&alice_stack.state, &alice).await;
+    let _doc2 = alice_stack
+        .state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: md_res_id.clone(),
+            device_id: Some(alice.device_id.clone()),
+            passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(alice_stack.state.active_edit_lease_heartbeat_count(), 1);
+
+    harness.proxy_controls.reset_counts();
+    harness
+        .proxy_controls
+        .delay_delete_edit_lease_ms
+        .store(5_000, Ordering::SeqCst);
+    protector.queue_query_result(Ok(DisplayCaptureStatus::Unprotected));
+    let _ = dp_mgr.verify_synthetic_query("main", "win32", "capture_detected_2");
+
+    let t1 = Instant::now();
+    let close_summary = alice_stack
+        .state
+        .purge_all_for_window_close_with_lease_release()
+        .await;
+    let close_elapsed = t1.elapsed();
+    harness
+        .proxy_controls
+        .delay_delete_edit_lease_ms
+        .store(0, Ordering::SeqCst);
+    assert!(
+        close_elapsed < Duration::from_millis(350),
+        "H-1: degraded-security window close must purge immediately (0ms network wait), took {close_elapsed:?}"
+    );
+    assert_eq!(close_summary.purged_document_sessions, 1);
+    assert_eq!(alice_stack.state.open_document_session_count(), 0);
+    assert_eq!(alice_stack.state.active_edit_lease_heartbeat_count(), 0);
+    assert_eq!(
+        harness.proxy_controls.delete_count(),
+        0,
+        "H-1: degraded-security window close must skip network DELETE I/O"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 11 (Round-1 M-6 & M-7): Heartbeat State Sync & Refresh Rotation Race
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn round1_m6_m7_heartbeat_syncs_session_state_and_survives_refresh_session_rotation() {
+    let harness = EditLeaseHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+    let alice = harness
+        .provision_user(
+            "alice_r1_m67",
+            "alice.r1.m67@veil.test",
+            "AliceLeasePw!R1M67",
+            "dev_alice_r1_m67",
+            "AliceVaultPass!R1M67",
+        )
+        .await;
+    let bob = harness
+        .provision_user(
+            "bob_r1_m67",
+            "bob.r1.m67@veil.test",
+            "BobLeasePw!R1M67",
+            "dev_bob_r1_m67",
+            "BobVaultPass!R1M67",
+        )
+        .await;
+    let ws_id = harness
+        .create_workspace(&mut admin, &alice, "Round1 M6 M7 WS")
+        .await;
+    harness
+        .grant_workspace_member(&alice, &ws_id, &bob, "admin")
+        .await;
+
+    let alice_stack = harness.build_desktop_stack_with_heartbeat(
+        &alice.config_dir,
+        true,
+        Duration::from_millis(60),
+    );
+    let bob_stack =
+        harness.build_desktop_stack_with_heartbeat(&bob.config_dir, false, Duration::from_secs(45));
+    let _alice_sid = harness.login_and_unlock(&alice_stack.state, &alice).await;
+    let bob_sid = harness.login_and_unlock(&bob_stack.state, &bob).await;
+
+    let md_res_id = harness
+        .create_markdown_doc(&alice_stack, &alice, &ws_id, "M67Doc")
+        .await;
+    let md_res_2 = harness
+        .create_markdown_doc(&alice_stack, &alice, &ws_id, "M67Doc2")
+        .await;
+
+    harness.proxy_controls.reset_counts();
+    let opened = alice_stack
+        .state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: md_res_id.clone(),
+            device_id: Some(alice.device_id.clone()),
+            passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
+        })
+        .await
+        .unwrap();
+    let initial_expires = opened.edit_lease.as_ref().unwrap().expires_at;
+
+    // M-6a: Advance server clock by 10s -> heartbeat renewal must update `session_state()` `expires_at`!
+    harness.clock.advance_secs(10);
+    let mut saw_extended_expiry = false;
+    for _ in 0..40 {
+        let snap = alice_stack.state.session_state();
+        if let Some(doc) = snap
+            .open_document_sessions
+            .iter()
+            .find(|d| d.document_session_id == opened.document_session_id)
+            && doc
+                .edit_lease
+                .as_ref()
+                .is_some_and(|l| l.acquired && l.is_self && l.expires_at > initial_expires)
+        {
+            saw_extended_expiry = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+    assert!(
+        saw_extended_expiry,
+        "M-6: heartbeat renewal must advance ActiveDocumentSession.summary.edit_lease.expires_at"
+    );
+
+    // M-7: Heartbeat overlapping `refresh_session()` token rotation!
+    // Capture a heartbeat POST mid-flight (already signed with OLD access token T1),
+    // rotate T1 -> T2 via `refresh_session()`, then release the paused POST so it receives
+    // `401 SESSION_INVALID`. The heartbeat MUST detect token rotation in `session_handle`,
+    // retry with T2, and stay alive!
+    let (entered_hb, release_hb) = harness.proxy_controls.arm_post_pause_gate();
+    entered_hb.notified().await;
+
+    alice_stack
+        .state
+        .refresh_session()
+        .await
+        .expect("refresh_session must rotate access token T1 -> T2");
+
+    let posts_before_release = harness.proxy_controls.post_count();
+    release_hb.notify_one();
+
+    // Wait for at least 2 MORE POSTs (the immediate retry with T2 + a subsequent tick),
+    // proving the heartbeat did NOT die on the stale-token 401!
+    let mut survived_rotation = false;
+    for _ in 0..50 {
+        if harness.proxy_controls.post_count() >= posts_before_release + 2
+            && alice_stack.state.active_edit_lease_heartbeat_count() == 1
+        {
+            survived_rotation = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+    assert!(
+        survived_rotation,
+        "M-7: heartbeat must survive concurrent refresh_session() 401 SESSION_INVALID and keep renewing (heartbeats={}, posts={})",
+        alice_stack.state.active_edit_lease_heartbeat_count(),
+        harness.proxy_controls.post_count()
+    );
+
+    // M-6b: Force-release + takeover by Bob -> Alice's `session_state()` MUST reflect
+    // `acquired == false`, `is_self == false`, `holder_user_id == bob.user_id`!
+    harness.step_up(&bob_stack.state, &bob).await;
+    let (entered_hb2, release_hb2) = harness.proxy_controls.arm_post_pause_gate();
+    entered_hb2.notified().await;
+    let forced = release_document_edit_lease_inner(
+        &bob_stack.state,
+        ReleaseDocumentEditLeaseRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: md_res_id.clone(),
+            force: true,
+            expected_session_id: Some(bob_sid),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(forced.released);
+    let bob_acq = acquire_document_edit_lease_inner(
+        &bob_stack.state,
+        AcquireDocumentEditLeaseRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: md_res_id.clone(),
+            ttl_secs: Some(120),
+            expected_session_id: Some(bob_sid),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(bob_acq.acquired && bob_acq.is_self);
+
+    release_hb2.notify_one();
+    let mut saw_conflict_in_state = false;
+    for _ in 0..40 {
+        let snap = alice_stack.state.session_state();
+        if let Some(doc) = snap
+            .open_document_sessions
+            .iter()
+            .find(|d| d.document_session_id == opened.document_session_id)
+            && doc
+                .edit_lease
+                .as_ref()
+                .is_some_and(|l| !l.acquired && !l.is_self && l.holder_user_id == bob.user_id)
+            && alice_stack.state.active_edit_lease_heartbeat_count() == 0
+        {
+            saw_conflict_in_state = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+    assert!(
+        saw_conflict_in_state,
+        "M-6: heartbeat conflict loss must update session_state().open_document_sessions[].edit_lease to the new holder"
+    );
+
+    // M-6c: Terminal 404 during heartbeat MUST clear `summary.edit_lease` to `None`!
+    let opened2 = alice_stack
+        .state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: md_res_2.clone(),
+            device_id: Some(alice.device_id.clone()),
+            passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
+        })
+        .await
+        .unwrap();
+    assert!(opened2.edit_lease.as_ref().is_some_and(|l| l.acquired));
+
+    *harness
+        .proxy_controls
+        .override_post_edit_lease_error
+        .lock()
+        .unwrap() = Some((404, "NOT_FOUND".to_owned(), "resource removed".to_owned()));
+
+    let mut cleared_on_404 = false;
+    for _ in 0..40 {
+        let snap = alice_stack.state.session_state();
+        if let Some(doc) = snap
+            .open_document_sessions
+            .iter()
+            .find(|d| d.document_session_id == opened2.document_session_id)
+            && doc.edit_lease.is_none()
+            && alice_stack.state.active_edit_lease_heartbeat_count() == 0
+        {
+            cleared_on_404 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+    assert!(
+        cleared_on_404,
+        "M-6: terminal 404 on heartbeat must clear summary.edit_lease to None"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 12 (Round-1 M-10): EditorRuntimeManager::open_session Explicit Read-Only
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn round1_m10_editor_runtime_open_session_supports_explicit_read_only_fallback() {
+    let harness = EditLeaseHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+    let alice = harness
+        .provision_user(
+            "alice_r1_m10",
+            "alice.r1.m10@veil.test",
+            "AliceLeasePw!R1M10",
+            "dev_alice_r1_m10",
+            "AliceVaultPass!R1M10",
+        )
+        .await;
+    let ws_id = harness
+        .create_workspace(&mut admin, &alice, "Round1 M10 WS")
+        .await;
+    let alice_stack = harness.build_desktop_stack_with_heartbeat(
+        &alice.config_dir,
+        false,
+        Duration::from_secs(45),
+    );
+    let alice_sid = harness.login_and_unlock(&alice_stack.state, &alice).await;
+    let docx_res_id = harness
+        .create_docx_doc(&alice_stack, &alice, &ws_id, "FallbackRoDoc")
+        .await;
+
+    // Open document session strictly in read-only mode (`access_mode == ViewOnly`).
+    let ro_doc = alice_stack
+        .state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: docx_res_id.clone(),
+            device_id: Some(alice.device_id.clone()),
+            passphrase: None,
+            read_only: true,
+            skip_edit_lease: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ro_doc.access_mode, CapabilityAccessMode::ViewOnly);
+    let _wm = alice_stack
+        .state
+        .watermark_state()
+        .build_document_watermark_spec(
+            &alice_stack.state,
+            veil_desktop::GetDocumentWatermarkSpecRequest {
+                document_session_id: ro_doc.document_session_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Default `read_only: false` MUST continue failing closed with CapabilityDenied.
+    let err = alice_stack.editor.open_session(
+        &alice_stack.state,
+        veil_desktop::EditorOpenSessionRequest {
+            document_session_id: ro_doc.document_session_id,
+            expected_session_id: Some(alice_sid),
+            read_only: false,
+        },
+    );
+    assert!(
+        matches!(err, Err(DesktopError::CapabilityDenied(_))),
+        "M-10: non-read_only editor_open_session must still reject ViewOnly fail-closed, got {err:?}"
+    );
+
+    // Explicit `read_only: true` (LOK fallback / remount) MUST succeed and reject
+    // any subsequent `apply_edit` fail-closed.
+    let buf = alice_stack
+        .editor
+        .open_session(
+            &alice_stack.state,
+            veil_desktop::EditorOpenSessionRequest {
+                document_session_id: ro_doc.document_session_id,
+                expected_session_id: Some(alice_sid),
+                read_only: true,
+            },
+        )
+        .expect("M-10: explicit read_only=true editor_open_session must succeed on ViewOnly doc");
+    assert_eq!(buf.document_session_id, ro_doc.document_session_id);
+    assert!(!buf.dirty);
+
+    let edit_err = alice_stack.editor.apply_edit(
+        &alice_stack.state,
+        EditorApplyEditRequest {
+            document_session_id: ro_doc.document_session_id,
+            operation: EditorEditOperation::SetDocxParagraphs {
+                paragraphs: vec!["forbidden mutation".to_owned()],
+            },
+        },
+    );
+    assert!(
+        matches!(edit_err, Err(DesktopError::CapabilityDenied(_))),
+        "M-10: read_only fallback editor session must still reject mutations fail-closed, got {edit_err:?}"
+    );
+}

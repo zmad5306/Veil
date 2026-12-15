@@ -2119,6 +2119,9 @@ export class LokEditorController {
           return;
         }
         const key = evt.key ?? "";
+        if (key === "Tab" || key === "Escape") {
+          return;
+        }
         const maxX = this.getMaxScrollXCss();
         const maxY = this.getMaxScrollYCss();
         const { height: viewportH } = this.getViewportCssSize();
@@ -2149,15 +2152,17 @@ export class LokEditorController {
         } else {
           handledScroll = false;
         }
-        evt.preventDefault();
-        if (handledScroll && (nextX !== this.scrollXCss || nextY !== this.scrollYCss)) {
-          this.scrollXCss = nextX;
-          this.scrollYCss = nextY;
-          this.hScrollEl.value = String(Math.round(this.scrollXCss));
-          this.vScrollEl.value = String(Math.round(this.scrollYCss));
-          this.updateWriterPageReadout();
-          this.paintOverlay();
-          void this.renderVisibleTiles();
+        if (handledScroll) {
+          evt.preventDefault();
+          if (nextX !== this.scrollXCss || nextY !== this.scrollYCss) {
+            this.scrollXCss = nextX;
+            this.scrollYCss = nextY;
+            this.hScrollEl.value = String(Math.round(this.scrollXCss));
+            this.vScrollEl.value = String(Math.round(this.scrollYCss));
+            this.updateWriterPageReadout();
+            this.paintOverlay();
+            void this.renderVisibleTiles();
+          }
         }
         return;
       }

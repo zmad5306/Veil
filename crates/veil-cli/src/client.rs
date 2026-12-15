@@ -1795,6 +1795,40 @@ impl Drop for PresignedEditLeaseRelease {
 
 impl ZeroizeOnDrop for PresignedEditLeaseRelease {}
 
+/// Pre-built, DPoP-signed HTTP `POST .../edit-lease` request constructed synchronously
+/// inside a session-handle lock so callers never retain a bare `SecretText` bearer token
+/// copy across `.await` (`M-5`).
+pub struct PreparedAcquireEditLeaseRequest {
+    target_path: String,
+    request: reqwest::Request,
+}
+
+impl fmt::Debug for PreparedAcquireEditLeaseRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedAcquireEditLeaseRequest")
+            .field("target_path", &self.target_path)
+            .field("request", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Pre-built, DPoP-signed HTTP `DELETE .../edit-lease` request constructed synchronously
+/// inside a session-handle lock so callers never retain a bare `SecretText` bearer token
+/// copy across `.await` (`M-5`).
+pub struct PreparedReleaseEditLeaseRequest {
+    target_path: String,
+    request: reqwest::Request,
+}
+
+impl fmt::Debug for PreparedReleaseEditLeaseRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedReleaseEditLeaseRequest")
+            .field("target_path", &self.target_path)
+            .field("request", &"[REDACTED]")
+            .finish()
+    }
+}
+
 fn decode_hex_32(raw: &str, code: &'static str, field: &str) -> Result<[u8; 32], CliError> {
     let bytes = hex::decode(raw.trim())
         .map_err(|_| CliError::security_code(code, format!("invalid hex encoding in `{field}`")))?;
@@ -3848,6 +3882,212 @@ impl VeilApiClient {
         tracing::debug!(
             method = "DELETE",
             path = presigned.target_path.as_str(),
+            status = resp.status().as_u16(),
+            "received server response"
+        );
+
+        parse_json_response(resp).await
+    }
+
+    /// Synchronously builds and DPoP-signs a `POST .../edit-lease` request inside a
+    /// session-handle lock so callers never retain a bare `SecretText` bearer token copy
+    /// across `.await` (`M-5`).
+    pub fn prepare_acquire_document_edit_lease(
+        &self,
+        access_token: &SecretText,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        ttl_secs: Option<u64>,
+    ) -> Result<PreparedAcquireEditLeaseRequest, CliError> {
+        let path = format!(
+            "/v1/workspaces/{}/resources/{}/edit-lease",
+            workspace_id.as_str(),
+            resource_id.as_str()
+        );
+        let canonical_target = canonicalize_dpop_path_and_query(&path, None)?;
+        let url = format!("{}{canonical_target}", self.base_url);
+        let payload = AcquireDocumentEditLeasePayload { ttl_secs };
+        let body_bytes = Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| {
+            CliError::Serialization(format!("failed to encode request body for {path}"))
+        })?);
+        let mut headers = build_auth_headers(Some(access_token), None)?;
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let _ = self.maybe_attach_dpop_headers(
+            &mut headers,
+            Method::POST.as_str(),
+            &canonical_target,
+            Some(access_token),
+            None,
+            body_bytes.as_slice(),
+        )?;
+        let request = self
+            .http
+            .request(Method::POST, &url)
+            .headers(headers)
+            .body(body_bytes.as_slice().to_vec())
+            .build()
+            .map_err(|err| sanitize_reqwest_error(&canonical_target, &err))?;
+        Ok(PreparedAcquireEditLeaseRequest {
+            target_path: canonical_target,
+            request,
+        })
+    }
+
+    /// Executes a pre-built, DPoP-signed `POST .../edit-lease` request without holding any
+    /// `SecretText` bearer copy across `.await`. Calibrates server clock offset if the server
+    /// responds with `401 DPOP_CLOCK_SKEW_EXCEEDED`.
+    pub async fn execute_prepared_acquire_document_edit_lease(
+        &self,
+        prepared: PreparedAcquireEditLeaseRequest,
+    ) -> Result<DocumentEditLeaseResponseDto, CliError> {
+        let target_path = prepared.target_path;
+        let resp = self
+            .http
+            .execute(prepared.request)
+            .await
+            .map_err(|err| sanitize_reqwest_error(&target_path, &err))?;
+
+        tracing::debug!(
+            method = "POST",
+            path = target_path.as_str(),
+            status = resp.status().as_u16(),
+            "received server response"
+        );
+
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            let status = resp.status().as_u16();
+            let fallback_reason = resp
+                .status()
+                .canonical_reason()
+                .unwrap_or("request failed")
+                .to_owned();
+            let date_header_time = resp
+                .headers()
+                .get(header::DATE)
+                .and_then(|val| val.to_str().ok())
+                .and_then(|raw| DateTime::parse_from_rfc2822(raw.trim()).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            let Ok(bytes) = read_bounded_response_bytes(resp, MAX_API_ERROR_RESPONSE_BYTES).await
+            else {
+                return Err(CliError::Server {
+                    status,
+                    code: "HTTP_ERROR".to_owned(),
+                    message: fallback_reason,
+                    retry_after_seconds: None,
+                });
+            };
+            if let Ok(env) = serde_json::from_slice::<ServerErrorEnvelope>(bytes.as_slice()) {
+                if env.error.code == "DPOP_CLOCK_SKEW_EXCEEDED"
+                    && let Some(server_time) = env.error.server_time_utc.or(date_header_time)
+                {
+                    self.record_server_time_utc(server_time);
+                }
+                return Err(CliError::Server {
+                    status,
+                    code: env.error.code,
+                    message: env.error.message,
+                    retry_after_seconds: env.error.retry_after_seconds,
+                });
+            }
+            return Err(CliError::Server {
+                status,
+                code: "HTTP_ERROR".to_owned(),
+                message: fallback_reason,
+                retry_after_seconds: None,
+            });
+        }
+
+        parse_json_response(resp).await
+    }
+
+    /// Synchronously builds and DPoP-signs a `DELETE .../edit-lease` (`force=false`) request
+    /// inside a session-handle lock so callers never retain a bare `SecretText` bearer copy
+    /// across `.await` (`M-5`).
+    pub fn prepare_release_document_edit_lease(
+        &self,
+        access_token: &SecretText,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+    ) -> Result<PreparedReleaseEditLeaseRequest, CliError> {
+        let path = format!(
+            "/v1/workspaces/{}/resources/{}/edit-lease",
+            workspace_id.as_str(),
+            resource_id.as_str()
+        );
+        let canonical_target = canonicalize_dpop_path_and_query(&path, None)?;
+        let url = format!("{}{canonical_target}", self.base_url);
+        let mut headers = build_auth_headers(Some(access_token), None)?;
+        let _ = self.maybe_attach_dpop_headers(
+            &mut headers,
+            Method::DELETE.as_str(),
+            &canonical_target,
+            Some(access_token),
+            None,
+            b"",
+        )?;
+        let request = self
+            .http
+            .request(Method::DELETE, &url)
+            .headers(headers)
+            .build()
+            .map_err(|err| sanitize_reqwest_error(&canonical_target, &err))?;
+        Ok(PreparedReleaseEditLeaseRequest {
+            target_path: canonical_target,
+            request,
+        })
+    }
+
+    /// Synchronously builds a `DELETE .../edit-lease` request from a pre-signed
+    /// [`PresignedEditLeaseRelease`] inside a session-handle lock so callers never retain a
+    /// bare `SecretText` bearer copy across `.await` (`M-5`).
+    pub fn prepare_presigned_release_edit_lease(
+        &self,
+        access_token: &SecretText,
+        presigned: &PresignedEditLeaseRelease,
+    ) -> Result<PreparedReleaseEditLeaseRequest, CliError> {
+        let url = format!("{}{}", self.base_url, presigned.target_path);
+        let mut headers = build_auth_headers(Some(access_token), None)?;
+        let device_id_val = HeaderValue::from_str(presigned.device_id.as_str()).map_err(|_| {
+            CliError::InvalidInput("device_id contains invalid HTTP header characters".to_owned())
+        })?;
+        let mut dpop_val = HeaderValue::from_str(presigned.dpop_proof.as_str()).map_err(|_| {
+            CliError::InvalidInput("DPoP proof contains invalid HTTP header characters".to_owned())
+        })?;
+        dpop_val.set_sensitive(true);
+        headers.insert(HeaderName::from_static(DEVICE_ID_HEADER), device_id_val);
+        headers.insert(HeaderName::from_static(DPOP_HEADER), dpop_val);
+
+        let request = self
+            .http
+            .request(Method::DELETE, &url)
+            .headers(headers)
+            .build()
+            .map_err(|err| sanitize_reqwest_error(&presigned.target_path, &err))?;
+        Ok(PreparedReleaseEditLeaseRequest {
+            target_path: presigned.target_path.clone(),
+            request,
+        })
+    }
+
+    /// Executes a pre-built `DELETE .../edit-lease` request without holding any `SecretText`
+    /// bearer copy across `.await`.
+    pub async fn execute_prepared_release_document_edit_lease(
+        &self,
+        prepared: PreparedReleaseEditLeaseRequest,
+    ) -> Result<ReleaseEditLeaseResponseDto, CliError> {
+        let target_path = prepared.target_path;
+        let resp = self
+            .http
+            .execute(prepared.request)
+            .await
+            .map_err(|err| sanitize_reqwest_error(&target_path, &err))?;
+
+        tracing::debug!(
+            method = "DELETE",
+            path = target_path.as_str(),
             status = resp.status().as_u16(),
             "received server response"
         );

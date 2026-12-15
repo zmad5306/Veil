@@ -1812,6 +1812,7 @@ async function handleConflictReloadLatest(docId: string): Promise<void> {
     setTabConflictActionBusy(entry, false);
     releasedInFlight = true;
     void workspaceBrowser.refreshRecoverableDrafts();
+    void workspaceBrowser.refreshEditLeases();
     showToast("Reloaded latest saved version", "success");
     await refreshSnapshot(new Set([reloadedDocId]));
   } catch (err) {
@@ -5679,6 +5680,7 @@ async function openDocumentInEditor(
     paneEl: wrapperEl,
   };
   const isTamperLocked = watermarkCoordinator.isTamperLocked(docId);
+  const isReadOnly = doc.access_mode !== "editable";
   await ctrl.openInEmbeddedEditor(docId, state.session?.session_id, () => {
     if (
       openTabEntries.get(entry.docId) === entry &&
@@ -5687,6 +5689,7 @@ async function openDocumentInEditor(
       renderEditorTabWrapper(entry);
     }
   }, {
+    readOnly: isReadOnly,
     watermarkRequired: doc.watermark_required,
     isTamperLocked,
     tamperReason: watermarkCoordinator.getTamperLockedReason(docId),
@@ -5721,6 +5724,7 @@ async function openDocumentInEditor(
   const regResult = registerDocumentTab(doc, entry, {
     openToSide: options?.openToSide,
     expectedTeardownGen: openTeardownGen,
+    openedReadOnly: isReadOnly,
   });
   if (regResult !== "created") {
     return;
@@ -5741,17 +5745,13 @@ async function focusOrMountExistingSession(
     return;
   }
   if (
-    doc.access_mode === "editable" &&
     isOfficeLokFilename(doc.original_filename) &&
     state.lokRuntime?.available
   ) {
     await handleOpenExistingInLok(doc);
     return;
   }
-  if (
-    doc.access_mode === "editable" &&
-    isEditableDocumentFilename(doc.original_filename)
-  ) {
+  if (isEditableDocumentFilename(doc.original_filename)) {
     await openDocumentInEditor(doc);
     return;
   }
@@ -6922,20 +6922,69 @@ async function handleOpenDocument(
   } finally {
     if (
       preAcquiredSelfLease &&
-      !openedSuccessfully &&
-      !tabWorkspace.findTabByResource(workspaceId, resourceId) &&
       state.session?.status === "authenticated" &&
       (preAcquiredSessionId === undefined ||
         state.session.session_id === preAcquiredSessionId)
     ) {
-      void releaseDocumentEditLease({
-        workspace_id: workspaceId,
-        resource_id: resourceId,
-        force: false,
-        ...(preAcquiredSessionId !== undefined
-          ? { expected_session_id: preAcquiredSessionId }
-          : {}),
-      }).catch(() => {});
+      const openDocsForResource = state.session.open_document_sessions.filter(
+        (d) => d.workspace_id === workspaceId && d.resource_id === resourceId,
+      );
+      const hasRustBoundSelfLease = openDocsForResource.some(
+        (d) =>
+          d.access_mode === "editable" &&
+          d.edit_lease?.acquired === true &&
+          d.edit_lease.is_self === true,
+      );
+      const hasEditableOpenDoc = openDocsForResource.some(
+        (d) => d.access_mode === "editable",
+      );
+      if (
+        !openedSuccessfully &&
+        !tabWorkspace.findTabByResource(workspaceId, resourceId)
+      ) {
+        void releaseDocumentEditLease({
+          workspace_id: workspaceId,
+          resource_id: resourceId,
+          force: false,
+          ...(preAcquiredSessionId !== undefined
+            ? { expected_session_id: preAcquiredSessionId }
+            : {}),
+        }).catch(() => {});
+      } else if (openedSuccessfully && !hasRustBoundSelfLease) {
+        if (hasEditableOpenDoc) {
+          void acquireDocumentEditLease({
+            workspace_id: workspaceId,
+            resource_id: resourceId,
+            ...(preAcquiredSessionId !== undefined
+              ? { expected_session_id: preAcquiredSessionId }
+              : {}),
+          })
+            .then((rebound) => {
+              if (rebound.acquired && rebound.is_self) {
+                void workspaceBrowser.refreshEditLeases();
+              }
+            })
+            .catch(() => {
+              void releaseDocumentEditLease({
+                workspace_id: workspaceId,
+                resource_id: resourceId,
+                force: false,
+                ...(preAcquiredSessionId !== undefined
+                  ? { expected_session_id: preAcquiredSessionId }
+                  : {}),
+              }).catch(() => {});
+            });
+        } else {
+          void releaseDocumentEditLease({
+            workspace_id: workspaceId,
+            resource_id: resourceId,
+            force: false,
+            ...(preAcquiredSessionId !== undefined
+              ? { expected_session_id: preAcquiredSessionId }
+              : {}),
+          }).catch(() => {});
+        }
+      }
     }
   }
   return openedSuccessfully;

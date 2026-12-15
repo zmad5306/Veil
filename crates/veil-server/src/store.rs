@@ -1154,12 +1154,20 @@ impl IdentityStore for InMemoryIdentityStore {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn create_session(
         &self,
         session: SessionRecord,
         expected_credentials_version: i64,
         limits: SessionCreationLimits,
     ) -> Result<(), ServerError> {
+        // Strict InMemory Lock DAG: acquire KeyVault.write() BEFORE Identity.write()
+        // so evicted-session edit leases are cascade-released atomically with zero lock inversion.
+        let kv_state = self.linked_key_vault_state();
+        let mut kv_guard = match kv_state.as_ref() {
+            Some(kv) => Some(kv.write().await),
+            None => None,
+        };
         let mut guard = self.state.write().await;
         let account = guard
             .accounts_by_id
@@ -1174,6 +1182,7 @@ impl IdentityStore for InMemoryIdentityStore {
             return Err(ServerError::InvalidCredentials);
         }
 
+        let user_id = session.user_id.clone();
         let now = session.created_at;
         let max_active = limits.max_active_per_user.max(1);
         let max_retained = limits.max_retained_per_user.max(max_active);
@@ -1185,12 +1194,13 @@ impl IdentityStore for InMemoryIdentityStore {
             .sessions_by_id
             .values()
             .filter(|s| {
-                s.user_id == session.user_id && s.revoked_at.is_none() && s.refresh_expires_at > now
+                s.user_id == user_id && s.revoked_at.is_none() && s.refresh_expires_at > now
             })
             .map(|s| (s.created_at, s.session_id))
             .collect();
         active.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
+        let mut evicted_devices: HashSet<DeviceId> = HashSet::new();
         if active.len() > keep_existing_active {
             let to_revoke: HashSet<Uuid> = active[keep_existing_active..]
                 .iter()
@@ -1201,6 +1211,9 @@ impl IdentityStore for InMemoryIdentityStore {
                     && existing.revoked_at.is_none()
                 {
                     existing.revoked_at = Some(now);
+                    if let Some(ref dev_id) = existing.device_id {
+                        evicted_devices.insert(dev_id.clone());
+                    }
                 }
             }
             for step_up in guard.step_ups_by_hash.values_mut() {
@@ -1215,7 +1228,7 @@ impl IdentityStore for InMemoryIdentityStore {
         let mut all_user_sessions: Vec<(u8, DateTime<Utc>, Uuid)> = guard
             .sessions_by_id
             .values()
-            .filter(|s| s.user_id == session.user_id)
+            .filter(|s| s.user_id == user_id)
             .map(|s| {
                 let is_inactive = u8::from(!(s.revoked_at.is_none() && s.refresh_expires_at > now));
                 (is_inactive, s.created_at, s.session_id)
@@ -1238,7 +1251,7 @@ impl IdentityStore for InMemoryIdentityStore {
             guard
                 .step_ups_by_hash
                 .retain(|_, su| !to_delete.contains(&su.session_id));
-            if let Some(totp) = guard.totp_by_user.get_mut(session.user_id.as_str())
+            if let Some(totp) = guard.totp_by_user.get_mut(user_id.as_str())
                 && totp
                     .enrolled_by_session_id
                     .is_some_and(|sid| to_delete.contains(&sid))
@@ -1248,6 +1261,20 @@ impl IdentityStore for InMemoryIdentityStore {
         }
 
         guard.sessions_by_id.insert(session.session_id, session);
+
+        if let Some(kv_g) = kv_guard.as_mut() {
+            for dev_id in evicted_devices {
+                let has_other_active = guard.sessions_by_id.values().any(|s| {
+                    s.user_id == user_id
+                        && s.device_id.as_ref() == Some(&dev_id)
+                        && s.revoked_at.is_none()
+                        && s.access_expires_at > now
+                });
+                if !has_other_active {
+                    delete_edit_leases_for_user_device_mem(kv_g, &user_id, &dev_id);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1331,7 +1358,16 @@ impl IdentityStore for InMemoryIdentityStore {
             }
         }
         if let (Some(kv_g), Some((user_id, device_id))) = (kv_guard.as_mut(), revoked_bound) {
-            delete_edit_leases_for_user_device_mem(kv_g, &user_id, &device_id);
+            let has_other_active_session = guard.sessions_by_id.values().any(|s| {
+                s.session_id != session_id
+                    && s.user_id == user_id
+                    && s.device_id.as_ref() == Some(&device_id)
+                    && s.revoked_at.is_none()
+                    && s.access_expires_at > now
+            });
+            if !has_other_active_session {
+                delete_edit_leases_for_user_device_mem(kv_g, &user_id, &device_id);
+            }
         }
         Ok(())
     }
@@ -2462,6 +2498,7 @@ impl IdentityStore for PostgresIdentityStore {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn create_session(
         &self,
         session: SessionRecord,
@@ -2505,33 +2542,56 @@ impl IdentityStore for PostgresIdentityStore {
         let keep_existing_active = i64::try_from(max_active - 1).unwrap_or(i64::MAX);
         let keep_existing_retained = i64::try_from(max_retained - 1).unwrap_or(i64::MAX);
 
-        // Step 1: Revoke oldest active sessions beyond keep_existing_active and their step-ups.
-        sqlx::query(
-            "WITH revoked AS ( \
-                 UPDATE sessions \
-                 SET revoked_at = $2 \
-                 WHERE session_id IN ( \
-                     SELECT session_id \
-                     FROM sessions \
-                     WHERE user_id = $1 \
-                       AND revoked_at IS NULL \
-                       AND refresh_expires_at > $2 \
-                     ORDER BY created_at DESC, session_id DESC \
-                     OFFSET $3 \
-                 ) \
-                 RETURNING session_id \
-             ) \
-             UPDATE step_up_assertions \
+        // Step 1: Revoke oldest active sessions beyond keep_existing_active and capture their
+        // session_ids and bound device_ids for step-up + edit-lease cascade release.
+        let revoked_rows = sqlx::query(
+            "UPDATE sessions \
              SET revoked_at = $2 \
-             WHERE session_id IN (SELECT session_id FROM revoked) \
-               AND revoked_at IS NULL",
+             WHERE session_id IN ( \
+                 SELECT session_id \
+                 FROM sessions \
+                 WHERE user_id = $1 \
+                   AND revoked_at IS NULL \
+                   AND refresh_expires_at > $2 \
+                 ORDER BY created_at DESC, session_id DESC \
+                 OFFSET $3 \
+             ) \
+             RETURNING session_id, device_id",
         )
         .bind(session.user_id.as_str())
         .bind(now)
         .bind(keep_existing_active)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|err| map_sqlx_err("prune excess active sessions", &err))?;
+
+        let mut revoked_session_ids: Vec<Uuid> = Vec::with_capacity(revoked_rows.len());
+        let mut evicted_device_set: HashSet<String> = HashSet::new();
+        for row in &revoked_rows {
+            let sid: Uuid = row
+                .try_get("session_id")
+                .map_err(|err| map_sqlx_err("read evicted session_id", &err))?;
+            revoked_session_ids.push(sid);
+            let dev_id: Option<String> = row
+                .try_get("device_id")
+                .map_err(|err| map_sqlx_err("read evicted session device_id", &err))?;
+            if let Some(dev) = dev_id {
+                evicted_device_set.insert(dev);
+            }
+        }
+        if !revoked_session_ids.is_empty() {
+            sqlx::query(
+                "UPDATE step_up_assertions \
+                 SET revoked_at = $2 \
+                 WHERE session_id = ANY($1) \
+                   AND revoked_at IS NULL",
+            )
+            .bind(&revoked_session_ids)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_sqlx_err("revoke evicted session step_up_assertions", &err))?;
+        }
 
         // Step 2: Delete oldest inactive sessions beyond keep_existing_retained.
         // Active rows always sort first (0 < 1) and active_count <= keep_existing_active <= keep_existing_retained.
@@ -2574,6 +2634,51 @@ impl IdentityStore for PostgresIdentityStore {
         .execute(&mut *tx)
         .await
         .map_err(|err| map_sqlx_err("create_session", &err))?;
+
+        // Step 3 (L5b): Cascade-delete edit leases for evicted devices that have no other
+        // active session (`revoked_at IS NULL AND access_expires_at > now`) for this user.
+        if !evicted_device_set.is_empty() {
+            let candidate_devices: Vec<String> = evicted_device_set.into_iter().collect();
+            let still_active_rows = sqlx::query(
+                "SELECT DISTINCT device_id \
+                 FROM sessions \
+                 WHERE user_id = $1 \
+                   AND device_id = ANY($2) \
+                   AND revoked_at IS NULL \
+                   AND access_expires_at > $3",
+            )
+            .bind(session.user_id.as_str())
+            .bind(&candidate_devices)
+            .bind(now)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|err| {
+                map_sqlx_err("check remaining active sessions for evicted devices", &err)
+            })?;
+
+            let mut still_active_devices: HashSet<String> =
+                HashSet::with_capacity(still_active_rows.len());
+            for row in &still_active_rows {
+                let dev_id: Option<String> = row
+                    .try_get("device_id")
+                    .map_err(|err| map_sqlx_err("read still-active device_id", &err))?;
+                if let Some(dev) = dev_id {
+                    still_active_devices.insert(dev);
+                }
+            }
+            let devices_to_release: Vec<String> = candidate_devices
+                .into_iter()
+                .filter(|dev| !still_active_devices.contains(dev))
+                .collect();
+            if !devices_to_release.is_empty() {
+                pg_delete_edit_leases_for_user_devices_tx(
+                    &mut tx,
+                    session.user_id.as_str(),
+                    &devices_to_release,
+                )
+                .await?;
+            }
+        }
 
         tx.commit()
             .await
@@ -2711,8 +2816,28 @@ impl IdentityStore for PostgresIdentityStore {
                 .try_get("device_id")
                 .map_err(|err| map_sqlx_err("read revoked session device_id", &err))?;
             if let Some(dev_id) = device_id {
-                let dev_ids = [dev_id];
-                pg_delete_edit_leases_for_user_devices_tx(&mut tx, &user_id, &dev_ids).await?;
+                let has_other_active: bool = sqlx::query_scalar(
+                    "SELECT EXISTS ( \
+                         SELECT 1 \
+                         FROM sessions \
+                         WHERE user_id = $1 \
+                           AND device_id = $2 \
+                           AND session_id <> $3 \
+                           AND revoked_at IS NULL \
+                           AND access_expires_at > $4 \
+                     )",
+                )
+                .bind(&user_id)
+                .bind(&dev_id)
+                .bind(session_id)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|err| map_sqlx_err("check remaining active sessions on device", &err))?;
+                if !has_other_active {
+                    let dev_ids = [dev_id];
+                    pg_delete_edit_leases_for_user_devices_tx(&mut tx, &user_id, &dev_ids).await?;
+                }
             }
         }
 
@@ -16555,9 +16680,10 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             }
         }
 
-        Err(ServerError::Internal(
-            "edit lease acquisition did not converge".to_owned(),
-        ))
+        Err(ServerError::Conflict {
+            code: "EDIT_LEASE_CONTENTION",
+            message: "concurrent edit lease contention; please retry".to_owned(),
+        })
     }
 
     async fn release_edit_lease(

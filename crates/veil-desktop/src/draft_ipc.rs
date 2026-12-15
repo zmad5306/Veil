@@ -2478,22 +2478,20 @@ pub async fn lock_session_with_bounded_draft_flush(
     editor: &EditorRuntimeManager,
     lok_bridge: &LokBridgeManager,
 ) -> LockSessionResponseDto {
-    let deadline = tokio::time::Instant::now() + IDLE_LOCK_DRAFT_FLUSH_TIMEOUT;
     let flush_drafts = state
         .ensure_display_capture_protection_for_document_access()
         .is_ok()
         && state.ensure_sandbox_allowed().is_ok();
-    let _ = tokio::time::timeout(IDLE_LOCK_DRAFT_FLUSH_TIMEOUT, async {
-        tokio::join!(
-            async {
-                if flush_drafts {
-                    flush_dirty_sessions_best_effort(state, editor, lok_bridge, deadline).await;
-                }
-            },
-            state.release_active_edit_leases_best_effort(deadline),
-        );
-    })
-    .await;
+    if flush_drafts {
+        let deadline = tokio::time::Instant::now() + IDLE_LOCK_DRAFT_FLUSH_TIMEOUT;
+        let _ = tokio::time::timeout(IDLE_LOCK_DRAFT_FLUSH_TIMEOUT, async {
+            tokio::join!(
+                flush_dirty_sessions_best_effort(state, editor, lok_bridge, deadline),
+                state.release_active_edit_leases_best_effort(deadline),
+            );
+        })
+        .await;
+    }
 
     // Unconditionally purge 100% of RAM regardless of flush/release outcome or timeout.
     state.lock_session()

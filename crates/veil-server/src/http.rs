@@ -59,7 +59,7 @@ use crate::capability::{
 };
 use crate::config::ServerConfig;
 use crate::dpop::{
-    DEFAULT_DPOP_MAX_BODY_BYTES, DEVICE_ID_HEADER, DPOP_HEADER, DpopNonceStore,
+    DEFAULT_DPOP_MAX_BODY_BYTES, DEVICE_ID_HEADER, DPOP_HEADER, DpopMaxBodyBytes, DpopNonceStore,
     InMemoryDpopNonceStore, VerifiedDevicePop, ensure_unique_auth_and_dpop_headers,
     extract_optional_trimmed_step_up_bytes, extract_trimmed_bearer_bytes, require_device_pop,
     require_device_pop_for_identity_roster, verify_http_dpop_proof,
@@ -1844,7 +1844,8 @@ fn edit_lease_routes(state: &AppState) -> Router<AppState> {
             state.clone(),
             require_device_pop,
         ))
-        // Body size limit extension (4 KiB) for Axum extractors; acquire handler also enforces explicit 4 KiB to_bytes
+        // Body size limit (4 KiB) honored by BOTH require_device_pop and Axum extractors
+        .route_layer(Extension(DpopMaxBodyBytes(MAX_EDIT_LEASE_BODY_BYTES)))
         .route_layer(DefaultBodyLimit::max(MAX_EDIT_LEASE_BODY_BYTES))
         // Outermost: Session authentication (extracts Bearer token, inserts SessionClaims)
         .route_layer(middleware::from_fn_with_state(
@@ -7157,7 +7158,7 @@ async fn acquire_edit_lease_handler(
     }
 
     let now = state.clock.now();
-    let client_ip = observed_ip.client_ip;
+    let client_ip = observed_ip.abac_client_ip();
     let maybe_resource = state
         .key_vault
         .find_opaque_resource(&workspace_id, &resource_id)
@@ -7268,7 +7269,7 @@ async fn release_edit_lease_handler(
     reject_manifest_edit_lease_resource(&resource_id)?;
 
     let now = state.clock.now();
-    let client_ip = observed_ip.client_ip;
+    let client_ip = observed_ip.abac_client_ip();
     let maybe_resource = state
         .key_vault
         .find_opaque_resource(&workspace_id, &resource_id)
@@ -7463,7 +7464,7 @@ async fn get_edit_lease_handler(
     reject_manifest_edit_lease_resource(&resource_id)?;
 
     let now = state.clock.now();
-    let client_ip = observed_ip.client_ip;
+    let client_ip = observed_ip.abac_client_ip();
     let maybe_resource = state
         .key_vault
         .find_opaque_resource(&workspace_id, &resource_id)
@@ -7518,6 +7519,7 @@ async fn get_edit_lease_handler(
     }))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn list_workspace_edit_leases_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
@@ -7543,45 +7545,137 @@ async fn list_workspace_edit_leases_handler(
 
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let now = state.clock.now();
-    let client_ip = observed_ip.client_ip;
+    let client_ip = observed_ip.abac_client_ip();
     let scope = PolicyScope::Workspace {
         workspace_id: workspace_id.clone(),
     };
 
-    let _ = enforce_policy_allow(
+    let policy_inputs = load_request_policy_inputs(
         &state,
         &claims,
         None,
         client_ip,
         Some(&pop.device),
-        PolicyAction::WorkspaceRead,
         &scope,
         Vec::new(),
         now,
     )
     .await?;
+    let ws_decision = evaluate_policy(
+        &policy_inputs.principal,
+        &policy_inputs.context,
+        PolicyAction::WorkspaceRead,
+        &scope,
+        &policy_inputs.role_assignments,
+        &policy_inputs.abac_rules,
+    );
+    if let PolicyDecision::Deny {
+        reason,
+        matched_rule_ids,
+    } = ws_decision
+    {
+        return Err(audit_policy_denial(
+            &state,
+            &claims,
+            Some(&pop.device),
+            &scope,
+            PolicyAction::WorkspaceRead,
+            reason,
+            &matched_rule_ids,
+            client_ip,
+            now,
+        )
+        .await?);
+    }
 
-    let page = state
-        .key_vault
-        .list_workspace_edit_leases(&workspace_id, limit, now)
-        .await?;
-    let leases = page
-        .leases
-        .into_iter()
-        .map(|view| WorkspaceEditLeaseEntry {
-            resource_id: view.resource_id.as_str().to_owned(),
-            holder_user_id: view.holder_user_id.as_str().to_owned(),
-            is_self: view.holder_user_id == claims.user_id
-                && view.holder_device_id == pop.device.device_id,
-            acquired_at: view.acquired_at,
-            expires_at: view.expires_at,
-        })
-        .collect();
+    // M-3: When the workspace has any active resource-scoped, tag-conditioned, or
+    // action/scope-specific ABAC rule, evaluate resource-level `KeyUnwrapRead` against
+    // each lease's `classification_tags` (matching single-resource `GET .../edit-lease`)
+    // so denied resources never leak presence in Hub listings.
+    let has_tag_conditioned_rule = policy_inputs
+        .abac_rules
+        .iter()
+        .any(|r| r.enabled && r.condition.references_resource_tags());
+    let needs_resource_abac_filter = has_tag_conditioned_rule
+        || policy_inputs.abac_rules.iter().any(|r| {
+            r.enabled
+                && (r.resource_id.is_some() || r.condition.references_resource_scope_or_action())
+        });
+
+    let (leases, truncated) = if needs_resource_abac_filter {
+        let page = state
+            .key_vault
+            .list_workspace_edit_leases(&workspace_id, MAX_EDIT_LEASE_LIST_LIMIT, now)
+            .await?;
+        let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut allowed_leases = Vec::with_capacity(limit_usize.min(page.leases.len()));
+        let mut truncated = false;
+        let mut res_ctx = policy_inputs.context.clone();
+        for view in page.leases {
+            res_ctx.resource_tags = if has_tag_conditioned_rule {
+                let Some(resource) = state
+                    .key_vault
+                    .find_opaque_resource(&workspace_id, &view.resource_id)
+                    .await?
+                else {
+                    continue;
+                };
+                resource.classification_tags
+            } else {
+                Vec::new()
+            };
+            let res_scope = PolicyScope::Resource {
+                workspace_id: workspace_id.clone(),
+                resource_id: view.resource_id.clone(),
+            };
+            let res_decision = evaluate_policy(
+                &policy_inputs.principal,
+                &res_ctx,
+                PolicyAction::KeyUnwrapRead,
+                &res_scope,
+                &policy_inputs.role_assignments,
+                &policy_inputs.abac_rules,
+            );
+            if matches!(res_decision, PolicyDecision::Allow { .. }) {
+                if allowed_leases.len() >= limit_usize {
+                    truncated = true;
+                    break;
+                }
+                allowed_leases.push(WorkspaceEditLeaseEntry {
+                    resource_id: view.resource_id.as_str().to_owned(),
+                    holder_user_id: view.holder_user_id.as_str().to_owned(),
+                    is_self: view.holder_user_id == claims.user_id
+                        && view.holder_device_id == pop.device.device_id,
+                    acquired_at: view.acquired_at,
+                    expires_at: view.expires_at,
+                });
+            }
+        }
+        (allowed_leases, truncated || page.truncated)
+    } else {
+        let page = state
+            .key_vault
+            .list_workspace_edit_leases(&workspace_id, limit, now)
+            .await?;
+        let leases = page
+            .leases
+            .into_iter()
+            .map(|view| WorkspaceEditLeaseEntry {
+                resource_id: view.resource_id.as_str().to_owned(),
+                holder_user_id: view.holder_user_id.as_str().to_owned(),
+                is_self: view.holder_user_id == claims.user_id
+                    && view.holder_device_id == pop.device.device_id,
+                acquired_at: view.acquired_at,
+                expires_at: view.expires_at,
+            })
+            .collect();
+        (leases, page.truncated)
+    };
 
     Ok(Json(WorkspaceEditLeasesResponse {
         workspace_id: workspace_id.as_str().to_owned(),
         leases,
-        truncated: page.truncated,
+        truncated,
     }))
 }
 
