@@ -1341,6 +1341,69 @@ impl Drop for ScopedFileCloseGuard {
     }
 }
 
+/// RAII cancel-safety guard armed immediately after [`DesktopAppState::commit_opened_document_session`]
+/// succeeds inside `open_document_session_with_mode_and_expected_session`.
+///
+/// If the async future is dropped/cancelled mid-`acquire_document_edit_lease().await` (before
+/// returning `Ok(summary)` to callers), [`Drop`] synchronously closes and zeroizes the freshly
+/// committed [`ActiveDocumentSession`] and spawns a bounded best-effort `DELETE .../edit-lease`
+/// if an acquisition request was in flight or had already succeeded.
+struct CommittedDocumentSessionGuard<'a> {
+    state: &'a DesktopAppState,
+    document_session_id: Uuid,
+    expected_session_id: Uuid,
+    workspace_id: WorkspaceId,
+    resource_id: ResourceId,
+    lease_in_flight: bool,
+    armed: bool,
+}
+
+impl<'a> CommittedDocumentSessionGuard<'a> {
+    fn new(
+        state: &'a DesktopAppState,
+        document_session_id: Uuid,
+        expected_session_id: Uuid,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+    ) -> Self {
+        Self {
+            state,
+            document_session_id,
+            expected_session_id,
+            workspace_id,
+            resource_id,
+            lease_in_flight: false,
+            armed: true,
+        }
+    }
+
+    fn set_lease_in_flight(&mut self, in_flight: bool) {
+        self.lease_in_flight = in_flight;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.lease_in_flight = false;
+    }
+}
+
+impl Drop for CommittedDocumentSessionGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let _ = self.state.close_document_session(self.document_session_id);
+            if self.lease_in_flight {
+                self.lease_in_flight = false;
+                self.state.spawn_best_effort_release_if_unheld(
+                    self.expected_session_id,
+                    self.workspace_id.clone(),
+                    self.resource_id.clone(),
+                );
+            }
+        }
+    }
+}
+
 /// Rust-side active document session holding swap-pinned decrypted plaintext and
 /// metadata strictly inside a dedicated [`PurgeRegistry`].
 struct ActiveDocumentSession {
@@ -4234,6 +4297,14 @@ impl DesktopAppState {
             return Err(err);
         }
 
+        let mut committed_doc_guard = CommittedDocumentSessionGuard::new(
+            self,
+            document_session_id,
+            expected_session_id,
+            core_ws_id.clone(),
+            resource_id.clone(),
+        );
+
         // Best-effort post-commit advisory edit-lease acquisition (Issue #194).
         // Never blocks open if the lease endpoint is unavailable, or when opening Read-Only /
         // Edit Anyway (`skip_edit_lease: true`). Always fails closed on continuity/display loss
@@ -4264,11 +4335,13 @@ impl DesktopAppState {
             if let Err(err) = verify_open_lease_continuity() {
                 resolved_keypair.release_if_ephemeral();
                 let _ = self.close_document_session(document_session_id);
+                committed_doc_guard.disarm();
                 return Err(err);
             }
             if resolved_keypair.handle().is_purged() {
                 resolved_keypair.release_if_ephemeral();
                 let _ = self.close_document_session(document_session_id);
+                committed_doc_guard.disarm();
                 return Err(DesktopError::VaultLocked(
                     "device keystore locked or purged during document open".to_owned(),
                 ));
@@ -4284,16 +4357,20 @@ impl DesktopAppState {
             let Some(tok_copy) = tok_copy else {
                 resolved_keypair.release_if_ephemeral();
                 let _ = self.close_document_session(document_session_id);
+                committed_doc_guard.disarm();
                 return Err(DesktopError::SessionLocked(
                     "desktop session purged before edit-lease check".to_owned(),
                 ));
             };
 
+            committed_doc_guard.set_lease_in_flight(true);
             let lease_res = tokio::time::timeout(
                 crate::edit_lease::OPEN_EDIT_LEASE_TIMEOUT,
                 dpop_api.acquire_document_edit_lease(&tok_copy, &core_ws_id, &resource_id, None),
             )
             .await;
+            committed_doc_guard
+                .set_lease_in_flight(matches!(&lease_res, Ok(Ok(r)) if r.acquired && r.is_self));
             drop(tok_copy);
             resolved_keypair.release_if_ephemeral();
 
@@ -4308,6 +4385,7 @@ impl DesktopAppState {
                         resource_id.clone(),
                     );
                 }
+                committed_doc_guard.disarm();
                 return Err(err);
             }
 
@@ -4354,6 +4432,7 @@ impl DesktopAppState {
                                 resource_id.clone(),
                             );
                         }
+                        committed_doc_guard.disarm();
                         return Err(DesktopError::DocumentSessionNotFound(document_session_id));
                     }
                     summary.edit_lease = Some(lease_dto);
@@ -4389,6 +4468,7 @@ impl DesktopAppState {
                                 core_ws_id.clone(),
                                 resource_id.clone(),
                             );
+                            committed_doc_guard.disarm();
                             continuity_res?;
                             return Err(DesktopError::DocumentSessionNotFound(document_session_id));
                         }
@@ -4412,6 +4492,7 @@ impl DesktopAppState {
                     ) =>
                 {
                     let _ = self.close_document_session(document_session_id);
+                    committed_doc_guard.disarm();
                     return Err(DesktopError::from(err));
                 }
                 Ok(Err(err)) => {
@@ -4419,6 +4500,7 @@ impl DesktopAppState {
                         .docs
                         .contains_key(&document_session_id)
                     {
+                        committed_doc_guard.disarm();
                         return Err(DesktopError::DocumentSessionNotFound(document_session_id));
                     }
                     tracing::warn!(
@@ -4434,6 +4516,7 @@ impl DesktopAppState {
                         .docs
                         .contains_key(&document_session_id)
                     {
+                        committed_doc_guard.disarm();
                         return Err(DesktopError::DocumentSessionNotFound(document_session_id));
                     }
                     tracing::warn!(
@@ -4447,6 +4530,8 @@ impl DesktopAppState {
         } else {
             resolved_keypair.release_if_ephemeral();
         }
+
+        committed_doc_guard.disarm();
 
         tracing::info!(
             document_session_id = %summary.document_session_id,

@@ -2876,35 +2876,44 @@ async fn t1_f11_04_active_heartbeat_renews_monotonically_and_default_interval_is
     assert_eq!(stack.state.active_edit_lease_heartbeat_count(), 1);
     let initial_expires = initial_lease.expires_at;
 
-    // Advance TestClock by 45s and wait for renewal #1.
+    // Advance TestClock by 45s and wait for renewal #1 to commit on the upstream server.
     harness.clock.advance_secs(45);
-    for _ in 0..30 {
-        if harness.proxy_controls.post_count() >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let after_tick_1 = harness
+    let mut after_tick_1 = harness
         .server_get_lease(&alice, &ws_id, &res_id)
         .await
         .lease
         .expect("lease after tick 1");
-    assert!(after_tick_1.expires_at > initial_expires);
-
-    // Advance TestClock another 45s and wait for renewal #2.
-    let before_tick_2_posts = harness.proxy_controls.post_count();
-    harness.clock.advance_secs(45);
-    for _ in 0..30 {
-        if harness.proxy_controls.post_count() > before_tick_2_posts {
+    for _ in 0..80 {
+        if after_tick_1.expires_at > initial_expires {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
+        after_tick_1 = harness
+            .server_get_lease(&alice, &ws_id, &res_id)
+            .await
+            .lease
+            .expect("lease after tick 1");
     }
-    let after_tick_2 = harness
+    assert!(after_tick_1.expires_at > initial_expires);
+
+    // Advance TestClock another 45s and wait for renewal #2 to commit on the upstream server.
+    harness.clock.advance_secs(45);
+    let mut after_tick_2 = harness
         .server_get_lease(&alice, &ws_id, &res_id)
         .await
         .lease
         .expect("lease after tick 2");
+    for _ in 0..80 {
+        if after_tick_2.expires_at > after_tick_1.expires_at {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        after_tick_2 = harness
+            .server_get_lease(&alice, &ws_id, &res_id)
+            .await
+            .lease
+            .expect("lease after tick 2");
+    }
     assert!(
         harness.proxy_controls.post_count() >= 3,
         "expected initial acquire + >=2 renewals, got {}",
@@ -5539,9 +5548,20 @@ async fn t3_18_admin_force_release_and_bob_acquire_halts_alice_heartbeat_cleanly
         .create_markdown_doc(&owner_stack, &owner, &ws_id, "/Halt318.md", "halt318")
         .await;
 
+    // Pre-authenticate ws_admin (with step-up), bob, and alice BEFORE Alice opens the document
+    // so zero virtual-clock TOTP advances occur while Alice's 120s lease is active.
+    let ws_admin_stack =
+        harness.build_desktop_stack(&ws_admin.config_dir, false, Duration::from_secs(45));
+    let ws_admin_sid = harness
+        .login_and_unlock(&ws_admin_stack.state, &ws_admin)
+        .await;
+    let bob_stack = harness.build_desktop_stack(&bob.config_dir, false, Duration::from_secs(45));
+    let bob_sid = harness.login_and_unlock(&bob_stack.state, &bob).await;
     let alice_stack =
         harness.build_desktop_stack(&alice.config_dir, true, Duration::from_millis(75));
     let _alice_sid = harness.login_and_unlock(&alice_stack.state, &alice).await;
+    harness.step_up(&ws_admin_stack.state, &ws_admin).await;
+
     let open_a = alice_stack
         .state
         .open_document_session(OpenDocumentSessionRequest {
@@ -5556,17 +5576,6 @@ async fn t3_18_admin_force_release_and_bob_acquire_halts_alice_heartbeat_cleanly
         .unwrap();
     assert!(open_a.edit_lease.as_ref().unwrap().acquired);
     assert_eq!(alice_stack.state.active_edit_lease_heartbeat_count(), 1);
-
-    // Log in ws_admin and bob BEFORE pausing Alice's heartbeat so handoff is 100% deterministic.
-    let ws_admin_stack =
-        harness.build_desktop_stack(&ws_admin.config_dir, false, Duration::from_secs(45));
-    let ws_admin_sid = harness
-        .login_and_unlock(&ws_admin_stack.state, &ws_admin)
-        .await;
-    harness.step_up(&ws_admin_stack.state, &ws_admin).await;
-
-    let bob_stack = harness.build_desktop_stack(&bob.config_dir, false, Duration::from_secs(45));
-    let bob_sid = harness.login_and_unlock(&bob_stack.state, &bob).await;
 
     // Pause Alice's next heartbeat POST at the proxy before admin force-releases & Bob acquires.
     let (entered_hb, release_hb) = harness.proxy_controls.arm_post_pause_gate();
@@ -5701,32 +5710,41 @@ async fn t4_01_normal_collaborative_handoff_with_heartbeats_presence_and_clean_r
 
     // 2. Heartbeat renews twice across 90s of virtual clock time.
     harness.clock.advance_secs(45);
-    for _ in 0..30 {
-        if harness.proxy_controls.post_count() >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let mid_lease = harness
+    let mut mid_lease = harness
         .server_get_lease(&alice, &ws_id, &docx_res)
         .await
         .lease
         .unwrap();
+    for _ in 0..80 {
+        if mid_lease.expires_at > initial_lease.expires_at {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        mid_lease = harness
+            .server_get_lease(&alice, &ws_id, &docx_res)
+            .await
+            .lease
+            .unwrap();
+    }
     assert!(mid_lease.expires_at > initial_lease.expires_at);
 
-    let posts_before_2 = harness.proxy_controls.post_count();
     harness.clock.advance_secs(45);
-    for _ in 0..30 {
-        if harness.proxy_controls.post_count() > posts_before_2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let renewed_lease = harness
+    let mut renewed_lease = harness
         .server_get_lease(&alice, &ws_id, &docx_res)
         .await
         .lease
         .unwrap();
+    for _ in 0..80 {
+        if renewed_lease.expires_at > mid_lease.expires_at {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        renewed_lease = harness
+            .server_get_lease(&alice, &ws_id, &docx_res)
+            .await
+            .lease
+            .unwrap();
+    }
     assert!(renewed_lease.expires_at > mid_lease.expires_at);
 
     // 3. Bob opens Hub -> joins list_workspace_entries + list_workspace_edit_leases by resource_id.
@@ -6115,10 +6133,23 @@ async fn t4_04_workspace_admin_emergency_release_lock_and_audited_takeover() {
         .create_markdown_doc(&owner_stack, &owner, &ws_id, "/Emergency404.md", "emerg")
         .await;
 
-    // 1. Alice opens editable with running heartbeat.
+    // Pre-authenticate Bob, Workspace Admin, and Alice (including Bob & Admin step-up)
+    // BEFORE Alice acquires the 120s lease so zero virtual-clock TOTP advances occur
+    // while Alice's lease is active (both step-ups remain well within their 300s TTL).
+    let bob_stack = harness.build_desktop_stack(&bob.config_dir, false, Duration::from_secs(45));
+    let bob_sid = harness.login_and_unlock(&bob_stack.state, &bob).await;
+    let ws_admin_stack =
+        harness.build_desktop_stack(&ws_admin.config_dir, false, Duration::from_secs(45));
+    let ws_admin_sid = harness
+        .login_and_unlock(&ws_admin_stack.state, &ws_admin)
+        .await;
     let alice_stack =
         harness.build_desktop_stack(&alice.config_dir, true, Duration::from_millis(75));
     let _alice_sid = harness.login_and_unlock(&alice_stack.state, &alice).await;
+    harness.step_up(&bob_stack.state, &bob).await;
+    harness.step_up(&ws_admin_stack.state, &ws_admin).await;
+
+    // 1. Alice opens editable with running heartbeat.
     let alice_open = alice_stack
         .state
         .open_document_session(OpenDocumentSessionRequest {
@@ -6135,8 +6166,6 @@ async fn t4_04_workspace_admin_emergency_release_lock_and_audited_takeover() {
     assert_eq!(alice_stack.state.active_edit_lease_heartbeat_count(), 1);
 
     // 2. Non-admin Bob cannot acquire and fails closed 403 on force=true even with step-up.
-    let bob_stack = harness.build_desktop_stack(&bob.config_dir, false, Duration::from_secs(45));
-    let bob_sid = harness.login_and_unlock(&bob_stack.state, &bob).await;
     let bob_try = acquire_document_edit_lease_inner(
         &bob_stack.state,
         AcquireDocumentEditLeaseRequest {
@@ -6150,7 +6179,6 @@ async fn t4_04_workspace_admin_emergency_release_lock_and_audited_takeover() {
     .unwrap();
     assert!(!bob_try.acquired);
 
-    harness.step_up(&bob_stack.state, &bob).await;
     let bob_force_err = release_document_edit_lease_inner(
         &bob_stack.state,
         ReleaseDocumentEditLeaseRequest {
@@ -6168,12 +6196,6 @@ async fn t4_04_workspace_admin_emergency_release_lock_and_audited_takeover() {
     ));
 
     // 3. Workspace Admin executes audited force-release with step-up + pinned expected_session_id.
-    let ws_admin_stack =
-        harness.build_desktop_stack(&ws_admin.config_dir, false, Duration::from_secs(45));
-    let ws_admin_sid = harness
-        .login_and_unlock(&ws_admin_stack.state, &ws_admin)
-        .await;
-    harness.step_up(&ws_admin_stack.state, &ws_admin).await;
     // Pause Alice's next heartbeat POST at the proxy while Admin force-releases & Bob opens editable.
     let (entered_hb, release_hb) = harness.proxy_controls.arm_post_pause_gate();
     entered_hb.notified().await;

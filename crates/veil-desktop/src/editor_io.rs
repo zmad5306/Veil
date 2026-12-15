@@ -979,6 +979,38 @@ impl Drop for ActiveIoChannel {
     }
 }
 
+/// RAII drop guard ensuring a freshly opened `ActiveDocumentSession` is closed
+/// if `EditorIoService::open_editable_document` fails or is asynchronously
+/// cancelled (dropped at any `.await`) prior to returning.
+struct FreshDocSessionGuard<'a> {
+    state: &'a DesktopAppState,
+    doc_id: Uuid,
+    armed: bool,
+}
+
+impl<'a> FreshDocSessionGuard<'a> {
+    fn new(state: &'a DesktopAppState, doc_id: Uuid) -> Self {
+        Self {
+            state,
+            doc_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for FreshDocSessionGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let _ = self.state.close_document_session(self.doc_id);
+        }
+    }
+}
+
 /// Managed coordinator for in-memory editor Open I/O interception (`#37`) and atomic
 /// Save/Close stream interception with nonce/key rotation (`#38`).
 pub struct EditorIoService {
@@ -1268,6 +1300,7 @@ impl EditorIoService {
             .open_document_session_with_mode(open_req, Some(requested_mode))
             .await?;
         let doc_id = doc_summary.document_session_id;
+        let mut fresh_doc_guard = FreshDocSessionGuard::new(state, doc_id);
 
         // Re-verify session continuity after async open.
         if let Err(err) = state.verify_authenticated_document_session_continuity(
@@ -1276,6 +1309,7 @@ impl EditorIoService {
             require_editable,
         ) {
             let _ = state.close_document_session(doc_id);
+            fresh_doc_guard.disarm();
             return Err(err);
         }
 
@@ -1285,6 +1319,7 @@ impl EditorIoService {
             EditableDocumentFormat::detect(&doc_summary.original_filename, &doc_summary.mime_hint)
         {
             let _ = state.close_document_session(doc_id);
+            fresh_doc_guard.disarm();
             return Err(err);
         }
 
@@ -1304,6 +1339,7 @@ impl EditorIoService {
             Ok(spec) => {
                 if doc_summary.watermark_required && !spec.server_verified {
                     let _ = state.close_document_session(doc_id);
+                    fresh_doc_guard.disarm();
                     return Err(DesktopError::SecurityPolicyViolation(
                         "mandatory watermark verification did not complete against server; aborting editable document open"
                             .to_owned(),
@@ -1313,6 +1349,7 @@ impl EditorIoService {
             }
             Err(err) => {
                 let _ = state.close_document_session(doc_id);
+                fresh_doc_guard.disarm();
                 return Err(err);
             }
         };
@@ -1324,6 +1361,7 @@ impl EditorIoService {
             require_editable,
         ) {
             let _ = state.close_document_session(doc_id);
+            fresh_doc_guard.disarm();
             return Err(err);
         }
 
@@ -1348,6 +1386,7 @@ impl EditorIoService {
             Ok(tuple) => tuple,
             Err(err) => {
                 let _ = state.close_document_session(doc_id);
+                fresh_doc_guard.disarm();
                 return Err(err);
             }
         };
@@ -1357,6 +1396,7 @@ impl EditorIoService {
             Ok(tok) => tok,
             Err(err) => {
                 let _ = state.close_document_session(doc_id);
+                fresh_doc_guard.disarm();
                 return Err(err.into());
             }
         };
@@ -1371,6 +1411,7 @@ impl EditorIoService {
                 Err(err) => {
                     let _ = channel_registry.on_file_close();
                     let _ = state.close_document_session(doc_id);
+                    fresh_doc_guard.disarm();
                     return Err(err.into());
                 }
             };
@@ -1401,6 +1442,7 @@ impl EditorIoService {
                 Ok(Err(err)) | Err(err) => {
                     let _ = channel_registry.on_file_close();
                     let _ = state.close_document_session(doc_id);
+                    fresh_doc_guard.disarm();
                     return Err(err);
                 }
             }
@@ -1420,6 +1462,7 @@ impl EditorIoService {
             pair.child.close();
             let _ = channel_registry.on_file_close();
             let _ = state.close_document_session(doc_id);
+            fresh_doc_guard.disarm();
             return Err(err);
         }
 
@@ -1439,6 +1482,7 @@ impl EditorIoService {
                 pair.child.close();
                 let _ = channel_registry.on_file_close();
                 let _ = state.close_document_session(doc_id);
+                fresh_doc_guard.disarm();
                 return Err(err);
             }
         };
@@ -1510,8 +1554,11 @@ impl EditorIoService {
             let _ = self.close_channel(doc_id);
             let _ = editor.close_session(doc_id);
             let _ = state.close_document_session(doc_id);
+            fresh_doc_guard.disarm();
             return Err(err);
         }
+
+        fresh_doc_guard.disarm();
 
         tracing::info!(
             document_session_id = %doc_id,

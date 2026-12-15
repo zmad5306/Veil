@@ -1689,6 +1689,11 @@ async fn heartbeat_renews_lease_and_stops_immediately_when_lease_is_force_releas
 
     // Workspace Admin Bob force-releases Alice's lease and immediately acquires it himself.
     harness.step_up(&bob_stack.state, &bob).await;
+    // Pause Alice's next heartbeat POST at the proxy so it cannot race between Bob's
+    // force-release and Bob's takeover under CI load.
+    let (entered_hb, release_hb) = harness.proxy_controls.arm_post_pause_gate();
+    entered_hb.notified().await;
+
     let forced = release_document_edit_lease_inner(
         &bob_stack.state,
         ReleaseDocumentEditLeaseRequest {
@@ -1721,7 +1726,8 @@ async fn heartbeat_renews_lease_and_stops_immediately_when_lease_is_force_releas
     assert!(bob_acq.acquired);
     assert!(bob_acq.is_self);
 
-    // Alice's next heartbeat sees `acquired: false` and stops immediately!
+    // Release Alice's paused heartbeat POST -> sees `acquired: false` (held by Bob) -> stops immediately!
+    release_hb.notify_one();
     let mut stopped = false;
     for _ in 0..30 {
         if alice_stack.state.active_edit_lease_heartbeat_count() == 0 {
@@ -2997,4 +3003,110 @@ async fn open_document_session_fails_closed_on_mid_open_session_and_account_revo
     );
     assert_eq!(alice_stack.state.open_document_session_count(), 0);
     assert_eq!(alice_stack.state.active_edit_lease_heartbeat_count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: Deterministic Cross-Platform Async Cancellation Mid-Edit-Lease
+//         Acquisition MUST Close Fresh Document Session & Leave Zero Orphan Lease
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn open_document_session_async_cancellation_mid_edit_lease_closes_session_without_leak() {
+    let harness = EditLeaseHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+    let alice = harness
+        .provision_user(
+            "alice_t9_cancel",
+            "alice.t9.cancel@veil.test",
+            "AliceLeasePw!9",
+            "dev_alice_t9_cancel",
+            "AliceVaultPass!9",
+        )
+        .await;
+    let ws_id = harness
+        .create_workspace(&mut admin, &alice, "Cancel Mid Lease WS")
+        .await;
+
+    let alice_stack = harness.build_desktop_stack_with_heartbeat(
+        &alice.config_dir,
+        true,
+        Duration::from_secs(45),
+    );
+    let _alice_sid = harness.login_and_unlock(&alice_stack.state, &alice).await;
+    let md_res_id = harness
+        .create_markdown_doc(&alice_stack, &alice, &ws_id, "CancelMidLeaseDoc")
+        .await;
+
+    harness.proxy_controls.reset_counts();
+    let (entered_post, release_post) = harness.proxy_controls.arm_post_pause_gate();
+
+    let state_clone = Arc::clone(&alice_stack.state);
+    let ws_clone = ws_id.clone();
+    let res_clone = md_res_id.clone();
+    let dev_clone = alice.device_id.clone();
+    let open_task = tokio::spawn(async move {
+        state_clone
+            .open_document_session(OpenDocumentSessionRequest {
+                workspace_id: ws_clone,
+                resource_id: res_clone,
+                device_id: Some(dev_clone),
+                passphrase: None,
+                read_only: false,
+                skip_edit_lease: false,
+            })
+            .await
+    });
+
+    // Wait until `POST .../edit-lease` is stalled at the proxy AFTER `commit_opened_document_session`.
+    entered_post.notified().await;
+    assert_eq!(
+        alice_stack.state.open_document_session_count(),
+        1,
+        "document session must already be committed while POST .../edit-lease is stalled"
+    );
+
+    // Abort the open future mid-`.await`; RAII `CommittedDocumentSessionGuard` MUST close
+    // the freshly committed document session synchronously on drop and spawn best-effort DELETE.
+    open_task.abort();
+    let join_err = open_task
+        .await
+        .expect_err("open_task must terminate via async cancellation");
+    assert!(
+        join_err.is_cancelled(),
+        "expected JoinError::is_cancelled(), got {join_err:?}"
+    );
+
+    assert_eq!(
+        alice_stack.state.open_document_session_count(),
+        0,
+        "aborting open_document_session mid-edit-lease MUST immediately close ActiveDocumentSession"
+    );
+    assert_eq!(
+        alice_stack.state.active_edit_lease_heartbeat_count(),
+        0,
+        "aborting open_document_session mid-edit-lease MUST leave zero active heartbeats"
+    );
+
+    // Verify the detached best-effort `DELETE .../edit-lease` from Drop completes cleanly,
+    // release the proxy gate, and verify zero orphaned lease remains on `veil-server`.
+    let mut saw_delete = false;
+    for _ in 0..40 {
+        if harness.proxy_controls.delete_count() >= 1 {
+            saw_delete = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_delete,
+        "CommittedDocumentSessionGuard::drop must dispatch best-effort DELETE .../edit-lease"
+    );
+
+    release_post.notify_one();
+    assert!(
+        harness
+            .wait_for_lease_released(&alice, &ws_id, &md_res_id)
+            .await,
+        "cancelled open_document_session must leave zero orphaned edit lease on veil-server"
+    );
 }

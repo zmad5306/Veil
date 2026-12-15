@@ -3005,11 +3005,19 @@ async fn lok_open_document_async_cancellation_closes_fresh_session_and_wipes_scr
         {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        if cfg!(unix) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        } else {
+            tokio::task::yield_now().await;
+        }
     }
 
     open_task.abort();
-    let _ = open_task.await;
+    let join_res = open_task.await;
+    assert!(
+        !matches!(join_res, Ok(Ok(_))),
+        "open_task completed before abort() fired; cancellation was not exercised"
+    );
 
     // Wait for `spawn_blocking` teardown to settle and assert zero leaked scratch dirs or doc sessions.
     let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
