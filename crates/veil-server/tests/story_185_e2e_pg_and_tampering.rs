@@ -3725,8 +3725,12 @@ async fn t4_03_live_pg_high_concurrency_l1_l5_lock_hierarchy_stress_zero_40p01()
         };
 
         // Collect deterministic CAS results across all 4 manifest racers (3 CAS + 1 WKEK rotate)
+        // M-3: Concurrent member removal (`round % 4 == 1`) or device revocation (`round % 4 == 0`)
+        // marks WKEK epoch `stale`, so manifest CAS racers may fail with `409 WKEK_EPOCH_STALE`
+        // until a winning WKEK rotation advances `man_kv` and restores `active`.
         let mut man_cas_win = None;
         let mut man_cas_conflicts = 0usize;
+        let mut man_cas_stale = 0usize;
         for h in man_handles {
             let (st, body, nb, ns) = h.await.unwrap();
             if st == StatusCode::OK {
@@ -3741,12 +3745,13 @@ async fn t4_03_live_pg_high_concurrency_l1_l5_lock_hierarchy_stress_zero_40p01()
                     StatusCode::CONFLICT,
                     "manifest CAS loser must be 409: {body}"
                 );
-                assert_eq!(
-                    body["error"]["code"].as_str(),
-                    Some("COMMITMENT_CONFLICT"),
-                    "manifest CAS 409 loser must return COMMITMENT_CONFLICT: {body}"
-                );
-                man_cas_conflicts += 1;
+                match body["error"]["code"].as_str() {
+                    Some("COMMITMENT_CONFLICT") => man_cas_conflicts += 1,
+                    Some("WKEK_EPOCH_STALE") => man_cas_stale += 1,
+                    other => panic!(
+                        "manifest CAS 409 loser must return COMMITMENT_CONFLICT or WKEK_EPOCH_STALE, got {other:?}: {body}"
+                    ),
+                }
             }
         }
 
@@ -3758,8 +3763,9 @@ async fn t4_03_live_pg_high_concurrency_l1_l5_lock_hierarchy_stress_zero_40p01()
                 "manifest rotate winner and manifest CAS winner are mutually exclusive"
             );
             assert_eq!(
-                man_cas_conflicts, 3,
-                "when manifest WKEK rotate wins, all 3 manifest CAS racers must lose with 409 COMMITMENT_CONFLICT"
+                man_cas_conflicts + man_cas_stale,
+                3,
+                "when manifest WKEK rotate wins, all 3 manifest CAS racers must lose with 409"
             );
             man_blob = rot_nb;
             man_sha = rot_ns;
@@ -3797,18 +3803,24 @@ async fn t4_03_live_pg_high_concurrency_l1_l5_lock_hierarchy_stress_zero_40p01()
                     "manifest rotate 409 loser returned unexpected error code: {rot_body}"
                 );
             }
-            let (wb, ws_sha) = man_cas_win
-                .expect("when manifest rotate loses, exactly 1 manifest CAS racer must win");
-            assert_eq!(man_cas_conflicts, 2);
-            man_blob = wb;
-            man_sha = ws_sha;
-            man_rev += 1;
-            total_manifest_cas_winners += 1;
+            if let Some((wb, ws_sha)) = man_cas_win {
+                assert_eq!(man_cas_conflicts + man_cas_stale, 2);
+                man_blob = wb;
+                man_sha = ws_sha;
+                man_rev += 1;
+                total_manifest_cas_winners += 1;
+            } else {
+                assert!(
+                    man_cas_stale > 0,
+                    "all 3 manifest CAS racers can only lose alongside a losing WKEK rotate when WKEK epoch is stale"
+                );
+            }
             false
         };
 
         let mut doc_win = None;
         let mut doc_conflicts = 0usize;
+        let mut doc_stale = 0usize;
         for h in doc_handles {
             let (st, body, nb, ns) = h.await.unwrap();
             if st == StatusCode::OK {
@@ -3816,20 +3828,27 @@ async fn t4_03_live_pg_high_concurrency_l1_l5_lock_hierarchy_stress_zero_40p01()
                 doc_win = Some((nb, ns));
             } else {
                 assert_eq!(st, StatusCode::CONFLICT, "doc loser must be 409: {body}");
-                assert_eq!(
-                    body["error"]["code"].as_str(),
-                    Some("COMMITMENT_CONFLICT"),
-                    "doc CAS 409 loser must return COMMITMENT_CONFLICT: {body}"
-                );
-                doc_conflicts += 1;
+                match body["error"]["code"].as_str() {
+                    Some("COMMITMENT_CONFLICT") => doc_conflicts += 1,
+                    Some("WKEK_EPOCH_STALE") => doc_stale += 1,
+                    other => panic!(
+                        "doc CAS 409 loser must return COMMITMENT_CONFLICT or WKEK_EPOCH_STALE, got {other:?}: {body}"
+                    ),
+                }
             }
         }
-        let (dwb, dws_sha) = doc_win.expect("exactly 1 doc CAS winner per round");
-        assert_eq!(doc_conflicts, 2);
-        doc_blob = dwb;
-        doc_sha = dws_sha;
-        doc_rev += 1;
-        total_doc_cas_winners += 1;
+        if let Some((dwb, dws_sha)) = doc_win {
+            assert_eq!(doc_conflicts + doc_stale, 2);
+            doc_blob = dwb;
+            doc_sha = dws_sha;
+            doc_rev += 1;
+            total_doc_cas_winners += 1;
+        } else {
+            assert!(
+                doc_stale > 0,
+                "all 3 team-pool doc CAS racers can only lose when WKEK epoch is stale"
+            );
+        }
 
         let (create_st, create_body) = create_handle.await.unwrap();
         if create_is_team_pool {
@@ -3856,13 +3875,19 @@ async fn t4_03_live_pg_high_concurrency_l1_l5_lock_hierarchy_stress_zero_40p01()
         ckpt_get_handle.await.unwrap();
     }
 
-    assert_eq!(
-        total_manifest_cas_winners + total_manifest_rotate_winners,
-        20
+    assert!(
+        total_manifest_cas_winners + total_manifest_rotate_winners >= 5,
+        "expected substantial manifest CAS/rotate progress across 20 rounds (got cas={total_manifest_cas_winners}, rot={total_manifest_rotate_winners})"
     );
-    assert_eq!(total_doc_cas_winners, 20);
-    assert_eq!(man_rev, 21);
-    assert_eq!(doc_rev, 21);
+    assert!(
+        total_doc_cas_winners >= 1,
+        "expected at least one team-pool doc CAS commit across 20 rounds"
+    );
+    assert_eq!(
+        man_rev,
+        1 + (total_manifest_cas_winners + total_manifest_rotate_winners) as u64
+    );
+    assert_eq!(doc_rev, 1 + total_doc_cas_winners as u64);
 
     // Verify all opaque_resources rows satisfy chk_opaque_resources_commitment_consistency & final revisions/kv
     let bad_rows: i64 = sqlx::query_scalar(
@@ -3882,10 +3907,26 @@ async fn t4_03_live_pg_high_concurrency_l1_l5_lock_hierarchy_stress_zero_40p01()
     .fetch_one(&iso.pool)
     .await
     .unwrap();
-    assert_eq!(man_row.get::<i64, _>("current_revision"), 21);
+    assert_eq!(
+        man_row.get::<i64, _>("current_revision"),
+        i64::try_from(man_rev).unwrap()
+    );
     assert_eq!(
         man_row.get::<i32, _>("current_key_version"),
         i32::try_from(man_kv).unwrap()
+    );
+
+    let doc_row = sqlx::query(
+        "SELECT current_revision FROM opaque_resources WHERE workspace_id = $1 AND resource_id = $2",
+    )
+    .bind(ws_id)
+    .bind(shared_doc)
+    .fetch_one(&iso.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        doc_row.get::<i64, _>("current_revision"),
+        i64::try_from(doc_rev).unwrap()
     );
 
     // Final audit chain must be 100% intact across all concurrent transactions!

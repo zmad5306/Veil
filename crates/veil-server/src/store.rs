@@ -36,6 +36,7 @@ use crate::audit::{
 };
 use crate::audit_checkpoint::{
     AuditCheckpointRecord, AuditCheckpointSigner, AuditCheckpointSnapshot,
+    MAX_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT, MAX_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
 };
 use crate::auth::{AccountRole, AccountStatus};
 use crate::capability::{
@@ -3815,6 +3816,8 @@ pub trait AuditStore: Send + Sync + fmt::Debug {
         since_seq: Option<i64>,
         anchor_checkpoint_id: Option<u64>,
         since_checkpoint_id: Option<u64>,
+        entries_limit: u32,
+        checkpoints_limit: u32,
     ) -> Result<AuditCheckpointSnapshot, ServerError>;
 }
 
@@ -8387,7 +8390,16 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             input.workspace_id.as_str().to_owned(),
             input.resource_id.as_str().to_owned(),
         );
-        let (old_blob_id, old_key_version, old_blob_sha256, old_revision, old_authority_seq) = {
+        let is_manifest = is_workspace_manifest_resource_id(input.resource_id.as_str());
+        let (
+            old_blob_id,
+            old_key_version,
+            old_blob_sha256,
+            old_revision,
+            old_authority_seq,
+            manifest_wkek_status,
+            manifest_wkek_stale_reason,
+        ) = {
             let res = guard
                 .resources
                 .get(&res_key)
@@ -8398,6 +8410,8 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                 res.current_blob_sha256,
                 res.current_revision,
                 res.commitment_authority_seq,
+                res.wkek_epoch_status,
+                res.wkek_stale_reason.clone(),
             )
         };
 
@@ -8418,6 +8432,40 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                     input.expected_key_version, old_key_version
                 ),
             });
+        }
+        if old_blob_sha256.is_some() && input.new_blob_id == input.expected_blob_id {
+            return Err(ServerError::BadRequest {
+                code: "BLOB_COMMITMENT_INVALID",
+                message: "new_blob_id must differ from expected_blob_id on committed blob updates"
+                    .to_owned(),
+            });
+        }
+
+        if input.enforce_stale_wkek {
+            if is_manifest {
+                ensure_wkek_epoch_not_stale(
+                    &input.workspace_id,
+                    manifest_wkek_status,
+                    manifest_wkek_stale_reason.as_deref(),
+                )?;
+            } else {
+                let is_team_pool = guard.workspace_wrapped_deks.values().any(|rec| {
+                    rec.workspace_id == input.workspace_id
+                        && rec.resource_id == input.resource_id
+                        && rec.key_version == old_key_version
+                        && rec.status == WrappedEnvelopeStatus::Active
+                });
+                if is_team_pool
+                    && let Some(epoch) =
+                        memory_workspace_wkek_epoch_state(&guard, &input.workspace_id)
+                {
+                    ensure_wkek_epoch_not_stale(
+                        &input.workspace_id,
+                        epoch.status,
+                        epoch.stale_reason.as_deref(),
+                    )?;
+                }
+            }
         }
 
         let prev_sha = evaluate_blob_commitment_transition(
@@ -8473,10 +8521,26 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             input.workspace_id.as_str().to_owned(),
             input.resource_id.as_str().to_owned(),
         );
-        let res = guard
-            .resources
-            .get_mut(&res_key)
-            .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
+        let is_manifest = is_workspace_manifest_resource_id(input.resource_id.as_str());
+        let (
+            old_blob_id,
+            old_key_version,
+            old_blob_sha256,
+            manifest_wkek_status,
+            manifest_wkek_stale_reason,
+        ) = {
+            let res = guard
+                .resources
+                .get(&res_key)
+                .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
+            (
+                res.current_blob_id.clone(),
+                res.current_key_version,
+                res.current_blob_sha256,
+                res.wkek_epoch_status,
+                res.wkek_stale_reason.clone(),
+            )
+        };
 
         // Condition 3: workspace must have ZERO WorkspaceAuthorityStatement rows.
         if policy_guard
@@ -8491,32 +8555,70 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         }
 
         // Condition 4: one-way ratchet — once committed, unsigned CAS is permanently disallowed.
-        if res.current_blob_sha256.is_some() {
+        if old_blob_sha256.is_some() {
             return Err(ServerError::Conflict {
                 code: "BLOB_COMMITMENT_REQUIRED",
                 message: "resource already has a signed BlobFreshnessCommitment; unsigned CAS is not permitted".to_owned(),
             });
         }
 
-        if input.expected_blob_id != res.current_blob_id {
+        if input.expected_blob_id != old_blob_id {
             return Err(ServerError::Conflict {
                 code: "COMMITMENT_CONFLICT",
                 message: format!(
                     "expected_blob_id `{}` does not match server current_blob_id `{}`",
-                    input.expected_blob_id, res.current_blob_id
+                    input.expected_blob_id, old_blob_id
                 ),
             });
         }
-        if input.expected_key_version != res.current_key_version {
+        if input.expected_key_version != old_key_version {
             return Err(ServerError::Conflict {
                 code: "COMMITMENT_CONFLICT",
                 message: format!(
                     "expected_key_version {} does not match server current_key_version {}",
-                    input.expected_key_version, res.current_key_version
+                    input.expected_key_version, old_key_version
                 ),
             });
         }
+        if input.new_blob_id == input.expected_blob_id {
+            return Err(ServerError::BadRequest {
+                code: "BLOB_COMMITMENT_INVALID",
+                message: "new_blob_id must differ from expected_blob_id on blob CAS updates"
+                    .to_owned(),
+            });
+        }
 
+        if input.enforce_stale_wkek {
+            if is_manifest {
+                ensure_wkek_epoch_not_stale(
+                    &input.workspace_id,
+                    manifest_wkek_status,
+                    manifest_wkek_stale_reason.as_deref(),
+                )?;
+            } else {
+                let is_team_pool = guard.workspace_wrapped_deks.values().any(|rec| {
+                    rec.workspace_id == input.workspace_id
+                        && rec.resource_id == input.resource_id
+                        && rec.key_version == old_key_version
+                        && rec.status == WrappedEnvelopeStatus::Active
+                });
+                if is_team_pool
+                    && let Some(epoch) =
+                        memory_workspace_wkek_epoch_state(&guard, &input.workspace_id)
+                {
+                    ensure_wkek_epoch_not_stale(
+                        &input.workspace_id,
+                        epoch.status,
+                        epoch.stale_reason.as_deref(),
+                    )?;
+                }
+            }
+        }
+
+        let res = guard
+            .resources
+            .get_mut(&res_key)
+            .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
         res.current_blob_id = input.new_blob_id;
         res.updated_at = input.now;
         Ok(res.clone())
@@ -8741,7 +8843,23 @@ impl AuditStore for InMemoryAuditStore {
         since_seq: Option<i64>,
         anchor_checkpoint_id: Option<u64>,
         since_checkpoint_id: Option<u64>,
+        entries_limit: u32,
+        checkpoints_limit: u32,
     ) -> Result<AuditCheckpointSnapshot, ServerError> {
+        if entries_limit == 0 || entries_limit > MAX_AUDIT_CHECKPOINT_ENTRIES_LIMIT {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_QUERY_PARAM",
+                message: format!("limit must be within 1..={MAX_AUDIT_CHECKPOINT_ENTRIES_LIMIT}"),
+            });
+        }
+        if checkpoints_limit == 0 || checkpoints_limit > MAX_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_QUERY_PARAM",
+                message: format!(
+                    "checkpoints_limit must be within 1..={MAX_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT}"
+                ),
+            });
+        }
         if let Some(anchor_id) = anchor_checkpoint_id {
             let _ = u64_to_pg_i64(anchor_id, "anchor_checkpoint_id")?;
         }
@@ -8766,21 +8884,33 @@ impl AuditStore for InMemoryAuditStore {
                 .map(|e| e.entry_hash)
         });
 
+        let cp_cap = usize::try_from(checkpoints_limit).unwrap_or(usize::MAX);
         let start_cp_id = since_checkpoint_id.or(anchor_checkpoint_id);
-        let checkpoints = guard
+        let mut checkpoints: Vec<AuditCheckpointRecord> = guard
             .checkpoints
             .iter()
             .filter(|cp| start_cp_id.is_none_or(|min_id| cp.checkpoint_id >= min_id))
+            .take(cp_cap.saturating_add(1))
             .cloned()
             .collect();
+        let has_more_checkpoints = checkpoints.len() > cp_cap;
+        if has_more_checkpoints {
+            checkpoints.truncate(cp_cap);
+        }
 
+        let entry_cap = usize::try_from(entries_limit).unwrap_or(usize::MAX);
         let effective_since_seq = since_seq.unwrap_or(0).max(0);
-        let chain_entries_segment = guard
+        let mut chain_entries_segment: Vec<AuditLogEntry> = guard
             .entries
             .iter()
             .filter(|e| e.seq > effective_since_seq)
+            .take(entry_cap.saturating_add(1))
             .cloned()
             .collect();
+        let has_more_entries = chain_entries_segment.len() > entry_cap;
+        if has_more_entries {
+            chain_entries_segment.truncate(entry_cap);
+        }
 
         let segment_boundary_prev_hash =
             if effective_since_seq > 0 && effective_since_seq <= head_seq {
@@ -8803,6 +8933,8 @@ impl AuditStore for InMemoryAuditStore {
             anchor_head_entry_hash,
             checkpoints,
             chain_entries_segment,
+            has_more_entries,
+            has_more_checkpoints,
             segment_boundary_prev_hash,
         })
     }
@@ -16152,7 +16284,74 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             None
         };
 
-        let updated_row = if is_manifest {
+        let updated_row = if let (Some(prev_sha), Some(sub)) =
+            (verified_prev_sha, blob_commitment.as_ref())
+        {
+            let rev_i64 = blob_commitment_u64_to_pg_i64(sub.revision, "current_revision")?;
+            let auth_seq_i64 =
+                blob_commitment_u64_to_pg_i64(sub.authority_seq, "commitment_authority_seq")?;
+            let root_gen_i64 = blob_commitment_u64_to_pg_i64(
+                sub.signer_root_generation,
+                "commitment_signer_root_generation",
+            )?;
+            let roster_seq_i64 = blob_commitment_u64_to_pg_i64(
+                sub.signer_roster_seq,
+                "commitment_signer_roster_seq",
+            )?;
+            let sql = if is_manifest {
+                concat!(
+                    "UPDATE opaque_resources \
+                     SET current_blob_id = $3, current_key_version = $4, updated_at = $5, \
+                         wkek_epoch_status = 'active', wkek_stale_reason = NULL, wkek_stale_since = NULL, \
+                         current_blob_sha256 = $6, prev_blob_sha256 = $7, current_revision = $8, \
+                         commitment_authority_seq = $9, commitment_signer_user_id = $10, \
+                         commitment_signer_root_generation = $11, commitment_signer_roster_seq = $12, \
+                         commitment_signer_device_id = $13, commitment_signature_algorithm = $14, \
+                         commitment_signature = $15, commitment_pq_signature = $16 \
+                     WHERE workspace_id = $1 AND resource_id = $2 \
+                     RETURNING ",
+                    opaque_resource_select_cols!()
+                )
+            } else {
+                concat!(
+                    "UPDATE opaque_resources \
+                     SET current_blob_id = $3, current_key_version = $4, updated_at = $5, \
+                         current_blob_sha256 = $6, prev_blob_sha256 = $7, current_revision = $8, \
+                         commitment_authority_seq = $9, commitment_signer_user_id = $10, \
+                         commitment_signer_root_generation = $11, commitment_signer_roster_seq = $12, \
+                         commitment_signer_device_id = $13, commitment_signature_algorithm = $14, \
+                         commitment_signature = $15, commitment_pq_signature = $16 \
+                     WHERE workspace_id = $1 AND resource_id = $2 \
+                     RETURNING ",
+                    opaque_resource_select_cols!()
+                )
+            };
+            sqlx::query(sql)
+                .bind(workspace_id.as_str())
+                .bind(resource_id.as_str())
+                .bind(new_blob_id.as_str())
+                .bind(ver_i32)
+                .bind(now)
+                .bind(sub.blob_sha256.as_slice())
+                .bind(prev_sha.as_slice())
+                .bind(rev_i64)
+                .bind(auth_seq_i64)
+                .bind(sub.signer_user_id.as_str())
+                .bind(root_gen_i64)
+                .bind(roster_seq_i64)
+                .bind(sub.signer_device_id.as_str())
+                .bind(sub.signature_algorithm.as_str())
+                .bind(sub.signature.as_slice())
+                .bind(sub.pq_signature.as_deref())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| {
+                    map_sqlx_err(
+                        "advance opaque_resource key_version and blob commitment",
+                        &e,
+                    )
+                })?
+        } else if is_manifest {
             sqlx::query(concat!(
                 "UPDATE opaque_resources \
                  SET current_blob_id = $3, current_key_version = $4, updated_at = $5, \
@@ -16186,13 +16385,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             .await
             .map_err(|e| map_sqlx_err("advance opaque_resource key_version", &e))?
         };
-        let final_resource = if let (Some(prev_sha), Some(sub)) =
-            (verified_prev_sha, blob_commitment.as_ref())
-        {
-            pg_apply_blob_commitment_tx(&mut tx, workspace_id, resource_id, prev_sha, sub).await?
-        } else {
-            parse_opaque_resource_row(&updated_row)?
-        };
+        let final_resource = parse_opaque_resource_row(&updated_row)?;
 
         let stored_new_envelopes = u64::try_from(persisted_new_envelopes.len()).unwrap_or(u64::MAX);
         tx.commit()
@@ -16621,29 +16814,73 @@ impl KeyVaultStore for PostgresKeyVaultStore {
 
         let persisted_dek = pg_insert_workspace_wrapped_dek_tx(&mut tx, &new_wrapped_dek).await?;
 
-        let updated_row = sqlx::query(concat!(
-            "UPDATE opaque_resources \
-             SET current_blob_id = $3, current_key_version = $4, updated_at = $5 \
-             WHERE workspace_id = $1 AND resource_id = $2 \
-             RETURNING ",
-            opaque_resource_select_cols!()
-        ))
-        .bind(workspace_id.as_str())
-        .bind(resource_id.as_str())
-        .bind(new_blob_id.as_str())
-        .bind(ver_i32)
-        .bind(now)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| map_sqlx_err("advance opaque_resource key_version", &e))?;
-
-        let final_resource = if let (Some(prev_sha), Some(sub)) =
-            (verified_prev_sha, blob_commitment.as_ref())
-        {
-            pg_apply_blob_commitment_tx(&mut tx, workspace_id, resource_id, prev_sha, sub).await?
-        } else {
-            parse_opaque_resource_row(&updated_row)?
-        };
+        let updated_row =
+            if let (Some(prev_sha), Some(sub)) = (verified_prev_sha, blob_commitment.as_ref()) {
+                let rev_i64 = blob_commitment_u64_to_pg_i64(sub.revision, "current_revision")?;
+                let auth_seq_i64 =
+                    blob_commitment_u64_to_pg_i64(sub.authority_seq, "commitment_authority_seq")?;
+                let root_gen_i64 = blob_commitment_u64_to_pg_i64(
+                    sub.signer_root_generation,
+                    "commitment_signer_root_generation",
+                )?;
+                let roster_seq_i64 = blob_commitment_u64_to_pg_i64(
+                    sub.signer_roster_seq,
+                    "commitment_signer_roster_seq",
+                )?;
+                sqlx::query(concat!(
+                    "UPDATE opaque_resources \
+                 SET current_blob_id = $3, current_key_version = $4, updated_at = $5, \
+                     current_blob_sha256 = $6, prev_blob_sha256 = $7, current_revision = $8, \
+                     commitment_authority_seq = $9, commitment_signer_user_id = $10, \
+                     commitment_signer_root_generation = $11, commitment_signer_roster_seq = $12, \
+                     commitment_signer_device_id = $13, commitment_signature_algorithm = $14, \
+                     commitment_signature = $15, commitment_pq_signature = $16 \
+                 WHERE workspace_id = $1 AND resource_id = $2 \
+                 RETURNING ",
+                    opaque_resource_select_cols!()
+                ))
+                .bind(workspace_id.as_str())
+                .bind(resource_id.as_str())
+                .bind(new_blob_id.as_str())
+                .bind(ver_i32)
+                .bind(now)
+                .bind(sub.blob_sha256.as_slice())
+                .bind(prev_sha.as_slice())
+                .bind(rev_i64)
+                .bind(auth_seq_i64)
+                .bind(sub.signer_user_id.as_str())
+                .bind(root_gen_i64)
+                .bind(roster_seq_i64)
+                .bind(sub.signer_device_id.as_str())
+                .bind(sub.signature_algorithm.as_str())
+                .bind(sub.signature.as_slice())
+                .bind(sub.pq_signature.as_deref())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| {
+                    map_sqlx_err(
+                        "advance opaque_resource key_version and blob commitment",
+                        &e,
+                    )
+                })?
+            } else {
+                sqlx::query(concat!(
+                    "UPDATE opaque_resources \
+                 SET current_blob_id = $3, current_key_version = $4, updated_at = $5 \
+                 WHERE workspace_id = $1 AND resource_id = $2 \
+                 RETURNING ",
+                    opaque_resource_select_cols!()
+                ))
+                .bind(workspace_id.as_str())
+                .bind(resource_id.as_str())
+                .bind(new_blob_id.as_str())
+                .bind(ver_i32)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("advance opaque_resource key_version", &e))?
+            };
+        let final_resource = parse_opaque_resource_row(&updated_row)?;
 
         tx.commit()
             .await
@@ -16681,10 +16918,19 @@ impl KeyVaultStore for PostgresKeyVaultStore {
                 })?;
         }
 
+        // Level 2 (non-manifest doc when enforcing stale WKEK): lock manifest row FOR SHARE
+        // strictly BEFORE locking the target document row FOR UPDATE at Level 3 (`L2 -> L3`).
+        let manifest_epoch = if input.enforce_stale_wkek && !is_manifest {
+            pg_lock_workspace_manifest_epoch_tx(&mut tx, &input.workspace_id).await?
+        } else {
+            None
+        };
+
         // Level 2 (manifest) / Level 3 (doc): lock target opaque_resources row FOR UPDATE.
         let res_row = sqlx::query(
             "SELECT current_blob_id, current_key_version, current_blob_sha256, \
-                    current_revision, commitment_authority_seq \
+                    current_revision, commitment_authority_seq, \
+                    wkek_epoch_status, wkek_stale_reason \
              FROM opaque_resources \
              WHERE workspace_id = $1 AND resource_id = $2 FOR UPDATE",
         )
@@ -16701,12 +16947,10 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         let old_blob_id = BlobId::new(old_blob_id_raw).map_err(|e| {
             ServerError::Internal(format!("invalid current_blob_id in database: {e}"))
         })?;
-        let old_key_version = pg_i32_to_u32(
-            res_row
-                .try_get("current_key_version")
-                .map_err(|e| map_sqlx_err("read current_key_version", &e))?,
-            "current_key_version",
-        )?;
+        let old_key_version_i32: i32 = res_row
+            .try_get("current_key_version")
+            .map_err(|e| map_sqlx_err("read current_key_version", &e))?;
+        let old_key_version = pg_i32_to_u32(old_key_version_i32, "current_key_version")?;
         let old_blob_sha256: Option<[u8; 32]> = res_row
             .try_get::<Option<Vec<u8>>, _>("current_blob_sha256")
             .map_err(|e| map_sqlx_err("read current_blob_sha256", &e))?
@@ -16724,6 +16968,13 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             .map_err(|e| map_sqlx_err("read commitment_authority_seq", &e))?
             .map(|v| pg_i64_to_u64(v, "opaque_resources.commitment_authority_seq"))
             .transpose()?;
+        let row_wkek_status_raw: String = res_row
+            .try_get("wkek_epoch_status")
+            .map_err(|e| map_sqlx_err("read wkek_epoch_status", &e))?;
+        let row_wkek_status = WkekEpochStatus::from_db_str(&row_wkek_status_raw)?;
+        let row_wkek_stale_reason: Option<String> = res_row
+            .try_get("wkek_stale_reason")
+            .map_err(|e| map_sqlx_err("read wkek_stale_reason", &e))?;
 
         if input.expected_blob_id != old_blob_id {
             return Err(ServerError::Conflict {
@@ -16742,6 +16993,43 @@ impl KeyVaultStore for PostgresKeyVaultStore {
                     input.expected_key_version, old_key_version
                 ),
             });
+        }
+        if old_blob_sha256.is_some() && input.new_blob_id == input.expected_blob_id {
+            return Err(ServerError::BadRequest {
+                code: "BLOB_COMMITMENT_INVALID",
+                message: "new_blob_id must differ from expected_blob_id on committed blob updates"
+                    .to_owned(),
+            });
+        }
+
+        if input.enforce_stale_wkek {
+            if is_manifest {
+                ensure_wkek_epoch_not_stale(
+                    &input.workspace_id,
+                    row_wkek_status,
+                    row_wkek_stale_reason.as_deref(),
+                )?;
+            } else if let Some(ref epoch) = manifest_epoch {
+                let has_active_team_pool = sqlx::query(
+                    "SELECT 1 FROM workspace_wrapped_deks \
+                     WHERE workspace_id = $1 AND resource_id = $2 AND key_version = $3 AND status = 'active' \
+                     LIMIT 1",
+                )
+                .bind(input.workspace_id.as_str())
+                .bind(input.resource_id.as_str())
+                .bind(old_key_version_i32)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("check active team-pool workspace_wrapped_dek for commit", &e))?
+                .is_some();
+                if has_active_team_pool {
+                    ensure_wkek_epoch_not_stale(
+                        &input.workspace_id,
+                        epoch.status,
+                        epoch.stale_reason.as_deref(),
+                    )?;
+                }
+            }
         }
 
         let prev_sha = evaluate_blob_commitment_transition(
@@ -16836,10 +17124,12 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         Ok(committed)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn commit_resource_blob_legacy_unsigned(
         &self,
         input: CommitResourceBlobLegacyCasInput,
     ) -> Result<OpaqueResourceRecord, ServerError> {
+        let is_manifest = is_workspace_manifest_resource_id(input.resource_id.as_str());
         let mut tx = self
             .pool
             .begin()
@@ -16858,9 +17148,18 @@ impl KeyVaultStore for PostgresKeyVaultStore {
                 )
             })?;
 
+        // Level 2 (non-manifest doc when enforcing stale WKEK): lock manifest row FOR SHARE
+        // strictly BEFORE locking the target document row FOR UPDATE at Level 3 (`L1 -> L2 -> L3`).
+        let manifest_epoch = if input.enforce_stale_wkek && !is_manifest {
+            pg_lock_workspace_manifest_epoch_tx(&mut tx, &input.workspace_id).await?
+        } else {
+            None
+        };
+
         // Level 2 (manifest) / Level 3 (doc): lock target opaque_resources row FOR UPDATE.
         let res_row = sqlx::query(
-            "SELECT current_blob_id, current_key_version, current_blob_sha256 \
+            "SELECT current_blob_id, current_key_version, current_blob_sha256, \
+                    wkek_epoch_status, wkek_stale_reason \
              FROM opaque_resources \
              WHERE workspace_id = $1 AND resource_id = $2 FOR UPDATE",
         )
@@ -16892,15 +17191,20 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         let old_blob_id = BlobId::new(old_blob_id_raw).map_err(|e| {
             ServerError::Internal(format!("invalid current_blob_id in database: {e}"))
         })?;
-        let old_key_version = pg_i32_to_u32(
-            res_row
-                .try_get("current_key_version")
-                .map_err(|e| map_sqlx_err("read current_key_version", &e))?,
-            "current_key_version",
-        )?;
+        let old_key_version_i32: i32 = res_row
+            .try_get("current_key_version")
+            .map_err(|e| map_sqlx_err("read current_key_version", &e))?;
+        let old_key_version = pg_i32_to_u32(old_key_version_i32, "current_key_version")?;
         let old_blob_sha256: Option<Vec<u8>> = res_row
             .try_get("current_blob_sha256")
             .map_err(|e| map_sqlx_err("read current_blob_sha256", &e))?;
+        let row_wkek_status_raw: String = res_row
+            .try_get("wkek_epoch_status")
+            .map_err(|e| map_sqlx_err("read wkek_epoch_status", &e))?;
+        let row_wkek_status = WkekEpochStatus::from_db_str(&row_wkek_status_raw)?;
+        let row_wkek_stale_reason: Option<String> = res_row
+            .try_get("wkek_stale_reason")
+            .map_err(|e| map_sqlx_err("read wkek_stale_reason", &e))?;
 
         // Condition 4: one-way ratchet — once committed, unsigned CAS is permanently disallowed.
         if old_blob_sha256.is_some() {
@@ -16927,6 +17231,43 @@ impl KeyVaultStore for PostgresKeyVaultStore {
                     input.expected_key_version, old_key_version
                 ),
             });
+        }
+        if input.new_blob_id == input.expected_blob_id {
+            return Err(ServerError::BadRequest {
+                code: "BLOB_COMMITMENT_INVALID",
+                message: "new_blob_id must differ from expected_blob_id on blob CAS updates"
+                    .to_owned(),
+            });
+        }
+
+        if input.enforce_stale_wkek {
+            if is_manifest {
+                ensure_wkek_epoch_not_stale(
+                    &input.workspace_id,
+                    row_wkek_status,
+                    row_wkek_stale_reason.as_deref(),
+                )?;
+            } else if let Some(ref epoch) = manifest_epoch {
+                let has_active_team_pool = sqlx::query(
+                    "SELECT 1 FROM workspace_wrapped_deks \
+                     WHERE workspace_id = $1 AND resource_id = $2 AND key_version = $3 AND status = 'active' \
+                     LIMIT 1",
+                )
+                .bind(input.workspace_id.as_str())
+                .bind(input.resource_id.as_str())
+                .bind(old_key_version_i32)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("check active team-pool workspace_wrapped_dek for legacy CAS", &e))?
+                .is_some();
+                if has_active_team_pool {
+                    ensure_wkek_epoch_not_stale(
+                        &input.workspace_id,
+                        epoch.status,
+                        epoch.stale_reason.as_deref(),
+                    )?;
+                }
+            }
         }
 
         let updated_row = sqlx::query(concat!(
@@ -17257,12 +17598,34 @@ impl AuditStore for PostgresAuditStore {
         Ok(res.rows_affected() > 0)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn read_audit_checkpoint_snapshot(
         &self,
         since_seq: Option<i64>,
         anchor_checkpoint_id: Option<u64>,
         since_checkpoint_id: Option<u64>,
+        entries_limit: u32,
+        checkpoints_limit: u32,
     ) -> Result<AuditCheckpointSnapshot, ServerError> {
+        if entries_limit == 0 || entries_limit > MAX_AUDIT_CHECKPOINT_ENTRIES_LIMIT {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_QUERY_PARAM",
+                message: format!("limit must be within 1..={MAX_AUDIT_CHECKPOINT_ENTRIES_LIMIT}"),
+            });
+        }
+        if checkpoints_limit == 0 || checkpoints_limit > MAX_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_QUERY_PARAM",
+                message: format!(
+                    "checkpoints_limit must be within 1..={MAX_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT}"
+                ),
+            });
+        }
+        let cp_cap = usize::try_from(checkpoints_limit).unwrap_or(usize::MAX);
+        let cp_fetch_limit = i64::from(checkpoints_limit).saturating_add(1);
+        let entry_cap = usize::try_from(entries_limit).unwrap_or(usize::MAX);
+        let entry_fetch_limit = i64::from(entries_limit).saturating_add(1);
+
         let mut tx = self
             .pool
             .begin_with("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -17325,16 +17688,19 @@ impl AuditStore for PostgresAuditStore {
             None
         };
 
-        let checkpoints = if let Some(min_cp_id) = since_checkpoint_id.or(anchor_checkpoint_id) {
+        let mut checkpoints = if let Some(min_cp_id) = since_checkpoint_id.or(anchor_checkpoint_id)
+        {
             let pg_min_id = u64_to_pg_i64(min_cp_id, "since_checkpoint_id")?;
             let cp_query = format!(
                 "SELECT {AUDIT_CHECKPOINT_SELECT_COLUMNS} \
                  FROM audit_log_checkpoints \
                  WHERE checkpoint_id >= $1 \
-                 ORDER BY checkpoint_id ASC"
+                 ORDER BY checkpoint_id ASC \
+                 LIMIT $2"
             );
             let rows = sqlx::query(&cp_query)
                 .bind(pg_min_id)
+                .bind(cp_fetch_limit)
                 .fetch_all(&mut *tx)
                 .await
                 .map_err(|e| map_sqlx_err("read audit checkpoints slice in snapshot", &e))?;
@@ -17345,9 +17711,11 @@ impl AuditStore for PostgresAuditStore {
             let cp_query = format!(
                 "SELECT {AUDIT_CHECKPOINT_SELECT_COLUMNS} \
                  FROM audit_log_checkpoints \
-                 ORDER BY checkpoint_id ASC"
+                 ORDER BY checkpoint_id ASC \
+                 LIMIT $1"
             );
             let rows = sqlx::query(&cp_query)
+                .bind(cp_fetch_limit)
                 .fetch_all(&mut *tx)
                 .await
                 .map_err(|e| map_sqlx_err("read all audit checkpoints in snapshot", &e))?;
@@ -17355,6 +17723,10 @@ impl AuditStore for PostgresAuditStore {
                 .map(parse_audit_checkpoint_row)
                 .collect::<Result<Vec<_>, _>>()?
         };
+        let has_more_checkpoints = checkpoints.len() > cp_cap;
+        if has_more_checkpoints {
+            checkpoints.truncate(cp_cap);
+        }
 
         let effective_since_seq = since_seq.unwrap_or(0).max(0);
         let segment_rows = sqlx::query(
@@ -17363,16 +17735,22 @@ impl AuditStore for PostgresAuditStore {
                     metadata_json::text AS metadata_json, prev_hash, entry_hash \
              FROM audit_log \
              WHERE seq > $1 \
-             ORDER BY seq ASC",
+             ORDER BY seq ASC \
+             LIMIT $2",
         )
         .bind(effective_since_seq)
+        .bind(entry_fetch_limit)
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| map_sqlx_err("read audit_log segment in snapshot", &e))?;
-        let chain_entries_segment = segment_rows
+        let mut chain_entries_segment = segment_rows
             .iter()
             .map(parse_audit_log_row)
             .collect::<Result<Vec<_>, _>>()?;
+        let has_more_entries = chain_entries_segment.len() > entry_cap;
+        if has_more_entries {
+            chain_entries_segment.truncate(entry_cap);
+        }
 
         let segment_boundary_prev_hash =
             if effective_since_seq > 0 && effective_since_seq <= head_seq {
@@ -17406,6 +17784,8 @@ impl AuditStore for PostgresAuditStore {
             anchor_head_entry_hash,
             checkpoints,
             chain_entries_segment,
+            has_more_entries,
+            has_more_checkpoints,
             segment_boundary_prev_hash,
         })
     }

@@ -769,6 +769,7 @@ impl KeyEnvelopeAccessResponseDto {
     /// structurally complete (all-or-none) and strictly match the server-signed
     /// `capability_claim.claims.{current_blob_id, current_blob_sha256_hex, current_revision}`
     /// (anti-MITM stripping, ADR-005 §3.5.1 & §3.5.3).
+    #[allow(clippy::too_many_lines)]
     pub fn verify_capability_freshness_consistency(&self) -> Result<(), CliError> {
         let rollback_code = if is_workspace_manifest_resource_id(&self.resource_id) {
             ERR_MANIFEST_ROLLBACK_DETECTED
@@ -776,6 +777,34 @@ impl KeyEnvelopeAccessResponseDto {
             ERR_BLOB_ROLLBACK_DETECTED
         };
         let claims = &self.capability_claim.claims;
+
+        if self.workspace_id != claims.workspace_id {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "signed capability claim workspace_id `{}` does not match response workspace_id `{}`",
+                    claims.workspace_id, self.workspace_id
+                ),
+            ));
+        }
+        if self.resource_id != claims.resource_id {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "signed capability claim resource_id `{}` does not match response resource_id `{}`",
+                    claims.resource_id, self.resource_id
+                ),
+            ));
+        }
+        if self.current_key_version != claims.key_version {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "signed capability claim key_version {} does not match response current_key_version {}",
+                    claims.key_version, self.current_key_version
+                ),
+            ));
+        }
 
         if let Some(ref claim_blob_id) = claims.current_blob_id
             && claim_blob_id != &self.current_blob_id
@@ -1181,6 +1210,12 @@ pub struct AuditCheckpointSnapshotResponseDto {
     /// Contiguous segment of audit log entries strictly after `since_seq` through `head_seq`.
     #[serde(default)]
     pub chain_entries_segment: Vec<AuditLogEntryDto>,
+    /// Whether additional audit log entries exist beyond this page.
+    #[serde(default)]
+    pub has_more_entries: bool,
+    /// Whether additional audit checkpoints exist beyond this page.
+    #[serde(default)]
+    pub has_more_checkpoints: bool,
 }
 
 /// Response returned by `POST /v1/keys/rotate`.
@@ -3702,6 +3737,7 @@ impl VeilApiClient {
     }
 
     /// Fetches a single `REPEATABLE READ` snapshot of server audit-log checkpoints and the
+    /// Fetches a single `REPEATABLE READ` page of audit checkpoint state and verified
     /// audit hash-chain segment via `GET /v1/admin/audit-log/checkpoint` (ADR-005 §3.5.4).
     pub async fn get_admin_audit_checkpoint(
         &self,
@@ -3710,6 +3746,31 @@ impl VeilApiClient {
         since_seq: Option<i64>,
         anchor_checkpoint_id: Option<u64>,
         since_checkpoint_id: Option<u64>,
+    ) -> Result<AuditCheckpointSnapshotResponseDto, CliError> {
+        self.get_admin_audit_checkpoint_page(
+            access_token,
+            step_up_token,
+            since_seq,
+            anchor_checkpoint_id,
+            since_checkpoint_id,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Fetches a bounded page of audit checkpoint state and verified audit hash-chain segment
+    /// via `GET /v1/admin/audit-log/checkpoint` with explicit `limit` / `checkpoints_limit`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_admin_audit_checkpoint_page(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        since_seq: Option<i64>,
+        anchor_checkpoint_id: Option<u64>,
+        since_checkpoint_id: Option<u64>,
+        limit: Option<u32>,
+        checkpoints_limit: Option<u32>,
     ) -> Result<AuditCheckpointSnapshotResponseDto, CliError> {
         let mut query_pairs: Vec<(&str, String)> = Vec::new();
         if let Some(seq) = since_seq {
@@ -3720,6 +3781,12 @@ impl VeilApiClient {
         }
         if let Some(since_id) = since_checkpoint_id {
             query_pairs.push(("since_checkpoint_id", since_id.to_string()));
+        }
+        if let Some(entries_lim) = limit {
+            query_pairs.push(("limit", entries_lim.to_string()));
+        }
+        if let Some(cp_lim) = checkpoints_limit {
+            query_pairs.push(("checkpoints_limit", cp_lim.to_string()));
         }
         let resp = self
             .send_request(

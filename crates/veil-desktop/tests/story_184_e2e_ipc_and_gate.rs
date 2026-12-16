@@ -71,8 +71,8 @@ use veil_desktop::{
 };
 use veil_server::{
     AppState, Argon2Config, Clock as _, InMemoryAuditStore, InMemoryIdentityStore,
-    InMemoryKeyVaultStore, InMemoryPolicyStore, SecretBytes32, ServerConfig, TestClock,
-    build_router,
+    InMemoryKeyVaultStore, InMemoryPolicyStore, KeyVaultStore as _, SecretBytes32, ServerConfig,
+    TestClock, build_router,
 };
 use veil_storage::{
     BlobAddress, BlobMetadata, BlobObject, BlobStream, BoxFuture, NextcloudSyncBackend,
@@ -374,6 +374,7 @@ struct Actor {
 struct TestHarness {
     server_url: String,
     proxy_url: String,
+    key_vault: Arc<InMemoryKeyVaultStore>,
     counters: ProxyCounters,
     mutator: Arc<Mutex<Option<ResponseMutator>>>,
     one_shot_hook: Arc<Mutex<Option<OneShotHttpHook>>>,
@@ -406,11 +407,12 @@ impl TestHarness {
         cfg.require_device_pop = true;
         cfg.require_pq_hybrid_kem = false;
 
+        let key_vault = Arc::new(InMemoryKeyVaultStore::new());
         let state = AppState::with_stores(
             Arc::new(cfg),
             Arc::new(InMemoryIdentityStore::new()),
             Arc::new(InMemoryPolicyStore::new()),
-            Arc::new(InMemoryKeyVaultStore::new()),
+            Arc::clone(&key_vault) as Arc<dyn veil_server::KeyVaultStore>,
             Arc::new(InMemoryAuditStore::new()),
             Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
         )
@@ -454,6 +456,7 @@ impl TestHarness {
         Self {
             server_url,
             proxy_url: format!("http://{proxy_addr}"),
+            key_vault,
             counters,
             mutator,
             one_shot_hook,
@@ -979,6 +982,7 @@ impl TestHarness {
                     keystore_memory_lock_policy: MemoryLockPolicy::BestEffort,
                     pinned_capability_key_fingerprint: None,
                     kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                    require_blob_commitments: false,
                 },
                 self.cli_clock(),
             )
@@ -1221,22 +1225,33 @@ impl TestHarness {
             },
         )
         .unwrap();
-        let commit_req = veil_cli::CommitResourceBlobRequestDto::signed(
-            &retrieved.current_blob_id,
-            retrieved.current_key_version,
-            retrieved.current_blob_sha256_hex.clone(),
-            retrieved.current_revision,
-            &signed_comm,
-        );
-        api.commit_resource_blob(
-            &sess.access_token,
-            Some(&step_resp.step_up_token),
-            &ws_core,
-            &manifest_res,
-            &commit_req,
-        )
-        .await
-        .unwrap();
+        // Simulate a compromised server advancing the manifest pointer to the forged stale-epoch blob
+        // (HTTP POST .../commitment is now rightly blocked by M-3 `409 WKEK_EPOCH_STALE`).
+        let expected_sha = retrieved.current_revision.map(|_| prev_sha);
+        self.key_vault
+            .commit_resource_blob(veil_server::keys::CommitResourceBlobInput {
+                workspace_id: ws_core.clone(),
+                resource_id: manifest_res.clone(),
+                expected_blob_id: veil_storage::BlobId::new(&retrieved.current_blob_id).unwrap(),
+                expected_key_version: retrieved.current_key_version,
+                expected_blob_sha256: expected_sha,
+                expected_revision: retrieved.current_revision,
+                new_blob_id: veil_storage::BlobId::new(forged_blob_name.as_str()).unwrap(),
+                new_blob_sha256: forged_sha,
+                new_revision: signed_comm.revision,
+                authority_seq: signed_comm.authority_seq,
+                signer_user_id: UserId::new(&signed_comm.signer_user_id).unwrap(),
+                signer_root_generation: signed_comm.signer_root_generation,
+                signer_roster_seq: signed_comm.signer_roster_seq,
+                signer_device_id: DeviceId::new(&signed_comm.signer_device_id).unwrap(),
+                signature_algorithm: signed_comm.signature_algorithm,
+                signature: *signed_comm.signature.as_bytes(),
+                pq_signature: signed_comm.pq_signature.clone(),
+                enforce_stale_wkek: false,
+                now: self.clock.now(),
+            })
+            .await
+            .unwrap();
         kp.purge_now();
 
         honest_manifest
@@ -1401,22 +1416,31 @@ impl TestHarness {
             },
         )
         .unwrap();
-        let commit_req = veil_cli::CommitResourceBlobRequestDto::signed(
-            &retrieved.current_blob_id,
-            retrieved.current_key_version,
-            retrieved.current_blob_sha256_hex.clone(),
-            retrieved.current_revision,
-            &signed_comm,
-        );
-        api.commit_resource_blob(
-            &sess.access_token,
-            Some(&step_resp.step_up_token),
-            &ws_core,
-            &manifest_res,
-            &commit_req,
-        )
-        .await
-        .unwrap();
+        let expected_sha = retrieved.current_revision.map(|_| prev_sha);
+        self.key_vault
+            .commit_resource_blob(veil_server::keys::CommitResourceBlobInput {
+                workspace_id: ws_core.clone(),
+                resource_id: manifest_res.clone(),
+                expected_blob_id: veil_storage::BlobId::new(&retrieved.current_blob_id).unwrap(),
+                expected_key_version: retrieved.current_key_version,
+                expected_blob_sha256: expected_sha,
+                expected_revision: retrieved.current_revision,
+                new_blob_id: veil_storage::BlobId::new(restored_blob_name.as_str()).unwrap(),
+                new_blob_sha256: restored_sha,
+                new_revision: signed_comm.revision,
+                authority_seq: signed_comm.authority_seq,
+                signer_user_id: UserId::new(&signed_comm.signer_user_id).unwrap(),
+                signer_root_generation: signed_comm.signer_root_generation,
+                signer_roster_seq: signed_comm.signer_roster_seq,
+                signer_device_id: DeviceId::new(&signed_comm.signer_device_id).unwrap(),
+                signature_algorithm: signed_comm.signature_algorithm,
+                signature: *signed_comm.signature.as_bytes(),
+                pq_signature: signed_comm.pq_signature.clone(),
+                enforce_stale_wkek: false,
+                now: self.clock.now(),
+            })
+            .await
+            .unwrap();
         kp.purge_now();
     }
 }

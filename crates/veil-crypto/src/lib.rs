@@ -112,10 +112,10 @@ pub use sas::{
     RECOVERY_KEY_BECH32M_HRP, RECOVERY_KEY_BECH32M_LEN, RECOVERY_KEY_LEN,
     RECOVERY_ROOT_SEED_HKDF_SALT, SAS_FORMATTED_LEN, SAS_TRUNCATED_BYTES,
     compute_device_pairing_digest, compute_device_pairing_sas, compute_identity_sas,
-    compute_identity_sas_digest, constant_time_eq_digest, decode_recovery_key_bech32m,
-    derive_recovery_ed25519_key, derive_recovery_root_seed, encode_base32_rfc4648,
-    encode_recovery_key_bech32m, format_device_pairing_sas_from_digest, format_sas_8x4,
-    generate_recovery_key, normalize_sas_code, verify_device_pairing_digest,
+    compute_identity_sas_digest, constant_time_eq_bytes, constant_time_eq_digest,
+    decode_recovery_key_bech32m, derive_recovery_ed25519_key, derive_recovery_root_seed,
+    encode_base32_rfc4648, encode_recovery_key_bech32m, format_device_pairing_sas_from_digest,
+    format_sas_8x4, generate_recovery_key, normalize_sas_code, verify_device_pairing_digest,
     verify_device_pairing_sas, verify_sas_constant_time,
 };
 pub use signing::{

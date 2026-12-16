@@ -696,7 +696,22 @@ async fn verify_document_present_in_manifest_if_accessible(
 
     match presence_res {
         Ok(presence) => Ok(presence),
-        Err(DesktopError::Storage(StorageError::NotFound { .. })) => {
+        Err(err @ DesktopError::Storage(StorageError::NotFound { .. })) => {
+            // M-10: Never allow a blind-storage operator returning `NotFound` for the manifest
+            // blob to silently downgrade a locally pinned signed workspace to `Unavailable`!
+            let (local_ws, _) =
+                crate::verification_adapter::load_workspace_and_identity_pins_blocking(
+                    state.session_store(),
+                    core_ws_id,
+                )
+                .await?;
+            if local_ws
+                .as_ref()
+                .is_some_and(|w| w.security_pin.has_any_signed_pin())
+                || state.require_blob_commitments()
+            {
+                return Err(err);
+            }
             Ok(ManifestDocumentPresence::Unavailable)
         }
         Err(err) if is_manifest_access_unavailable_error(&err) => {
@@ -2064,7 +2079,7 @@ pub async fn restore_document_draft_inner(
 
     // If an in-place session diverged from the live server document (e.g. concurrent remote edit
     // or stale `ViewOnly` session), transition cleanly onto the verified `live_doc_id` so the
-    // returned session matches `live_doc` and subsequent explicit Save succeeds with `IfMatch`.
+    // returned session matches `live_doc` and subsequent explicit Save succeeds via commitment CAS.
     let in_place_diverged = existing_session_summary.as_ref().is_some_and(|existing| {
         existing.access_mode != CapabilityAccessMode::Editable
             || existing.opaque_blob_id != live_doc.opaque_blob_id

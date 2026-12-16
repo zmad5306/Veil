@@ -1984,25 +1984,35 @@ async fn policy_denials_never_query_wrapped_envelopes_and_audit_zero_secrets() {
     }
 }
 
-fn check_openapi_refs(val: &Value, schemas: &serde_json::Map<String, Value>) {
+fn check_openapi_refs(
+    val: &Value,
+    schemas: &serde_json::Map<String, Value>,
+    responses: Option<&serde_json::Map<String, Value>>,
+) {
     match val {
         Value::Object(map) => {
             if let Some(Value::String(ref_str)) = map.get("$ref") {
-                let name = ref_str
-                    .strip_prefix("#/components/schemas/")
-                    .expect("expected local component schema $ref");
-                assert!(
-                    schemas.contains_key(name),
-                    "unresolved OpenAPI schema ref: {ref_str}"
-                );
+                if let Some(name) = ref_str.strip_prefix("#/components/schemas/") {
+                    assert!(
+                        schemas.contains_key(name),
+                        "unresolved OpenAPI schema ref: {ref_str}"
+                    );
+                } else if let Some(name) = ref_str.strip_prefix("#/components/responses/") {
+                    assert!(
+                        responses.is_some_and(|r| r.contains_key(name)),
+                        "unresolved OpenAPI response ref: {ref_str}"
+                    );
+                } else {
+                    panic!("expected local component schema/response $ref, got: {ref_str}");
+                }
             }
             for child in map.values() {
-                check_openapi_refs(child, schemas);
+                check_openapi_refs(child, schemas, responses);
             }
         }
         Value::Array(items) => {
             for child in items {
-                check_openapi_refs(child, schemas);
+                check_openapi_refs(child, schemas, responses);
             }
         }
         _ => {}
@@ -2038,11 +2048,14 @@ async fn openapi_3_1_contract_stays_in_sync_with_build_router_and_live_responses
         "OpenAPI 3.1 paths must stay in exact 1:1 sync with build_router (API_ROUTES)"
     );
 
-    // 2. Verify every `$ref` inside paths/schemas resolves inside components.schemas.
+    // 2. Verify every `$ref` inside paths/schemas/responses resolves inside components.
     let schemas = spec["components"]["schemas"]
         .as_object()
         .expect("components.schemas object");
-    check_openapi_refs(&spec, schemas);
+    let responses = spec["components"]
+        .get("responses")
+        .and_then(Value::as_object);
+    check_openapi_refs(&spec, schemas, responses);
 
     // 3. Validate live response from GET /v1/keys/capability-public-key matches OpenAPI schema.
     let srv = KeyDistTestServer::spawn(false).await;

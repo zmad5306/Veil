@@ -2494,6 +2494,7 @@ async fn t2_f04_03_inmemory_key_vault_rejects_revision_regression_and_revoked_si
         signature_algorithm: SigningAlgorithm::Ed25519,
         signature: [0x11u8; ED25519_SIGNATURE_LEN],
         pq_signature: None,
+        enforce_stale_wkek: true,
         now: srv.clock.now(),
     };
     let err = srv
@@ -2525,6 +2526,7 @@ async fn t2_f04_03_inmemory_key_vault_rejects_revision_regression_and_revoked_si
         signature_algorithm: SigningAlgorithm::Ed25519,
         signature: [0x11u8; ED25519_SIGNATURE_LEN],
         pq_signature: None,
+        enforce_stale_wkek: true,
         now: srv.clock.now(),
     };
     let bogus_err = srv
@@ -2597,6 +2599,8 @@ async fn t2_f04_03_inmemory_key_vault_rejects_revision_regression_and_revoked_si
         signature_algorithm: SigningAlgorithm::Ed25519,
         signature: *revoked_signed.signature.as_bytes(),
         pq_signature: None,
+        // Isolate store-level revoked signer device check (revoking editor_dev also marked WKEK stale).
+        enforce_stale_wkek: false,
         now: srv.clock.now(),
     };
     let revoked_err = srv

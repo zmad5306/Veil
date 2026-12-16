@@ -43,7 +43,7 @@ use crate::commands::{
 };
 use crate::commitment::{
     CallerCommitmentSignerCoords, build_signed_blob_commitment, persist_resource_commitment_pin,
-    sha256_bytes, verify_fetched_blob_commitment,
+    sha256_bytes, verify_fetched_blob_commitment, verify_key_rotate_response,
 };
 use crate::envelope_codec::{
     RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
@@ -864,7 +864,7 @@ async fn status_inner(
     )
     .await
     {
-        Ok(p) => p,
+        Ok(p) => p.with_require_blob_commitments(ctx.require_blob_commitments),
         Err(err) => {
             if let Some(handle) = keypair_handle {
                 handle.purge_now();
@@ -1295,7 +1295,7 @@ async fn add_member_inner(
         )
         .await
         {
-            Ok(p) => p,
+            Ok(p) => p.with_require_blob_commitments(ctx.require_blob_commitments),
             Err(err) => {
                 keypair_handle.purge_now();
                 return Err(err.into_cli_error());
@@ -1733,6 +1733,7 @@ async fn add_member_inner(
                 require_pq: args.require_pq,
             },
             true,
+            ctx.require_blob_commitments,
             ctx.now(),
             MemoryLockPolicy::BestEffort,
         )
@@ -1995,7 +1996,7 @@ async fn add_device_inner(
     )
     .await
     {
-        Ok(p) => p,
+        Ok(p) => p.with_require_blob_commitments(ctx.require_blob_commitments),
         Err(err) => {
             keypair_handle.purge_now();
             return Err(err.into_cli_error());
@@ -2592,7 +2593,7 @@ async fn rotate_wkek_inner(
     )
     .await
     {
-        Ok(p) => p,
+        Ok(p) => p.with_require_blob_commitments(ctx.require_blob_commitments),
         Err(err) => {
             keypair_handle.purge_now();
             return Err(err.into_cli_error());
@@ -2971,7 +2972,7 @@ async fn rotate_wkek_inner(
         )?;
         Some((
             BlobFreshnessCommitmentInputDto::from_signed(&signed, expected_rev),
-            signed.authority_seq,
+            signed,
         ))
     } else {
         None
@@ -3038,10 +3039,24 @@ async fn rotate_wkek_inner(
     };
     keypair_handle.purge_now();
 
-    // Step 8: Update local WorkspaceStateStore v2 pins ONLY AFTER server commit succeeds!
+    // Verify all echoed commitment fields strictly BEFORE persisting pins or deleting old manifest!
+    let _verified_manifest_pin = verify_key_rotate_response(
+        core_ws_id,
+        &manifest_res_id,
+        &rotate_resp,
+        new_manifest_blob_name.as_str(),
+        new_wk_version,
+        new_manifest_revision,
+        &new_manifest_sha256,
+        signed_manifest_blob_commitment
+            .as_ref()
+            .map(|(_, signed)| signed),
+    )?;
+
+    // Step 8: Update local WorkspaceStateStore v2 pins ONLY AFTER server commit & response verification succeed!
     let committed_manifest_auth_seq = signed_manifest_blob_commitment
         .as_ref()
-        .map(|(_, auth_seq)| *auth_seq);
+        .map(|(_, signed)| signed.authority_seq);
     ws_store.update_security_pin(
         core_ws_id,
         Some(new_manifest_blob_name.as_str()),
@@ -3237,6 +3252,7 @@ async fn rotate_all_inner(
             require_pq: args.require_pq,
         },
         true,
+        ctx.require_blob_commitments,
         ctx.now(),
         MemoryLockPolicy::BestEffort,
     )
@@ -3376,29 +3392,6 @@ async fn rotate_all_inner(
                 CliError::InvalidInput("document key_version overflow during rotate-all".to_owned())
             })?;
 
-            let unwrapped = unwrap_document_dek_dual_mode(
-                &ctx.api,
-                &ctx.store,
-                session,
-                ctx.pinned_capability_key_fingerprint.as_deref(),
-                backend,
-                &doc_registry,
-                core_ws_id,
-                &doc_res_id,
-                &device_id,
-                &doc_retrieved,
-                &keypair_handle,
-                Some(&pre_unlocked),
-                ctx.now(),
-                MemoryLockPolicy::BestEffort,
-            )
-            .await?;
-
-            let existing_cipher = unwrapped.cipher_suite;
-            let new_cipher: CipherSuite = args.cipher.map_or(existing_cipher, Into::into);
-            let old_dek_key = PayloadKey::from_secret_buffer(unwrapped.dek)?;
-            let old_dek_handle = doc_registry.register_secret(old_dek_key);
-
             let old_blob_name = OpaqueBlobName::parse(&doc_retrieved.current_blob_id)?;
             let old_blob_addr =
                 BlobAddress::new(storage_ws_id.clone(), BlobId::new(old_blob_name.as_str())?);
@@ -3407,7 +3400,8 @@ async fn rotate_all_inner(
                 .await?
                 .into_bytes_bounded(MAX_DOCUMENT_BLOB_BYTES)
                 .await?;
-            // ADR-005 §3.5.3: verify fetched document commitment STRICTLY BEFORE SealedBlob::open!
+            // ADR-005 §3.5.3 + zero-`.await`-while-DEK-live: verify fetched document commitment
+            // STRICTLY BEFORE unwrapping the old DEK into RAM!
             verify_fetched_blob_commitment(
                 &ctx.api,
                 &ctx.store,
@@ -3421,18 +3415,44 @@ async fn rotate_all_inner(
                 mctx.verified_authority.as_ref(),
                 None,
                 false,
+                ctx.require_blob_commitments,
                 ctx.now(),
             )
             .await?;
+
+            let unwrapped = unwrap_document_dek_dual_mode(
+                &ctx.api,
+                &ctx.store,
+                session,
+                ctx.pinned_capability_key_fingerprint.as_deref(),
+                backend,
+                &doc_registry,
+                core_ws_id,
+                &doc_res_id,
+                &device_id,
+                &doc_retrieved,
+                &keypair_handle,
+                Some(&pre_unlocked),
+                ctx.require_blob_commitments,
+                ctx.now(),
+                MemoryLockPolicy::BestEffort,
+            )
+            .await?;
+
+            let existing_cipher = unwrapped.cipher_suite;
+            let new_cipher: CipherSuite = args.cipher.map_or(existing_cipher, Into::into);
+            let old_dek_key = PayloadKey::from_secret_buffer(unwrapped.dek)?;
+            let old_dek_handle = doc_registry.register_secret(old_dek_key);
 
             let sealed_old = SealedBlob {
                 workspace_id: crypto_ws_id.clone(),
                 blob_name: old_blob_name.clone(),
                 bytes: old_blob_bytes,
             };
-            let (mut doc_meta, plaintext) = old_dek_handle
-                .with_lock(|key| sealed_old.open(key, doc_res_id.as_str().as_bytes()))?;
+            let open_res = old_dek_handle
+                .with_lock(|key| sealed_old.open(key, doc_res_id.as_str().as_bytes()));
             old_dek_handle.purge_now();
+            let (mut doc_meta, plaintext) = open_res?;
 
             let plaintext_handle = doc_registry.register_secret(plaintext);
             let pt_len = plaintext_handle.with_lock(|pt| {
@@ -3512,6 +3532,7 @@ async fn rotate_all_inner(
             )
             .await?;
 
+            let new_ciphertext_sha = sha256_bytes(&new_ciphertext);
             let new_blob_meta = backend
                 .put_blob_atomic(
                     &new_blob_addr,
@@ -3533,8 +3554,8 @@ async fn rotate_all_inner(
             )
             .await?;
 
-            let blob_comm_input = doc_blob_commitment.as_ref().map(|(dto, _)| dto);
-            if let Err(err) = ctx
+            let blob_comm_input = doc_blob_commitment.as_ref().map(|(dto, _, _)| dto);
+            let rotate_resp = match ctx
                 .api
                 .rotate_workspace_wrapped_dek_with_blob_commitment(
                     &session.access_token,
@@ -3550,22 +3571,36 @@ async fn rotate_all_inner(
                 )
                 .await
             {
-                if err.is_definitive_server_rejection() {
-                    let _ = backend
-                        .delete_blob(&new_blob_addr, Some(&new_blob_meta.version))
-                        .await;
-                } else {
-                    tracing::warn!(
-                        workspace_id = %core_ws_id,
-                        resource_id = %doc_res_id,
-                        opaque_blob_id = %new_blob_name,
-                        "retaining staged rotated document blob because server rotation outcome was ambiguous"
-                    );
+                Ok(resp) => resp,
+                Err(err) => {
+                    if err.is_definitive_server_rejection() {
+                        let _ = backend
+                            .delete_blob(&new_blob_addr, Some(&new_blob_meta.version))
+                            .await;
+                    } else {
+                        tracing::warn!(
+                            workspace_id = %core_ws_id,
+                            resource_id = %doc_res_id,
+                            opaque_blob_id = %new_blob_name,
+                            "retaining staged rotated document blob because server rotation outcome was ambiguous"
+                        );
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
+            };
 
-            if let Some((_, ref doc_pin)) = doc_blob_commitment {
+            verify_key_rotate_response(
+                core_ws_id,
+                &doc_res_id,
+                &rotate_resp,
+                new_blob_name.as_str(),
+                new_key_version,
+                new_doc_rev,
+                &new_ciphertext_sha,
+                doc_blob_commitment.as_ref().map(|(_, signed, _)| signed),
+            )?;
+
+            if let Some((_, _, ref doc_pin)) = doc_blob_commitment {
                 let ws_store = WorkspaceStateStore::from_session_store(&ctx.store);
                 persist_resource_commitment_pin(
                     &ws_store,

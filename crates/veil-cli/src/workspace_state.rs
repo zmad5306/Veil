@@ -18,6 +18,7 @@
 
 use core::fmt;
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -47,8 +48,12 @@ pub const WORKSPACE_STATE_VERSION_V2: u16 = 2;
 /// Current schema version for local opaque workspace mount records (`v2`).
 pub const WORKSPACE_STATE_VERSION: u16 = WORKSPACE_STATE_VERSION_V2;
 
-/// Hard upper bound on serialized workspace state JSON size read from disk.
+/// Hard upper bound on serialized workspace state JSON size read from / written to disk.
 const MAX_WORKSPACE_STATE_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Hard upper bound on `resource_commitment_pins` map entries persisted per workspace so
+/// unbounded document growth can never exceed `MAX_WORKSPACE_STATE_FILE_BYTES`.
+pub const MAX_RESOURCE_COMMITMENT_PINS: usize = 4_096;
 
 /// Opaque local workspace mount state persisted with `0o600` permissions (v1 6-field projection).
 #[derive(Clone, Serialize, Deserialize)]
@@ -394,13 +399,63 @@ impl WorkspaceStateStore {
         Ok(Some(state))
     }
 
-    /// Atomically persists a full v2 local workspace mount + security pin record with `0o600`
-    /// permissions (Unix) / owner-only protected DACL (Windows), enforcing strict monotonicity
-    /// and immutable genesis hashes against any previously persisted local pins (ADR-005 M-6).
-    pub fn save_v2(
+    fn lock_path(&self, workspace_id: &WorkspaceId) -> PathBuf {
+        self.workspaces_dir
+            .join(format!("{}.json.lock", workspace_id.as_str()))
+    }
+
+    fn acquire_lock(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<WorkspaceStateLockGuard, CliError> {
+        ensure_secure_dir(&self.workspaces_dir)?;
+        let lock_path = self.lock_path(workspace_id);
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = opts.open(&lock_path).map_err(|err| {
+            CliError::Config(format!(
+                "failed to open workspace state lockfile for `{}`: {err}",
+                workspace_id.as_str()
+            ))
+        })?;
+        let meta = file.metadata().map_err(|err| {
+            CliError::Config(format!(
+                "failed to inspect workspace state lockfile metadata for `{}`: {err}",
+                workspace_id.as_str()
+            ))
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(CliError::Config(format!(
+                "workspace state lockfile for `{}` is not a regular file",
+                workspace_id.as_str()
+            )));
+        }
+        #[allow(clippy::incompatible_msrv)]
+        file.lock().map_err(|err| {
+            CliError::Config(format!(
+                "failed to acquire exclusive workspace state lock for `{}`: {err}",
+                workspace_id.as_str()
+            ))
+        })?;
+        Ok(WorkspaceStateLockGuard { file })
+    }
+
+    fn save_v2_under_lock(
         &self,
         workspace_id: &WorkspaceId,
         state: &LocalWorkspaceStateV2,
+        existing_on_disk: Option<&LocalWorkspaceStateV2>,
     ) -> Result<(), CliError> {
         if state.workspace_id != workspace_id.as_str() {
             return Err(CliError::Config(format!(
@@ -413,7 +468,7 @@ impl WorkspaceStateStore {
         normalized.version = WORKSPACE_STATE_VERSION_V2;
         validate_all_resource_commitment_pins(&normalized.security_pin.resource_commitment_pins)?;
 
-        if let Some(existing) = self.load_optional_v2(workspace_id)? {
+        if let Some(existing) = existing_on_disk {
             enforce_monotonic_security_pin_merge(
                 workspace_id,
                 &existing.security_pin,
@@ -421,11 +476,24 @@ impl WorkspaceStateStore {
             )?;
         }
 
+        enforce_resource_commitment_pins_cap(&mut normalized.security_pin.resource_commitment_pins);
+
         ensure_secure_dir(&self.workspaces_dir)?;
-        let bytes = serde_json::to_vec_pretty(&normalized).map_err(|_| {
-            CliError::Serialization("failed to encode local workspace mount state".to_owned())
-        })?;
+        let bytes = encode_workspace_state_bounded(&mut normalized)?;
         write_secure_file_atomic(&self.state_path(workspace_id), &bytes)
+    }
+
+    /// Atomically persists a full v2 local workspace mount + security pin record with `0o600`
+    /// permissions (Unix) / owner-only protected DACL (Windows), enforcing strict monotonicity
+    /// and immutable genesis hashes against any previously persisted local pins (ADR-005 M-6).
+    pub fn save_v2(
+        &self,
+        workspace_id: &WorkspaceId,
+        state: &LocalWorkspaceStateV2,
+    ) -> Result<(), CliError> {
+        let _lock = self.acquire_lock(workspace_id)?;
+        let existing = self.load_optional_v2(workspace_id)?;
+        self.save_v2_under_lock(workspace_id, state, existing.as_ref())
     }
 
     /// Persists a legacy 6-field `LocalWorkspaceState` atomically as v2 while **preserving** any
@@ -436,12 +504,14 @@ impl WorkspaceStateStore {
         workspace_id: &WorkspaceId,
         state: &LocalWorkspaceState,
     ) -> Result<(), CliError> {
-        let existing_pin = self
-            .load_optional_v2(workspace_id)?
-            .map(|existing| existing.security_pin)
+        let _lock = self.acquire_lock(workspace_id)?;
+        let existing = self.load_optional_v2(workspace_id)?;
+        let existing_pin = existing
+            .as_ref()
+            .map(|e| e.security_pin.clone())
             .unwrap_or_default();
         let v2 = state.clone().into_v2(existing_pin);
-        self.save_v2(workspace_id, &v2)
+        self.save_v2_under_lock(workspace_id, &v2, existing.as_ref())
     }
 
     /// Loads an existing local workspace mount record (v1 or v2) projected to the 6-field
@@ -455,8 +525,9 @@ impl WorkspaceStateStore {
             .map(|v2| v2.to_v1_view()))
     }
 
-    /// Loads (or initializes) a v2 workspace state record, applies `update` to its
-    /// [`WorkspaceSecurityPinV2`], optionally refreshes `manifest_blob_id`, and persists atomically.
+    /// Loads (or initializes) a v2 workspace state record under an exclusive OS lockfile,
+    /// applies `update` to its [`WorkspaceSecurityPinV2`], optionally refreshes `manifest_blob_id`,
+    /// and persists atomically without a racy double reload.
     pub fn update_security_pin<F>(
         &self,
         workspace_id: &WorkspaceId,
@@ -467,8 +538,10 @@ impl WorkspaceStateStore {
     where
         F: FnOnce(&mut WorkspaceSecurityPinV2) -> Result<(), CliError>,
     {
-        let mut record = match self.load_optional_v2(workspace_id)? {
-            Some(existing) => existing,
+        let _lock = self.acquire_lock(workspace_id)?;
+        let existing = self.load_optional_v2(workspace_id)?;
+        let mut record = match existing.as_ref() {
+            Some(ex) => ex.clone(),
             None => LocalWorkspaceStateV2 {
                 version: WORKSPACE_STATE_VERSION_V2,
                 workspace_id: workspace_id.as_str().to_owned(),
@@ -483,8 +556,89 @@ impl WorkspaceStateStore {
             record.manifest_blob_id = Some(blob_id.to_owned());
         }
         update(&mut record.security_pin)?;
-        self.save_v2(workspace_id, &record)?;
+        self.save_v2_under_lock(workspace_id, &record, existing.as_ref())?;
         Ok(record)
+    }
+}
+
+struct WorkspaceStateLockGuard {
+    file: File,
+}
+
+impl Drop for WorkspaceStateLockGuard {
+    fn drop(&mut self) {
+        #[allow(clippy::incompatible_msrv)]
+        let _ = self.file.unlock();
+    }
+}
+
+/// Bounds `resource_commitment_pins` to [`MAX_RESOURCE_COMMITMENT_PINS`] entries by evicting
+/// lowest-priority non-manifest entries first, NEVER evicting `res_workspace_manifest`.
+fn enforce_resource_commitment_pins_cap(pins: &mut BTreeMap<String, ResourceCommitmentPinV2>) {
+    if pins.len() <= MAX_RESOURCE_COMMITMENT_PINS {
+        return;
+    }
+    let excess = pins.len().saturating_sub(MAX_RESOURCE_COMMITMENT_PINS);
+    let mut evictable: Vec<(u64, u64, String)> = pins
+        .iter()
+        .filter(|(res_id, _)| !is_workspace_manifest_resource_id(res_id))
+        .map(|(res_id, pin)| {
+            (
+                pin.last_commitment_authority_seq.unwrap_or(0),
+                pin.highest_revision,
+                res_id.clone(),
+            )
+        })
+        .collect();
+    evictable.sort();
+    for (_, _, res_id) in evictable.into_iter().take(excess) {
+        pins.remove(&res_id);
+    }
+}
+
+/// Encodes `LocalWorkspaceStateV2` to JSON and guarantees the output never exceeds
+/// [`MAX_WORKSPACE_STATE_FILE_BYTES`] (evicting non-manifest resource pins first, NEVER evicting
+/// `res_workspace_manifest`, and failing closed if still oversized).
+fn encode_workspace_state_bounded(state: &mut LocalWorkspaceStateV2) -> Result<Vec<u8>, CliError> {
+    loop {
+        let bytes = serde_json::to_vec_pretty(state).map_err(|_| {
+            CliError::Serialization("failed to encode local workspace mount state".to_owned())
+        })?;
+        if bytes.len() <= MAX_WORKSPACE_STATE_FILE_BYTES {
+            return Ok(bytes);
+        }
+        let non_manifest_count = state
+            .security_pin
+            .resource_commitment_pins
+            .keys()
+            .filter(|res_id| !is_workspace_manifest_resource_id(res_id))
+            .count();
+        if non_manifest_count == 0 {
+            return Err(CliError::Config(format!(
+                "local workspace state exceeds maximum allowed size ({} > {} bytes)",
+                bytes.len(),
+                MAX_WORKSPACE_STATE_FILE_BYTES
+            )));
+        }
+        // Evict half (at least 1) of remaining lowest-priority non-manifest resource pins.
+        let to_evict = (non_manifest_count / 2).max(1);
+        let mut evictable: Vec<(u64, u64, String)> = state
+            .security_pin
+            .resource_commitment_pins
+            .iter()
+            .filter(|(res_id, _)| !is_workspace_manifest_resource_id(res_id))
+            .map(|(res_id, pin)| {
+                (
+                    pin.last_commitment_authority_seq.unwrap_or(0),
+                    pin.highest_revision,
+                    res_id.clone(),
+                )
+            })
+            .collect();
+        evictable.sort();
+        for (_, _, res_id) in evictable.into_iter().take(to_evict) {
+            state.security_pin.resource_commitment_pins.remove(&res_id);
+        }
     }
 }
 
@@ -1199,5 +1353,134 @@ mod tests {
         )
         .unwrap_err();
         assert!(err_strict.has_error_code(ERR_BLOB_ROLLBACK_DETECTED));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn h4_concurrent_update_security_pin_serializes_with_lockfile_and_enforces_pin_cap() {
+        let tmp = tempdir().unwrap();
+        let session_store = SessionStore::new(tmp.path().join("cfg"));
+        let ws_id = WorkspaceId::new("ws_33333333-3333-4333-8333-333333333333").unwrap();
+        let now = Utc::now();
+
+        // 1. Multi-thread concurrent `update_security_pin` calls across distinct resources
+        //    AND racing stale vs newer revisions on the same resource MUST preserve every
+        //    resource pin and converge monotonically without lost updates or spurious errors.
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let store_clone = session_store.clone();
+            let ws_clone = ws_id.clone();
+            handles.push(std::thread::spawn(move || {
+                let ws_store = WorkspaceStateStore::from_session_store(&store_clone);
+                let tid_u8 = u8::try_from(tid).unwrap();
+                for step in 1..=6u64 {
+                    let step_u8 = u8::try_from(step).unwrap();
+                    let sha = format!("{:02x}", tid_u8.wrapping_add(step_u8)).repeat(32);
+                    let res = format!("res_thread_{tid}_{step}");
+                    ws_store
+                        .update_security_pin(&ws_clone, None, now, |sec| {
+                            sec.record_resource_commitment_pin(
+                                &res,
+                                ResourceCommitmentPinV2 {
+                                    highest_revision: step,
+                                    last_blob_sha256_hex: sha.clone(),
+                                    last_commitment_authority_seq: Some(step),
+                                    last_key_version: Some(1),
+                                },
+                            )?;
+                            // Also race on a shared resource where lower revisions clamp cleanly
+                            // (matching `commitment.rs` / `verification_gate.rs` concurrent persist path).
+                            let hot_pin = ResourceCommitmentPinV2 {
+                                highest_revision: step,
+                                last_blob_sha256_hex: "aa".repeat(32),
+                                last_commitment_authority_seq: Some(step),
+                                last_key_version: Some(1),
+                            };
+                            if let Some(existing) = sec.resource_commitment_pin("res_shared_hot") {
+                                let merged = merge_single_resource_commitment_pin(
+                                    "res_shared_hot",
+                                    existing,
+                                    &hot_pin,
+                                    true,
+                                )?;
+                                sec.resource_commitment_pins
+                                    .insert("res_shared_hot".to_owned(), merged);
+                            } else {
+                                sec.record_resource_commitment_pin("res_shared_hot", hot_pin)?;
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let ws_store = WorkspaceStateStore::from_session_store(&session_store);
+        let loaded = ws_store.load_optional_v2(&ws_id).unwrap().unwrap();
+        assert_eq!(
+            loaded
+                .security_pin
+                .resource_commitment_pin("res_shared_hot")
+                .unwrap()
+                .highest_revision,
+            6
+        );
+        for tid in 0..8usize {
+            for step in 1..=6u64 {
+                let res = format!("res_thread_{tid}_{step}");
+                assert!(
+                    loaded.security_pin.resource_commitment_pin(&res).is_some(),
+                    "concurrent writer lost pin for {res}"
+                );
+            }
+        }
+
+        // 2. Pin count cap (`MAX_RESOURCE_COMMITMENT_PINS`) & 4 MiB size cap MUST never evict
+        //    `res_workspace_manifest` and MUST keep serialized JSON <= MAX_WORKSPACE_STATE_FILE_BYTES.
+        ws_store
+            .update_security_pin(&ws_id, Some("blob_manifest_pin"), now, |sec| {
+                sec.record_resource_commitment_pin(
+                    WORKSPACE_MANIFEST_RESOURCE_ID,
+                    ResourceCommitmentPinV2 {
+                        highest_revision: 10,
+                        last_blob_sha256_hex: "ff".repeat(32),
+                        last_commitment_authority_seq: Some(4),
+                        last_key_version: Some(2),
+                    },
+                )?;
+                for i in 0..(MAX_RESOURCE_COMMITMENT_PINS + 25) {
+                    sec.resource_commitment_pins.insert(
+                        format!("res_bulk_{i:05}"),
+                        ResourceCommitmentPinV2 {
+                            highest_revision: 1,
+                            last_blob_sha256_hex: "11".repeat(32),
+                            last_commitment_authority_seq: Some(1),
+                            last_key_version: Some(1),
+                        },
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let capped = ws_store.load_optional_v2(&ws_id).unwrap().unwrap();
+        assert!(
+            capped.security_pin.resource_commitment_pins.len() <= MAX_RESOURCE_COMMITMENT_PINS,
+            "pin map must be bounded to MAX_RESOURCE_COMMITMENT_PINS"
+        );
+        let man_pin = capped
+            .security_pin
+            .resource_commitment_pin(WORKSPACE_MANIFEST_RESOURCE_ID)
+            .expect("manifest pin must never be evicted");
+        assert_eq!(man_pin.highest_revision, 10);
+        let raw_len = std::fs::metadata(ws_store.state_path(&ws_id))
+            .unwrap()
+            .len();
+        assert!(
+            raw_len <= MAX_WORKSPACE_STATE_FILE_BYTES as u64,
+            "workspace state file must stay <= 4 MiB"
+        );
     }
 }

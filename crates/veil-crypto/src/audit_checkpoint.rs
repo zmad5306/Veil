@@ -176,16 +176,10 @@ pub fn encode_audit_checkpoint_transcript(
 ) -> Result<Vec<u8>, CryptoError> {
     validate_checkpoint_fields(checkpoint)?;
 
-    let capacity = AUDIT_CHECKPOINT_DOMAIN.len()
-        + 2
-        + 1
-        + 8
-        + 8
-        + 32
-        + 32
-        + 8
-        + 8
-        + checkpoint.signer_key_id.len();
+    let capacity = AUDIT_CHECKPOINT_DOMAIN
+        .len()
+        .saturating_add(2 + 1 + 8 + 8 + 32 + 32 + 8 + 8)
+        .saturating_add(checkpoint.signer_key_id.len());
     let mut out = Vec::with_capacity(capacity);
 
     out.extend_from_slice(AUDIT_CHECKPOINT_DOMAIN);

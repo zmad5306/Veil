@@ -933,7 +933,7 @@ impl PreparedWorkspaceMutationSession {
             let new_manifest_addr = BlobAddress::new(self.storage_ws_id.clone(), new_blob_id);
             let new_sha256 = sha256_bytes(&updated_wire);
 
-            let (commit_req, committed_auth_seq) = build_manifest_commit_request_sync(
+            let (commit_req, signed_commitment) = build_manifest_commit_request_sync(
                 &self.mctx.manifest_retrieved,
                 self.mctx.signed_mode,
                 &self.core_ws_id,
@@ -1026,7 +1026,7 @@ impl PreparedWorkspaceMutationSession {
                         self.mctx.wk_version,
                         new_rev,
                         &new_sha256,
-                        committed_auth_seq,
+                        signed_commitment.as_ref(),
                     )
                     .map_err(DesktopError::from)?;
                     let superseded_addr =

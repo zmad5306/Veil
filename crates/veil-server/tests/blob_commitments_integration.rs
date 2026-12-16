@@ -1879,6 +1879,7 @@ async fn m2_cas_conflicts_viewer_rejection_dpop_ratchet_and_abac_fallback() {
             signature_algorithm: SigningAlgorithm::Ed25519,
             signature: viewer_sig_bytes,
             pq_signature: None,
+            enforce_stale_wkek: true,
             now: server.clock.now(),
         })
         .await
@@ -2913,6 +2914,7 @@ async fn verify_iter2_parity_defects_fixed<I: IdentityStore, K: KeyVaultStore>(
                 signature_algorithm: SigningAlgorithm::Ed25519,
                 signature: [0x11u8; 64],
                 pq_signature: None,
+                enforce_stale_wkek: true,
                 now,
             })
             .await
@@ -3260,6 +3262,7 @@ async fn verify_iter2_parity_defects_fixed<I: IdentityStore, K: KeyVaultStore>(
             signature_algorithm: SigningAlgorithm::Ed25519,
             signature: [0x66u8; 64],
             pq_signature: None,
+            enforce_stale_wkek: true,
             now,
         })
         .await
@@ -3798,6 +3801,8 @@ async fn verify_option1_legacy_unsigned_cas_on_server(
     assert_eq!(body["error"]["code"], "DPOP_PROOF_MISSING");
 
     // Legacy v1 classical device (no Ed25519 key) without DPoP header when require_device_pop=false & unsigned workspace.
+    // H-3 rejects missing DPoP with 401 BEFORE workspace RBAC, so no workspace role is needed
+    // (avoiding an unintended MEMBER_ROLE_REVOKED stale-WKEK transition when Guard 3 publishes authority).
     let legacy_v1_editor = provision_actor(
         client,
         base_url,
@@ -3808,26 +3813,6 @@ async fn verify_option1_legacy_unsigned_cas_on_server(
         false,
     )
     .await;
-    let (st, body) = send_req(
-        client,
-        base_url,
-        clock,
-        Method::POST,
-        &format!("/v1/policies/{legacy_ws}/roles"),
-        Some(&owner),
-        true,
-        Some(&owner_dev),
-        Some(json!({
-            "user_id": legacy_v1_editor.user_id,
-            "role": "editor",
-        })),
-    )
-    .await;
-    assert_eq!(
-        st,
-        StatusCode::CREATED,
-        "assign legacy v1 editor failed: {body}"
-    );
     let v1_kem = HybridClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
     let (st, body) = send_req(
         client,
@@ -3852,6 +3837,7 @@ async fn verify_option1_legacy_unsigned_cas_on_server(
         "enroll classical v1 device failed: {body}"
     );
 
+    // H-3: Even on legacy unsigned CAS, missing DPoP MUST fail closed with 401 DPOP_PROOF_MISSING!
     let man_blob3 = format!("blob_opt1_man3_{tag}");
     let (st, body) = send_req(
         client,
@@ -3871,8 +3857,32 @@ async fn verify_option1_legacy_unsigned_cas_on_server(
     .await;
     assert_eq!(
         st,
+        StatusCode::UNAUTHORIZED,
+        "unsigned legacy CAS without DPoP must fail closed with 401: {body}"
+    );
+    assert_eq!(body["error"]["code"], "DPOP_PROOF_MISSING");
+
+    // With an active DPoP device, unsigned legacy CAS succeeds on an unsigned workspace.
+    let (st, body) = send_req(
+        client,
+        base_url,
+        clock,
+        Method::POST,
+        &commit_path,
+        Some(&editor),
+        true,
+        Some(&editor_dev),
+        Some(json!({
+            "expected_blob_id": man_blob2,
+            "expected_key_version": 1,
+            "new_blob_id": man_blob3,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
         StatusCode::OK,
-        "unsigned legacy CAS from classical v1 device failed: {body}"
+        "unsigned legacy CAS with active DPoP failed: {body}"
     );
     assert_eq!(body["current_blob_id"], man_blob3);
     assert!(body.get("current_revision").is_none());
@@ -3880,6 +3890,7 @@ async fn verify_option1_legacy_unsigned_cas_on_server(
     // Guard 3: Once the workspace has ANY WorkspaceAuthorityStatement, unsigned CAS MUST fail with 409 BLOB_COMMITMENT_REQUIRED!
     register_root_and_genesis_roster(client, base_url, clock, &owner, &owner_dev).await;
     register_root_and_genesis_roster(client, base_url, clock, &editor, &editor_dev).await;
+    register_root_and_genesis_roster(client, base_url, clock, &viewer, &viewer_dev).await;
     let auth1_hash = publish_authority(
         client,
         base_url,
@@ -3893,6 +3904,7 @@ async fn verify_option1_legacy_unsigned_cas_on_server(
         vec![
             (&owner, WorkspaceAuthorityRole::Owner),
             (&editor, WorkspaceAuthorityRole::Editor),
+            (&viewer, WorkspaceAuthorityRole::Viewer),
         ],
     )
     .await;
@@ -4106,4 +4118,488 @@ async fn m4_live_pg_option1_legacy_unsigned_cas_all_5_guards() {
     let _ = handle.await;
     drop(pool);
     isolated.cleanup().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn round1_m3_stale_wkek_commitment_gating_and_low_same_blob_id_rejected() {
+    let srv = TestServer::spawn(ServerOpts::default()).await;
+    let owner = provision_actor(
+        &srv.client,
+        &srv.base_url,
+        &srv.clock,
+        &srv.bootstrap_token,
+        "m3_owner@veil.test",
+        "M3OwnerPass!123",
+        true,
+    )
+    .await;
+    let editor = provision_actor(
+        &srv.client,
+        &srv.base_url,
+        &srv.clock,
+        &srv.bootstrap_token,
+        "m3_editor@veil.test",
+        "M3EditorPass!123",
+        false,
+    )
+    .await;
+    let bob = provision_actor(
+        &srv.client,
+        &srv.base_url,
+        &srv.clock,
+        &srv.bootstrap_token,
+        "m3_bob@veil.test",
+        "M3BobPass!123",
+        false,
+    )
+    .await;
+    let owner_dev = enroll_device(&srv.client, &srv.base_url, &srv.clock, &owner, "dev_m3_o").await;
+    let editor_dev =
+        enroll_device(&srv.client, &srv.base_url, &srv.clock, &editor, "dev_m3_e").await;
+    let bob_dev = enroll_device(&srv.client, &srv.base_url, &srv.clock, &bob, "dev_m3_b").await;
+    register_root_and_genesis_roster(&srv.client, &srv.base_url, &srv.clock, &owner, &owner_dev)
+        .await;
+    register_root_and_genesis_roster(&srv.client, &srv.base_url, &srv.clock, &editor, &editor_dev)
+        .await;
+    register_root_and_genesis_roster(&srv.client, &srv.base_url, &srv.clock, &bob, &bob_dev).await;
+
+    let ws_id = "ws_r1_m3_stale_commitment";
+    let auth1_hash = publish_authority(
+        &srv.client,
+        &srv.base_url,
+        &srv.clock,
+        &owner,
+        &owner_dev,
+        ws_id,
+        1,
+        1,
+        [0u8; 32],
+        vec![(&owner, WorkspaceAuthorityRole::Owner)],
+    )
+    .await;
+    let auth2_hash = publish_authority(
+        &srv.client,
+        &srv.base_url,
+        &srv.clock,
+        &owner,
+        &owner_dev,
+        ws_id,
+        2,
+        1,
+        auth1_hash,
+        vec![
+            (&owner, WorkspaceAuthorityRole::Owner),
+            (&editor, WorkspaceAuthorityRole::Editor),
+            (&bob, WorkspaceAuthorityRole::Editor),
+        ],
+    )
+    .await;
+
+    // Create signed manifest (rev 1)
+    let wkek1 = [0x44u8; 32];
+    let man_blob1 = "blob_m3_man1";
+    let man_sha1 = sha256_digest(b"m3-man-1");
+    let man_sig1 = sign_blob_commitment_b64(
+        ws_id,
+        WORKSPACE_MANIFEST_RESOURCE_ID,
+        1,
+        1,
+        man_blob1,
+        man_sha1,
+        [0u8; 32],
+        2,
+        &owner,
+        &owner_dev,
+    );
+    let (wkek_c1_json, _wkek_c1_hash) = build_wkek_commitment_json(
+        ws_id,
+        1,
+        [0u8; 32],
+        2,
+        auth2_hash,
+        &wkek1,
+        &[&owner_dev, &editor_dev, &bob_dev],
+        &owner,
+        &owner_dev,
+        srv.clock.now().timestamp(),
+    );
+    let (st, body) = send_req(
+        &srv.client,
+        &srv.base_url,
+        &srv.clock,
+        Method::POST,
+        &format!("/v1/workspaces/{ws_id}/resources/{WORKSPACE_MANIFEST_RESOURCE_ID}/envelopes"),
+        Some(&owner),
+        true,
+        Some(&owner_dev),
+        Some(json!({
+            "current_blob_id": man_blob1,
+            "key_version": 1,
+            "device_id": owner_dev.device_id,
+            "envelopes": [
+                wrap_envelope_json(ws_id, WORKSPACE_MANIFEST_RESOURCE_ID, 1, &owner_dev, &wkek1),
+                wrap_envelope_json(ws_id, WORKSPACE_MANIFEST_RESOURCE_ID, 1, &editor_dev, &wkek1),
+                wrap_envelope_json(ws_id, WORKSPACE_MANIFEST_RESOURCE_ID, 1, &bob_dev, &wkek1),
+            ],
+            "wkek_commitment": wkek_c1_json,
+            "blob_ciphertext_sha256_hex": hex::encode(man_sha1),
+            "revision": 1,
+            "commitment_signature_algorithm": "ed25519",
+            "commitment_authority_seq": 2,
+            "commitment_signer_root_generation": 1,
+            "commitment_signer_roster_seq": 1,
+            "commitment_signature_b64": man_sig1,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "manifest create failed: {body}");
+
+    // Create 1 team-pool document and 1 restricted per-device document.
+    let tp_doc = "res_m3_team_pool";
+    let tp_blob1 = "blob_m3_tp1";
+    let tp_sha1 = sha256_digest(b"m3-tp-1");
+    let tp_sig1 = sign_blob_commitment_b64(
+        ws_id,
+        tp_doc,
+        1,
+        1,
+        tp_blob1,
+        tp_sha1,
+        [0u8; 32],
+        2,
+        &editor,
+        &editor_dev,
+    );
+    let (st, body) = send_req(
+        &srv.client,
+        &srv.base_url,
+        &srv.clock,
+        Method::POST,
+        &format!("/v1/workspaces/{ws_id}/resources/{tp_doc}/envelopes"),
+        Some(&editor),
+        true,
+        Some(&editor_dev),
+        Some(json!({
+            "current_blob_id": tp_blob1,
+            "key_version": 1,
+            "device_id": editor_dev.device_id,
+            "workspace_wrapped_dek": team_pool_dek_json(1, 1),
+            "blob_ciphertext_sha256_hex": hex::encode(tp_sha1),
+            "revision": 1,
+            "commitment_signature_algorithm": "ed25519",
+            "commitment_authority_seq": 2,
+            "commitment_signer_root_generation": 1,
+            "commitment_signer_roster_seq": 1,
+            "commitment_signature_b64": tp_sig1,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "team-pool doc create failed: {body}"
+    );
+
+    let rest_doc = "res_m3_restricted";
+    let rest_blob1 = "blob_m3_rest1";
+    let rest_sha1 = sha256_digest(b"m3-rest-1");
+    let rest_dek = [0x55u8; 32];
+    let rest_sig1 = sign_blob_commitment_b64(
+        ws_id,
+        rest_doc,
+        1,
+        1,
+        rest_blob1,
+        rest_sha1,
+        [0u8; 32],
+        2,
+        &editor,
+        &editor_dev,
+    );
+    let (st, body) = send_req(
+        &srv.client,
+        &srv.base_url,
+        &srv.clock,
+        Method::POST,
+        &format!("/v1/workspaces/{ws_id}/resources/{rest_doc}/envelopes"),
+        Some(&editor),
+        true,
+        Some(&editor_dev),
+        Some(json!({
+            "current_blob_id": rest_blob1,
+            "key_version": 1,
+            "device_id": editor_dev.device_id,
+            "envelopes": [wrap_envelope_json(ws_id, rest_doc, 1, &editor_dev, &rest_dek)],
+            "blob_ciphertext_sha256_hex": hex::encode(rest_sha1),
+            "revision": 1,
+            "commitment_signature_algorithm": "ed25519",
+            "commitment_authority_seq": 2,
+            "commitment_signer_root_generation": 1,
+            "commitment_signer_roster_seq": 1,
+            "commitment_signature_b64": rest_sig1,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "restricted doc create failed: {body}"
+    );
+
+    // Low polish: reusing `new_blob_id == expected_blob_id` on an already-committed resource
+    // MUST fail closed with `400 BLOB_COMMITMENT_INVALID`!
+    let same_sha = sha256_digest(b"m3-same-blob-id");
+    let same_sig = sign_blob_commitment_b64(
+        ws_id,
+        tp_doc,
+        1,
+        2,
+        tp_blob1,
+        same_sha,
+        tp_sha1,
+        2,
+        &editor,
+        &editor_dev,
+    );
+    let (st, body) = send_req(
+        &srv.client,
+        &srv.base_url,
+        &srv.clock,
+        Method::POST,
+        &format!("/v1/workspaces/{ws_id}/resources/{tp_doc}/commitment"),
+        Some(&editor),
+        true,
+        Some(&editor_dev),
+        Some(json!({
+            "expected_blob_id": tp_blob1,
+            "expected_key_version": 1,
+            "expected_blob_sha256_hex": hex::encode(tp_sha1),
+            "expected_revision": 1,
+            "new_blob_id": tp_blob1,
+            "new_blob_sha256_hex": hex::encode(same_sha),
+            "prev_blob_sha256_hex": hex::encode(tp_sha1),
+            "new_revision": 2,
+            "commitment_signature_algorithm": "ed25519",
+            "commitment_authority_seq": 2,
+            "commitment_signer_root_generation": 1,
+            "commitment_signer_roster_seq": 1,
+            "commitment_signature_b64": same_sig,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "reused blob_id must return 400: {body}"
+    );
+    assert_eq!(body["error"]["code"], "BLOB_COMMITMENT_INVALID");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("new_blob_id"),
+        "expected same-blob-id error message, got: {body}"
+    );
+
+    // Remove Bob from workspace authority (authority_seq = 3) -> marks WKEK epoch `stale`!
+    let _auth3_hash = publish_authority(
+        &srv.client,
+        &srv.base_url,
+        &srv.clock,
+        &owner,
+        &owner_dev,
+        ws_id,
+        3,
+        1,
+        auth2_hash,
+        vec![
+            (&owner, WorkspaceAuthorityRole::Owner),
+            (&editor, WorkspaceAuthorityRole::Editor),
+        ],
+    )
+    .await;
+
+    // M-3a: Manifest `POST .../commitment` MUST fail closed with `409 WKEK_EPOCH_STALE`!
+    let man_blob2 = "blob_m3_man2_stale";
+    let man_sha2 = sha256_digest(b"m3-man-2");
+    let man_sig2 = sign_blob_commitment_b64(
+        ws_id,
+        WORKSPACE_MANIFEST_RESOURCE_ID,
+        1,
+        2,
+        man_blob2,
+        man_sha2,
+        man_sha1,
+        3,
+        &owner,
+        &owner_dev,
+    );
+    let (st, body) = send_req(
+        &srv.client,
+        &srv.base_url,
+        &srv.clock,
+        Method::POST,
+        &format!("/v1/workspaces/{ws_id}/resources/{WORKSPACE_MANIFEST_RESOURCE_ID}/commitment"),
+        Some(&owner),
+        true,
+        Some(&owner_dev),
+        Some(json!({
+            "expected_blob_id": man_blob1,
+            "expected_key_version": 1,
+            "expected_blob_sha256_hex": hex::encode(man_sha1),
+            "expected_revision": 1,
+            "new_blob_id": man_blob2,
+            "new_blob_sha256_hex": hex::encode(man_sha2),
+            "prev_blob_sha256_hex": hex::encode(man_sha1),
+            "new_revision": 2,
+            "commitment_signature_algorithm": "ed25519",
+            "commitment_authority_seq": 3,
+            "commitment_signer_root_generation": 1,
+            "commitment_signer_roster_seq": 1,
+            "commitment_signature_b64": man_sig2,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "stale manifest commit must return 409: {body}"
+    );
+    assert_eq!(body["error"]["code"], "WKEK_EPOCH_STALE");
+
+    // M-3b: Team-pool document `POST .../commitment` MUST fail closed with `409 WKEK_EPOCH_STALE`!
+    let tp_blob2 = "blob_m3_tp2_stale";
+    let tp_sha2 = sha256_digest(b"m3-tp-2");
+    let tp_sig2 = sign_blob_commitment_b64(
+        ws_id,
+        tp_doc,
+        1,
+        2,
+        tp_blob2,
+        tp_sha2,
+        tp_sha1,
+        3,
+        &editor,
+        &editor_dev,
+    );
+    let (st, body) = send_req(
+        &srv.client,
+        &srv.base_url,
+        &srv.clock,
+        Method::POST,
+        &format!("/v1/workspaces/{ws_id}/resources/{tp_doc}/commitment"),
+        Some(&editor),
+        true,
+        Some(&editor_dev),
+        Some(json!({
+            "expected_blob_id": tp_blob1,
+            "expected_key_version": 1,
+            "expected_blob_sha256_hex": hex::encode(tp_sha1),
+            "expected_revision": 1,
+            "new_blob_id": tp_blob2,
+            "new_blob_sha256_hex": hex::encode(tp_sha2),
+            "prev_blob_sha256_hex": hex::encode(tp_sha1),
+            "new_revision": 2,
+            "commitment_signature_algorithm": "ed25519",
+            "commitment_authority_seq": 3,
+            "commitment_signer_root_generation": 1,
+            "commitment_signer_roster_seq": 1,
+            "commitment_signature_b64": tp_sig2,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "stale team-pool doc commit must return 409: {body}"
+    );
+    assert_eq!(body["error"]["code"], "WKEK_EPOCH_STALE");
+
+    // M-3c: Restricted per-device document `POST .../commitment` MUST still succeed (independent of WKEK)!
+    let rest_blob2 = "blob_m3_rest2";
+    let rest_sha2 = sha256_digest(b"m3-rest-2");
+    let rest_sig2 = sign_blob_commitment_b64(
+        ws_id,
+        rest_doc,
+        1,
+        2,
+        rest_blob2,
+        rest_sha2,
+        rest_sha1,
+        3,
+        &editor,
+        &editor_dev,
+    );
+    let (st, body) = send_req(
+        &srv.client,
+        &srv.base_url,
+        &srv.clock,
+        Method::POST,
+        &format!("/v1/workspaces/{ws_id}/resources/{rest_doc}/commitment"),
+        Some(&editor),
+        true,
+        Some(&editor_dev),
+        Some(json!({
+            "expected_blob_id": rest_blob1,
+            "expected_key_version": 1,
+            "expected_blob_sha256_hex": hex::encode(rest_sha1),
+            "expected_revision": 1,
+            "new_blob_id": rest_blob2,
+            "new_blob_sha256_hex": hex::encode(rest_sha2),
+            "prev_blob_sha256_hex": hex::encode(rest_sha1),
+            "new_revision": 2,
+            "commitment_signature_algorithm": "ed25519",
+            "commitment_authority_seq": 3,
+            "commitment_signer_root_generation": 1,
+            "commitment_signer_roster_seq": 1,
+            "commitment_signature_b64": rest_sig2,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "restricted doc commit should not be blocked by stale WKEK: {body}"
+    );
+}
+
+#[test]
+fn round1_m4_openapi_documents_503_audit_anchoring_unavailable_on_all_26_gated_endpoints() {
+    let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/openapi/veil-server-v1.json");
+    let raw = std::fs::read_to_string(&spec_path).expect("read OpenAPI spec");
+    let doc: serde_json::Value = serde_json::from_str(&raw).expect("parse OpenAPI JSON");
+    assert!(
+        doc["components"]["responses"]["AuditAnchoringUnavailable"].is_object(),
+        "missing components.responses.AuditAnchoringUnavailable"
+    );
+    let mut gated_count = 0usize;
+    for (path, path_item) in doc["paths"].as_object().unwrap() {
+        for (method, op) in path_item.as_object().unwrap() {
+            if let Some(r503) = op.get("responses").and_then(|r| r.get("503"))
+                && r503.get("$ref").and_then(serde_json::Value::as_str)
+                    == Some("#/components/responses/AuditAnchoringUnavailable")
+            {
+                let _ = (path, method);
+                gated_count += 1;
+            }
+        }
+    }
+    assert_eq!(
+        gated_count, 26,
+        "expected exactly 26 gated mutation operations referencing #/components/responses/AuditAnchoringUnavailable"
+    );
+    let ckpt_get = &doc["paths"]["/v1/admin/audit-log/checkpoint"]["get"];
+    let param_names: Vec<&str> = ckpt_get["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert!(param_names.contains(&"limit"), "H-2: missing limit param");
+    assert!(
+        param_names.contains(&"checkpoints_limit"),
+        "H-2: missing checkpoints_limit param"
+    );
 }

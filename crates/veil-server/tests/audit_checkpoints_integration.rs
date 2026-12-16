@@ -56,7 +56,7 @@ use veil_core::dpop::{
 use veil_core::{UserId, WorkspaceId};
 use veil_server::{
     API_ROUTES, AUDIT_ANCHORING_UNAVAILABLE_CODE, AUDIT_ROLLBACK_DETECTED_CODE, AccountRole,
-    AppState, Argon2Config, AuditChainViolation, AuditCheckpointCoordinator,
+    AppState, Argon2Config, AuditChainViolation, AuditCheckpointCoordinator, AuditCheckpointSigner,
     AuditCheckpointSnapshotResponse, AuditLogEntry, AuditStore as _, BOOTSTRAP_TOKEN_HEADER, Clock,
     DEVICE_ID_HEADER, DPOP_HEADER, ExchangeSessionManager, GENESIS_AUDIT_HASH, InMemoryAuditStore,
     InMemoryDpopNonceStore, InMemoryIdentityStore, NewAuditEvent, PostgresIdentityStore,
@@ -929,7 +929,13 @@ async fn phase_a_triggers_and_sub_microsecond_truncation() {
     .await;
     let snap1 = srv
         .audit
-        .read_audit_checkpoint_snapshot(None, None, None)
+        .read_audit_checkpoint_snapshot(
+            None,
+            None,
+            None,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+        )
         .await
         .unwrap();
     let cp1 = snap1
@@ -970,7 +976,13 @@ async fn phase_a_triggers_and_sub_microsecond_truncation() {
     .await;
     let snap_mid = srv
         .audit
-        .read_audit_checkpoint_snapshot(None, None, None)
+        .read_audit_checkpoint_snapshot(
+            None,
+            None,
+            None,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -999,7 +1011,13 @@ async fn phase_a_triggers_and_sub_microsecond_truncation() {
     .await;
     let snap2 = srv
         .audit
-        .read_audit_checkpoint_snapshot(None, None, None)
+        .read_audit_checkpoint_snapshot(
+            None,
+            None,
+            None,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+        )
         .await
         .unwrap();
     let cp2 = snap2.latest_checkpoint.as_ref().unwrap();
@@ -1023,7 +1041,13 @@ async fn phase_a_triggers_and_sub_microsecond_truncation() {
     assert_eq!(rev_st, StatusCode::OK, "device revoke failed: {rev_body}");
     let snap3 = srv
         .audit
-        .read_audit_checkpoint_snapshot(None, None, None)
+        .read_audit_checkpoint_snapshot(
+            None,
+            None,
+            None,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+        )
         .await
         .unwrap();
     assert_eq!(snap3.latest_checkpoint.as_ref().unwrap().checkpoint_id, 3);
@@ -1051,7 +1075,13 @@ async fn phase_a_triggers_and_sub_microsecond_truncation() {
     );
     let snap4 = srv
         .audit
-        .read_audit_checkpoint_snapshot(None, None, None)
+        .read_audit_checkpoint_snapshot(
+            None,
+            None,
+            None,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+        )
         .await
         .unwrap();
     assert_eq!(snap4.latest_checkpoint.as_ref().unwrap().checkpoint_id, 4);
@@ -1082,7 +1112,13 @@ async fn phase_a_triggers_and_sub_microsecond_truncation() {
     assert_eq!(acc_st, StatusCode::OK, "account revoke failed: {acc_body}");
     let snap5 = srv
         .audit
-        .read_audit_checkpoint_snapshot(None, None, None)
+        .read_audit_checkpoint_snapshot(
+            None,
+            None,
+            None,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+        )
         .await
         .unwrap();
     assert_eq!(snap5.latest_checkpoint.as_ref().unwrap().checkpoint_id, 5);
@@ -1108,7 +1144,13 @@ async fn phase_a_triggers_and_sub_microsecond_truncation() {
     .await;
     assert_eq!(
         srv.audit
-            .read_audit_checkpoint_snapshot(None, None, None)
+            .read_audit_checkpoint_snapshot(
+                None,
+                None,
+                None,
+                veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+                veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+            )
             .await
             .unwrap()
             .latest_checkpoint
@@ -1387,7 +1429,13 @@ async fn s3_object_lock_worm_happy_path_412_recovery_and_412_tamper_conflict() {
 
     let snap_after_412 = srv
         .audit
-        .read_audit_checkpoint_snapshot(None, Some(2), None)
+        .read_audit_checkpoint_snapshot(
+            None,
+            Some(2),
+            None,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+        )
         .await
         .unwrap();
     let cp2 = snap_after_412.anchor_checkpoint.unwrap();
@@ -1682,7 +1730,13 @@ async fn witness_webhook_sink_happy_path_and_503_recovery() {
 
     let snap = srv
         .audit
-        .read_audit_checkpoint_snapshot(None, Some(1), None)
+        .read_audit_checkpoint_snapshot(
+            None,
+            Some(1),
+            None,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+        )
         .await
         .unwrap();
     let cp1 = snap.anchor_checkpoint.unwrap();
@@ -2006,7 +2060,13 @@ async fn checkpoint_endpoint_auth_query_verifier_and_openapi_51_parity() {
     // Fetch checkpoint 1 as external anchor, then verify full snapshot from anchor 1 -> latest 3.
     let raw_cp1 = srv
         .audit
-        .read_audit_checkpoint_snapshot(None, Some(1), None)
+        .read_audit_checkpoint_snapshot(
+            None,
+            Some(1),
+            None,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+        )
         .await
         .unwrap()
         .anchor_checkpoint
@@ -2239,7 +2299,13 @@ async fn live_pg16_audit_checkpoints_repeatable_read_concurrency_and_db_writer_a
     assert!(matches!(
         state
             .audit_store
-            .read_audit_checkpoint_snapshot(None, Some(u64::MAX), None)
+            .read_audit_checkpoint_snapshot(
+                None,
+                Some(u64::MAX),
+                None,
+                veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+                veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+            )
             .await,
         Err(ServerError::BadRequest {
             code: "INVALID_REQUEST",
@@ -2249,7 +2315,13 @@ async fn live_pg16_audit_checkpoints_repeatable_read_concurrency_and_db_writer_a
     assert!(matches!(
         state
             .audit_store
-            .read_audit_checkpoint_snapshot(None, None, Some(u64::MAX))
+            .read_audit_checkpoint_snapshot(
+                None,
+                None,
+                Some(u64::MAX),
+                veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+                veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+            )
             .await,
         Err(ServerError::BadRequest {
             code: "INVALID_REQUEST",
@@ -2420,7 +2492,13 @@ async fn live_pg16_audit_checkpoints_repeatable_read_concurrency_and_db_writer_a
             for _ in 0..5 {
                 let snap = state_r
                     .audit_store
-                    .read_audit_checkpoint_snapshot(Some(ext_r.head_seq), Some(3), Some(3))
+                    .read_audit_checkpoint_snapshot(
+                        Some(ext_r.head_seq),
+                        Some(3),
+                        Some(3),
+                        veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+                        veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+                    )
                     .await
                     .unwrap();
                 let resp = AuditCheckpointSnapshotResponse {
@@ -2445,6 +2523,8 @@ async fn live_pg16_audit_checkpoints_repeatable_read_concurrency_and_db_writer_a
                         .map(veil_server::AuditCheckpointRecord::to_dto)
                         .collect(),
                     chain_entries_segment: snap.chain_entries_segment,
+                    has_more_entries: snap.has_more_entries,
+                    has_more_checkpoints: snap.has_more_checkpoints,
                 };
                 verify_audit_checkpoint_snapshot_against_anchor(&resp, &vk_r, Some(&ext_r)).expect(
                     "REPEATABLE READ snapshot must be internally consistent under concurrency",
@@ -2649,6 +2729,8 @@ async fn snapshot_verifier_rejects_equivocation_missing_latest_and_unanchored_ea
         anchor_head_entry_hash_hex: Some(hex::encode(e2.entry_hash)),
         checkpoints: Vec::new(),
         chain_entries_segment: Vec::new(),
+        has_more_entries: false,
+        has_more_checkpoints: false,
     };
     let err_equiv =
         verify_audit_checkpoint_snapshot_against_anchor(&equivocating_snap, vk, Some(&ext2))
@@ -2665,6 +2747,8 @@ async fn snapshot_verifier_rejects_equivocation_missing_latest_and_unanchored_ea
         anchor_head_entry_hash_hex: None,
         checkpoints: vec![cp1.to_dto(), cp2.to_dto()],
         chain_entries_segment: vec![e1.clone(), e2.clone()],
+        has_more_entries: false,
+        has_more_checkpoints: false,
     };
     let err_missing_latest =
         verify_audit_checkpoint_snapshot_against_anchor(&missing_latest_snap, vk, None)
@@ -2694,6 +2778,8 @@ async fn snapshot_verifier_rejects_equivocation_missing_latest_and_unanchored_ea
         anchor_head_entry_hash_hex: None,
         checkpoints: vec![forged_cp1.to_dto(), chained_cp2.to_dto()],
         chain_entries_segment: vec![e1.clone(), e2.clone()],
+        has_more_entries: false,
+        has_more_checkpoints: false,
     };
     let err_earlier = verify_audit_checkpoint_snapshot_against_anchor(
         &unanchored_mismatch_snap,
@@ -2720,6 +2806,8 @@ async fn snapshot_verifier_rejects_equivocation_missing_latest_and_unanchored_ea
         anchor_head_entry_hash_hex: Some(hex::encode([0xFF; 32])),
         checkpoints: vec![cp1.to_dto(), cp2.to_dto()],
         chain_entries_segment: vec![e1.clone(), e2.clone()],
+        has_more_entries: false,
+        has_more_checkpoints: false,
     };
     let err_g1 = verify_audit_checkpoint_snapshot_against_anchor(&attack_g1, vk, None)
         .expect_err("ATTACK G1: forged anchor_checkpoint with external_anchor=None must fail");
@@ -2735,6 +2823,8 @@ async fn snapshot_verifier_rejects_equivocation_missing_latest_and_unanchored_ea
         anchor_head_entry_hash_hex: Some(hex::encode([0xFF; 32])),
         checkpoints: vec![cp1.to_dto(), cp2.to_dto()],
         chain_entries_segment: vec![e1.clone(), e2.clone()],
+        has_more_entries: false,
+        has_more_checkpoints: false,
     };
     let err_g1_hash =
         verify_audit_checkpoint_snapshot_against_anchor(&attack_g1_bad_anchor_hash, vk, None)
@@ -2752,6 +2842,8 @@ async fn snapshot_verifier_rejects_equivocation_missing_latest_and_unanchored_ea
         anchor_head_entry_hash_hex: Some(hex::encode(equivocating_cp2.head_entry_hash)),
         checkpoints: vec![cp1.to_dto(), cp2.to_dto()],
         chain_entries_segment: vec![e1.clone(), e2.clone()],
+        has_more_entries: false,
+        has_more_checkpoints: false,
     };
     let err_g2 = verify_audit_checkpoint_snapshot_against_anchor(&attack_g2, vk, None).expect_err(
         "ATTACK G2: equivocating anchor_checkpoint with external_anchor=None must fail",
@@ -2769,6 +2861,8 @@ async fn snapshot_verifier_rejects_equivocation_missing_latest_and_unanchored_ea
         anchor_head_entry_hash_hex: Some(hex::encode([0xFF; 32])),
         checkpoints: vec![cp1.to_dto(), cp2.to_dto()],
         chain_entries_segment: vec![e1.clone(), e2.clone()],
+        has_more_entries: false,
+        has_more_checkpoints: false,
     };
     let err_g3_spurious =
         verify_audit_checkpoint_snapshot_against_anchor(&attack_g3_spurious, vk, None).expect_err(
@@ -2785,6 +2879,8 @@ async fn snapshot_verifier_rejects_equivocation_missing_latest_and_unanchored_ea
         anchor_head_entry_hash_hex: Some("not-valid-hex".to_owned()),
         checkpoints: vec![cp1.to_dto(), cp2.to_dto()],
         chain_entries_segment: Vec::new(),
+        has_more_entries: false,
+        has_more_checkpoints: false,
     };
     let err_g3_malformed =
         verify_audit_checkpoint_snapshot_against_anchor(&attack_g3_malformed, vk, None)
@@ -2800,6 +2896,8 @@ async fn snapshot_verifier_rejects_equivocation_missing_latest_and_unanchored_ea
         anchor_head_entry_hash_hex: Some(hex::encode([0x11; 32])),
         checkpoints: Vec::new(),
         chain_entries_segment: Vec::new(),
+        has_more_entries: false,
+        has_more_checkpoints: false,
     };
     let err_g3_empty =
         verify_audit_checkpoint_snapshot_against_anchor(&attack_g3_empty_log_hash, vk, None)
@@ -2828,6 +2926,8 @@ async fn snapshot_verifier_rejects_equivocation_missing_latest_and_unanchored_ea
         anchor_head_entry_hash_hex: None,
         checkpoints: Vec::new(),
         chain_entries_segment: vec![e0.clone()],
+        has_more_entries: false,
+        has_more_checkpoints: false,
     };
     let err_h = verify_audit_checkpoint_snapshot_against_anchor(&attack_h, vk, None)
         .expect_err("ATTACK H: head_seq=0 with seq=0 entry in chain_entries_segment must fail");
@@ -2854,6 +2954,8 @@ async fn snapshot_verifier_rejects_equivocation_missing_latest_and_unanchored_ea
         anchor_head_entry_hash_hex: None,
         checkpoints: Vec::new(),
         chain_entries_segment: vec![e0, e1_after_e0],
+        has_more_entries: false,
+        has_more_checkpoints: false,
     };
     let err_h_nonempty =
         verify_audit_checkpoint_snapshot_against_anchor(&attack_h_nonempty, vk, None)
@@ -2871,6 +2973,8 @@ async fn snapshot_verifier_rejects_equivocation_missing_latest_and_unanchored_ea
         anchor_head_entry_hash_hex: None,
         checkpoints: Vec::new(),
         chain_entries_segment: Vec::new(),
+        has_more_entries: false,
+        has_more_checkpoints: false,
     };
     verify_audit_checkpoint_snapshot_against_anchor(&valid_empty, vk, None).unwrap();
 
@@ -2883,6 +2987,8 @@ async fn snapshot_verifier_rejects_equivocation_missing_latest_and_unanchored_ea
         anchor_head_entry_hash_hex: Some(hex::encode(cp1.head_entry_hash)),
         checkpoints: vec![cp1.to_dto(), cp2.to_dto()],
         chain_entries_segment: vec![e1, e2],
+        has_more_entries: false,
+        has_more_checkpoints: false,
     };
     verify_audit_checkpoint_snapshot_against_anchor(&valid_unanchored_with_anchor, vk, None)
         .unwrap();
@@ -3108,7 +3214,13 @@ async fn u64_max_duration_boundaries_and_inmemory_audit_store_parity() {
     ));
     assert!(matches!(
         store
-            .read_audit_checkpoint_snapshot(None, Some(u64::MAX), None)
+            .read_audit_checkpoint_snapshot(
+                None,
+                Some(u64::MAX),
+                None,
+                veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+                veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+            )
             .await,
         Err(ServerError::BadRequest {
             code: "INVALID_REQUEST",
@@ -3117,11 +3229,326 @@ async fn u64_max_duration_boundaries_and_inmemory_audit_store_parity() {
     ));
     assert!(matches!(
         store
-            .read_audit_checkpoint_snapshot(None, None, Some(u64::MAX))
+            .read_audit_checkpoint_snapshot(
+                None,
+                None,
+                Some(u64::MAX),
+                veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+                veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+            )
             .await,
         Err(ServerError::BadRequest {
             code: "INVALID_REQUEST",
             ..
         })
     ));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn round1_h1_h2_m1_m2_audit_checkpoint_hardening_regressions() {
+    // --- H-1: Genesis verification & empty-segment bypass closure on server verifier ---
+    let clock = Arc::new(SubSecClock::new(1_770_095_000, 0));
+    let signer = AuditCheckpointSigner::from_config(&make_config(HashMap::from([
+        (
+            "VEIL_AUDIT_CHECKPOINT_SIGNING_KEY".to_owned(),
+            "71".repeat(32),
+        ),
+        (
+            "VEIL_AUDIT_CHECKPOINT_KEY_ID".to_owned(),
+            "r1-ckpt-v1".to_owned(),
+        ),
+    ])))
+    .unwrap();
+    let vk = signer.verifying_key();
+    let uid = UserId::new("u_r1_h1").unwrap();
+    let e1 = AuditLogEntry::from_event(
+        1,
+        GENESIS_AUDIT_HASH,
+        NewAuditEvent::new(
+            clock.now(),
+            uid.clone(),
+            "policy_rule_create",
+            "allow",
+            "R1_1",
+            json!({}),
+        ),
+    );
+    clock.advance_secs(1);
+    let e2 = AuditLogEntry::from_event(
+        2,
+        e1.entry_hash,
+        NewAuditEvent::new(
+            clock.now(),
+            uid.clone(),
+            "policy_rule_create",
+            "allow",
+            "R1_2",
+            json!({}),
+        ),
+    );
+    clock.advance_secs(1);
+    let e3 = AuditLogEntry::from_event(
+        3,
+        e2.entry_hash,
+        NewAuditEvent::new(
+            clock.now(),
+            uid,
+            "policy_rule_create",
+            "allow",
+            "R1_3",
+            json!({}),
+        ),
+    );
+    let cp1 = signer
+        .sign_checkpoint(1, 1, e1.entry_hash, [0u8; 32], clock.now())
+        .unwrap();
+    let cp2 = signer
+        .sign_checkpoint(2, 3, e3.entry_hash, cp1.checkpoint_hash, clock.now())
+        .unwrap();
+
+    let valid_genesis = AuditCheckpointSnapshotResponse {
+        checkpoint_verifying_key_b64: signer.verifying_key_b64(),
+        signer_key_id: signer.key_id().to_owned(),
+        head_seq: 3,
+        latest_checkpoint: Some(cp2.to_dto()),
+        anchor_checkpoint: None,
+        anchor_head_entry_hash_hex: None,
+        checkpoints: vec![cp1.to_dto(), cp2.to_dto()],
+        chain_entries_segment: vec![e1.clone(), e2.clone(), e3.clone()],
+        has_more_entries: false,
+        has_more_checkpoints: false,
+    };
+    verify_audit_checkpoint_snapshot_against_anchor(&valid_genesis, vk, None).unwrap();
+
+    // H-1a: Unanchored head_seq > 0 with empty chain_entries_segment -> MUST FAIL!
+    let mut empty_unanchored = valid_genesis.clone();
+    empty_unanchored.chain_entries_segment.clear();
+    assert_eq!(
+        verify_audit_checkpoint_snapshot_against_anchor(&empty_unanchored, vk, None)
+            .unwrap_err()
+            .code,
+        AUDIT_ROLLBACK_DETECTED_CODE
+    );
+
+    // H-1b: Unanchored tail fragment starting at seq > 1 (previously accepted via tautological fallback!) -> MUST FAIL!
+    let mut tail_only = valid_genesis.clone();
+    tail_only.chain_entries_segment = vec![e3.clone()];
+    assert_eq!(
+        verify_audit_checkpoint_snapshot_against_anchor(&tail_only, vk, None)
+            .unwrap_err()
+            .code,
+        AUDIT_ROLLBACK_DETECTED_CODE
+    );
+
+    // H-1c: Unanchored non-genesis checkpoints starting at checkpoint_id > 1 -> MUST FAIL!
+    let mut non_genesis_cp = valid_genesis.clone();
+    non_genesis_cp.checkpoints = vec![cp2.to_dto()];
+    assert_eq!(
+        verify_audit_checkpoint_snapshot_against_anchor(&non_genesis_cp, vk, None)
+            .unwrap_err()
+            .code,
+        AUDIT_ROLLBACK_DETECTED_CODE
+    );
+
+    // H-1d: Anchored snapshot with anchor.head_seq < head_seq and EMPTY chain_entries_segment -> MUST FAIL!
+    let ext1 = cp1.to_signed_audit_checkpoint();
+    let mut anchored_empty = valid_genesis.clone();
+    anchored_empty.anchor_checkpoint = Some(cp1.to_dto());
+    anchored_empty.anchor_head_entry_hash_hex = Some(hex::encode(e1.entry_hash));
+    anchored_empty.checkpoints = vec![cp2.to_dto()];
+    anchored_empty.chain_entries_segment.clear();
+    assert_eq!(
+        verify_audit_checkpoint_snapshot_against_anchor(&anchored_empty, vk, Some(&ext1))
+            .unwrap_err()
+            .code,
+        AUDIT_ROLLBACK_DETECTED_CODE
+    );
+
+    // H-2: Incomplete page (`has_more_entries` / `has_more_checkpoints`) rejected by single-snapshot verifier!
+    let mut partial_entries = valid_genesis.clone();
+    partial_entries.has_more_entries = true;
+    assert_eq!(
+        verify_audit_checkpoint_snapshot_against_anchor(&partial_entries, vk, None)
+            .unwrap_err()
+            .code,
+        AUDIT_ROLLBACK_DETECTED_CODE
+    );
+    let mut partial_cps = valid_genesis;
+    partial_cps.has_more_checkpoints = true;
+    assert_eq!(
+        verify_audit_checkpoint_snapshot_against_anchor(&partial_cps, vk, None)
+            .unwrap_err()
+            .code,
+        AUDIT_ROLLBACK_DETECTED_CODE
+    );
+
+    // --- H-2: HTTP bounded pagination & query param validation on GET /v1/admin/audit-log/checkpoint ---
+    let env = HashMap::from([(
+        "VEIL_AUDIT_CHECKPOINT_INTERVAL_EVENTS".to_owned(),
+        "2".to_owned(),
+    )]);
+    let srv = ServerFixture::spawn(env, Arc::clone(&clock)).await;
+    let admin = provision_direct_account(
+        &srv.state,
+        &srv.client,
+        &srv.base_url,
+        srv.clock.as_ref(),
+        "r1_h2_admin",
+        "StrongAdminPass!123",
+        AccountRole::Admin,
+    )
+    .await;
+    let admin_dev = enroll_device(
+        &srv.client,
+        &srv.base_url,
+        srv.clock.as_ref(),
+        &admin,
+        "dev_r1_h2_admin",
+    )
+    .await;
+    // Generate enough audit entries & checkpoints to require multiple bounded pages.
+    for i in 0..7u32 {
+        clock.advance_secs(1);
+        srv.audit
+            .append_audit_event(NewAuditEvent::new(
+                clock.now(),
+                UserId::new(&admin.user_id).unwrap(),
+                "policy_rule_create",
+                "allow",
+                format!("H2_PAGE_{i}"),
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        let _ = srv
+            .state
+            .audit_checkpoints
+            .capture_checkpoint_if_needed(false)
+            .await
+            .unwrap();
+    }
+
+    // Invalid limits (`0` and `> 5_000`) -> 400 INVALID_QUERY_PARAM!
+    for bad_query in [
+        "/v1/admin/audit-log/checkpoint?limit=0",
+        "/v1/admin/audit-log/checkpoint?limit=5001",
+        "/v1/admin/audit-log/checkpoint?checkpoints_limit=0",
+        "/v1/admin/audit-log/checkpoint?checkpoints_limit=5001",
+    ] {
+        let (st, body) = send_req(
+            &srv.client,
+            &srv.base_url,
+            srv.clock.as_ref(),
+            Method::GET,
+            bad_query,
+            Some(&admin),
+            true,
+            Some(&admin_dev),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_query} -> {body}");
+        assert_eq!(body["error"]["code"], "INVALID_QUERY_PARAM");
+    }
+
+    // Valid bounded pagination (`limit=2&checkpoints_limit=1`) returns has_more_* = true!
+    let (st, page1) = send_req(
+        &srv.client,
+        &srv.base_url,
+        srv.clock.as_ref(),
+        Method::GET,
+        "/v1/admin/audit-log/checkpoint?limit=2&checkpoints_limit=1",
+        Some(&admin),
+        true,
+        Some(&admin_dev),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{page1}");
+    assert_eq!(page1["chain_entries_segment"].as_array().unwrap().len(), 2);
+    assert_eq!(page1["checkpoints"].as_array().unwrap().len(), 1);
+    assert_eq!(page1["has_more_entries"], true);
+    assert_eq!(page1["has_more_checkpoints"], true);
+
+    // --- M-1: Pre-upload checkpoint integrity verification refuses forged/tampered DB row with 0 S3 PUTs ---
+    let mock_s3 = MockWormS3Server::start("veil-r1-m1-worm").await;
+    let mut s3_cfg_env = s3_env(&mock_s3);
+    s3_cfg_env.insert(
+        "VEIL_AUDIT_CHECKPOINT_S3_FORCE_PATH_STYLE".to_owned(),
+        "true".to_owned(),
+    );
+    let s3_srv = ServerFixture::spawn(s3_cfg_env, Arc::clone(&clock)).await;
+    s3_srv
+        .audit
+        .append_audit_event(NewAuditEvent::new(
+            clock.now(),
+            UserId::new("u_m1_test").unwrap(),
+            "device_enroll",
+            "allow",
+            "M1_TEST",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    // Persist checkpoint 1 signed by a DIFFERENT (rogue/compromised DB writer) Ed25519 key directly into the store.
+    let rogue_signer = AuditCheckpointSigner::from_config(&make_config(HashMap::from([
+        (
+            "VEIL_AUDIT_CHECKPOINT_SIGNING_KEY".to_owned(),
+            "99".repeat(32),
+        ),
+        (
+            "VEIL_AUDIT_CHECKPOINT_KEY_ID".to_owned(),
+            "rogue-ckpt".to_owned(),
+        ),
+    ])))
+    .unwrap();
+    let _ = s3_srv
+        .audit
+        .persist_audit_checkpoint_if_needed(&rogue_signer, clock.now(), 1, 1, true)
+        .await
+        .unwrap()
+        .expect("rogue cp1 persisted");
+    // Now flush using the legitimate coordinator -> MUST detect signature mismatch BEFORE any WORM S3 PUT!
+    let report = s3_srv
+        .state
+        .audit_checkpoints
+        .flush_unanchored_checkpoints_once()
+        .await
+        .unwrap();
+    assert_eq!(
+        report.conflicts, 1,
+        "tampered/forged checkpoint must count as conflict"
+    );
+    assert_eq!(
+        report.anchored, 0,
+        "tampered/forged checkpoint must NOT be marked anchored"
+    );
+    assert_eq!(
+        mock_s3.puts().await.len(),
+        0,
+        "M-1: tampered/forged checkpoint MUST be refused BEFORE any WORM S3 PUT!"
+    );
+
+    // --- M-2: Witness webhook URL with query string / fragment / userinfo MUST be rejected ---
+    for bad_url in [
+        "https://witness.example.com/anchor?api_key=supersecret",
+        "https://witness.example.com/anchor#frag",
+        "https://user:pass@witness.example.com/anchor",
+    ] {
+        let mut w_env: HashMap<String, String> = HashMap::from([
+            ("VEIL_TOTP_ENCRYPTION_KEY".to_owned(), "5a".repeat(32)),
+            ("VEIL_CAPABILITY_SIGNING_KEY".to_owned(), "6b".repeat(32)),
+            (
+                "VEIL_AUDIT_CHECKPOINT_WITNESS_URL".to_owned(),
+                bad_url.to_owned(),
+            ),
+        ]);
+        let cfg_res = ServerConfig::from_lookup(|k| w_env.get(k).cloned());
+        assert!(
+            cfg_res.is_err(),
+            "M-2: witness URL `{bad_url}` must be rejected at config load"
+        );
+        w_env.clear();
+    }
 }

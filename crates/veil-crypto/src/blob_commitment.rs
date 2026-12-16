@@ -202,26 +202,14 @@ pub fn encode_blob_freshness_commitment_transcript(
 ) -> Result<Vec<u8>, CryptoError> {
     validate_commitment_fields(commitment)?;
 
-    let capacity = BLOB_FRESHNESS_COMMITMENT_DOMAIN.len()
-        + 2
-        + 1
-        + 8
-        + commitment.workspace_id.len()
-        + 8
-        + commitment.resource_id.len()
-        + 4
-        + 8
-        + 8
-        + commitment.blob_id.len()
-        + 32
-        + 32
-        + 8
-        + 8
-        + commitment.signer_user_id.len()
-        + 8
-        + 8
-        + 8
-        + commitment.signer_device_id.len();
+    let capacity = BLOB_FRESHNESS_COMMITMENT_DOMAIN
+        .len()
+        .saturating_add(2 + 1 + 8 + 8 + 4 + 8 + 8 + 32 + 32 + 8 + 8 + 8 + 8 + 8)
+        .saturating_add(commitment.workspace_id.len())
+        .saturating_add(commitment.resource_id.len())
+        .saturating_add(commitment.blob_id.len())
+        .saturating_add(commitment.signer_user_id.len())
+        .saturating_add(commitment.signer_device_id.len());
     let mut out = Vec::with_capacity(capacity);
 
     out.extend_from_slice(BLOB_FRESHNESS_COMMITMENT_DOMAIN);

@@ -32,9 +32,12 @@ pub use audit_checkpoint::{
     AuditCheckpointAnchorError, AuditCheckpointAnchorReceipt, AuditCheckpointCoordinator,
     AuditCheckpointDto, AuditCheckpointFlushReport, AuditCheckpointRecord, AuditCheckpointSigner,
     AuditCheckpointSink, AuditCheckpointSnapshot, AuditCheckpointSnapshotResponse,
-    AuditRollbackDetected, CompositeAuditCheckpointSink, S3ObjectLockAuditCheckpointSink,
-    WitnessWebhookAuditCheckpointSink, build_audit_checkpoint_sink_from_config,
-    spawn_audit_checkpoint_worker, verify_audit_checkpoint_snapshot_against_anchor,
+    AuditRollbackDetected, CompositeAuditCheckpointSink,
+    DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT, DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+    MAX_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT, MAX_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+    S3ObjectLockAuditCheckpointSink, WitnessWebhookAuditCheckpointSink,
+    build_audit_checkpoint_sink_from_config, spawn_audit_checkpoint_worker,
+    verify_audit_checkpoint_snapshot_against_anchor,
 };
 pub use auth::{
     AccountRole, AccountStatus, AccountSummary, AuthService, CredentialRotationResult,

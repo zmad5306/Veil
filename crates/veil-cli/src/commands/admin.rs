@@ -457,6 +457,11 @@ pub fn verify_audit_checkpoint_snapshot_against_anchor(
             snapshot.head_seq
         )));
     }
+    if snapshot.has_more_entries || snapshot.has_more_checkpoints {
+        return Err(rollback_err(
+            "incomplete paginated audit checkpoint snapshot; fetch all pages before verifying",
+        ));
+    }
 
     let resp_vk = decode_verifying_key_b64(
         &snapshot.checkpoint_verifying_key_b64,
@@ -828,7 +833,29 @@ pub fn verify_audit_checkpoint_snapshot_against_anchor(
             }
         }
 
-        if !snapshot.chain_entries_segment.is_empty() {
+        if snapshot.chain_entries_segment.is_empty() {
+            match (&db_anchor_field, decoded_anchor_entry_hash) {
+                (Some(anchor), Some(_)) if anchor.head_seq == snapshot.head_seq => {}
+                (Some(anchor), _) if anchor.head_seq < snapshot.head_seq => {
+                    return Err(rollback_err(format!(
+                        "snapshot omitted chain_entries_segment between anchor_checkpoint head_seq {} and head_seq {}",
+                        anchor.head_seq, snapshot.head_seq
+                    )));
+                }
+                (Some(anchor), None) => {
+                    return Err(rollback_err(format!(
+                        "snapshot missing anchor_head_entry_hash_hex for anchor_checkpoint head_seq {}",
+                        anchor.head_seq
+                    )));
+                }
+                _ => {
+                    return Err(rollback_err(format!(
+                        "unanchored snapshot omitted chain_entries_segment without matching anchor_checkpoint at head_seq {}",
+                        snapshot.head_seq
+                    )));
+                }
+            }
+        } else {
             let first = &snapshot.chain_entries_segment[0];
             if first.seq < 1 {
                 return Err(rollback_err(format!(
@@ -849,9 +876,14 @@ pub fn verify_audit_checkpoint_snapshot_against_anchor(
                     ));
                 }
                 GENESIS_AUDIT_HASH
-            } else if let Some(ref anchor) = db_anchor_field
-                && anchor.head_seq.checked_add(1) == Some(first.seq)
-            {
+            } else if let Some(ref anchor) = db_anchor_field {
+                if anchor.head_seq.checked_add(1) != Some(first.seq) {
+                    return Err(rollback_err(format!(
+                        "audit chain segment starts at seq {}, expected anchor_checkpoint head_seq + 1 ({})",
+                        first.seq,
+                        anchor.head_seq.saturating_add(1)
+                    )));
+                }
                 anchor.head_entry_hash
             } else if let Some(hash) = decoded_anchor_entry_hash {
                 hash
@@ -1214,6 +1246,188 @@ async fn run_audit_checkpoint_command(
     res
 }
 
+/// Maximum pages fetched in a single `veil admin audit-checkpoint` invocation to prevent
+/// unbounded client memory/CPU exhaustion against a malicious server.
+const MAX_AUDIT_CHECKPOINT_PAGES: usize = 10_000;
+
+/// Paginates `GET /v1/admin/audit-log/checkpoint` across bounded chunks (`entries_limit` and
+/// `checkpoints_limit`) while enforcing verifying-key identity, monotonic `head_seq`, monotonic
+/// `latest_checkpoint`, and contiguous `entry_hash` / `checkpoint_hash` chaining across pages.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn fetch_paginated_audit_checkpoint_snapshot(
+    api: &crate::client::VeilApiClient,
+    access_token: &crate::secret::SecretText,
+    step_up_token: Option<&crate::secret::SecretText>,
+    initial_since_seq: Option<i64>,
+    anchor_checkpoint_id: Option<u64>,
+    initial_since_checkpoint_id: Option<u64>,
+    entries_limit: u32,
+    checkpoints_limit: u32,
+) -> Result<AuditCheckpointSnapshotResponseDto, CliError> {
+    let mut merged = api
+        .get_admin_audit_checkpoint_page(
+            access_token,
+            step_up_token,
+            initial_since_seq,
+            anchor_checkpoint_id,
+            initial_since_checkpoint_id,
+            Some(entries_limit),
+            Some(checkpoints_limit),
+        )
+        .await?;
+
+    let mut page_count: usize = 1;
+    while merged.has_more_entries || merged.has_more_checkpoints {
+        if page_count >= MAX_AUDIT_CHECKPOINT_PAGES {
+            return Err(rollback_err(format!(
+                "audit checkpoint pagination exceeded maximum allowed {MAX_AUDIT_CHECKPOINT_PAGES} pages"
+            )));
+        }
+        let prev_has_more_entries = merged.has_more_entries;
+        let prev_has_more_checkpoints = merged.has_more_checkpoints;
+
+        let next_since_seq = merged
+            .chain_entries_segment
+            .last()
+            .map(|e| e.seq)
+            .or(initial_since_seq);
+        let next_since_cp_id = merged
+            .checkpoints
+            .last()
+            .map(|cp| cp.checkpoint_id.saturating_add(1))
+            .or(initial_since_checkpoint_id);
+
+        if prev_has_more_entries && merged.chain_entries_segment.is_empty() {
+            return Err(rollback_err(
+                "server set has_more_entries=true on an empty chain_entries_segment page",
+            ));
+        }
+        if prev_has_more_checkpoints && merged.checkpoints.is_empty() {
+            return Err(rollback_err(
+                "server set has_more_checkpoints=true on an empty checkpoints page",
+            ));
+        }
+
+        let page = api
+            .get_admin_audit_checkpoint_page(
+                access_token,
+                step_up_token,
+                next_since_seq,
+                None,
+                next_since_cp_id,
+                Some(entries_limit),
+                Some(checkpoints_limit),
+            )
+            .await?;
+        page_count = page_count.saturating_add(1);
+
+        if page.checkpoint_verifying_key_b64 != merged.checkpoint_verifying_key_b64
+            || page.signer_key_id != merged.signer_key_id
+        {
+            return Err(rollback_err(
+                "audit checkpoint verifying key or signer_key_id changed across paginated pages",
+            ));
+        }
+        if page.head_seq < merged.head_seq {
+            return Err(rollback_err(format!(
+                "audit head_seq regressed across paginated pages ({} < {})",
+                page.head_seq, merged.head_seq
+            )));
+        }
+        merged.head_seq = page.head_seq;
+
+        match (&merged.latest_checkpoint, &page.latest_checkpoint) {
+            (Some(prev_latest), Some(next_latest)) => {
+                if next_latest.checkpoint_id < prev_latest.checkpoint_id {
+                    return Err(rollback_err(format!(
+                        "latest_checkpoint regressed across paginated pages ({} < {})",
+                        next_latest.checkpoint_id, prev_latest.checkpoint_id
+                    )));
+                }
+                if next_latest.checkpoint_id == prev_latest.checkpoint_id
+                    && next_latest != prev_latest
+                {
+                    return Err(rollback_err(format!(
+                        "latest_checkpoint equivocated at checkpoint_id {} across paginated pages",
+                        prev_latest.checkpoint_id
+                    )));
+                }
+                merged.latest_checkpoint = Some(next_latest.clone());
+            }
+            (Some(_), None) => {
+                return Err(rollback_err(
+                    "latest_checkpoint disappeared across paginated pages",
+                ));
+            }
+            (None, Some(next_latest)) => {
+                merged.latest_checkpoint = Some(next_latest.clone());
+            }
+            (None, None) => {}
+        }
+
+        if prev_has_more_entries && page.chain_entries_segment.is_empty() {
+            return Err(rollback_err(
+                "server indicated has_more_entries=true but returned empty subsequent page",
+            ));
+        }
+        if let (Some(last_prev), Some(first_next)) = (
+            merged.chain_entries_segment.last(),
+            page.chain_entries_segment.first(),
+        ) {
+            if last_prev.seq.checked_add(1) != Some(first_next.seq) {
+                return Err(rollback_err(format!(
+                    "discontinuous audit_log entry seq across paginated pages (expected {}, got {})",
+                    last_prev.seq.saturating_add(1),
+                    first_next.seq
+                )));
+            }
+            if !constant_time_eq_digest(&first_next.prev_hash, &last_prev.entry_hash) {
+                return Err(rollback_err(format!(
+                    "audit_log prev_hash continuity break across paginated pages at seq {}",
+                    first_next.seq
+                )));
+            }
+        }
+        merged
+            .chain_entries_segment
+            .extend(page.chain_entries_segment);
+
+        if prev_has_more_checkpoints && page.checkpoints.is_empty() {
+            return Err(rollback_err(
+                "server indicated has_more_checkpoints=true but returned empty subsequent page",
+            ));
+        }
+        if let (Some(last_cp), Some(first_next_cp)) =
+            (merged.checkpoints.last(), page.checkpoints.first())
+        {
+            if last_cp.checkpoint_id.checked_add(1) != Some(first_next_cp.checkpoint_id) {
+                return Err(rollback_err(format!(
+                    "discontinuous audit checkpoint_id across paginated pages (expected {}, got {})",
+                    last_cp.checkpoint_id.saturating_add(1),
+                    first_next_cp.checkpoint_id
+                )));
+            }
+            let last_hash = decode_hex_32(&last_cp.checkpoint_hash_hex, "checkpoint_hash_hex")?;
+            let next_prev_hash = decode_hex_32(
+                &first_next_cp.prev_checkpoint_hash_hex,
+                "prev_checkpoint_hash_hex",
+            )?;
+            if !constant_time_eq_digest(&next_prev_hash, &last_hash) {
+                return Err(rollback_err(format!(
+                    "audit checkpoint prev_checkpoint_hash continuity break across paginated pages at checkpoint_id {}",
+                    first_next_cp.checkpoint_id
+                )));
+            }
+        }
+        merged.checkpoints.extend(page.checkpoints);
+
+        merged.has_more_entries = page.has_more_entries;
+        merged.has_more_checkpoints = page.has_more_checkpoints;
+    }
+
+    Ok(merged)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn run_audit_checkpoint_command_inner(
     ctx: &mut CommandContext<'_>,
@@ -1346,16 +1560,17 @@ async fn run_audit_checkpoint_command_inner(
             }
         };
 
-    let snapshot = match ctx
-        .api
-        .get_admin_audit_checkpoint(
-            &session.access_token,
-            session.step_up_token.as_ref(),
-            since_seq,
-            anchor_checkpoint_id,
-            since_checkpoint_id,
-        )
-        .await
+    let snapshot = match fetch_paginated_audit_checkpoint_snapshot(
+        &ctx.api,
+        &session.access_token,
+        session.step_up_token.as_ref(),
+        since_seq,
+        anchor_checkpoint_id,
+        since_checkpoint_id,
+        1_000,
+        1_000,
+    )
+    .await
     {
         Ok(snap) => snap,
         Err(err) => {
@@ -1682,6 +1897,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn unanchored_genesis_snapshot_rejects_omitted_or_truncated_chain_and_checkpoints() {
         let sk = Ed25519SigningKey::generate(MemoryLockPolicy::NoLock).unwrap();
         let vk = sk.verifying_key().unwrap();
@@ -1755,8 +1971,10 @@ mod tests {
             latest_checkpoint: Some(cp2_dto.clone()),
             anchor_checkpoint: None,
             anchor_head_entry_hash_hex: None,
-            checkpoints: vec![cp1_dto, cp2_dto.clone()],
+            checkpoints: vec![cp1_dto.clone(), cp2_dto.clone()],
             chain_entries_segment: vec![e1, e2, e3.clone()],
+            has_more_entries: false,
+            has_more_checkpoints: false,
         };
         verify_audit_checkpoint_snapshot_against_anchor(&valid_genesis, &vk, None).unwrap();
 
@@ -1782,9 +2000,33 @@ mod tests {
         assert!(err.has_error_code(ERR_AUDIT_ROLLBACK_DETECTED));
 
         // 4. Non-genesis checkpoints starting at checkpoint_id > 1 -> REJECTED!
-        let mut non_genesis_cps = valid_genesis;
-        non_genesis_cps.checkpoints = vec![cp2_dto];
+        let mut non_genesis_cps = valid_genesis.clone();
+        non_genesis_cps.checkpoints = vec![cp2_dto.clone()];
         let err = verify_audit_checkpoint_snapshot_against_anchor(&non_genesis_cps, &vk, None)
+            .unwrap_err();
+        assert!(err.has_error_code(ERR_AUDIT_ROLLBACK_DETECTED));
+
+        // 5. H-1: Anchored snapshot with anchor.head_seq < snapshot.head_seq and EMPTY chain_entries_segment -> REJECTED!
+        let mut anchored_empty_seg = valid_genesis.clone();
+        anchored_empty_seg.anchor_checkpoint = Some(cp1_dto.clone());
+        anchored_empty_seg.anchor_head_entry_hash_hex = Some(hex::encode(cp1.head_entry_hash));
+        anchored_empty_seg.checkpoints = vec![cp2_dto];
+        anchored_empty_seg.chain_entries_segment.clear();
+        let err =
+            verify_audit_checkpoint_snapshot_against_anchor(&anchored_empty_seg, &vk, Some(&cp1))
+                .unwrap_err();
+        assert!(err.has_error_code(ERR_AUDIT_ROLLBACK_DETECTED));
+
+        // 6. H-2: Incomplete paginated snapshot (`has_more_entries` or `has_more_checkpoints`) -> REJECTED!
+        let mut incomplete_entries = valid_genesis.clone();
+        incomplete_entries.has_more_entries = true;
+        let err = verify_audit_checkpoint_snapshot_against_anchor(&incomplete_entries, &vk, None)
+            .unwrap_err();
+        assert!(err.has_error_code(ERR_AUDIT_ROLLBACK_DETECTED));
+
+        let mut incomplete_cps = valid_genesis;
+        incomplete_cps.has_more_checkpoints = true;
+        let err = verify_audit_checkpoint_snapshot_against_anchor(&incomplete_cps, &vk, None)
             .unwrap_err();
         assert!(err.has_error_code(ERR_AUDIT_ROLLBACK_DETECTED));
     }

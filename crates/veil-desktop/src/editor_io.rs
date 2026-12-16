@@ -26,8 +26,8 @@
 //!   nonces, wrap DEK for caller + surviving authorized collaborator devices, commit
 //!   new blob atomically (`IfNotExists`), submit `POST /v1/keys/rotate` (rolling back
 //!   and deleting the uncommitted new blob if server rotation fails), update the
-//!   encrypted [`WorkspaceManifest`] with `IfMatch` retry, and delete the superseded
-//!   old blob only after commit succeeds.
+//!   encrypted [`WorkspaceManifest`] via fresh-blob `IfNotExists` + atomic `POST .../commitment`
+//!   CAS retry, and delete the superseded old blob only after commit succeeds.
 //! - Close, document switch, workspace switch, session lock, logout, window close,
 //!   and application exit unconditionally scrub all plaintext buffers, close live OS
 //!   pipe handles, zeroize per-channel pipe tokens, staging buffers, and unwrapped keys
@@ -62,15 +62,16 @@ use veil_cli::{
     VerifiedWorkspaceAuthorityChain, WrappedKeyEnvelopeDto, build_signed_blob_commitment,
     ephemeral_retrieve_verified, fetch_and_verify_workspace_authority, sha256_bytes,
     verify_commit_resource_blob_response, verify_fetched_blob_commitment_sync,
-    verify_opened_manifest_commitment_sync, verify_recipient_devices_against_roster,
+    verify_key_rotate_response, verify_opened_manifest_commitment_sync,
+    verify_recipient_devices_against_roster,
 };
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
     CipherSuite, DEFAULT_CHUNK_SIZE, DocumentMetadata, EncryptedWorkspaceManifest,
     MemoryLockPolicy, OpaqueBlobName, PayloadKey, PurgeRegistry, Purgeable as _, SealedBlob,
-    SecretBuffer, SharedSecretHandle, WkekEpochCommitment, WorkspaceManifest, ZeroizingPlaintext,
-    decrypt_sealed_blob_metadata, generate_symmetric_key, resolve_workspace_key_version,
-    scrub_stack_frame, seal_blob_stream,
+    SecretBuffer, SharedSecretHandle, SignedBlobFreshnessCommitment, WkekEpochCommitment,
+    WorkspaceManifest, ZeroizingPlaintext, decrypt_sealed_blob_metadata, generate_symmetric_key,
+    resolve_workspace_key_version, scrub_stack_frame, seal_blob_stream,
 };
 use veil_sandbox::{
     DEFAULT_IPC_MAX_FRAME_BYTES, DEFAULT_IPC_QUEUE_DEPTH, IPC_FLAG_CONTROL, IPC_FLAG_END_OF_STREAM,
@@ -2302,6 +2303,7 @@ impl EditorIoService {
 
             let rotate_blob_commitment: Option<(
                 BlobFreshnessCommitmentInputDto,
+                SignedBlobFreshnessCommitment,
                 ResourceCommitmentPinV2,
             )> = if let Some(coords) = caller_coords {
                 let signer_user_id = save_ctx.session_handle.with_lock(|s| {
@@ -2336,7 +2338,7 @@ impl EditorIoService {
                     last_commitment_authority_seq: Some(signed.authority_seq),
                     last_key_version: Some(new_key_version),
                 };
-                Some((dto, pin))
+                Some((dto, signed, pin))
             } else {
                 if retrieved.has_any_blob_commitment_field()
                     || local_ws_for_rotate
@@ -2527,7 +2529,7 @@ impl EditorIoService {
                             Some(current_key_version),
                             &device_id,
                             wwd,
-                            rotate_blob_commitment.as_ref().map(|(dto, _)| dto),
+                            rotate_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                         )
                         .await
                 } else {
@@ -2544,7 +2546,7 @@ impl EditorIoService {
                             &rotated_envelopes,
                             rotated_effective_require_pq,
                             None,
-                            rotate_blob_commitment.as_ref().map(|(dto, _)| dto),
+                            rotate_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                         )
                         .await
                 };
@@ -2574,29 +2576,41 @@ impl EditorIoService {
                             "preserving staged rotated blob after ambiguous server rotation outcome"
                         );
                     }
-                    return Err(map_dpop_missing_to_vault_locked(err));
+                    return Err(match err {
+                        CliError::Server {
+                            status: 409,
+                            ref code,
+                            ref message,
+                            ..
+                        } if code == ERR_COMMITMENT_CONFLICT => {
+                            DesktopError::Conflict(message.clone())
+                        }
+                        other => map_dpop_missing_to_vault_locked(other),
+                    });
                 }
             };
-            if rotate_resp.current_blob_id != new_blob_name.as_str()
-                || rotate_resp.current_key_version != new_key_version
-            {
+            let expected_rotate_rev = rotate_blob_commitment
+                .as_ref()
+                .map_or(u64::from(new_key_version.max(1)), |(_, s, _)| s.revision);
+            if let Err(err) = verify_key_rotate_response(
+                &core_ws_id,
+                &resource_id,
+                &rotate_resp,
+                new_blob_name.as_str(),
+                new_key_version,
+                expected_rotate_rev,
+                &new_blob_sha256,
+                rotate_blob_commitment.as_ref().map(|(_, s, _)| s),
+            ) {
                 resolved_keypair.release_if_ephemeral();
                 if let Some(ref mctx) = manifest_ctx {
                     mctx.purge_now();
                 }
-                return Err(DesktopError::security_verification(
-                    ERR_BLOB_ROLLBACK_DETECTED,
-                    format!(
-                        "server key rotation response mismatch for `{resource_id}` (expected blob `{}` key_v{new_key_version}, got `{}` key_v{})",
-                        new_blob_name.as_str(),
-                        rotate_resp.current_blob_id,
-                        rotate_resp.current_key_version,
-                    ),
-                ));
+                return Err(DesktopError::from(err));
             }
             let committed_wk_version = rotate_resp.wk_version.or(target_wk_version);
 
-            if let Some((_, new_doc_pin)) = rotate_blob_commitment {
+            if let Some((_, _, new_doc_pin)) = rotate_blob_commitment {
                 if let Err(persist_err) = persist_resource_commitment_pin_blocking(
                     state.session_store(),
                     &core_ws_id,
@@ -2967,7 +2981,7 @@ impl EditorIoService {
                 return Err(err);
             }
 
-            let (commit_req, committed_auth_seq, target_doc_rev) = if let Some(coords) =
+            let (commit_req, signed_commitment, target_doc_rev) = if let Some(coords) =
                 caller_coords
             {
                 let signer_user_id = save_ctx.session_handle.with_lock(|s| {
@@ -3003,7 +3017,7 @@ impl EditorIoService {
                         expected_rev,
                         &signed,
                     ),
-                    Some(signed.authority_seq),
+                    Some(signed),
                     new_doc_rev,
                 )
             } else {
@@ -3135,10 +3149,10 @@ impl EditorIoService {
                 current_key_version,
                 target_doc_rev,
                 &new_blob_sha256,
-                committed_auth_seq,
+                signed_commitment.as_ref(),
             )
             .map_err(DesktopError::from)?;
-            if committed_auth_seq.is_some()
+            if signed_commitment.is_some()
                 && let Err(persist_err) = persist_resource_commitment_pin_blocking(
                     state.session_store(),
                     &core_ws_id,
@@ -4414,7 +4428,7 @@ where
             }
             Ok(s.user_id.clone())
         })?;
-        let (commit_req, committed_auth_seq) = build_manifest_commit_request_sync(
+        let (commit_req, signed_commitment) = build_manifest_commit_request_sync(
             &mctx.manifest_retrieved,
             mctx.signed_mode,
             &mctx.core_ws_id,
@@ -4489,7 +4503,7 @@ where
                     mctx.wk_version,
                     new_rev,
                     &new_sha256,
-                    committed_auth_seq,
+                    signed_commitment.as_ref(),
                 )
                 .map_err(DesktopError::from)?;
                 mctx.manifest_addr = new_manifest_addr;
@@ -6173,7 +6187,7 @@ where
             new_blob_name,
             new_sha256,
             commit_req,
-            committed_auth_seq,
+            signed_commitment,
         ) = {
             let fetched_outcome = verify_fetched_blob_commitment_sync(
                 core_ws_id,
@@ -6188,6 +6202,7 @@ where
                 prefetched_inputs.signer_roster_statements.as_deref(),
                 manifest_env.verified_head_commitment.as_ref(),
                 false,
+                state.require_blob_commitments(),
             )
             .map_err(DesktopError::from)?;
 
@@ -6255,7 +6270,7 @@ where
                 }
                 Ok(s.user_id.clone())
             })?;
-            let (commit_req, committed_auth_seq) = build_manifest_commit_request_sync(
+            let (commit_req, signed_commitment) = build_manifest_commit_request_sync(
                 &manifest_env.manifest_retrieved,
                 manifest_env.signed_mode,
                 core_ws_id,
@@ -6276,7 +6291,7 @@ where
                 new_blob_name,
                 new_sha256,
                 commit_req,
-                committed_auth_seq,
+                signed_commitment,
             )
         };
 
@@ -6357,7 +6372,7 @@ where
                     manifest_env.wk_version,
                     new_rev,
                     &new_sha256,
-                    committed_auth_seq,
+                    signed_commitment.as_ref(),
                 )
                 .map_err(DesktopError::from)?;
                 manifest_env.manifest_addr = new_manifest_addr;
@@ -6999,6 +7014,7 @@ async fn save_document_as_copy_boxed(
                 .as_deref(),
             manifest_env.verified_head_commitment.as_ref(),
             false,
+            state.require_blob_commitments(),
         )
         .map_err(DesktopError::from)?;
 
@@ -7773,6 +7789,7 @@ async fn reload_document_session_boxed(
             doc_prefetched_inputs.signer_roster_statements.as_deref(),
             None,
             false,
+            state.require_blob_commitments(),
         )
         .map_err(DesktopError::from)?;
 
@@ -7805,6 +7822,7 @@ async fn reload_document_session_boxed(
                         m_prefetched.signer_roster_statements.as_deref(),
                         m_env.verified_head_commitment.as_ref(),
                         false,
+                        state.require_blob_commitments(),
                     )
                     .map_err(DesktopError::from)?,
                 )
@@ -8615,6 +8633,7 @@ async fn force_overwrite_document_session_boxed(
             doc_prefetched_inputs.signer_roster_statements.as_deref(),
             None,
             false,
+            state.require_blob_commitments(),
         )
         .map_err(DesktopError::from)?;
 
@@ -8647,6 +8666,7 @@ async fn force_overwrite_document_session_boxed(
                         m_prefetched.signer_roster_statements.as_deref(),
                         m_env.verified_head_commitment.as_ref(),
                         false,
+                        state.require_blob_commitments(),
                     )
                     .map_err(DesktopError::from)?,
                 )
@@ -8920,7 +8940,7 @@ async fn force_overwrite_document_session_boxed(
         return Err(err);
     }
 
-    // Execute Branch A (Key Rotation) or Branch B (In-Place IfMatch) with ZERO DEK/WKEK across `.await`.
+    // Execute Branch A (Key Rotation) or Branch B (Fresh-Blob IfNotExists + Commitment CAS) with ZERO DEK/WKEK across `.await`.
     let (
         committed_blob_name,
         committed_blob_meta,
@@ -9158,6 +9178,7 @@ async fn force_overwrite_document_session_boxed(
         .await?;
         let rotate_blob_commitment: Option<(
             BlobFreshnessCommitmentInputDto,
+            SignedBlobFreshnessCommitment,
             ResourceCommitmentPinV2,
         )> = if let Some(coords) = caller_coords_a {
             let (_, expected_rev, new_doc_rev, prev_sha) =
@@ -9183,7 +9204,7 @@ async fn force_overwrite_document_session_boxed(
                 last_commitment_authority_seq: Some(signed.authority_seq),
                 last_key_version: Some(new_key_version),
             };
-            Some((dto, pin))
+            Some((dto, signed, pin))
         } else {
             if retrieved.has_any_blob_commitment_field()
                 || local_ws_for_ow_a
@@ -9252,7 +9273,7 @@ async fn force_overwrite_document_session_boxed(
                         Some(remote_key_version),
                         &device_id,
                         wwd,
-                        rotate_blob_commitment.as_ref().map(|(dto, _)| dto),
+                        rotate_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                     )
                     .await
             } else {
@@ -9269,7 +9290,7 @@ async fn force_overwrite_document_session_boxed(
                         &rotated_envelopes,
                         overwrite_require_pq,
                         None,
-                        rotate_blob_commitment.as_ref().map(|(dto, _)| dto),
+                        rotate_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                     )
                     .await
             };
@@ -9313,21 +9334,22 @@ async fn force_overwrite_document_session_boxed(
             }
         };
 
-        if rotate_resp.current_blob_id != new_blob_name.as_str()
-            || rotate_resp.current_key_version != new_key_version
-        {
-            return Err(DesktopError::security_verification(
-                ERR_BLOB_ROLLBACK_DETECTED,
-                format!(
-                    "server key rotation response mismatch for `{resource_id}` (expected blob `{}` key_v{new_key_version}, got `{}` key_v{})",
-                    new_blob_name.as_str(),
-                    rotate_resp.current_blob_id,
-                    rotate_resp.current_key_version,
-                ),
-            ));
-        }
+        let expected_rotate_rev = rotate_blob_commitment
+            .as_ref()
+            .map_or(u64::from(new_key_version.max(1)), |(_, s, _)| s.revision);
+        let _verified_rotate_pin = verify_key_rotate_response(
+            &core_ws_id,
+            &resource_id,
+            &rotate_resp,
+            new_blob_name.as_str(),
+            new_key_version,
+            expected_rotate_rev,
+            &new_blob_sha256,
+            rotate_blob_commitment.as_ref().map(|(_, s, _)| s),
+        )
+        .map_err(DesktopError::from)?;
 
-        if let Some((_, new_doc_pin)) = rotate_blob_commitment
+        if let Some((_, _, new_doc_pin)) = rotate_blob_commitment
             && let Err(persist_err) = persist_resource_commitment_pin_blocking(
                 state.session_store(),
                 &core_ws_id,
@@ -9585,7 +9607,7 @@ async fn force_overwrite_document_session_boxed(
         )
         .await?;
 
-        let (commit_req, committed_auth_seq, target_doc_rev) = if let Some(coords) = caller_coords_b
+        let (commit_req, signed_commitment, target_doc_rev) = if let Some(coords) = caller_coords_b
         {
             let (expected_sha_hex, expected_rev, new_doc_rev, prev_sha) =
                 compute_next_doc_commitment_transition(&retrieved, remote_key_version)?;
@@ -9611,7 +9633,7 @@ async fn force_overwrite_document_session_boxed(
                     expected_rev,
                     &signed,
                 ),
-                Some(signed.authority_seq),
+                Some(signed),
                 new_doc_rev,
             )
         } else {
@@ -9730,10 +9752,10 @@ async fn force_overwrite_document_session_boxed(
             remote_key_version,
             target_doc_rev,
             &new_blob_sha256,
-            committed_auth_seq,
+            signed_commitment.as_ref(),
         )
         .map_err(DesktopError::from)?;
-        if committed_auth_seq.is_some()
+        if signed_commitment.is_some()
             && let Err(persist_err) = persist_resource_commitment_pin_blocking(
                 state.session_store(),
                 &core_ws_id,

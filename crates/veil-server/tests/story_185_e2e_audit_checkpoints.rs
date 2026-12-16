@@ -1143,7 +1143,13 @@ async fn t1_f16_02_phase_a_triggers_on_high_severity_event_and_interval_secs() {
     let (_admin, _dev) = provision_actor(&srv, "admin_hi", "AdminPass123!@#", true).await;
     let snap1 = srv
         .audit
-        .read_audit_checkpoint_snapshot(None, None, None)
+        .read_audit_checkpoint_snapshot(
+            None,
+            None,
+            None,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+        )
         .await
         .unwrap();
     let ckpt1 = snap1
@@ -1227,7 +1233,13 @@ async fn t1_f16_03_phase_b_outbox_anchors_to_s3_worm_with_if_none_match_object_l
     );
     let snap = srv
         .audit
-        .read_audit_checkpoint_snapshot(None, None, None)
+        .read_audit_checkpoint_snapshot(
+            None,
+            None,
+            None,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+        )
         .await
         .unwrap();
     let latest = snap.latest_checkpoint.unwrap();
@@ -1286,7 +1298,13 @@ async fn t1_f16_04_phase_b_outbox_anchors_to_witness_webhook_and_persists_receip
 
     let snap = srv
         .audit
-        .read_audit_checkpoint_snapshot(None, None, None)
+        .read_audit_checkpoint_snapshot(
+            None,
+            None,
+            None,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+        )
         .await
         .unwrap();
     let latest = snap.latest_checkpoint.unwrap();
@@ -1353,7 +1371,13 @@ async fn t2_f16_01_empty_audit_log_checkpoint_trigger_no_ops_cleanly() {
     assert!(res.is_none());
     let snap = srv
         .audit
-        .read_audit_checkpoint_snapshot(None, None, None)
+        .read_audit_checkpoint_snapshot(
+            None,
+            None,
+            None,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+        )
         .await
         .unwrap();
     assert!(snap.latest_checkpoint.is_none());
@@ -1697,7 +1721,13 @@ async fn t1_f17_04_admin_get_audit_checkpoint_with_since_seq_and_anchor_params()
     // Capture checkpoint 1 (already created at bootstrap), then add events and capture 2 & 3
     let snap_init = srv
         .audit
-        .read_audit_checkpoint_snapshot(None, None, None)
+        .read_audit_checkpoint_snapshot(
+            None,
+            None,
+            None,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+        )
         .await
         .unwrap();
     let c1 = snap_init.latest_checkpoint.unwrap();

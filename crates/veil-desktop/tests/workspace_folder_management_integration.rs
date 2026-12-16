@@ -690,6 +690,7 @@ impl Story181Harness {
                     keystore_memory_lock_policy: MemoryLockPolicy::BestEffort,
                     pinned_capability_key_fingerprint: None,
                     kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                    require_blob_commitments: false,
                 },
                 self.cli_clock(),
             )
@@ -3598,6 +3599,7 @@ async fn workspace_keys_and_devices_enforce_vault_step_up_continuity_display_pro
                 keystore_memory_lock_policy: MemoryLockPolicy::Required,
                 pinned_capability_key_fingerprint: None,
                 kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                require_blob_commitments: false,
             },
             harness.cli_clock(),
         )
@@ -4434,6 +4436,7 @@ async fn story_183_iter2_self_revocation_races_and_device_directory_user_id_isol
                 keystore_memory_lock_policy: MemoryLockPolicy::Required,
                 pinned_capability_key_fingerprint: None,
                 kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                require_blob_commitments: false,
             },
             harness.cli_clock(),
         )

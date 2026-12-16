@@ -913,6 +913,7 @@ impl Story4Harness {
                     keystore_memory_lock_policy: MemoryLockPolicy::BestEffort,
                     pinned_capability_key_fingerprint: None,
                     kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                    require_blob_commitments: false,
                 },
                 self.cli_clock(),
             )
@@ -3243,4 +3244,131 @@ async fn t10_legacy_uncommitted_rev_gt_1_manifest_opens_and_backfills_cleanly() 
             .folders
             .contains(&"/BackfilledFolder".to_owned())
     );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn round1_m9_promote_leaf_step_e4_failure_recovers_cleanly_on_retry_and_h6_require_commitments()
+ {
+    let h = Story4Harness::start().await;
+    let alice = h
+        .create_signed_actor("alice_r1_m9", "dev_alice_r1_m9")
+        .await;
+    let ws_id = h
+        .create_signed_workspace(&alice, "Story4 Round1 M9 WS")
+        .await;
+    let (state, spy, _lok, sid) = h.open_desktop_session(&alice).await;
+
+    // 1. Create a leaf wiki page `/Guide.md`.
+    let leaf = wiki_create_page_inner(
+        &state,
+        CreateWikiPageRequest {
+            workspace_id: ws_id.clone(),
+            virtual_path: "/Guide.md".to_owned(),
+            initial_content: SecretText::new("# Guide\nOriginal leaf body\n".to_owned()),
+            passphrase: None,
+            device_id: Some(alice.device_id.clone()),
+            expected_session_id: Some(sid),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // 2. Inject a single transient 503 failure strictly on Step E4 (manifest `/commitment` CAS)
+    //    AFTER Step E2 (subpage create) and Step E3 (parent `/commitment` CAS) have BOTH committed!
+    let fail_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_clone = Arc::clone(&fail_once);
+    h.set_interceptor(move |method, path| {
+        if method == "POST"
+            && path.ends_with(&format!("/{WORKSPACE_MANIFEST_RESOURCE_ID}/commitment"))
+            && fail_clone.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Some((
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({
+                    "error": {
+                        "code": "SERVICE_UNAVAILABLE",
+                        "message": "simulated transient Step E4 manifest commit failure"
+                    }
+                }),
+            ));
+        }
+        None
+    });
+
+    let first_err = wiki_create_subpage_inner(
+        &state,
+        CreateWikiSubpageRequest {
+            workspace_id: ws_id.clone(),
+            parent_virtual_path: "/Guide.md".to_owned(),
+            subpage_title: "Part 1".to_owned(),
+            initial_content: SecretText::new("# Part 1\nSubpage body\n".to_owned()),
+            passphrase: None,
+            device_id: Some(alice.device_id.clone()),
+            expected_session_id: Some(sid),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .expect_err("Step E4 injected 503 must fail the first promotion attempt");
+    h.clear_interceptor();
+    let _ = first_err;
+
+    // 3. M-9: Retry `wiki_create_subpage_inner` on `/Guide.md`!
+    //    Even though Step E3 already advanced `parent_resource_id.current_blob_id` on veil-server
+    //    ahead of `manifest.entries["/Guide.md"]`, retry MUST reconcile cleanly (ZERO permanent wedge),
+    //    verify the live committed parent blob, and complete promotion into `/Guide/Readme.md` + `/Guide/Part 1.md`!
+    spy.reset();
+    let promoted = wiki_create_subpage_inner(
+        &state,
+        CreateWikiSubpageRequest {
+            workspace_id: ws_id.clone(),
+            parent_virtual_path: "/Guide.md".to_owned(),
+            subpage_title: "Part 1".to_owned(),
+            initial_content: SecretText::new("# Part 1\nRetried subpage body\n".to_owned()),
+            passphrase: None,
+            device_id: Some(alice.device_id.clone()),
+            expected_session_id: Some(sid),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .expect(
+        "M-9: retrying leaf promotion after Step E4 failure MUST reconcile cleanly and succeed",
+    );
+    assert_eq!(promoted.promoted_from.as_deref(), Some("/Guide.md"));
+    assert_eq!(promoted.promoted_to.as_deref(), Some("/Guide/Readme.md"));
+    assert_eq!(
+        promoted.promoted_resource_id.as_deref(),
+        Some(leaf.resource_id.as_str())
+    );
+    assert_eq!(spy.if_match_count(), 0);
+
+    // 4. H-6: Verify `DesktopRuntimeConfig` parses `VEIL_REQUIRE_BLOB_COMMITMENTS=true` cleanly
+    //    and rejects invalid boolean values fail-closed!
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_true = veil_desktop::DesktopRuntimeConfig::from_env_lookup(
+        |k| match k {
+            "VEIL_REQUIRE_BLOB_COMMITMENTS" => Some("true".to_owned()),
+            _ => None,
+        },
+        tmp.path().join("cfg1"),
+    )
+    .unwrap();
+    assert!(cfg_true.require_blob_commitments);
+    let cfg_bad = veil_desktop::DesktopRuntimeConfig::from_env_lookup(
+        |k| match k {
+            "VEIL_REQUIRE_BLOB_COMMITMENTS" => Some("maybe".to_owned()),
+            _ => None,
+        },
+        tmp.path().join("cfg2"),
+    );
+    assert!(cfg_bad.is_err());
 }

@@ -168,6 +168,12 @@ pub fn constant_time_eq_digest(expected: &[u8; 32], candidate: &[u8; 32]) -> boo
     bool::from(expected.ct_eq(candidate))
 }
 
+/// Compares two arbitrary byte slices in constant time via [`subtle::ConstantTimeEq`].
+#[must_use]
+pub fn constant_time_eq_bytes(expected: &[u8], candidate: &[u8]) -> bool {
+    bool::from(expected.ct_eq(candidate))
+}
+
 // ---------------------------------------------------------------------------
 // Identity SAS (ADR-005 §3.1.4)
 // ---------------------------------------------------------------------------

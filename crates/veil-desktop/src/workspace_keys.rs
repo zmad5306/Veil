@@ -36,24 +36,25 @@ use veil_cli::envelope_codec::{
 use veil_cli::{
     BlobFreshnessCommitmentInputDto, CallerCommitmentSignerCoords, CapabilityAccessMode, CliError,
     DeviceKeyDto, DeviceRosterStatementInputDto, DirectoryDeviceView, ERR_DEVICE_ROSTER_UNVERIFIED,
-    ERR_MANIFEST_ROLLBACK_DETECTED, ERR_PQ_HYBRID_KEM_REQUIRED, ERR_SIGNED_AUTHORITY_REQUIRED,
-    ERR_WORKSPACE_AUTHORITY_INVALID, EpochVerificationMode, IdentityPinStore, LocalSession,
-    MAX_DEVICE_KEY_PAGES, ResourceCommitmentPinV2, RootKeystore, SecretText,
-    VerifiedRecipientDevice, VerifiedWorkspaceAuthorityChain, WkekEpochCommitmentInputDto,
-    WorkspaceStateStore, build_signed_blob_commitment, ephemeral_retrieve_verified,
-    persist_resource_commitment_pin, prefetch_and_verify_workspace_epoch_metadata, sha256_bytes,
-    update_authority_pin_fields, update_wkek_pin_fields, verify_and_unwrap_prefetched_epoch,
-    verify_directory_devices_against_roster, verify_recipient_devices_against_roster,
+    ERR_PQ_HYBRID_KEM_REQUIRED, ERR_SIGNED_AUTHORITY_REQUIRED, ERR_WORKSPACE_AUTHORITY_INVALID,
+    EpochVerificationMode, IdentityPinStore, LocalSession, MAX_DEVICE_KEY_PAGES,
+    ResourceCommitmentPinV2, RootKeystore, SecretText, VerifiedRecipientDevice,
+    VerifiedWorkspaceAuthorityChain, WkekEpochCommitmentInputDto, WorkspaceStateStore,
+    build_signed_blob_commitment, ephemeral_retrieve_verified, persist_resource_commitment_pin,
+    prefetch_and_verify_workspace_epoch_metadata, sha256_bytes, update_authority_pin_fields,
+    update_wkek_pin_fields, verify_and_unwrap_prefetched_epoch,
+    verify_directory_devices_against_roster, verify_key_rotate_response,
+    verify_recipient_devices_against_roster,
 };
 use veil_core::{DeviceId, DeviceKeyAlgorithm, ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
     EncryptedWorkspaceManifest, OpaqueBlobName, PayloadKey, PurgeRegistry, Purgeable as _,
-    RosterDeviceStatus, RosterKemAlgorithm, SharedSecretHandle, UnsignedDeviceRosterStatement,
-    UnsignedWkekEpochCommitment, WkekEpochCommitment, WkekRecipientDevice, WkekWrapPosture,
-    WorkspaceAuthorityRole, WrappedWorkspaceKeyLink, compute_recipient_devices_hash,
-    compute_wkek_key_commitment, generate_symmetric_key, hash_wkek_epoch_commitment,
-    scrub_stack_frame, sign_device_roster_statement, validate_recipient_devices_for_posture,
-    verify_device_roster_transition,
+    RosterDeviceStatus, RosterKemAlgorithm, SharedSecretHandle, SignedBlobFreshnessCommitment,
+    UnsignedDeviceRosterStatement, UnsignedWkekEpochCommitment, WkekEpochCommitment,
+    WkekRecipientDevice, WkekWrapPosture, WorkspaceAuthorityRole, WrappedWorkspaceKeyLink,
+    compute_recipient_devices_hash, compute_wkek_key_commitment, generate_symmetric_key,
+    hash_wkek_epoch_commitment, scrub_stack_frame, sign_device_roster_statement,
+    validate_recipient_devices_for_posture, verify_device_roster_transition,
 };
 use veil_storage::{BlobAddress, BlobId, BlobStream, StorageError, WriteCondition};
 
@@ -614,10 +615,14 @@ pub async fn rotate_workspace_wkek_inner(
         res
     };
     continuity.verify(state)?;
-    let prefetched = prefetched_res.map_err(|err| match err {
-        veil_cli::VerificationGateError::Cli(cli_err) => map_dpop_missing_to_vault_locked(cli_err),
-        other => DesktopError::from(other),
-    })?;
+    let prefetched = prefetched_res
+        .map_err(|err| match err {
+            veil_cli::VerificationGateError::Cli(cli_err) => {
+                map_dpop_missing_to_vault_locked(cli_err)
+            }
+            other => DesktopError::from(other),
+        })?
+        .with_require_blob_commitments(state.require_blob_commitments());
 
     // Early synchronous Phase 2 preflight when stale revoked-signer is unconfirmed:
     // proves HKDF + `key_chain` back to `local_highest_wk_version` BEFORE prompting confirmation
@@ -1198,9 +1203,9 @@ pub async fn rotate_workspace_wkek_inner(
     scrub_stack_frame();
 
     // Sign ADR-005 §3.5.1 BlobFreshnessCommitment for the rotated manifest blob (Owner/Admin).
-    let (blob_commitment_input_opt, signed_blob_comm_auth_seq): (
+    let (blob_commitment_input_opt, signed_blob_comm_opt): (
         Option<BlobFreshnessCommitmentInputDto>,
-        Option<u64>,
+        Option<SignedBlobFreshnessCommitment>,
     ) = if signed_authority_active {
         let latest_auth = verified_authority.latest().ok_or_else(|| {
             DesktopError::security_verification(
@@ -1238,7 +1243,7 @@ pub async fn rotate_workspace_wkek_inner(
                 &signed_blob_comm,
                 old_manifest_expected_revision,
             )),
-            Some(signed_blob_comm.authority_seq),
+            Some(signed_blob_comm),
         )
     } else {
         (None, None)
@@ -1393,26 +1398,18 @@ pub async fn rotate_workspace_wkek_inner(
     // Verify session & display continuity (step-up TTL is no longer needed post-commit).
     continuity.verify_session_and_display(state)?;
 
-    if rotate_resp.current_blob_id != new_manifest_blob_name.as_str()
-        || rotate_resp.current_key_version != new_wk_version
-    {
-        return Err(DesktopError::security_verification(
-            ERR_MANIFEST_ROLLBACK_DETECTED,
-            format!(
-                "server WKEK rotation response mismatch for `{core_ws_id}` (expected blob `{}` wk_v{new_wk_version}, got `{}` wk_v{})",
-                new_manifest_blob_name.as_str(),
-                rotate_resp.current_blob_id,
-                rotate_resp.current_key_version,
-            ),
-        ));
-    }
-
-    let new_manifest_commitment_pin = Some(ResourceCommitmentPinV2 {
-        highest_revision: new_manifest_revision,
-        last_blob_sha256_hex: hex::encode(new_manifest_sha256),
-        last_commitment_authority_seq: signed_blob_comm_auth_seq,
-        last_key_version: Some(rotate_resp.current_key_version),
-    });
+    let verified_manifest_pin = verify_key_rotate_response(
+        &core_ws_id,
+        &manifest_res_id,
+        &rotate_resp,
+        new_manifest_blob_name.as_str(),
+        new_wk_version,
+        new_manifest_revision,
+        &new_manifest_sha256,
+        signed_blob_comm_opt.as_ref(),
+    )
+    .map_err(DesktopError::from)?;
+    let new_manifest_commitment_pin = Some(verified_manifest_pin);
 
     // Phase 3b (`spawn_blocking`): Post-commit local v2 pin persistence (authority + WKEK + manifest commitment).
     best_effort_update_workspace_state_v2(

@@ -98,17 +98,24 @@ test("All 4 Story 4 canonical error codes map to plain-language, jargon-free Vei
   }
 
   for (const fallbackCode of ["BLOB_COMMITMENT_REQUIRED", "BLOB_COMMITMENT_INVALID"]) {
-    const formatted = formatIpcError({
+    const err = {
       code: fallbackCode,
       status: fallbackCode === "BLOB_COMMITMENT_REQUIRED" ? 409 : 400,
       message: "raw blob_id sha256 manifest commitment",
-    });
+    };
+    const formatted = formatIpcError(err);
     assert.equal(
       FORBIDDEN_CRYPTO_OR_PATH_JARGON.test(formatted),
       false,
       `Defensive fallback for ${fallbackCode} must remain jargon-free: ${formatted}`,
     );
     assert.ok(formatted.includes("Veil"));
+    const keyRefreshFormatted = formatFriendlyKeyRefreshError(err);
+    assert.equal(
+      keyRefreshFormatted,
+      formatted,
+      `formatFriendlyKeyRefreshError must handle ${fallbackCode} explicitly before generic 409/fallback`,
+    );
   }
 });
 

@@ -40,6 +40,7 @@ use crate::audit::{
 };
 use crate::config::{
     AuditCheckpointS3Config, AuditCheckpointWitnessConfig, ServerConfig, is_loopback_url_host,
+    sanitize_url_without_query_or_fragment,
 };
 use crate::error::ServerError;
 use crate::secret::SecretString;
@@ -54,6 +55,18 @@ pub const AUDIT_ANCHOR_CONFLICT_CODE: &str = "AUDIT_ANCHOR_CONFLICT";
 
 /// Machine-readable HTTP `503` code emitted when fail-closed external anchoring grace window expires.
 pub const AUDIT_ANCHORING_UNAVAILABLE_CODE: &str = "AUDIT_ANCHORING_UNAVAILABLE";
+
+/// Default maximum `audit_log` entries returned per `GET /v1/admin/audit-log/checkpoint` page.
+pub const DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT: u32 = 1_000;
+
+/// Hard maximum `audit_log` entries returned per `GET /v1/admin/audit-log/checkpoint` page.
+pub const MAX_AUDIT_CHECKPOINT_ENTRIES_LIMIT: u32 = 5_000;
+
+/// Default maximum `audit_log_checkpoints` rows returned per `GET /v1/admin/audit-log/checkpoint` page.
+pub const DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT: u32 = 1_000;
+
+/// Hard maximum `audit_log_checkpoints` rows returned per `GET /v1/admin/audit-log/checkpoint` page.
+pub const MAX_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT: u32 = 5_000;
 
 const SIGV4_ALGORITHM: &str = "AWS4-HMAC-SHA256";
 const SIGV4_SERVICE: &str = "s3";
@@ -271,6 +284,10 @@ pub struct AuditCheckpointSnapshot {
     pub checkpoints: Vec<AuditCheckpointRecord>,
     /// Ordered audit entries strictly after `since_seq` (`seq > since_seq ORDER BY seq ASC`).
     pub chain_entries_segment: Vec<AuditLogEntry>,
+    /// Whether additional `audit_log` entries exist beyond this page.
+    pub has_more_entries: bool,
+    /// Whether additional `audit_log_checkpoints` rows exist beyond this page.
+    pub has_more_checkpoints: bool,
     /// Boundary `audit_log.entry_hash` at `seq == since_seq` when `0 < since_seq <= head_seq`,
     /// used by the HTTP handler to execute [`verify_audit_chain_segment`].
     pub segment_boundary_prev_hash: Option<[u8; 32]>,
@@ -298,6 +315,12 @@ pub struct AuditCheckpointSnapshotResponse {
     pub checkpoints: Vec<AuditCheckpointDto>,
     /// Ordered audit entries strictly after `since_seq` (`seq > since_seq ORDER BY seq ASC`).
     pub chain_entries_segment: Vec<AuditLogEntry>,
+    /// Whether additional `audit_log` entries exist beyond this page.
+    #[serde(default)]
+    pub has_more_entries: bool,
+    /// Whether additional `audit_log_checkpoints` rows exist beyond this page.
+    #[serde(default)]
+    pub has_more_checkpoints: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -567,13 +590,14 @@ impl S3ObjectLockAuditCheckpointSink {
         }
 
         let resp = req.send().await.map_err(|err| {
+            let safe_err = err.without_url();
             tracing::warn!(
                 checkpoint_id = expected.checkpoint_id,
-                error = %err,
+                error = %safe_err,
                 "transient transport error fetching pre-existing S3 audit checkpoint after 412 Precondition Failed"
             );
             AuditCheckpointAnchorError::Unavailable(format!(
-                "failed to retrieve existing S3 object after 412 for checkpoint {}: {err}",
+                "failed to retrieve existing S3 object after 412 for checkpoint {}: {safe_err}",
                 expected.checkpoint_id
             ))
         })?;
@@ -702,10 +726,12 @@ impl AuditCheckpointSink for S3ObjectLockAuditCheckpointSink {
         let checksum_sha256_b64 = BASE64_STANDARD.encode(body_sha256);
 
         let object_key = Self::object_key(checkpoint.checkpoint_id);
+        let force_path_style =
+            resolve_s3_force_path_style(&self.endpoint_url, self.config.force_path_style);
         let target = build_s3_request_target(
             &self.endpoint_url,
             &self.config.bucket,
-            true,
+            force_path_style,
             Some(&object_key),
             &[],
         )?;
@@ -756,8 +782,9 @@ impl AuditCheckpointSink for S3ObjectLockAuditCheckpointSink {
         }
 
         let resp = req.send().await.map_err(|err| {
+            let safe_err = err.without_url();
             AuditCheckpointAnchorError::Unavailable(format!(
-                "S3 PUT failed for checkpoint {}: {err}",
+                "S3 PUT failed for checkpoint {}: {safe_err}",
                 checkpoint.checkpoint_id
             ))
         })?;
@@ -792,9 +819,21 @@ impl AuditCheckpointSink for S3ObjectLockAuditCheckpointSink {
     }
 }
 
+fn resolve_s3_force_path_style(endpoint_url: &reqwest::Url, configured: Option<bool>) -> bool {
+    if let Some(explicit) = configured {
+        return explicit;
+    }
+    let is_aws_host = endpoint_url.host_str().is_some_and(|host| {
+        let lower = host.to_ascii_lowercase();
+        lower == "amazonaws.com" || lower.ends_with(".amazonaws.com")
+    });
+    !is_aws_host
+}
+
 /// Transparency witness HTTP webhook sink for external audit checkpoint anchoring.
 pub struct WitnessWebhookAuditCheckpointSink {
     config: AuditCheckpointWitnessConfig,
+    sanitized_anchor_uri: String,
     client: reqwest::Client,
 }
 
@@ -809,11 +848,25 @@ impl fmt::Debug for WitnessWebhookAuditCheckpointSink {
 impl WitnessWebhookAuditCheckpointSink {
     /// Constructs a validated transparency witness webhook sink with redirects disabled.
     pub fn new(config: AuditCheckpointWitnessConfig) -> Result<Self, ServerError> {
-        let parsed = reqwest::Url::parse(&config.url).map_err(|err| {
-            ServerError::Internal(format!(
-                "invalid witness audit checkpoint webhook URL: {err}"
-            ))
+        let parsed = reqwest::Url::parse(&config.url).map_err(|_| {
+            ServerError::Internal("invalid witness audit checkpoint webhook URL".to_owned())
         })?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(ServerError::Internal(
+                "witness webhook URL must not contain embedded userinfo credentials".to_owned(),
+            ));
+        }
+        if parsed.query().is_some() {
+            return Err(ServerError::Internal(
+                "witness webhook URL must not contain query parameters; use VEIL_AUDIT_CHECKPOINT_WITNESS_BEARER_TOKEN for authentication"
+                    .to_owned(),
+            ));
+        }
+        if parsed.fragment().is_some() {
+            return Err(ServerError::Internal(
+                "witness webhook URL must not contain a URL fragment".to_owned(),
+            ));
+        }
         let is_https = match parsed.scheme() {
             "https" => true,
             "http" if is_loopback_url_host(&parsed) => false,
@@ -824,6 +877,7 @@ impl WitnessWebhookAuditCheckpointSink {
                 ));
             }
         };
+        let sanitized_anchor_uri = sanitize_url_without_query_or_fragment(&config.url);
         let client = reqwest::Client::builder()
             .connect_timeout(SINK_CONNECT_TIMEOUT)
             .timeout(SINK_REQUEST_TIMEOUT)
@@ -831,12 +885,17 @@ impl WitnessWebhookAuditCheckpointSink {
             .https_only(is_https)
             .build()
             .map_err(|err| {
+                let safe_err = err.without_url();
                 ServerError::Internal(format!(
-                    "failed to build witness audit checkpoint HTTP client: {err}"
+                    "failed to build witness audit checkpoint HTTP client: {safe_err}"
                 ))
             })?;
 
-        Ok(Self { config, client })
+        Ok(Self {
+            config,
+            sanitized_anchor_uri,
+            client,
+        })
     }
 }
 
@@ -870,8 +929,9 @@ impl AuditCheckpointSink for WitnessWebhookAuditCheckpointSink {
         }
 
         let resp = req.send().await.map_err(|err| {
+            let safe_err = err.without_url();
             AuditCheckpointAnchorError::Unavailable(format!(
-                "witness webhook POST failed for checkpoint {}: {err}",
+                "witness webhook POST failed for checkpoint {}: {safe_err}",
                 checkpoint.checkpoint_id
             ))
         })?;
@@ -895,7 +955,7 @@ impl AuditCheckpointSink for WitnessWebhookAuditCheckpointSink {
         };
 
         Ok(AuditCheckpointAnchorReceipt {
-            external_anchor_uri: self.config.url.clone(),
+            external_anchor_uri: self.sanitized_anchor_uri.clone(),
             external_anchor_receipt: receipt,
         })
     }
@@ -929,13 +989,22 @@ impl AuditCheckpointSink for CompositeAuditCheckpointSink {
             uris.push(receipt.external_anchor_uri);
             receipts.push(receipt.external_anchor_receipt);
         }
+        let combined_uri = if uris.len() == 1 {
+            uris.into_iter().next().unwrap_or_default()
+        } else {
+            serde_json::to_string(&uris).map_err(|err| {
+                AuditCheckpointAnchorError::Serialization(format!(
+                    "failed to combine composite audit anchor URIs: {err}"
+                ))
+            })?
+        };
         let combined_receipt = serde_json::to_string(&receipts).map_err(|err| {
             AuditCheckpointAnchorError::Serialization(format!(
                 "failed to combine composite audit anchor receipts: {err}"
             ))
         })?;
         Ok(AuditCheckpointAnchorReceipt {
-            external_anchor_uri: uris.join(","),
+            external_anchor_uri: combined_uri,
             external_anchor_receipt: combined_receipt,
         })
     }
@@ -1133,9 +1202,28 @@ impl AuditCheckpointCoordinator {
         for record in pending {
             report.attempted += 1;
             let signed = record.to_signed_audit_checkpoint();
+
+            // [M-1] Fail closed BEFORE uploading to immutable WORM / witness sinks:
+            // a compromised DB writer must never be able to poison a 365-day S3 Object Lock slot
+            // with a tampered or forged checkpoint row.
+            let computed_hash_matches = signed
+                .compute_hash()
+                .is_ok_and(|computed| bool::from(computed.ct_eq(&signed.checkpoint_hash)));
+            let sig_valid = computed_hash_matches
+                && verify_audit_checkpoint(&signed, self.signer.verifying_key()).is_ok();
+            if !sig_valid {
+                tracing::error!(
+                    code = AUDIT_ANCHOR_CONFLICT_CODE,
+                    checkpoint_id = record.checkpoint_id,
+                    "refusing to upload tampered/unverified DB audit checkpoint to external sink"
+                );
+                report.conflicts += 1;
+                break;
+            }
+
             match sink.anchor_checkpoint(&signed).await {
                 Ok(receipt) => {
-                    let _ = self
+                    let newly_marked = self
                         .audit_store
                         .mark_checkpoint_anchored(
                             record.checkpoint_id,
@@ -1143,7 +1231,9 @@ impl AuditCheckpointCoordinator {
                             &receipt.external_anchor_receipt,
                         )
                         .await?;
-                    report.anchored += 1;
+                    if newly_marked {
+                        report.anchored += 1;
+                    }
                 }
                 Err(AuditCheckpointAnchorError::Conflict { code, message }) => {
                     tracing::error!(
@@ -1153,6 +1243,7 @@ impl AuditCheckpointCoordinator {
                         "critical audit checkpoint anchor conflict; refusing to mark checkpoint anchored"
                     );
                     report.conflicts += 1;
+                    break;
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -1386,6 +1477,11 @@ pub fn verify_audit_checkpoint_snapshot_against_anchor(
             "negative head_seq {} in audit checkpoint snapshot",
             snapshot.head_seq
         )));
+    }
+    if snapshot.has_more_entries || snapshot.has_more_checkpoints {
+        return Err(AuditRollbackDetected::new(
+            "incomplete paginated audit checkpoint snapshot; fetch all pages before verifying",
+        ));
     }
 
     // Verify snapshot verifying key matches the caller's trusted verifying key in constant time.
@@ -1735,79 +1831,143 @@ pub fn verify_audit_checkpoint_snapshot_against_anchor(
                 snapshot.chain_entries_segment.len()
             )));
         }
-    } else if let Some(first_entry) = snapshot.chain_entries_segment.first() {
-        // Audit log sequence numbers are strictly 1-based (`seq >= 1`).
-        if first_entry.seq <= 0 {
-            return Err(AuditRollbackDetected::new(format!(
-                "chain_entries_segment starts at non-positive seq {}",
-                first_entry.seq
-            )));
-        }
-        // Without an external anchor, still verify internal consistency of the returned segment.
-        let expected_prev_hash = if first_entry.seq == 1 {
-            if anchor_signed.is_none() && decoded_anchor_hash.is_some() {
-                return Err(AuditRollbackDetected::new(
-                    "unexpected anchor_head_entry_hash_hex when chain_entries_segment starts at genesis seq 1 without anchor_checkpoint",
-                ));
-            }
-            GENESIS_AUDIT_HASH
-        } else if let Some(anchor) = &anchor_signed {
-            if anchor.head_seq.checked_add(1) == Some(first_entry.seq) {
-                anchor.head_entry_hash
-            } else {
-                first_entry.prev_hash
-            }
-        } else if let Some(anchor_hash) = decoded_anchor_hash {
-            anchor_hash
-        } else {
-            first_entry.prev_hash
-        };
-        verify_audit_chain_segment(
-            &snapshot.chain_entries_segment,
-            first_entry.seq,
-            expected_prev_hash,
-        )
-        .map_err(|violation| {
-            AuditRollbackDetected::new(format!(
-                "audit chain segment failed verification: {violation}"
-            ))
-        })?;
-        let last_entry = snapshot.chain_entries_segment.last().ok_or_else(|| {
-            AuditRollbackDetected::new("non-empty chain_entries_segment missing final entry")
-        })?;
-        if last_entry.seq != snapshot.head_seq {
-            return Err(AuditRollbackDetected::new(format!(
-                "chain_entries_segment ends at seq {}, expected head_seq {}",
-                last_entry.seq, snapshot.head_seq
-            )));
-        }
-        for cp in verified_checkpoints
-            .iter()
-            .chain(latest_signed.iter())
-            .chain(anchor_signed.iter())
-        {
-            if cp.head_seq > snapshot.head_seq {
+    } else {
+        // Unanchored (`external_anchor == None`) with `head_seq > 0`.
+        let is_full_genesis_snapshot = anchor_signed.is_none() && decoded_anchor_hash.is_none();
+        if is_full_genesis_snapshot {
+            if snapshot.chain_entries_segment.is_empty() {
                 return Err(AuditRollbackDetected::new(format!(
-                    "checkpoint {} head_seq {} exceeds snapshot head_seq {}",
-                    cp.checkpoint_id, cp.head_seq, snapshot.head_seq
+                    "unanchored snapshot omitted chain_entries_segment while head_seq is {}",
+                    snapshot.head_seq
                 )));
             }
-            if cp.head_seq >= first_entry.seq && cp.head_seq <= last_entry.seq {
-                let matching_entry = snapshot
-                    .chain_entries_segment
-                    .iter()
-                    .find(|e| e.seq == cp.head_seq)
-                    .ok_or_else(|| {
-                        AuditRollbackDetected::new(format!(
-                            "checkpoint {} references head_seq {} missing from verified chain segment",
-                            cp.checkpoint_id, cp.head_seq
-                        ))
-                    })?;
-                if !bool::from(matching_entry.entry_hash.ct_eq(&cp.head_entry_hash)) {
+            if let Some(ref latest) = latest_signed {
+                let Some(first_cp) = verified_checkpoints.first() else {
                     return Err(AuditRollbackDetected::new(format!(
-                        "checkpoint {} head_entry_hash mismatches audit_log seq {}",
-                        cp.checkpoint_id, cp.head_seq
+                        "unanchored snapshot omitted checkpoints while latest_checkpoint is {}",
+                        latest.checkpoint_id
                     )));
+                };
+                if first_cp.checkpoint_id != 1 {
+                    return Err(AuditRollbackDetected::new(format!(
+                        "unanchored snapshot checkpoints must start at genesis checkpoint_id 1, got {}",
+                        first_cp.checkpoint_id
+                    )));
+                }
+            }
+        }
+
+        if snapshot.chain_entries_segment.is_empty() {
+            // An empty chain_entries_segment with head_seq > 0 is valid ONLY when an explicit
+            // verified anchor_checkpoint proves we are already caught up at snapshot.head_seq
+            // (with matching anchor_head_entry_hash_hex).
+            match (&anchor_signed, decoded_anchor_hash) {
+                (Some(anchor), Some(_)) if anchor.head_seq == snapshot.head_seq => {}
+                (Some(anchor), _) if anchor.head_seq < snapshot.head_seq => {
+                    return Err(AuditRollbackDetected::new(format!(
+                        "snapshot omitted chain_entries_segment between anchor_checkpoint head_seq {} and head_seq {}",
+                        anchor.head_seq, snapshot.head_seq
+                    )));
+                }
+                (Some(anchor), None) => {
+                    return Err(AuditRollbackDetected::new(format!(
+                        "snapshot missing anchor_head_entry_hash_hex for anchor_checkpoint head_seq {}",
+                        anchor.head_seq
+                    )));
+                }
+                _ => {
+                    return Err(AuditRollbackDetected::new(format!(
+                        "unanchored snapshot omitted chain_entries_segment without matching anchor_checkpoint at head_seq {}",
+                        snapshot.head_seq
+                    )));
+                }
+            }
+        } else {
+            let first_entry = &snapshot.chain_entries_segment[0];
+            // Audit log sequence numbers are strictly 1-based (`seq >= 1`).
+            if first_entry.seq <= 0 {
+                return Err(AuditRollbackDetected::new(format!(
+                    "chain_entries_segment starts at non-positive seq {}",
+                    first_entry.seq
+                )));
+            }
+            if is_full_genesis_snapshot && first_entry.seq != 1 {
+                return Err(AuditRollbackDetected::new(format!(
+                    "unanchored genesis audit chain segment must start at seq 1, got {}",
+                    first_entry.seq
+                )));
+            }
+            let expected_prev_hash = if first_entry.seq == 1 {
+                if anchor_signed.is_none() && decoded_anchor_hash.is_some() {
+                    return Err(AuditRollbackDetected::new(
+                        "unexpected anchor_head_entry_hash_hex when chain_entries_segment starts at genesis seq 1 without anchor_checkpoint",
+                    ));
+                }
+                GENESIS_AUDIT_HASH
+            } else if let Some(anchor) = &anchor_signed {
+                if anchor.head_seq.checked_add(1) != Some(first_entry.seq) {
+                    return Err(AuditRollbackDetected::new(format!(
+                        "chain_entries_segment starts at seq {}, expected anchor_checkpoint head_seq + 1 ({})",
+                        first_entry.seq,
+                        anchor.head_seq.saturating_add(1)
+                    )));
+                }
+                anchor.head_entry_hash
+            } else if let Some(anchor_hash) = decoded_anchor_hash {
+                anchor_hash
+            } else {
+                return Err(AuditRollbackDetected::new(format!(
+                    "audit chain segment starts at seq {} > 1 without anchor_checkpoint or anchor_head_entry_hash_hex",
+                    first_entry.seq
+                )));
+            };
+            verify_audit_chain_segment(
+                &snapshot.chain_entries_segment,
+                first_entry.seq,
+                expected_prev_hash,
+            )
+            .map_err(|violation| {
+                AuditRollbackDetected::new(format!(
+                    "audit chain segment failed verification: {violation}"
+                ))
+            })?;
+            let last_entry = snapshot.chain_entries_segment.last().ok_or_else(|| {
+                AuditRollbackDetected::new("non-empty chain_entries_segment missing final entry")
+            })?;
+            if last_entry.seq != snapshot.head_seq {
+                return Err(AuditRollbackDetected::new(format!(
+                    "chain_entries_segment ends at seq {}, expected head_seq {}",
+                    last_entry.seq, snapshot.head_seq
+                )));
+            }
+            for cp in verified_checkpoints
+                .iter()
+                .chain(latest_signed.iter())
+                .chain(anchor_signed.iter())
+            {
+                if cp.head_seq > snapshot.head_seq {
+                    return Err(AuditRollbackDetected::new(format!(
+                        "checkpoint {} head_seq {} exceeds snapshot head_seq {}",
+                        cp.checkpoint_id, cp.head_seq, snapshot.head_seq
+                    )));
+                }
+                if cp.head_seq >= first_entry.seq && cp.head_seq <= last_entry.seq {
+                    let matching_entry = snapshot
+                        .chain_entries_segment
+                        .iter()
+                        .find(|e| e.seq == cp.head_seq)
+                        .ok_or_else(|| {
+                            AuditRollbackDetected::new(format!(
+                                "checkpoint {} references head_seq {} missing from verified chain segment",
+                                cp.checkpoint_id, cp.head_seq
+                            ))
+                        })?;
+                    if !bool::from(matching_entry.entry_hash.ct_eq(&cp.head_entry_hash)) {
+                        return Err(AuditRollbackDetected::new(format!(
+                            "checkpoint {} head_entry_hash mismatches audit_log seq {}",
+                            cp.checkpoint_id, cp.head_seq
+                        )));
+                    }
                 }
             }
         }
@@ -2150,7 +2310,8 @@ async fn read_bounded_response_bytes(
     }
     let mut out = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|err| {
-        BoundedReadError::Transport(format!("failed reading response body: {err}"))
+        let safe_err = err.without_url();
+        BoundedReadError::Transport(format!("failed reading response body: {safe_err}"))
     })? {
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err(BoundedReadError::TooLarge(format!(
@@ -2251,5 +2412,15 @@ mod tests {
         let mut with_pq_short = with_pq_a.clone();
         with_pq_short.pq_signature = Some(vec![0xAA, 0xBB]);
         assert!(!checkpoints_equal_ct(&with_pq_a, &with_pq_short));
+    }
+
+    #[test]
+    fn resolve_s3_force_path_style_defaults_and_overrides() {
+        let aws_url = reqwest::Url::parse("https://s3.us-east-1.amazonaws.com").unwrap();
+        let minio_url = reqwest::Url::parse("http://127.0.0.1:9000").unwrap();
+        assert!(!resolve_s3_force_path_style(&aws_url, None));
+        assert!(resolve_s3_force_path_style(&aws_url, Some(true)));
+        assert!(resolve_s3_force_path_style(&minio_url, None));
+        assert!(!resolve_s3_force_path_style(&minio_url, Some(false)));
     }
 }

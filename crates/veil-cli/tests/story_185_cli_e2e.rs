@@ -2483,6 +2483,7 @@ async fn t1_f13_01_to_05_centralized_commitment_verification_happy_paths() {
         Some(&authority),
         None,
         false,
+        false,
         h.clock.now(),
     )
     .await
@@ -2526,6 +2527,7 @@ async fn t1_f13_01_to_05_centralized_commitment_verification_happy_paths() {
         &ret_man,
         Some(&authority),
         None,
+        false,
         false,
         h.clock.now(),
     )
@@ -2588,6 +2590,7 @@ async fn t1_f13_01_to_05_centralized_commitment_verification_happy_paths() {
         &ret2,
         Some(&authority),
         None,
+        false,
         false,
         h.clock.now(),
     )
@@ -2659,6 +2662,7 @@ async fn t1_f13_01_to_05_centralized_commitment_verification_happy_paths() {
         Some(&authority),
         Some(&roster_stmts),
         None,
+        false,
         false,
     )
     .unwrap();
@@ -2768,6 +2772,7 @@ async fn t2_f13_01_to_06_centralized_commitment_verification_boundaries_and_down
         Some(&roster_stmts),
         None,
         false,
+        false,
     )
     .unwrap_err();
     assert!(
@@ -2788,6 +2793,7 @@ async fn t2_f13_01_to_06_centralized_commitment_verification_boundaries_and_down
         Some(&authority),
         Some(&roster_stmts),
         None,
+        false,
         false,
     )
     .unwrap_err();
@@ -2816,6 +2822,7 @@ async fn t2_f13_01_to_06_centralized_commitment_verification_boundaries_and_down
         Some(&roster_stmts),
         None,
         false,
+        false,
     )
     .unwrap_err();
     assert!(
@@ -2842,6 +2849,7 @@ async fn t2_f13_01_to_06_centralized_commitment_verification_boundaries_and_down
         Some(&authority),
         Some(&roster_stmts),
         None,
+        false,
         false,
     )
     .unwrap_err();
@@ -2870,6 +2878,7 @@ async fn t2_f13_01_to_06_centralized_commitment_verification_boundaries_and_down
         Some(&roster_stmts),
         None,
         false,
+        false,
     )
     .unwrap_err();
     assert!(
@@ -2893,6 +2902,7 @@ async fn t2_f13_01_to_06_centralized_commitment_verification_boundaries_and_down
         Some(&authority),
         Some(&roster_stmts),
         None,
+        false,
         false,
     )
     .unwrap_err();
@@ -2978,6 +2988,7 @@ async fn t2_f13_01_to_06_centralized_commitment_verification_boundaries_and_down
         Some(&authority),
         Some(&roster_stmts),
         None,
+        false,
         false,
     )
     .unwrap_err();
@@ -3089,6 +3100,7 @@ async fn t1_f14_01_02_05_and_t2_f14_05_cli_read_sites_verification_gate_and_wkek
         &reg,
         None,
         EpochVerificationMode::ReadOnlyUnwrap,
+        false,
         false,
         h.clock.now(),
         MemoryLockPolicy::NoLock,
@@ -3369,7 +3381,13 @@ async fn t2_f18_01_to_06_cli_audit_checkpoint_rollback_tamper_and_symlink_bounda
     // verification and prove the exact target security guards fire (never vacuous signature errors).
     let full_audit_snap = h
         .audit
-        .read_audit_checkpoint_snapshot(None, None, Some(1))
+        .read_audit_checkpoint_snapshot(
+            None,
+            None,
+            Some(1),
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+            veil_server::DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+        )
         .await
         .unwrap();
     let cp1_rec = full_audit_snap
@@ -4276,6 +4294,7 @@ async fn t3_05_cli_colluding_server_editor_manifest_kv_bump_forgery_rejected() {
         Some(&ed_stmts),
         None,
         false,
+        false,
     )
     .unwrap_err();
     assert!(
@@ -4302,6 +4321,7 @@ async fn t3_05_cli_colluding_server_editor_manifest_kv_bump_forgery_rejected() {
         Some(&ed_stmts),
         None,
         true,
+        false,
     )
     .unwrap_err();
     assert!(
@@ -4347,6 +4367,7 @@ async fn t3_05_cli_colluding_server_editor_manifest_kv_bump_forgery_rejected() {
         Some(&authority),
         Some(&ed_stmts),
         None,
+        false,
         false,
     )
     .expect("same-key_version manifest update signed by Editor MUST pass");

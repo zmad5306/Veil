@@ -25,16 +25,17 @@ use veil_cli::{
     extract_and_cross_check_blob_commitment, fetch_and_verify_workspace_authority,
     persist_resource_commitment_pin, persist_verified_epoch_pins,
     prefetch_and_verify_workspace_epoch_metadata, prefetch_commitment_verification_inputs,
-    verify_and_unwrap_prefetched_epoch, verify_fetched_blob_commitment_sync,
-    verify_opened_manifest_commitment_sync, verify_recipient_devices_against_roster,
+    update_authority_pin_fields, verify_and_unwrap_prefetched_epoch,
+    verify_fetched_blob_commitment_sync, verify_opened_manifest_commitment_sync,
+    verify_recipient_devices_against_roster,
 };
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
     DeviceRosterStatement, Ed25519VerifyingKey, EncryptedWorkspaceManifest, MemoryLockPolicy,
-    PurgeRegistry, Purgeable as _, RosterDeviceStatus, SharedSecretHandle, SigningAlgorithm,
-    WkekEpochCommitment, WorkspaceAuthorityRole, WorkspaceManifest, constant_time_eq_digest,
-    resolve_workspace_key_version, scrub_stack_frame, verify_device_roster_chain,
-    verify_wkek_epoch_commitment,
+    PurgeRegistry, Purgeable as _, RosterDeviceStatus, SharedSecretHandle,
+    SignedBlobFreshnessCommitment, SigningAlgorithm, WkekEpochCommitment, WorkspaceAuthorityRole,
+    WorkspaceManifest, constant_time_eq_digest, resolve_workspace_key_version, scrub_stack_frame,
+    verify_device_roster_chain, verify_wkek_epoch_commitment,
 };
 use veil_storage::{BlobAddress, StorageBackend};
 
@@ -928,10 +929,14 @@ where
         res
     };
     check_continuity()?;
-    let prefetched = prefetched_res.map_err(|err| match err {
-        veil_cli::VerificationGateError::Cli(cli_err) => map_dpop_missing_to_vault_locked(cli_err),
-        other => DesktopError::from(other),
-    })?;
+    let prefetched = prefetched_res
+        .map_err(|err| match err {
+            veil_cli::VerificationGateError::Cli(cli_err) => {
+                map_dpop_missing_to_vault_locked(cli_err)
+            }
+            other => DesktopError::from(other),
+        })?
+        .with_require_blob_commitments(state.require_blob_commitments());
 
     if keypair_handle.is_purged() {
         return Err(DesktopError::SessionLocked(
@@ -1161,12 +1166,14 @@ where
             res
         };
         check_continuity()?;
-        let prefetched = prefetched_res.map_err(|err| match err {
-            veil_cli::VerificationGateError::Cli(cli_err) => {
-                map_dpop_missing_to_vault_locked(cli_err)
-            }
-            other => DesktopError::from(other),
-        })?;
+        let prefetched = prefetched_res
+            .map_err(|err| match err {
+                veil_cli::VerificationGateError::Cli(cli_err) => {
+                    map_dpop_missing_to_vault_locked(cli_err)
+                }
+                other => DesktopError::from(other),
+            })?
+            .with_require_blob_commitments(state.require_blob_commitments());
 
         if keypair_handle.is_purged() {
             return Err(DesktopError::SessionLocked(
@@ -1417,7 +1424,7 @@ pub(crate) async fn verify_fetched_blob_commitment_desktop<C>(
     existing_authority: Option<&VerifiedWorkspaceAuthorityChain>,
     verified_wkek_commitment: Option<&WkekEpochCommitment>,
     require_owner_or_admin_for_manifest_kv_bump: bool,
-    check_continuity: C,
+    mut check_continuity: C,
 ) -> Result<
     (
         VerifiedBlobCommitmentOutcome,
@@ -1435,7 +1442,7 @@ where
         core_ws_id,
         retrieved,
         existing_authority,
-        check_continuity,
+        &mut check_continuity,
     )
     .await?;
 
@@ -1459,8 +1466,35 @@ where
         prefetched.signer_roster_statements.as_deref(),
         verified_wkek_commitment,
         require_owner_or_admin_for_manifest_kv_bump,
+        state.require_blob_commitments(),
     )
     .map_err(DesktopError::from)?;
+
+    // M-5: Atomically persist verified workspace authority pins so future reads on this device
+    // detect genesis/authority downgrade or split-view attacks even if no manifest open ran yet.
+    if let Some(chain) = prefetched.authority_chain
+        && !chain.statements.is_empty()
+    {
+        check_continuity()?;
+        let store = state.session_store().clone();
+        let ws_id = core_ws_id.clone();
+        let now = state.now();
+        let persist_res = tokio::task::spawn_blocking(move || {
+            let ws_store = WorkspaceStateStore::from_session_store(&store);
+            ws_store
+                .update_security_pin(&ws_id, None, now, |sec| {
+                    update_authority_pin_fields(sec, &chain);
+                    Ok(())
+                })
+                .map_err(|err| sanitize_local_store_error(err, "workspace security pin"))
+        })
+        .await
+        .map_err(|_| {
+            DesktopError::Runtime("failed to persist workspace authority pin".to_owned())
+        })?;
+        check_continuity()?;
+        persist_res?;
+    }
 
     Ok((outcome, local_pin.cloned()))
 }
@@ -1573,9 +1607,20 @@ where
         Ok(s.user_id.clone())
     })?;
     let caller_uid = UserId::new(&caller_uid_str)?;
-    let caller_auth_rpk = authority_chain
+    let Some(caller_auth_rpk) = authority_chain
         .member_root_pk(caller_uid.as_str())
-        .map_err(DesktopError::from)?;
+        .map_err(DesktopError::from)?
+    else {
+        return Err(DesktopError::security_verification(
+            ERR_WORKSPACE_AUTHORITY_INVALID,
+            format!(
+                "authenticated user `{}` is not a member of verified WorkspaceAuthorityStatement[{}] for workspace `{}`",
+                caller_uid.as_str(),
+                latest_auth.authority_seq,
+                core_ws_id.as_str()
+            ),
+        ));
+    };
 
     check_continuity()?;
     let own_devices_res = {
@@ -1599,6 +1644,8 @@ where
     let store = state.session_store().clone();
     let base_url = dpop_api.base_url().to_owned();
     let dev_id = device_id.clone();
+    let ws_id_for_pin = core_ws_id.clone();
+    let auth_chain_for_pin = authority_chain.clone();
     check_continuity()?;
     let roster_res = tokio::task::spawn_blocking(move || {
         let own_views: Vec<DirectoryDeviceView<'_>> = own_devices
@@ -1613,7 +1660,7 @@ where
             own_devices.root_identity.as_ref(),
             own_devices.roster_statement.as_ref(),
             &own_devices.roster_statements,
-            caller_auth_rpk.as_ref(),
+            Some(&caller_auth_rpk),
             &mut identity_pins,
             Some((&store, &dev_id)),
             false,
@@ -1626,6 +1673,13 @@ where
                 .save_snapshot(&identity_pins)
                 .map_err(|err| sanitize_local_store_error(err, "identity pin store"))?;
         }
+        let ws_store = WorkspaceStateStore::from_session_store(&store);
+        ws_store
+            .update_security_pin(&ws_id_for_pin, None, now, |sec| {
+                update_authority_pin_fields(sec, &auth_chain_for_pin);
+                Ok(())
+            })
+            .map_err(|err| sanitize_local_store_error(err, "workspace security pin"))?;
         Ok::<_, DesktopError>(caller_roster_head)
     })
     .await
@@ -1921,7 +1975,13 @@ pub(crate) fn build_manifest_commit_request_sync(
     device_id: &DeviceId,
     keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
     caller_coords: Option<CallerCommitmentSignerCoords>,
-) -> Result<(CommitResourceBlobRequestDto, Option<u64>), DesktopError> {
+) -> Result<
+    (
+        CommitResourceBlobRequestDto,
+        Option<SignedBlobFreshnessCommitment>,
+    ),
+    DesktopError,
+> {
     if signed_mode {
         let coords = caller_coords.ok_or_else(|| {
             DesktopError::Config(
@@ -1964,7 +2024,7 @@ pub(crate) fn build_manifest_commit_request_sync(
             expected_rev,
             &signed,
         );
-        Ok((req, Some(signed.authority_seq)))
+        Ok((req, Some(signed)))
     } else {
         if manifest_retrieved.has_any_blob_commitment_field() {
             return Err(DesktopError::security_verification(

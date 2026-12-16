@@ -49,7 +49,9 @@ use veil_core::{
 use crate::audit::{AuditLogEntry, GENESIS_AUDIT_HASH, NewAuditEvent, verify_audit_chain_segment};
 use crate::audit_checkpoint::{
     AUDIT_ROLLBACK_DETECTED_CODE, AuditCheckpointCoordinator, AuditCheckpointSink,
-    AuditCheckpointSnapshotResponse,
+    AuditCheckpointSnapshotResponse, DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+    DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT, MAX_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+    MAX_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
 };
 use crate::auth::{
     AccountRole, AccountStatus, AccountSummary, AuthService, CredentialRotationResult,
@@ -3028,8 +3030,13 @@ struct AuditCheckpointQuery {
     anchor_checkpoint_id: Option<u64>,
     #[serde(default)]
     since_checkpoint_id: Option<u64>,
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    checkpoints_limit: Option<u32>,
 }
 
+#[allow(clippy::too_many_lines)]
 async fn admin_get_audit_checkpoint_handler(
     State(state): State<AppState>,
     verified_pop: Option<Extension<VerifiedDevicePop>>,
@@ -3069,12 +3076,37 @@ async fn admin_get_audit_checkpoint_handler(
         });
     }
 
+    let entries_limit = match query.limit {
+        None => DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+        Some(v) if (1..=MAX_AUDIT_CHECKPOINT_ENTRIES_LIMIT).contains(&v) => v,
+        Some(_) => {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_QUERY_PARAM",
+                message: format!("limit must be within 1..={MAX_AUDIT_CHECKPOINT_ENTRIES_LIMIT}"),
+            });
+        }
+    };
+    let checkpoints_limit = match query.checkpoints_limit {
+        None => DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT,
+        Some(v) if (1..=MAX_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT).contains(&v) => v,
+        Some(_) => {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_QUERY_PARAM",
+                message: format!(
+                    "checkpoints_limit must be within 1..={MAX_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT}"
+                ),
+            });
+        }
+    };
+
     let snapshot = state
         .audit_store
         .read_audit_checkpoint_snapshot(
             query.since_seq,
             query.anchor_checkpoint_id,
             query.since_checkpoint_id,
+            entries_limit,
+            checkpoints_limit,
         )
         .await?;
 
@@ -3128,6 +3160,8 @@ async fn admin_get_audit_checkpoint_handler(
             .map(crate::audit_checkpoint::AuditCheckpointRecord::to_dto)
             .collect(),
         chain_entries_segment: snapshot.chain_entries_segment,
+        has_more_entries: snapshot.has_more_entries,
+        has_more_checkpoints: snapshot.has_more_checkpoints,
     }))
 }
 
@@ -6170,6 +6204,15 @@ async fn commit_resource_blob_handler(
     Path((raw_workspace_id, raw_resource_id)): Path<(String, String)>,
     Json(payload): Json<CommitResourceBlobRequest>,
 ) -> Result<Json<CommitResourceBlobResponse>, ServerError> {
+    // [H-3] ADR-005 §3.5.2 & §3.6: unconditionally require an active per-request Ed25519 DPoP
+    // proof on `/commitment` (for both signed and rolling-compat unsigned CAS calls), ensuring
+    // ABAC device-posture Deny rules always see `Some(&pop.device)` and audit logs record the
+    // authenticated actor device.
+    let pop = verified_pop.ok_or(ServerError::DpopProofMissing)?.0;
+    if pop.device.status != DeviceKeyStatus::Active {
+        return Err(ServerError::DpopDeviceRevoked);
+    }
+
     let has_any_commitment = payload.new_blob_sha256_hex.is_some()
         || payload.new_revision.is_some()
         || payload.commitment_signature_algorithm.is_some()
@@ -6179,37 +6222,16 @@ async fn commit_resource_blob_handler(
         || payload.commitment_signature_b64.is_some()
         || payload.commitment_pq_signature_b64.is_some();
 
-    let pop_opt: Option<VerifiedDevicePop> = if has_any_commitment {
-        // ADR-005 §3.5.2: mandatory per-request Ed25519 DPoP proof (unconditional even while
-        // VEIL_REQUIRE_DEVICE_POP=false) binding the commitment signer strictly to the active caller device.
-        let pop = verified_pop.ok_or(ServerError::DpopProofMissing)?.0;
-        if pop.device.status != DeviceKeyStatus::Active {
-            return Err(ServerError::DpopDeviceRevoked);
-        }
-        Some(pop)
-    } else {
-        // Rolling-compatibility unsigned legacy CAS mode (strictly gated by 5 conditions):
-        // Condition 1 & 2: both require_blob_commitments and require_signed_rosters MUST be false.
-        if state.config.require_blob_commitments || state.config.require_signed_rosters {
-            return Err(ServerError::Conflict {
-                code: "BLOB_COMMITMENT_REQUIRED",
-                message: "signed BlobFreshnessCommitment is required for resource blob updates"
-                    .to_owned(),
-            });
-        }
-        if let Some(Extension(pop)) = verified_pop {
-            if pop.device.status != DeviceKeyStatus::Active {
-                return Err(ServerError::DpopDeviceRevoked);
-            }
-            Some(pop)
-        } else {
-            if state.config.require_device_pop {
-                return Err(ServerError::DpopProofMissing);
-            }
-            None
-        }
-    };
-    let pop_device = pop_opt.as_ref().map(|p| &p.device);
+    if !has_any_commitment
+        && (state.config.require_blob_commitments || state.config.require_signed_rosters)
+    {
+        return Err(ServerError::Conflict {
+            code: "BLOB_COMMITMENT_REQUIRED",
+            message: "signed BlobFreshnessCommitment is required for resource blob updates"
+                .to_owned(),
+        });
+    }
+    let pop_device = Some(&pop.device);
 
     let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
@@ -6372,6 +6394,7 @@ async fn commit_resource_blob_handler(
                 expected_blob_id,
                 expected_key_version: payload.expected_key_version,
                 new_blob_id,
+                enforce_stale_wkek: state.config.enforce_stale_wkek_on_revocation,
                 now,
             })
             .await?;
@@ -6393,7 +6416,7 @@ async fn commit_resource_blob_handler(
                         "client_ip": client_ip.map(|ip| ip.to_string()),
                     }),
                 )
-                .with_device(pop_opt.map(|p| p.device.device_id))
+                .with_device(Some(pop.device.device_id))
                 .with_workspace(Some(workspace_id))
                 .with_resource(Some(resource_id)),
             )
@@ -6419,7 +6442,6 @@ async fn commit_resource_blob_handler(
         }));
     }
 
-    let pop = pop_opt.ok_or(ServerError::DpopProofMissing)?;
     let expected_blob_sha256 = payload
         .expected_blob_sha256_hex
         .as_deref()
@@ -6534,6 +6556,7 @@ async fn commit_resource_blob_handler(
             signature_algorithm,
             signature,
             pq_signature,
+            enforce_stale_wkek: state.config.enforce_stale_wkek_on_revocation,
             now,
         })
         .await?;

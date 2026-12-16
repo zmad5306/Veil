@@ -120,6 +120,10 @@ pub struct CommandContext<'a> {
     pub storage: CliStorageConfig,
     /// Optional explicit SHA-256 fingerprint pin for the server's Ed25519 capability verifying key.
     pub pinned_capability_key_fingerprint: Option<String>,
+    /// Phase-3 client-side enforcement: when `true` (`--require-blob-commitments` or
+    /// `VEIL_REQUIRE_BLOB_COMMITMENTS=true`), fail closed on any uncommitted blob/manifest read
+    /// even for resources not yet locally pinned.
+    pub require_blob_commitments: bool,
     /// When `true`, emit machine-readable JSON to `stdout`.
     pub json: bool,
     /// Argon2id parameters used to seal newly generated local device keystores.
@@ -147,6 +151,7 @@ impl fmt::Debug for CommandContext<'_> {
                 "pinned_capability_key_fingerprint",
                 &self.pinned_capability_key_fingerprint,
             )
+            .field("require_blob_commitments", &self.require_blob_commitments)
             .field("json", &self.json)
             .field("kdf_params", &self.kdf_params)
             .field("input", &self.input)

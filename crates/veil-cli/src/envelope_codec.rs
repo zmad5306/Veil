@@ -840,6 +840,7 @@ pub async fn unwrap_document_dek_dual_mode(
     retrieved: &KeyEnvelopeAccessResponseDto,
     keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
     pre_unlocked_wkek: Option<&PreUnlockedWorkspaceKey>,
+    require_blob_commitments: bool,
     now: DateTime<Utc>,
     policy: MemoryLockPolicy,
 ) -> Result<UnwrappedDocumentDek, CliError> {
@@ -857,99 +858,53 @@ pub async fn unwrap_document_dek_dual_mode(
             )));
         }
 
-        let mut owned_wkek_handle: Option<SharedSecretHandle<SecretBuffer>> = None;
-        let mut owned_manifest_handle: Option<SharedSecretHandle<veil_crypto::WorkspaceManifest>> =
-            None;
-        let (wkek_ref_handle, current_wk_version, _manifest_blob_id) =
-            if let Some(pre) = pre_unlocked_wkek {
-                (
-                    &pre.wkek_handle,
-                    pre.wk_version,
-                    pre.manifest_blob_id.clone(),
-                )
-            } else {
-                let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
-                let manifest_retrieved = ephemeral_retrieve_verified(
-                    api,
-                    store,
-                    session,
-                    pinned_capability_key_fingerprint,
-                    workspace_id,
-                    &manifest_res_id,
-                    device_id,
-                    None,
-                    now,
-                )
-                .await?;
-                let unlocked = crate::verification_gate::verify_and_unlock_workspace_epoch(
-                    api,
-                    store,
-                    session,
-                    workspace_id,
-                    device_id,
-                    manifest_retrieved,
-                    keypair_handle,
-                    op_registry,
-                    Some(backend),
-                    crate::verification_gate::EpochVerificationMode::ReadOnlyUnwrap,
-                    true,
-                    now,
-                    policy,
-                )
-                .await
-                .map_err(CliError::from)?;
-                unlocked.wkek_key_handle.purge_now();
-                owned_manifest_handle = unlocked.manifest_handle;
-                let h_ref: &SharedSecretHandle<SecretBuffer> =
-                    owned_wkek_handle.insert(unlocked.wkek_buf_handle);
-                (h_ref, unlocked.wk_version, unlocked.manifest_blob_id)
-            };
-
-        let unwrap_res: Result<(SecretBuffer, CipherSuite), CliError> = match wwd
-            .wk_version
-            .cmp(&current_wk_version)
-        {
-            core::cmp::Ordering::Greater => Err(CliError::CapabilityDenied(format!(
-                "document wrapped under future wk_version {} exceeding caller's active wk_version {current_wk_version}",
-                wwd.wk_version
-            ))),
-            core::cmp::Ordering::Equal => wkek_ref_handle.with_lock(|wkek| {
-                unwrap_dek_with_workspace_key_from_server(
-                    wwd,
-                    wkek,
-                    workspace_id.as_str(),
-                    resource_id.as_str(),
-                    retrieved.current_key_version,
-                    wwd.wk_version,
-                    policy,
-                )
-            }),
-            core::cmp::Ordering::Less => {
-                // Historical WKEK chain resolution: reuse verified decrypted manifest if already
-                // opened by the Pre-Publish Gate, else decrypt under current WKEK, walk `key_chain`
-                // in O(1) pinned memory pages, unwrap DEK, and scrub immediately.
-                let manifest_handle = if let Some(existing_mh) = owned_manifest_handle.take() {
-                    existing_mh
-                } else {
+        // [H-5] Zero `.await` while `WKEK` is live:
+        // - When `pre_unlocked_wkek` is `None`: prefetch manifest + authority + commitment inputs
+        //   in Phase 1 BEFORE unwrapping WKEK, then run Phase 2 unwrap/decrypt synchronously and
+        //   purge WKEK + manifest immediately before Phase 3 pin persistence.
+        // - When `pre_unlocked_wkek` is `Some(pre)`: if `wwd.wk_version < pre.wk_version`, prefetch
+        //   and verify the manifest ciphertext BEFORE touching `pre.wkek_handle`, then open + walk
+        //   `key_chain` + unwrap synchronously with guaranteed purge on all exit paths.
+        if let Some(pre) = pre_unlocked_wkek {
+            let current_wk_version = pre.wk_version;
+            let unwrap_res: Result<(SecretBuffer, CipherSuite), CliError> = match wwd
+                .wk_version
+                .cmp(&current_wk_version)
+            {
+                core::cmp::Ordering::Greater => Err(CliError::CapabilityDenied(format!(
+                    "document wrapped under future wk_version {} exceeding caller's active wk_version {current_wk_version}",
+                    wwd.wk_version
+                ))),
+                core::cmp::Ordering::Equal => pre.wkek_handle.with_lock(|wkek| {
+                    unwrap_dek_with_workspace_key_from_server(
+                        wwd,
+                        wkek,
+                        workspace_id.as_str(),
+                        resource_id.as_str(),
+                        retrieved.current_key_version,
+                        wwd.wk_version,
+                        policy,
+                    )
+                }),
+                core::cmp::Ordering::Less => {
                     let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
-                    let manifest_retrieved_owned =
-                        match pre_unlocked_wkek.and_then(|pre| pre.manifest_retrieved.as_ref()) {
-                            Some(mr) => mr.clone(),
-                            None => {
-                                ephemeral_retrieve_verified(
-                                    api,
-                                    store,
-                                    session,
-                                    pinned_capability_key_fingerprint,
-                                    workspace_id,
-                                    &manifest_res_id,
-                                    device_id,
-                                    None,
-                                    now,
-                                )
-                                .await?
-                            }
-                        };
+                    let manifest_retrieved_owned = match pre.manifest_retrieved.as_ref() {
+                        Some(mr) => mr.clone(),
+                        None => {
+                            ephemeral_retrieve_verified(
+                                api,
+                                store,
+                                session,
+                                pinned_capability_key_fingerprint,
+                                workspace_id,
+                                &manifest_res_id,
+                                device_id,
+                                None,
+                                now,
+                            )
+                            .await?
+                        }
+                    };
                     if manifest_retrieved_owned.current_key_version < current_wk_version {
                         return Err(CliError::security_code(
                             ERR_MANIFEST_ROLLBACK_DETECTED,
@@ -968,18 +923,12 @@ pub async fn unwrap_document_dek_dual_mode(
                             ),
                         ));
                     }
-                    let existing_authority =
-                        pre_unlocked_wkek.and_then(|pre| pre.verified_authority.as_ref());
-                    let existing_wkek_commitment =
-                        pre_unlocked_wkek.and_then(|pre| pre.verified_head_commitment.as_ref());
-
                     let crypto_ws_id = workspace_id.to_crypto_id()?;
                     let storage_ws_id = workspace_id.to_storage_id()?;
                     let manifest_addr = BlobAddress::new(
                         storage_ws_id,
                         BlobId::new(&manifest_retrieved_owned.current_blob_id)?,
                     );
-
                     let (manifest_bytes, manifest_meta) = backend
                         .get_blob(&manifest_addr)
                         .await?
@@ -995,16 +944,17 @@ pub async fn unwrap_document_dek_dual_mode(
                         &manifest_retrieved_owned.current_blob_id,
                         manifest_meta.id.as_str(),
                         &manifest_retrieved_owned,
-                        existing_authority,
-                        existing_wkek_commitment,
+                        pre.verified_authority.as_ref(),
+                        pre.verified_head_commitment.as_ref(),
                         false,
+                        require_blob_commitments,
                         now,
                     )
                     .await?;
                     let encrypted_manifest =
                         EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
 
-                    let manifest_key = wkek_ref_handle.with_lock(|wkek| {
+                    let manifest_key = pre.wkek_handle.with_lock(|wkek| {
                         let cloned = wkek.try_clone()?;
                         PayloadKey::from_secret_buffer(cloned)
                     })?;
@@ -1014,58 +964,186 @@ pub async fn unwrap_document_dek_dual_mode(
                     });
                     manifest_key_handle.purge_now();
                     let manifest = opened_manifest?;
-                    let _ = crate::commitment::verify_opened_manifest_commitment(
+                    let manifest_revision = manifest.revision;
+                    let manifest_handle = op_registry.register_secret(manifest);
+
+                    let pin_res = crate::commitment::verify_opened_manifest_commitment(
                         store,
                         workspace_id,
-                        manifest.revision,
+                        manifest_revision,
                         fetched_outcome.expected_server_revision,
                         &fetched_outcome.blob_sha256_hex,
                         fetched_outcome.commitment_authority_seq,
                         Some(current_wk_version),
                         Some(&manifest_retrieved_owned.current_blob_id),
                         now,
-                    )?;
-                    op_registry.register_secret(manifest)
-                };
+                    );
+                    if let Err(err) = pin_res {
+                        manifest_handle.purge_now();
+                        return Err(err);
+                    }
 
-                let resolved_wkek_res = manifest_handle.with_lock(|m| {
-                    wkek_ref_handle.with_lock(|current_wkek| {
-                        resolve_workspace_key_version(
-                            current_wkek,
-                            current_wk_version,
-                            wwd.wk_version,
+                    let resolved_wkek_res = manifest_handle.with_lock(|m| {
+                        pre.wkek_handle.with_lock(|current_wkek| {
+                            resolve_workspace_key_version(
+                                current_wkek,
+                                current_wk_version,
+                                wwd.wk_version,
+                                workspace_id.as_str(),
+                                &m.key_chain,
+                                policy,
+                            )
+                        })
+                    });
+                    manifest_handle.purge_now();
+
+                    let historical_wkek = resolved_wkek_res?;
+                    let historical_wkek_handle = op_registry.register_secret(historical_wkek);
+                    let dek_res = historical_wkek_handle.with_lock(|hist_wkek| {
+                        unwrap_dek_with_workspace_key_from_server(
+                            wwd,
+                            hist_wkek,
                             workspace_id.as_str(),
-                            &m.key_chain,
+                            resource_id.as_str(),
+                            retrieved.current_key_version,
+                            wwd.wk_version,
                             policy,
                         )
-                    })
-                });
-                manifest_handle.purge_now();
+                    });
+                    historical_wkek_handle.purge_now();
+                    dek_res
+                }
+            };
 
-                let historical_wkek = resolved_wkek_res?;
-                let historical_wkek_handle = op_registry.register_secret(historical_wkek);
-                let dek_res = historical_wkek_handle.with_lock(|hist_wkek| {
-                    unwrap_dek_with_workspace_key_from_server(
-                        wwd,
-                        hist_wkek,
-                        workspace_id.as_str(),
-                        resource_id.as_str(),
-                        retrieved.current_key_version,
-                        wwd.wk_version,
-                        policy,
-                    )
-                });
-                historical_wkek_handle.purge_now();
-                dek_res
+            let (dek, cipher_suite) = unwrap_res?;
+            return Ok(UnwrappedDocumentDek {
+                dek,
+                cipher_suite,
+                mode: DekWrappingMode::WorkspaceWrapped {
+                    wk_version: wwd.wk_version,
+                },
+                current_wk_version: Some(current_wk_version),
+            });
+        }
+
+        // `pre_unlocked_wkek` is `None`: strictly Phase 1 (async prefetch) -> Phase 2 (sync
+        // WKEK unwrap + optional historical manifest walk + immediate purge) -> Phase 3 (pins).
+        let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+        let manifest_retrieved = ephemeral_retrieve_verified(
+            api,
+            store,
+            session,
+            pinned_capability_key_fingerprint,
+            workspace_id,
+            &manifest_res_id,
+            device_id,
+            None,
+            now,
+        )
+        .await?;
+        let ws_store = crate::workspace_state::WorkspaceStateStore::from_session_store(store);
+        let local_ws = ws_store.load_optional_v2(workspace_id)?;
+        let pin_store = crate::identity_pins::IdentityPinStore::from_session_store(store);
+        let identity_pins = pin_store.load_snapshot()?;
+        let prefetched = crate::verification_gate::prefetch_and_verify_workspace_epoch_metadata(
+            api,
+            session,
+            workspace_id,
+            manifest_retrieved,
+            local_ws.as_ref(),
+            identity_pins,
+            Some(backend),
+            crate::verification_gate::EpochVerificationMode::ReadOnlyUnwrap,
+            now,
+        )
+        .await
+        .map_err(CliError::from)?
+        .with_require_blob_commitments(require_blob_commitments);
+
+        // Phase 2: 100% synchronous, ZERO `.await` while WKEK or manifest is live!
+        let unlocked = crate::verification_gate::verify_and_unwrap_prefetched_epoch(
+            prefetched,
+            device_id,
+            keypair_handle,
+            op_registry,
+            policy,
+        )
+        .map_err(CliError::from)?;
+        let current_wk_version = unlocked.wk_version;
+        let pin_updates = unlocked.pin_updates.clone();
+
+        let unwrap_res: Result<(SecretBuffer, CipherSuite), CliError> = match wwd
+            .wk_version
+            .cmp(&current_wk_version)
+        {
+            core::cmp::Ordering::Greater => Err(CliError::CapabilityDenied(format!(
+                "document wrapped under future wk_version {} exceeding caller's active wk_version {current_wk_version}",
+                wwd.wk_version
+            ))),
+            core::cmp::Ordering::Equal => unlocked.wkek_buf_handle.with_lock(|wkek| {
+                unwrap_dek_with_workspace_key_from_server(
+                    wwd,
+                    wkek,
+                    workspace_id.as_str(),
+                    resource_id.as_str(),
+                    retrieved.current_key_version,
+                    wwd.wk_version,
+                    policy,
+                )
+            }),
+            core::cmp::Ordering::Less => {
+                if let Some(ref manifest_handle) = unlocked.manifest_handle {
+                    let resolved_wkek_res = manifest_handle.with_lock(|m| {
+                        unlocked.wkek_buf_handle.with_lock(|current_wkek| {
+                            resolve_workspace_key_version(
+                                current_wkek,
+                                current_wk_version,
+                                wwd.wk_version,
+                                workspace_id.as_str(),
+                                &m.key_chain,
+                                policy,
+                            )
+                        })
+                    });
+                    match resolved_wkek_res {
+                        Ok(historical_wkek) => {
+                            let historical_wkek_handle =
+                                op_registry.register_secret(historical_wkek);
+                            let dek_res = historical_wkek_handle.with_lock(|hist_wkek| {
+                                unwrap_dek_with_workspace_key_from_server(
+                                    wwd,
+                                    hist_wkek,
+                                    workspace_id.as_str(),
+                                    resource_id.as_str(),
+                                    retrieved.current_key_version,
+                                    wwd.wk_version,
+                                    policy,
+                                )
+                            });
+                            historical_wkek_handle.purge_now();
+                            dek_res
+                        }
+                        Err(err) => Err(err.into()),
+                    }
+                } else {
+                    Err(CliError::CapabilityDenied(
+                        "prefetched workspace manifest missing during historical key-chain lookup"
+                            .to_owned(),
+                    ))
+                }
             }
         };
 
-        if let Some(mh) = owned_manifest_handle {
-            mh.purge_now();
-        }
-        if let Some(owned) = owned_wkek_handle {
-            owned.purge_now();
-        }
+        // Immediately scrub WKEK + decrypted manifest BEFORE Phase 3 pin persistence or returning.
+        unlocked.purge_secrets();
+
+        crate::verification_gate::persist_verified_epoch_pins(
+            store,
+            workspace_id,
+            &pin_updates,
+            true,
+            now,
+        )?;
 
         let (dek, cipher_suite) = unwrap_res?;
         Ok(UnwrappedDocumentDek {

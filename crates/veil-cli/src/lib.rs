@@ -73,7 +73,8 @@ pub use crate::commands::admin::{
     AUDIT_CHECKPOINT_PIN_FILENAME, AUDIT_CHECKPOINT_PIN_SCHEMA_VERSION, AUDIT_HASH_DOMAIN,
     AuditCheckpointPinFile, AuditCheckpointVerifyOutput, GENESIS_AUDIT_HASH,
     audit_checkpoint_dto_to_signed, checkpoints_equal_ct, compute_audit_entry_hash,
-    verify_audit_chain_segment, verify_audit_checkpoint_snapshot_against_anchor,
+    fetch_paginated_audit_checkpoint_snapshot, verify_audit_chain_segment,
+    verify_audit_checkpoint_snapshot_against_anchor,
 };
 pub use crate::commands::{CliClock, CommandContext};
 pub use crate::commitment::{
@@ -81,9 +82,10 @@ pub use crate::commitment::{
     VerifiedBlobCommitmentOutcome, build_signed_blob_commitment,
     extract_and_cross_check_blob_commitment, persist_resource_commitment_pin,
     prefetch_commitment_verification_inputs, resolve_caller_commitment_signer_coords, sha256_bytes,
-    sha256_hex_lowercase, verify_commit_resource_blob_response, verify_fetched_blob_commitment,
-    verify_fetched_blob_commitment_sync, verify_opened_manifest_commitment,
-    verify_opened_manifest_commitment_sync,
+    sha256_hex_lowercase, verify_commit_resource_blob_response,
+    verify_create_resource_envelopes_response, verify_fetched_blob_commitment,
+    verify_fetched_blob_commitment_sync, verify_key_rotate_response,
+    verify_opened_manifest_commitment, verify_opened_manifest_commitment_sync,
 };
 pub use crate::envelope_codec::{
     DekWrappingMode, PreUnlockedWorkspaceKey, RecipientDevicePublicKey, UnwrappedDocumentDek,
@@ -234,6 +236,7 @@ impl fmt::Debug for CliStorageConfig {
     about = "Veil Zero-Knowledge Document Management CLI",
     propagate_version = true
 )]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Cli {
     /// Base URL of the Veil Orchestration Server.
     #[arg(long, alias = "server", env = "VEIL_SERVER_URL", global = true)]
@@ -279,6 +282,12 @@ pub struct Cli {
     #[arg(long, env = "VEIL_SERVER_CAPABILITY_KEY_FINGERPRINT", global = true)]
     pub server_capability_key_fingerprint: Option<String>,
 
+    /// Phase-3 client-side enforcement: require signed `BlobFreshnessCommitments` on every blob and
+    /// manifest read, failing closed even for resources without an existing local pin
+    /// (also read from `VEIL_REQUIRE_BLOB_COMMITMENTS`).
+    #[arg(long, global = true, default_value_t = false)]
+    pub require_blob_commitments: bool,
+
     /// Emit machine-readable JSON output to stdout.
     #[arg(long, global = true, default_value_t = false)]
     pub json: bool,
@@ -313,6 +322,7 @@ impl fmt::Debug for Cli {
                 "server_capability_key_fingerprint",
                 &self.server_capability_key_fingerprint,
             )
+            .field("require_blob_commitments", &self.require_blob_commitments)
             .field("json", &self.json)
             .field("command", &self.command)
             .finish()
@@ -2151,12 +2161,35 @@ where
     let registry = PurgeRegistry::new();
     let _purge_guard = registry.termination_guard();
 
+    let env_require_blob_commitments = match env_lookup("VEIL_REQUIRE_BLOB_COMMITMENTS") {
+        None => false,
+        Some(raw) => {
+            let text = raw.to_string_lossy();
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                false
+            } else {
+                match trimmed.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => true,
+                    "false" | "0" | "no" => false,
+                    _ => {
+                        return Err(CliError::Config(format!(
+                            "invalid VEIL_REQUIRE_BLOB_COMMITMENTS `{trimmed}`: expected true/false"
+                        )));
+                    }
+                }
+            }
+        }
+    };
+    let require_blob_commitments = cli.require_blob_commitments || env_require_blob_commitments;
+
     let mut ctx = CommandContext {
         api,
         store,
         sync_root: plan.status_sync_root,
         storage: plan.storage,
         pinned_capability_key_fingerprint: cli.server_capability_key_fingerprint,
+        require_blob_commitments,
         json: cli.json,
         kdf_params,
         registry,

@@ -23,19 +23,25 @@ use veil_crypto::{
     BLOB_FRESHNESS_COMMITMENT_FORMAT_VERSION, DeviceRosterStatement, ED25519_SIGNATURE_LEN,
     Ed25519Signature, RosterDeviceStatus, SharedSecretHandle, SignedBlobFreshnessCommitment,
     SigningAlgorithm, UnsignedBlobFreshnessCommitment, WkekEpochCommitment, WorkspaceAuthorityRole,
-    constant_time_eq_digest, verify_blob_freshness_commitment, verify_device_roster_chain,
-    verify_wkek_epoch_commitment,
+    constant_time_eq_bytes, constant_time_eq_digest, verify_blob_freshness_commitment,
+    verify_device_roster_chain, verify_wkek_epoch_commitment,
 };
 
-use crate::client::{CommitResourceBlobResponseDto, KeyEnvelopeAccessResponseDto, VeilApiClient};
+use crate::client::{
+    CommitResourceBlobResponseDto, CreateResourceEnvelopesResponseDto,
+    KeyEnvelopeAccessResponseDto, KeyRotateResponseDto, VeilApiClient,
+};
 use crate::envelope_codec::WORKSPACE_MANIFEST_RESOURCE_ID;
-use crate::error::{CliError, ERR_BLOB_ROLLBACK_DETECTED, ERR_MANIFEST_ROLLBACK_DETECTED};
+use crate::error::{
+    CliError, ERR_BLOB_ROLLBACK_DETECTED, ERR_DEVICE_ROSTER_UNVERIFIED,
+    ERR_MANIFEST_ROLLBACK_DETECTED, ERR_WORKSPACE_AUTHORITY_INVALID,
+};
 use crate::identity_pins::{DirectoryDeviceView, IdentityPinStore};
 use crate::keystore::UnlockedDeviceKeypair;
 use crate::session::{LocalSession, SessionStore};
 use crate::verification_gate::{
     VerifiedWorkspaceAuthorityChain, fetch_and_verify_workspace_authority,
-    verify_recipient_devices_against_roster,
+    update_authority_pin_fields, verify_recipient_devices_against_roster,
 };
 use crate::workspace_state::{
     LocalWorkspaceStateV2, ResourceCommitmentPinV2, WorkspaceStateStore,
@@ -181,45 +187,30 @@ pub fn extract_and_cross_check_blob_commitment(
         .commitment_signature_algorithm
         .as_deref()
         .ok_or_else(|| {
-            CliError::security_code(
-                ERR_BLOB_ROLLBACK_DETECTED,
-                "missing commitment_signature_algorithm",
-            )
+            CliError::security_code(rollback_code, "missing commitment_signature_algorithm")
         })?;
     let signature_algorithm = SigningAlgorithm::from_str_name(raw_sig_alg).map_err(|err| {
         CliError::security_code(
-            ERR_BLOB_ROLLBACK_DETECTED,
+            rollback_code,
             format!("invalid commitment_signature_algorithm `{raw_sig_alg}`: {err}"),
         )
     })?;
     let authority_seq = retrieved.commitment_authority_seq.ok_or_else(|| {
-        CliError::security_code(
-            ERR_BLOB_ROLLBACK_DETECTED,
-            "missing commitment_authority_seq",
-        )
+        CliError::security_code(rollback_code, "missing commitment_authority_seq")
     })?;
     let signer_user_id = retrieved
         .commitment_signer_user_id
         .as_deref()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            CliError::security_code(
-                ERR_BLOB_ROLLBACK_DETECTED,
-                "missing or empty commitment_signer_user_id",
-            )
+            CliError::security_code(rollback_code, "missing or empty commitment_signer_user_id")
         })?
         .to_owned();
     let signer_root_generation = retrieved.commitment_signer_root_generation.ok_or_else(|| {
-        CliError::security_code(
-            ERR_BLOB_ROLLBACK_DETECTED,
-            "missing commitment_signer_root_generation",
-        )
+        CliError::security_code(rollback_code, "missing commitment_signer_root_generation")
     })?;
     let signer_roster_seq = retrieved.commitment_signer_roster_seq.ok_or_else(|| {
-        CliError::security_code(
-            ERR_BLOB_ROLLBACK_DETECTED,
-            "missing commitment_signer_roster_seq",
-        )
+        CliError::security_code(rollback_code, "missing commitment_signer_roster_seq")
     })?;
     let signer_device_id = retrieved
         .commitment_signer_device_id
@@ -227,14 +218,14 @@ pub fn extract_and_cross_check_blob_commitment(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             CliError::security_code(
-                ERR_BLOB_ROLLBACK_DETECTED,
+                rollback_code,
                 "missing or empty commitment_signer_device_id",
             )
         })?
         .to_owned();
     if authority_seq == 0 || signer_root_generation == 0 || signer_roster_seq == 0 {
         return Err(CliError::security_code(
-            ERR_BLOB_ROLLBACK_DETECTED,
+            rollback_code,
             "commitment authority_seq, signer_root_generation, and signer_roster_seq must all be >= 1",
         ));
     }
@@ -243,20 +234,17 @@ pub fn extract_and_cross_check_blob_commitment(
         .commitment_signature_b64
         .as_deref()
         .ok_or_else(|| {
-            CliError::security_code(
-                ERR_BLOB_ROLLBACK_DETECTED,
-                "missing commitment_signature_b64",
-            )
+            CliError::security_code(rollback_code, "missing commitment_signature_b64")
         })?;
     let sig_bytes = BASE64_STANDARD.decode(raw_sig_b64.trim()).map_err(|_| {
         CliError::security_code(
-            ERR_BLOB_ROLLBACK_DETECTED,
+            rollback_code,
             "commitment_signature_b64 is not valid Base64",
         )
     })?;
     let sig_arr: [u8; ED25519_SIGNATURE_LEN] = sig_bytes.try_into().map_err(|_| {
         CliError::security_code(
-            ERR_BLOB_ROLLBACK_DETECTED,
+            rollback_code,
             format!("commitment_signature_b64 must decode to {ED25519_SIGNATURE_LEN} bytes"),
         )
     })?;
@@ -268,7 +256,7 @@ pub fn extract_and_cross_check_blob_commitment(
         .map(|b64| {
             BASE64_STANDARD.decode(b64.trim()).map_err(|_| {
                 CliError::security_code(
-                    ERR_BLOB_ROLLBACK_DETECTED,
+                    rollback_code,
                     "commitment_pq_signature_b64 is not valid Base64",
                 )
             })
@@ -315,9 +303,39 @@ pub fn verify_fetched_blob_commitment_sync(
     signer_roster_statements: Option<&[DeviceRosterStatement]>,
     verified_wkek_commitment: Option<&WkekEpochCommitment>,
     require_owner_or_admin_for_manifest_kv_bump: bool,
+    require_blob_commitments: bool,
 ) -> Result<VerifiedBlobCommitmentOutcome, CliError> {
     let is_manifest = is_workspace_manifest_resource_id(resource_id.as_str());
     let rollback_code = storage_rollback_code(is_manifest);
+
+    // 0. [M-8] Enforce response identity & pre-decryption key_version non-regression.
+    if retrieved.workspace_id != workspace_id.as_str()
+        || retrieved.resource_id != resource_id.as_str()
+    {
+        return Err(CliError::security_code(
+            rollback_code,
+            format!(
+                "retrieved response ({}, {}) does not match expected ({}, {})",
+                retrieved.workspace_id,
+                retrieved.resource_id,
+                workspace_id.as_str(),
+                resource_id.as_str()
+            ),
+        ));
+    }
+    if let Some(pin_kv) = local_pin.and_then(|p| p.last_key_version)
+        && retrieved.current_key_version < pin_kv
+    {
+        return Err(CliError::security_code(
+            rollback_code,
+            format!(
+                "resource `{}` key_version regressed ({} < locally pinned v{pin_kv}) in workspace `{}`",
+                resource_id.as_str(),
+                retrieved.current_key_version,
+                workspace_id.as_str()
+            ),
+        ));
+    }
 
     // 1. Always enforce actual_blob_id == expected_blob_id == retrieved.current_blob_id.
     if actual_blob_id.is_empty()
@@ -343,6 +361,18 @@ pub fn verify_fetched_blob_commitment_sync(
 
     // 4. Uncommitted legacy read case.
     let Some(comm) = extracted else {
+        // [H-6] Phase 3 client-side enforcement: fail closed on uncommitted reads even for
+        // unpinned resources whenever `require_blob_commitments` is active.
+        if require_blob_commitments {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "server omitted required BlobFreshnessCommitment for resource `{}` in workspace `{}` (require_blob_commitments is enabled)",
+                    resource_id.as_str(),
+                    workspace_id.as_str()
+                ),
+            ));
+        }
         // Committed-to-uncommitted downgrade rejection (ADR-005 §3.5.3).
         if local_pin.is_some_and(|p| p.last_commitment_authority_seq.is_some()) {
             return Err(CliError::security_code(
@@ -942,13 +972,244 @@ pub fn verify_opened_manifest_commitment_sync(
     })
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn verify_echoed_blob_commitment_fields(
+    op_label: &str,
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    resp_workspace_id: &str,
+    resp_resource_id: &str,
+    resp_blob_id: &str,
+    resp_key_version: u32,
+    resp_revision: Option<u64>,
+    resp_blob_sha256_hex: Option<&str>,
+    resp_prev_blob_sha256_hex: Option<&str>,
+    resp_sig_alg: Option<&str>,
+    resp_authority_seq: Option<u64>,
+    resp_signer_user_id: Option<&str>,
+    resp_signer_root_generation: Option<u64>,
+    resp_signer_roster_seq: Option<u64>,
+    resp_signer_device_id: Option<&str>,
+    resp_signature_b64: Option<&str>,
+    resp_pq_signature_b64: Option<&str>,
+    expected_blob_id: &str,
+    expected_key_version: u32,
+    expected_revision: u64,
+    expected_blob_sha256: &[u8; 32],
+    expected_signed: Option<&SignedBlobFreshnessCommitment>,
+) -> Result<ResourceCommitmentPinV2, CliError> {
+    let is_manifest = is_workspace_manifest_resource_id(resource_id.as_str());
+    let rollback_code = storage_rollback_code(is_manifest);
+
+    if resp_workspace_id != workspace_id.as_str() {
+        return Err(CliError::security_code(
+            rollback_code,
+            format!(
+                "{op_label} workspace_id `{resp_workspace_id}` does not match expected `{}`",
+                workspace_id.as_str()
+            ),
+        ));
+    }
+    if resp_resource_id != resource_id.as_str() {
+        return Err(CliError::security_code(
+            rollback_code,
+            format!(
+                "{op_label} resource_id `{resp_resource_id}` does not match expected `{}`",
+                resource_id.as_str()
+            ),
+        ));
+    }
+    if resp_blob_id != expected_blob_id {
+        return Err(CliError::security_code(
+            rollback_code,
+            format!(
+                "{op_label} current_blob_id `{resp_blob_id}` does not match staged `{expected_blob_id}`"
+            ),
+        ));
+    }
+    if resp_key_version != expected_key_version {
+        return Err(CliError::security_code(
+            rollback_code,
+            format!(
+                "{op_label} current_key_version {resp_key_version} does not match expected {expected_key_version}"
+            ),
+        ));
+    }
+
+    let expected_authority_seq = if let Some(signed) = expected_signed {
+        if resp_revision != Some(signed.revision) || signed.revision != expected_revision {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "{op_label} current_revision {:?} does not match signed revision {}",
+                    resp_revision, signed.revision
+                ),
+            ));
+        }
+        let Some(sha_hex) = resp_blob_sha256_hex else {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!("{op_label} missing current_blob_sha256_hex on signed commitment"),
+            ));
+        };
+        let resp_sha = decode_hex_32(sha_hex, rollback_code, "current_blob_sha256_hex")?;
+        if !constant_time_eq_digest(&resp_sha, expected_blob_sha256)
+            || !constant_time_eq_digest(&resp_sha, &signed.blob_sha256)
+        {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "{op_label} current_blob_sha256_hex does not match staged ciphertext digest"
+                ),
+            ));
+        }
+        let Some(prev_hex) = resp_prev_blob_sha256_hex else {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!("{op_label} missing prev_blob_sha256_hex on signed commitment"),
+            ));
+        };
+        let resp_prev = decode_hex_32(prev_hex, rollback_code, "prev_blob_sha256_hex")?;
+        if !constant_time_eq_digest(&resp_prev, &signed.prev_blob_sha256) {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!("{op_label} prev_blob_sha256_hex does not match signed commitment"),
+            ));
+        }
+        if resp_sig_alg != Some(signed.signature_algorithm.as_str()) {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "{op_label} commitment_signature_algorithm {:?} does not match expected `{}`",
+                    resp_sig_alg,
+                    signed.signature_algorithm.as_str()
+                ),
+            ));
+        }
+        if resp_authority_seq != Some(signed.authority_seq) {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "{op_label} commitment_authority_seq {:?} does not match signed authority_seq {}",
+                    resp_authority_seq, signed.authority_seq
+                ),
+            ));
+        }
+        if resp_signer_user_id != Some(signed.signer_user_id.as_str()) {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!("{op_label} commitment_signer_user_id does not match signed commitment"),
+            ));
+        }
+        if resp_signer_root_generation != Some(signed.signer_root_generation) {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "{op_label} commitment_signer_root_generation {:?} does not match signed {}",
+                    resp_signer_root_generation, signed.signer_root_generation
+                ),
+            ));
+        }
+        if resp_signer_roster_seq != Some(signed.signer_roster_seq) {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "{op_label} commitment_signer_roster_seq {:?} does not match signed {}",
+                    resp_signer_roster_seq, signed.signer_roster_seq
+                ),
+            ));
+        }
+        if resp_signer_device_id != Some(signed.signer_device_id.as_str()) {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!("{op_label} commitment_signer_device_id does not match signed commitment"),
+            ));
+        }
+        let Some(sig_b64) = resp_signature_b64 else {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!("{op_label} missing commitment_signature_b64 on signed commitment"),
+            ));
+        };
+        let decoded_sig = BASE64_STANDARD.decode(sig_b64.trim()).map_err(|_| {
+            CliError::security_code(
+                rollback_code,
+                format!("{op_label} commitment_signature_b64 is not valid Base64"),
+            )
+        })?;
+        if decoded_sig.len() != ED25519_SIGNATURE_LEN
+            || !constant_time_eq_bytes(decoded_sig.as_slice(), signed.signature.as_bytes())
+        {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!("{op_label} commitment_signature_b64 does not match signed signature"),
+            ));
+        }
+        match (resp_pq_signature_b64, signed.pq_signature.as_deref()) {
+            (None, None) => {}
+            (Some(resp_pq_b64), Some(expected_pq)) => {
+                let decoded_pq = BASE64_STANDARD.decode(resp_pq_b64.trim()).map_err(|_| {
+                    CliError::security_code(
+                        rollback_code,
+                        format!("{op_label} commitment_pq_signature_b64 is not valid Base64"),
+                    )
+                })?;
+                if decoded_pq.len() != expected_pq.len()
+                    || !constant_time_eq_bytes(decoded_pq.as_slice(), expected_pq)
+                {
+                    return Err(CliError::security_code(
+                        rollback_code,
+                        format!(
+                            "{op_label} commitment_pq_signature_b64 does not match signed PQ signature"
+                        ),
+                    ));
+                }
+            }
+            _ => {
+                return Err(CliError::security_code(
+                    rollback_code,
+                    format!(
+                        "{op_label} commitment_pq_signature_b64 presence does not match signed commitment"
+                    ),
+                ));
+            }
+        }
+        Some(signed.authority_seq)
+    } else {
+        if resp_revision.is_some()
+            || resp_blob_sha256_hex.is_some()
+            || resp_prev_blob_sha256_hex.is_some()
+            || resp_sig_alg.is_some()
+            || resp_authority_seq.is_some()
+            || resp_signer_user_id.is_some()
+            || resp_signer_root_generation.is_some()
+            || resp_signer_roster_seq.is_some()
+            || resp_signer_device_id.is_some()
+            || resp_signature_b64.is_some()
+            || resp_pq_signature_b64.is_some()
+        {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "{op_label} unexpectedly populated signed commitment fields on unsigned operation"
+                ),
+            ));
+        }
+        None
+    };
+
+    Ok(ResourceCommitmentPinV2 {
+        highest_revision: expected_revision,
+        last_blob_sha256_hex: hex::encode(expected_blob_sha256),
+        last_commitment_authority_seq: expected_authority_seq,
+        last_key_version: Some(expected_key_version),
+    })
+}
+
 /// Layer A (sync, zero `.await`, zero disk I/O): validates that the server's
-/// `POST /v1/workspaces/{ws}/resources/{res}/commitment` response matches the client's
-/// staged/signed values BEFORE mutating local state, persisting pins, or deleting superseded blobs.
-///
-/// Fails closed with `ERR_MANIFEST_ROLLBACK_DETECTED` (for workspace manifests) or
-/// `ERR_BLOB_ROLLBACK_DETECTED` (for documents) on any field mismatch, preventing server-driven
-/// local pin poisoning or `mctx` desynchronization.
+/// `POST /v1/workspaces/{ws}/resources/{res}/commitment` response matches ALL fields of the
+/// client's staged/signed [`SignedBlobFreshnessCommitment`] BEFORE mutating local state,
+/// persisting pins, or deleting superseded blobs.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_commit_resource_blob_response(
     workspace_id: &WorkspaceId,
@@ -958,107 +1219,115 @@ pub fn verify_commit_resource_blob_response(
     expected_key_version: u32,
     expected_revision: u64,
     expected_blob_sha256: &[u8; 32],
-    expected_authority_seq: Option<u64>,
+    expected_signed: Option<&SignedBlobFreshnessCommitment>,
 ) -> Result<ResourceCommitmentPinV2, CliError> {
-    let is_manifest = is_workspace_manifest_resource_id(resource_id.as_str());
-    let rollback_code = storage_rollback_code(is_manifest);
+    verify_echoed_blob_commitment_fields(
+        "commit response",
+        workspace_id,
+        resource_id,
+        &committed.workspace_id,
+        &committed.resource_id,
+        &committed.current_blob_id,
+        committed.current_key_version,
+        committed.current_revision,
+        committed.current_blob_sha256_hex.as_deref(),
+        committed.prev_blob_sha256_hex.as_deref(),
+        committed.commitment_signature_algorithm.as_deref(),
+        committed.commitment_authority_seq,
+        committed.commitment_signer_user_id.as_deref(),
+        committed.commitment_signer_root_generation,
+        committed.commitment_signer_roster_seq,
+        committed.commitment_signer_device_id.as_deref(),
+        committed.commitment_signature_b64.as_deref(),
+        committed.commitment_pq_signature_b64.as_deref(),
+        expected_blob_id,
+        expected_key_version,
+        expected_revision,
+        expected_blob_sha256,
+        expected_signed,
+    )
+}
 
-    if committed.workspace_id != workspace_id.as_str() {
-        return Err(CliError::security_code(
-            rollback_code,
-            format!(
-                "commit response workspace_id `{}` does not match expected `{}`",
-                committed.workspace_id,
-                workspace_id.as_str()
-            ),
-        ));
-    }
-    if committed.resource_id != resource_id.as_str() {
-        return Err(CliError::security_code(
-            rollback_code,
-            format!(
-                "commit response resource_id `{}` does not match expected `{}`",
-                committed.resource_id,
-                resource_id.as_str()
-            ),
-        ));
-    }
-    if committed.current_blob_id != expected_blob_id {
-        return Err(CliError::security_code(
-            rollback_code,
-            format!(
-                "commit response current_blob_id `{}` does not match staged `{expected_blob_id}`",
-                committed.current_blob_id
-            ),
-        ));
-    }
-    if committed.current_key_version != expected_key_version {
-        return Err(CliError::security_code(
-            rollback_code,
-            format!(
-                "commit response current_key_version {} does not match expected {expected_key_version}",
-                committed.current_key_version
-            ),
-        ));
-    }
+/// Layer A (sync): validates that the server's `POST /v1/workspaces/{ws}/resources/{res}/envelopes`
+/// create response matches the client's staged blob and signed [`SignedBlobFreshnessCommitment`]
+/// BEFORE persisting local pins.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_create_resource_envelopes_response(
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    created: &CreateResourceEnvelopesResponseDto,
+    expected_blob_id: &str,
+    expected_key_version: u32,
+    expected_revision: u64,
+    expected_blob_sha256: &[u8; 32],
+    expected_signed: Option<&SignedBlobFreshnessCommitment>,
+) -> Result<ResourceCommitmentPinV2, CliError> {
+    verify_echoed_blob_commitment_fields(
+        "create response",
+        workspace_id,
+        resource_id,
+        &created.workspace_id,
+        &created.resource_id,
+        &created.current_blob_id,
+        created.current_key_version,
+        created.current_revision,
+        created.current_blob_sha256_hex.as_deref(),
+        created.prev_blob_sha256_hex.as_deref(),
+        created.commitment_signature_algorithm.as_deref(),
+        created.commitment_authority_seq,
+        created.commitment_signer_user_id.as_deref(),
+        created.commitment_signer_root_generation,
+        created.commitment_signer_roster_seq,
+        created.commitment_signer_device_id.as_deref(),
+        created.commitment_signature_b64.as_deref(),
+        created.commitment_pq_signature_b64.as_deref(),
+        expected_blob_id,
+        expected_key_version,
+        expected_revision,
+        expected_blob_sha256,
+        expected_signed,
+    )
+}
 
-    match expected_authority_seq {
-        Some(expected_auth_seq) => {
-            if committed.current_revision != Some(expected_revision) {
-                return Err(CliError::security_code(
-                    rollback_code,
-                    format!(
-                        "commit response current_revision {:?} does not match signed revision {expected_revision}",
-                        committed.current_revision
-                    ),
-                ));
-            }
-            if committed.commitment_authority_seq != Some(expected_auth_seq) {
-                return Err(CliError::security_code(
-                    rollback_code,
-                    format!(
-                        "commit response commitment_authority_seq {:?} does not match signed authority_seq {expected_auth_seq}",
-                        committed.commitment_authority_seq
-                    ),
-                ));
-            }
-            let Some(resp_sha_hex) = committed.current_blob_sha256_hex.as_deref() else {
-                return Err(CliError::security_code(
-                    rollback_code,
-                    "commit response missing current_blob_sha256_hex on signed commitment",
-                ));
-            };
-            let resp_sha = decode_hex_32(
-                resp_sha_hex,
-                rollback_code,
-                "committed.current_blob_sha256_hex",
-            )?;
-            if !constant_time_eq_digest(&resp_sha, expected_blob_sha256) {
-                return Err(CliError::security_code(
-                    rollback_code,
-                    "commit response current_blob_sha256_hex does not match staged ciphertext digest",
-                ));
-            }
-        }
-        None => {
-            if committed.current_revision.is_some()
-                || committed.current_blob_sha256_hex.is_some()
-                || committed.commitment_authority_seq.is_some()
-            {
-                return Err(CliError::security_code(
-                    rollback_code,
-                    "commit response unexpectedly populated signed commitment fields on legacy unsigned CAS",
-                ));
-            }
-        }
-    }
-
-    Ok(ResourceCommitmentPinV2 {
-        highest_revision: expected_revision,
-        last_blob_sha256_hex: hex::encode(expected_blob_sha256),
-        last_commitment_authority_seq: expected_authority_seq,
-        last_key_version: Some(expected_key_version),
-    })
+/// Layer A (sync): validates that the server's `POST /v1/keys/rotate` response matches the
+/// client's staged blob and signed [`SignedBlobFreshnessCommitment`] BEFORE persisting local pins
+/// or deleting superseded blobs.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_key_rotate_response(
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    rotated: &KeyRotateResponseDto,
+    expected_blob_id: &str,
+    expected_key_version: u32,
+    expected_revision: u64,
+    expected_blob_sha256: &[u8; 32],
+    expected_signed: Option<&SignedBlobFreshnessCommitment>,
+) -> Result<ResourceCommitmentPinV2, CliError> {
+    verify_echoed_blob_commitment_fields(
+        "key rotate response",
+        workspace_id,
+        resource_id,
+        &rotated.workspace_id,
+        &rotated.resource_id,
+        &rotated.current_blob_id,
+        rotated.current_key_version,
+        rotated.current_revision,
+        rotated.current_blob_sha256_hex.as_deref(),
+        rotated.prev_blob_sha256_hex.as_deref(),
+        rotated.commitment_signature_algorithm.as_deref(),
+        rotated.commitment_authority_seq,
+        rotated.commitment_signer_user_id.as_deref(),
+        rotated.commitment_signer_root_generation,
+        rotated.commitment_signer_roster_seq,
+        rotated.commitment_signer_device_id.as_deref(),
+        rotated.commitment_signature_b64.as_deref(),
+        rotated.commitment_pq_signature_b64.as_deref(),
+        expected_blob_id,
+        expected_key_version,
+        expected_revision,
+        expected_blob_sha256,
+        expected_signed,
+    )
 }
 
 /// Layer A (sync, zero `.await`, zero disk I/O): signs an [`UnsignedBlobFreshnessCommitment`]
@@ -1203,6 +1472,7 @@ pub async fn verify_fetched_blob_commitment(
     existing_authority: Option<&VerifiedWorkspaceAuthorityChain>,
     verified_wkek_commitment: Option<&WkekEpochCommitment>,
     require_owner_or_admin_for_manifest_kv_bump: bool,
+    require_blob_commitments: bool,
     now: DateTime<Utc>,
 ) -> Result<VerifiedBlobCommitmentOutcome, CliError> {
     let ws_store = WorkspaceStateStore::from_session_store(store);
@@ -1237,19 +1507,42 @@ pub async fn verify_fetched_blob_commitment(
         prefetched.signer_roster_statements.as_deref(),
         verified_wkek_commitment,
         require_owner_or_admin_for_manifest_kv_bump,
+        require_blob_commitments,
     )?;
 
-    if !is_workspace_manifest_resource_id(resource_id.as_str())
-        && let Some(ref pin) = outcome.verified_commitment_pin
-    {
-        persist_resource_commitment_pin(
-            &ws_store,
-            workspace_id,
-            resource_id.as_str(),
-            pin,
-            None,
-            now,
-        )?;
+    let non_empty_authority = prefetched
+        .authority_chain
+        .as_ref()
+        .filter(|chain| !chain.statements.is_empty());
+    let non_manifest_pin = if is_workspace_manifest_resource_id(resource_id.as_str()) {
+        None
+    } else {
+        outcome.verified_commitment_pin.as_ref()
+    };
+
+    // [M-5] Atomically persist verified WorkspaceAuthorityStatement pins alongside
+    // resource_commitment_pins whenever `prefetched.authority_chain` is non-empty.
+    if non_empty_authority.is_some() || non_manifest_pin.is_some() {
+        ws_store.update_security_pin(workspace_id, None, now, |sec| {
+            if let Some(chain) = non_empty_authority {
+                update_authority_pin_fields(sec, chain);
+            }
+            if let Some(pin) = non_manifest_pin {
+                if let Some(existing) = sec.resource_commitment_pins.get(resource_id.as_str()) {
+                    let merged = merge_single_resource_commitment_pin(
+                        resource_id.as_str(),
+                        existing,
+                        pin,
+                        true,
+                    )?;
+                    sec.resource_commitment_pins
+                        .insert(resource_id.as_str().to_owned(), merged);
+                } else {
+                    sec.record_resource_commitment_pin(resource_id.as_str(), pin.clone())?;
+                }
+            }
+            Ok(())
+        })?;
     }
 
     Ok(outcome)
@@ -1302,10 +1595,10 @@ pub fn verify_opened_manifest_commitment(
 /// signer_roster_seq)` coordinates for signing a `BlobFreshnessCommitment` on create, rotate,
 /// or CAS commit.
 ///
-/// Returns `Ok(None)` ONLY on pre-Story-3 legacy unsigned workspaces (zero authority statements)
-/// or when the caller has no signed device roster on an unsigned workspace. Fails closed if the
-/// workspace IS signed (has verified `WorkspaceAuthorityStatement`s) and the caller's device is
-/// not active in their verified signed roster.
+/// Returns `Ok(None)` ONLY on pre-Story-3 legacy unsigned workspaces (zero authority statements).
+/// Fails closed with `ERR_WORKSPACE_AUTHORITY_INVALID` / `ERR_DEVICE_ROSTER_UNVERIFIED` whenever
+/// the workspace IS signed (`latest_auth.is_some()`) and the caller is absent from the authority
+/// statement or lacks a verified signed device roster.
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_caller_commitment_signer_coords(
     api: &VeilApiClient,
@@ -1331,8 +1624,25 @@ pub async fn resolve_caller_commitment_signer_coords(
         return Ok(None);
     };
 
+    // [M-5] Persist verified authority pin monotonically.
+    ws_store.update_security_pin(workspace_id, None, now, |sec| {
+        update_authority_pin_fields(sec, &authority_chain);
+        Ok(())
+    })?;
+
     let caller_uid = UserId::new(&session.user_id)?;
-    let caller_auth_rpk = authority_chain.member_root_pk(caller_uid.as_str())?;
+    let Some(caller_auth_rpk) = authority_chain.member_root_pk(caller_uid.as_str())? else {
+        // [M-6] Signed workspace: caller MUST be present in the verified authority statement.
+        return Err(CliError::security_code(
+            ERR_WORKSPACE_AUTHORITY_INVALID,
+            format!(
+                "authenticated user `{}` is absent from verified workspace authority statement seq {} in workspace `{}`",
+                caller_uid.as_str(),
+                latest_auth.authority_seq,
+                workspace_id.as_str()
+            ),
+        ));
+    };
 
     let own_devices = api.list_all_devices(&session.access_token).await?;
     let own_views: Vec<DirectoryDeviceView<'_>> = own_devices
@@ -1349,15 +1659,23 @@ pub async fn resolve_caller_commitment_signer_coords(
         own_devices.root_identity.as_ref(),
         own_devices.roster_statement.as_ref(),
         &own_devices.roster_statements,
-        caller_auth_rpk.as_ref(),
+        Some(&caller_auth_rpk),
         &mut identity_pins,
         Some((store, device_id)),
-        false,
+        true,
         now,
     )?;
     pin_store.save_snapshot(&identity_pins)?;
     let Some(roster_head) = caller_roster_head else {
-        return Ok(None);
+        // [M-6] Signed workspace: never silently downgrade to unsigned when roster head is absent.
+        return Err(CliError::security_code(
+            ERR_DEVICE_ROSTER_UNVERIFIED,
+            format!(
+                "caller `{}` lacks a verified signed device roster on signed workspace `{}`",
+                caller_uid.as_str(),
+                workspace_id.as_str()
+            ),
+        ));
     };
 
     Ok(Some(CallerCommitmentSignerCoords {
@@ -1643,6 +1961,7 @@ mod tests {
             Some(&editor_roster),
             None,
             false,
+            false,
         )
         .unwrap();
         let pin1 = out1.verified_commitment_pin.unwrap();
@@ -1661,6 +1980,7 @@ mod tests {
             Some(&chain),
             Some(&editor_roster),
             None,
+            false,
             false,
         )
         .unwrap_err();
@@ -1696,6 +2016,7 @@ mod tests {
             Some(&editor_roster),
             None,
             false,
+            false,
         )
         .unwrap_err();
         assert!(err.has_error_code(ERR_BLOB_ROLLBACK_DETECTED));
@@ -1728,6 +2049,7 @@ mod tests {
             Some(&chain),
             Some(&editor_roster),
             None,
+            false,
             false,
         )
         .unwrap_err();
@@ -1762,6 +2084,7 @@ mod tests {
             Some(&[vw_r1]),
             None,
             false,
+            false,
         )
         .unwrap_err();
         assert!(err.has_error_code(ERR_BLOB_ROLLBACK_DETECTED));
@@ -1795,6 +2118,7 @@ mod tests {
             Some(&chain),
             Some(&editor_roster),
             None,
+            false,
             false,
         )
         .unwrap_err();
@@ -1835,6 +2159,7 @@ mod tests {
             Some(&chain),
             Some(&editor_roster),
             None,
+            false,
             false,
         )
         .unwrap();
@@ -1901,6 +2226,7 @@ mod tests {
             Some(&chain),
             Some(&editor_roster),
             None,
+            false,
             false,
         )
         .unwrap_err();
@@ -2045,6 +2371,7 @@ mod tests {
             Some(&editor_roster),
             Some(&wkek_comm2),
             false,
+            false,
         )
         .unwrap();
         assert_eq!(out_offline_ok.expected_server_revision, Some(3));
@@ -2063,6 +2390,7 @@ mod tests {
             Some(&editor_roster),
             Some(&wkek_comm2_root),
             false,
+            false,
         )
         .unwrap();
         assert_eq!(out_root_ok.expected_server_revision, Some(3));
@@ -2080,6 +2408,7 @@ mod tests {
             Some(&chain),
             Some(&editor_roster),
             None,
+            false,
             false,
         )
         .unwrap_err();
@@ -2123,6 +2452,7 @@ mod tests {
             Some(&editor_roster),
             None,
             false,
+            false,
         )
         .unwrap_err();
         assert!(err_forged_dto_pinned.has_error_code(ERR_BLOB_ROLLBACK_DETECTED));
@@ -2139,6 +2469,7 @@ mod tests {
             Some(&chain),
             Some(&editor_roster),
             None,
+            false,
             false,
         )
         .unwrap_err();
@@ -2165,6 +2496,7 @@ mod tests {
             Some(&editor_roster),
             Some(&wkek_comm2),
             false,
+            false,
         )
         .unwrap_err();
         assert!(err_single_step_ed_kv.has_error_code(ERR_BLOB_ROLLBACK_DETECTED));
@@ -2183,6 +2515,7 @@ mod tests {
             Some(&chain),
             Some(&editor_roster),
             Some(&wkek_comm1),
+            false,
             false,
         )
         .unwrap_err();
@@ -2222,6 +2555,7 @@ mod tests {
             Some(&editor_roster),
             Some(&wkek_comm2_by_editor),
             false,
+            false,
         )
         .unwrap_err();
         assert!(err_editor_wkek.has_error_code(ERR_BLOB_ROLLBACK_DETECTED));
@@ -2241,6 +2575,7 @@ mod tests {
             Some(&chain),
             Some(&editor_roster),
             Some(&wkek_comm2_bad_auth_hash),
+            false,
             false,
         )
         .unwrap_err();
@@ -2263,6 +2598,7 @@ mod tests {
             Some(&chain),
             Some(&editor_roster),
             Some(&wkek_comm2_root_tampered),
+            false,
             false,
         )
         .unwrap_err();
@@ -2298,6 +2634,7 @@ mod tests {
             Some(&chain),
             Some(&editor_roster),
             None,
+            false,
             false,
         )
         .unwrap_err();
@@ -2336,6 +2673,7 @@ mod tests {
             Some(&chain),
             Some(&editor_roster),
             None,
+            false,
             false,
         )
         .unwrap_err();
@@ -2398,7 +2736,7 @@ mod tests {
             2,
             5,
             &sha,
-            Some(3),
+            Some(&real_signed),
         )
         .unwrap();
         assert_eq!(pin.highest_revision, 5);
@@ -2417,7 +2755,7 @@ mod tests {
             2,
             5,
             &sha,
-            Some(3),
+            Some(&real_signed),
         )
         .unwrap_err();
         assert!(err.has_error_code(ERR_MANIFEST_ROLLBACK_DETECTED));
@@ -2433,7 +2771,7 @@ mod tests {
             2,
             5,
             &sha,
-            Some(3),
+            Some(&real_signed),
         )
         .unwrap_err();
         assert!(err.has_error_code(ERR_MANIFEST_ROLLBACK_DETECTED));
@@ -2449,7 +2787,7 @@ mod tests {
             2,
             5,
             &sha,
-            Some(3),
+            Some(&real_signed),
         )
         .unwrap_err();
         assert!(err.has_error_code(ERR_MANIFEST_ROLLBACK_DETECTED));
@@ -2465,7 +2803,7 @@ mod tests {
             2,
             5,
             &sha,
-            Some(3),
+            Some(&real_signed),
         )
         .unwrap_err();
         assert!(err.has_error_code(ERR_MANIFEST_ROLLBACK_DETECTED));
@@ -2770,6 +3108,7 @@ mod tests {
                 Some(&bob_roster),
                 Some(&wkek_comm2),
                 false,
+                false,
             )
             .unwrap_err();
             assert!(
@@ -2813,6 +3152,7 @@ mod tests {
                 Some(&chain),
                 Some(&charlie_roster),
                 Some(&wkek_comm2),
+                false,
                 false,
             )
             .unwrap_err();
@@ -2858,9 +3198,247 @@ mod tests {
                 Some(&dave_roster),
                 Some(&wkek_comm2),
                 false,
+                false,
             )
             .unwrap();
             assert_eq!(ok.expected_server_revision, Some(3));
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn h6_m7_m8_require_commitments_echo_validation_and_envelope_cross_checks() {
+        let ws_id = WorkspaceId::new("ws_66666666-6666-4666-8666-666666666666").unwrap();
+        let other_ws_id = WorkspaceId::new("ws_77777777-7777-4777-8777-777777777777").unwrap();
+        let doc_id = ResourceId::new("res_doc_h6").unwrap();
+        let man_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap();
+        let owner_dsk = Ed25519SigningKey::generate(MemoryLockPolicy::NoLock).unwrap();
+        let bytes = b"uncommitted-ciphertext";
+
+        // H-6: require_blob_commitments=true rejects uncommitted unpinned doc & manifest.
+        let mut uncommitted_doc = make_signed_retrieved(
+            &ws_id,
+            &doc_id,
+            1,
+            1,
+            "blob_unc_doc",
+            bytes,
+            [0u8; 32],
+            1,
+            "usr_owner",
+            1,
+            1,
+            "dev_owner",
+            &owner_dsk,
+        );
+        uncommitted_doc.current_blob_sha256_hex = None;
+        uncommitted_doc.prev_blob_sha256_hex = None;
+        uncommitted_doc.current_revision = None;
+        uncommitted_doc.commitment_signature_algorithm = None;
+        uncommitted_doc.commitment_authority_seq = None;
+        uncommitted_doc.commitment_signer_user_id = None;
+        uncommitted_doc.commitment_signer_root_generation = None;
+        uncommitted_doc.commitment_signer_roster_seq = None;
+        uncommitted_doc.commitment_signer_device_id = None;
+        uncommitted_doc.commitment_signature_b64 = None;
+        uncommitted_doc.commitment_pq_signature_b64 = None;
+        uncommitted_doc
+            .capability_claim
+            .claims
+            .current_blob_sha256_hex = None;
+        uncommitted_doc.capability_claim.claims.current_revision = None;
+
+        // Allowed when require_blob_commitments == false
+        verify_fetched_blob_commitment_sync(
+            &ws_id,
+            &doc_id,
+            bytes,
+            "blob_unc_doc",
+            "blob_unc_doc",
+            &uncommitted_doc,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+
+        // Rejected when require_blob_commitments == true
+        let err_doc = verify_fetched_blob_commitment_sync(
+            &ws_id,
+            &doc_id,
+            bytes,
+            "blob_unc_doc",
+            "blob_unc_doc",
+            &uncommitted_doc,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(err_doc.has_error_code(ERR_BLOB_ROLLBACK_DETECTED));
+
+        let mut uncommitted_man = uncommitted_doc.clone();
+        uncommitted_man.resource_id = man_id.as_str().to_owned();
+        uncommitted_man.capability_claim.claims.resource_id = man_id.as_str().to_owned();
+        let err_man = verify_fetched_blob_commitment_sync(
+            &ws_id,
+            &man_id,
+            bytes,
+            "blob_unc_doc",
+            "blob_unc_doc",
+            &uncommitted_man,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(err_man.has_error_code(ERR_MANIFEST_ROLLBACK_DETECTED));
+
+        // M-8: Envelope workspace_id / resource_id / key_version mismatch & doc key_version regression!
+        let mut wrong_ws = uncommitted_doc.clone();
+        wrong_ws.workspace_id = other_ws_id.as_str().to_owned();
+        assert!(wrong_ws.verify_capability_freshness_consistency().is_err());
+
+        let mut wrong_kv = uncommitted_doc.clone();
+        wrong_kv.current_key_version = 2;
+        assert!(wrong_kv.verify_capability_freshness_consistency().is_err());
+
+        let doc_pin_kv2 = ResourceCommitmentPinV2 {
+            highest_revision: 1,
+            last_blob_sha256_hex: hex::encode(sha256_bytes(bytes)),
+            last_commitment_authority_seq: None,
+            last_key_version: Some(2),
+        };
+        let err_doc_kv_reg = verify_fetched_blob_commitment_sync(
+            &ws_id,
+            &doc_id,
+            bytes,
+            "blob_unc_doc",
+            "blob_unc_doc",
+            &uncommitted_doc,
+            Some(&doc_pin_kv2),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(err_doc_kv_reg.has_error_code(ERR_BLOB_ROLLBACK_DETECTED));
+
+        // M-7: Echoed commitment signature / signer_user_id / prev_blob_sha256 mismatch rejected!
+        let sha = sha256_bytes(bytes);
+        let prev_sha = sha256_bytes(b"prev");
+        let signed = veil_crypto::sign_blob_freshness_commitment(
+            UnsignedBlobFreshnessCommitment {
+                workspace_id: ws_id.as_str().to_owned(),
+                resource_id: doc_id.as_str().to_owned(),
+                key_version: 2,
+                revision: 4,
+                blob_id: "blob_m7".to_owned(),
+                blob_sha256: sha,
+                prev_blob_sha256: prev_sha,
+                authority_seq: 2,
+                signer_user_id: "usr_owner".to_owned(),
+                signer_root_generation: 1,
+                signer_roster_seq: 1,
+                signer_device_id: "dev_owner".to_owned(),
+            },
+            &owner_dsk,
+        )
+        .unwrap();
+        let valid_resp = CommitResourceBlobResponseDto {
+            workspace_id: ws_id.as_str().to_owned(),
+            resource_id: doc_id.as_str().to_owned(),
+            current_blob_id: "blob_m7".to_owned(),
+            current_key_version: 2,
+            current_revision: Some(4),
+            current_blob_sha256_hex: Some(hex::encode(sha)),
+            prev_blob_sha256_hex: Some(hex::encode(prev_sha)),
+            commitment_signature_algorithm: Some("ed25519".to_owned()),
+            commitment_authority_seq: Some(2),
+            commitment_signer_user_id: Some("usr_owner".to_owned()),
+            commitment_signer_root_generation: Some(1),
+            commitment_signer_roster_seq: Some(1),
+            commitment_signer_device_id: Some("dev_owner".to_owned()),
+            commitment_signature_b64: Some(BASE64_STANDARD.encode(signed.signature.as_bytes())),
+            commitment_pq_signature_b64: None,
+            updated_at: Utc::now(),
+        };
+        verify_commit_resource_blob_response(
+            &ws_id,
+            &doc_id,
+            &valid_resp,
+            "blob_m7",
+            2,
+            4,
+            &sha,
+            Some(&signed),
+        )
+        .unwrap();
+
+        let mut bad_sig = valid_resp.clone();
+        bad_sig.commitment_signature_b64 = Some(BASE64_STANDARD.encode([0x55u8; 64]));
+        assert!(
+            verify_commit_resource_blob_response(
+                &ws_id,
+                &doc_id,
+                &bad_sig,
+                "blob_m7",
+                2,
+                4,
+                &sha,
+                Some(&signed),
+            )
+            .unwrap_err()
+            .has_error_code(ERR_BLOB_ROLLBACK_DETECTED)
+        );
+
+        let mut bad_signer = valid_resp.clone();
+        bad_signer.commitment_signer_user_id = Some("usr_attacker".to_owned());
+        assert!(
+            verify_commit_resource_blob_response(
+                &ws_id,
+                &doc_id,
+                &bad_signer,
+                "blob_m7",
+                2,
+                4,
+                &sha,
+                Some(&signed),
+            )
+            .unwrap_err()
+            .has_error_code(ERR_BLOB_ROLLBACK_DETECTED)
+        );
+
+        let mut bad_prev = valid_resp;
+        bad_prev.prev_blob_sha256_hex = Some("00".repeat(32));
+        assert!(
+            verify_commit_resource_blob_response(
+                &ws_id,
+                &doc_id,
+                &bad_prev,
+                "blob_m7",
+                2,
+                4,
+                &sha,
+                Some(&signed),
+            )
+            .unwrap_err()
+            .has_error_code(ERR_BLOB_ROLLBACK_DETECTED)
+        );
     }
 }

@@ -216,6 +216,9 @@ fn print_help() {
         "    VEIL_AUDIT_CHECKPOINT_S3_RETENTION_DAYS S3 Object Lock retention period in days (default: 365)"
     );
     println!(
+        "    VEIL_AUDIT_CHECKPOINT_S3_FORCE_PATH_STYLE Optional S3 path-style addressing override (default: false for *.amazonaws.com, true otherwise)"
+    );
+    println!(
         "    VEIL_AUDIT_CHECKPOINT_WITNESS_URL       Transparency witness webhook URL (https://, or http:// strictly on loopback)"
     );
     println!(

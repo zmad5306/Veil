@@ -1529,6 +1529,7 @@ mod tests {
             keystore_memory_lock_policy: veil_crypto::MemoryLockPolicy::Required,
             pinned_capability_key_fingerprint: None,
             kdf_params: veil_crypto::KdfParams::new(1024, 1, 1).expect("kdf params"),
+            require_blob_commitments: false,
         };
         let state = Arc::new(DesktopAppState::new(cfg).expect("desktop state"));
         assert_eq!(state.open_document_session_count(), 0);

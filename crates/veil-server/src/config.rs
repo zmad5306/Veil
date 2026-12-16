@@ -246,6 +246,10 @@ pub struct AuditCheckpointS3Config {
     pub object_lock_mode: S3ObjectLockMode,
     /// Retention period in days (`1..=36500`).
     pub retention_days: u32,
+    /// Optional explicit S3 addressing style override (`Some(true)` = path-style,
+    /// `Some(false)` = virtual-hosted style, `None` = auto virtual-hosted for `*.amazonaws.com`,
+    /// path-style otherwise).
+    pub force_path_style: Option<bool>,
 }
 
 impl fmt::Debug for AuditCheckpointS3Config {
@@ -258,7 +262,24 @@ impl fmt::Debug for AuditCheckpointS3Config {
             .field("secret_access_key", &self.secret_access_key)
             .field("object_lock_mode", &self.object_lock_mode)
             .field("retention_days", &self.retention_days)
+            .field("force_path_style", &self.force_path_style)
             .finish()
+    }
+}
+
+/// Strips any userinfo, query string, and fragment from a URL string so credentials embedded
+/// in query parameters can never leak into `Debug`, logs, or persisted `external_anchor_uri`.
+#[must_use]
+pub fn sanitize_url_without_query_or_fragment(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => "<invalid-url>".to_owned(),
     }
 }
 
@@ -273,8 +294,9 @@ pub struct AuditCheckpointWitnessConfig {
 
 impl fmt::Debug for AuditCheckpointWitnessConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sanitized_url = sanitize_url_without_query_or_fragment(&self.url);
         f.debug_struct("AuditCheckpointWitnessConfig")
-            .field("url", &self.url)
+            .field("url", &sanitized_url)
             .field("bearer_token", &self.bearer_token)
             .finish()
     }
@@ -677,6 +699,7 @@ impl ServerConfig {
             lookup("VEIL_AUDIT_CHECKPOINT_S3_SECRET_ACCESS_KEY"),
             lookup("VEIL_AUDIT_CHECKPOINT_S3_OBJECT_LOCK_MODE"),
             lookup("VEIL_AUDIT_CHECKPOINT_S3_RETENTION_DAYS"),
+            lookup("VEIL_AUDIT_CHECKPOINT_S3_FORCE_PATH_STYLE"),
         )?;
         let audit_checkpoint_witness = parse_audit_checkpoint_witness_config(
             lookup("VEIL_AUDIT_CHECKPOINT_WITNESS_URL"),
@@ -1080,6 +1103,7 @@ fn parse_audit_checkpoint_s3_config(
     raw_secret_access_key: Option<String>,
     raw_lock_mode: Option<String>,
     raw_retention_days: Option<String>,
+    raw_force_path_style: Option<String>,
 ) -> Result<Option<AuditCheckpointS3Config>, CoreError> {
     let endpoint = raw_endpoint.filter(|v| !v.trim().is_empty());
     let bucket = raw_bucket.filter(|v| !v.trim().is_empty());
@@ -1088,6 +1112,7 @@ fn parse_audit_checkpoint_s3_config(
     let secret_access_key = raw_secret_access_key.filter(|v| !v.trim().is_empty());
     let lock_mode = raw_lock_mode.filter(|v| !v.trim().is_empty());
     let retention_days = raw_retention_days.filter(|v| !v.trim().is_empty());
+    let force_path_style_raw = raw_force_path_style.filter(|v| !v.trim().is_empty());
 
     let any_set = endpoint.is_some()
         || bucket.is_some()
@@ -1095,7 +1120,8 @@ fn parse_audit_checkpoint_s3_config(
         || access_key_id.is_some()
         || secret_access_key.is_some()
         || lock_mode.is_some()
-        || retention_days.is_some();
+        || retention_days.is_some()
+        || force_path_style_raw.is_some();
 
     if !any_set {
         return Ok(None);
@@ -1162,6 +1188,14 @@ fn parse_audit_checkpoint_s3_config(
         }
     };
 
+    let force_path_style = match force_path_style_raw.as_deref() {
+        None => None,
+        Some(raw) => Some(parse_bool_flag(
+            "VEIL_AUDIT_CHECKPOINT_S3_FORCE_PATH_STYLE",
+            Some(raw),
+        )?),
+    };
+
     Ok(Some(AuditCheckpointS3Config {
         endpoint,
         bucket,
@@ -1170,6 +1204,7 @@ fn parse_audit_checkpoint_s3_config(
         secret_access_key: SecretString::new(secret_key_raw),
         object_lock_mode,
         retention_days,
+        force_path_style,
     }))
 }
 
@@ -1187,8 +1222,10 @@ fn parse_audit_checkpoint_witness_config(
                 .to_owned(),
         )),
         (Some(raw_u), maybe_tok) => {
+            // Reject query strings/fragments/userinfo so credentials cannot leak into logs,
+            // Debug output, or persisted `audit_log_checkpoints.external_anchor_uri`.
             let validated_url =
-                validate_external_sink_url("VEIL_AUDIT_CHECKPOINT_WITNESS_URL", &raw_u, true)?;
+                validate_external_sink_url("VEIL_AUDIT_CHECKPOINT_WITNESS_URL", &raw_u, false)?;
             let bearer_token = match maybe_tok {
                 None => None,
                 Some(raw_t) => {

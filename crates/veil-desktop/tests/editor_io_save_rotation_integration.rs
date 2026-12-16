@@ -500,6 +500,7 @@ impl EditorIoHarness {
                     keystore_memory_lock_policy: veil_crypto::MemoryLockPolicy::Required,
                     pinned_capability_key_fingerprint: None,
                     kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                    require_blob_commitments: false,
                 },
                 self.cli_clock(),
             )
@@ -3627,6 +3628,7 @@ async fn scenario_11_failed_open_preserves_unsaved_editor_session_and_clock_skew
                 keystore_memory_lock_policy: veil_crypto::MemoryLockPolicy::Required,
                 pinned_capability_key_fingerprint: None,
                 kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                require_blob_commitments: false,
             },
             Arc::new(move || harness_clk_for_skew.now() - chrono::Duration::seconds(15)),
         )

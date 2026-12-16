@@ -25,9 +25,9 @@ use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId, is_workspace_manifest
 use veil_crypto::{
     CipherSuite, DEFAULT_CHUNK_SIZE, DocumentMetadata, Ed25519VerifyingKey,
     EncryptedWorkspaceManifest, MemoryLockPolicy, OpaqueBlobName, PayloadKey, SealedBlob,
-    SecretBuffer, SharedSecretHandle, WkekEpochCommitment, WorkspaceManifest,
-    constant_time_eq_digest, decrypt_sealed_blob_metadata, generate_symmetric_key,
-    scrub_stack_frame, seal_blob_stream,
+    SecretBuffer, SharedSecretHandle, SignedBlobFreshnessCommitment, WkekEpochCommitment,
+    WorkspaceManifest, constant_time_eq_digest, decrypt_sealed_blob_metadata,
+    generate_symmetric_key, scrub_stack_frame, seal_blob_stream,
 };
 use veil_storage::{
     BlobAddress, BlobHydrationState, BlobId, BlobMetadata, BlobStream, StorageBackend,
@@ -48,7 +48,8 @@ use crate::commands::{
 use crate::commitment::{
     CallerCommitmentSignerCoords, build_signed_blob_commitment, persist_resource_commitment_pin,
     resolve_caller_commitment_signer_coords, sha256_bytes, verify_commit_resource_blob_response,
-    verify_fetched_blob_commitment, verify_opened_manifest_commitment,
+    verify_create_resource_envelopes_response, verify_fetched_blob_commitment,
+    verify_key_rotate_response, verify_opened_manifest_commitment,
 };
 use crate::envelope_codec::{
     PreUnlockedWorkspaceKey, RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT,
@@ -543,6 +544,8 @@ async fn encrypt_inner(
     )
     .await?;
 
+    let ciphertext_sha = sha256_bytes(&ciphertext);
+
     // Atomically write encrypted blob to blind storage.
     let new_blob_meta = backend
         .put_blob_atomic(
@@ -554,7 +557,7 @@ async fn encrypt_inner(
 
     // Publish wrapped DEK (O(1) WKEK-wrapped or restricted per-device) to veil-server;
     // delete staged blob ONLY on definitive server rejection.
-    let blob_comm_input = doc_blob_commitment.as_ref().map(|(dto, _)| dto);
+    let blob_comm_input = doc_blob_commitment.as_ref().map(|(dto, _, _)| dto);
     let create_res = if let Some(ref wwd) = workspace_wrapped_dek {
         ctx.api
             .create_workspace_wrapped_resource_with_blob_commitment(
@@ -610,7 +613,24 @@ async fn encrypt_inner(
         }
     };
 
-    if let Some((_, ref doc_pin)) = doc_blob_commitment {
+    if let Err(err) = verify_create_resource_envelopes_response(
+        core_ws_id,
+        resource_id,
+        &created,
+        blob_name.as_str(),
+        1,
+        1,
+        &ciphertext_sha,
+        doc_blob_commitment.as_ref().map(|(_, signed, _)| signed),
+    ) {
+        if let Some(mctx) = manifest_ctx {
+            mctx.purge_now();
+        }
+        keypair_handle.purge_now();
+        return Err(err);
+    }
+
+    if let Some((_, _, ref doc_pin)) = doc_blob_commitment {
         let ws_store = WorkspaceStateStore::from_session_store(&ctx.store);
         persist_resource_commitment_pin(
             &ws_store,
@@ -794,6 +814,7 @@ async fn list_inner(
         Some(backend),
         EpochVerificationMode::ReadOnlyUnwrap,
         true,
+        ctx.require_blob_commitments,
         ctx.now(),
         MemoryLockPolicy::BestEffort,
     )
@@ -1033,55 +1054,27 @@ async fn open_inner(
 
     let mounted = open_mounted_storage(ctx, core_ws_id).await?;
     let backend = mounted.as_dyn();
-    let unwrapped = unwrap_document_dek_dual_mode(
-        &ctx.api,
-        &ctx.store,
-        session,
-        ctx.pinned_capability_key_fingerprint.as_deref(),
-        backend,
-        &ctx.registry,
-        core_ws_id,
-        resource_id,
-        &device_id,
-        &retrieved,
-        &keypair_handle,
-        None,
-        ctx.now(),
-        MemoryLockPolicy::BestEffort,
-    )
-    .await?;
-
-    let cipher_suite = unwrapped.cipher_suite;
-    let wrapping_mode = unwrapped.mode.as_str().to_owned();
-    let wrapped_wk_version = unwrapped.mode.wk_version();
-
-    let dek_key = PayloadKey::from_secret_buffer(unwrapped.dek)?;
-    let dek_handle = ctx.registry.register_secret(dek_key);
-
     let storage_ws_id = core_ws_id.to_storage_id()?;
     let blob_name = OpaqueBlobName::parse(&retrieved.current_blob_id)?;
     let blob_id = BlobId::new(blob_name.as_str())?;
     let blob_addr = BlobAddress::new(storage_ws_id, blob_id);
 
+    // ADR-005 §3.5.3 + zero-`.await`-while-DEK-live: fetch ciphertext and verify its signed
+    // BlobFreshnessCommitment STRICTLY BEFORE unwrapping any DEK/WKEK into RAM!
     let (ciphertext_bytes, blob_meta) = match backend.get_blob(&blob_addr).await {
         Ok(stream) => match stream.into_bytes_bounded(MAX_DOCUMENT_BLOB_BYTES).await {
             Ok(pair) => pair,
             Err(err) => {
                 keypair_handle.purge_now();
-                dek_handle.purge_now();
                 return Err(err.into());
             }
         },
         Err(err) => {
             keypair_handle.purge_now();
-            dek_handle.purge_now();
             return Err(err.into());
         }
     };
-    // ADR-005 §3.5.3: verify fetched ciphertext commitment STRICTLY BEFORE SealedBlob::open!
-    // Keep `keypair_handle` alive during verification so DPoP-authenticated `/authority` and
-    // `/historical-signers/{uid}/roster` calls succeed, then purge immediately before decrypt.
-    let verify_res = verify_fetched_blob_commitment(
+    if let Err(err) = verify_fetched_blob_commitment(
         &ctx.api,
         &ctx.store,
         session,
@@ -1094,14 +1087,50 @@ async fn open_inner(
         None,
         None,
         false,
+        ctx.require_blob_commitments,
         ctx.now(),
     )
-    .await;
-    keypair_handle.purge_now();
-    if let Err(err) = verify_res {
-        dek_handle.purge_now();
+    .await
+    {
+        keypair_handle.purge_now();
         return Err(err);
     }
+
+    let unwrapped = match unwrap_document_dek_dual_mode(
+        &ctx.api,
+        &ctx.store,
+        session,
+        ctx.pinned_capability_key_fingerprint.as_deref(),
+        backend,
+        &ctx.registry,
+        core_ws_id,
+        resource_id,
+        &device_id,
+        &retrieved,
+        &keypair_handle,
+        None,
+        ctx.require_blob_commitments,
+        ctx.now(),
+        MemoryLockPolicy::BestEffort,
+    )
+    .await
+    {
+        Ok(u) => {
+            keypair_handle.purge_now();
+            u
+        }
+        Err(err) => {
+            keypair_handle.purge_now();
+            return Err(err);
+        }
+    };
+
+    let cipher_suite = unwrapped.cipher_suite;
+    let wrapping_mode = unwrapped.mode.as_str().to_owned();
+    let wrapped_wk_version = unwrapped.mode.wk_version();
+
+    let dek_key = PayloadKey::from_secret_buffer(unwrapped.dek)?;
+    let dek_handle = ctx.registry.register_secret(dek_key);
 
     let sealed = SealedBlob {
         workspace_id: crypto_ws_id.clone(),
@@ -1109,10 +1138,10 @@ async fn open_inner(
         bytes: ciphertext_bytes,
     };
 
-    // Decrypt strictly in memory into page-isolated ZeroizingPlaintext (SecretBuffer).
-    let (doc_meta, plaintext) =
-        dek_handle.with_lock(|key| sealed.open(key, resource_id.as_str().as_bytes()))?;
+    // Decrypt strictly in memory into page-isolated ZeroizingPlaintext (SecretBuffer) with ZERO `.await`.
+    let open_res = dek_handle.with_lock(|key| sealed.open(key, resource_id.as_str().as_bytes()));
     dek_handle.purge_now();
+    let (doc_meta, plaintext) = open_res?;
 
     let doc_meta_handle = ctx.registry.register_secret(doc_meta);
     let plaintext_handle = ctx.registry.register_secret(plaintext);
@@ -1260,8 +1289,9 @@ async fn open_inner(
 ///    blob via `put_blob_atomic(..., WriteCondition::IfNotExists)` without mutating the live
 ///    superseded blob.
 /// 4. Commits rotation atomically on `veil-server` via `POST /v1/keys/rotate` with `new_blob_id`.
-/// 5. Updates `WorkspaceManifest` with bounded optimistic-concurrency (`IfMatch`) retry and
-///    only then deletes the superseded blob via `delete_blob(..., Some(&prev_version))`.
+/// 5. Updates `WorkspaceManifest` via fresh-blob `IfNotExists` + atomic `POST .../commitment`
+///    CAS with bounded retry on `409 COMMITMENT_CONFLICT`, and only then deletes the superseded
+///    blob via `delete_blob(..., Some(&prev_version))`.
 pub async fn update(
     ctx: &mut CommandContext<'_>,
     args: &UpdateArgs,
@@ -1381,6 +1411,33 @@ async fn update_inner(
         ));
     }
 
+    // Fetch existing blob and verify ADR-005 §3.5.3 commitment STRICTLY BEFORE unwrapping the
+    // old DEK so ZERO `.await` occurs while `old_dek_handle` is live in RAM.
+    let (previous_blob_bytes, previous_blob_meta) = backend
+        .get_blob(&old_blob_addr)
+        .await?
+        .into_bytes_bounded(MAX_DOCUMENT_BLOB_BYTES)
+        .await?;
+    verify_fetched_blob_commitment(
+        &ctx.api,
+        &ctx.store,
+        session,
+        core_ws_id,
+        resource_id,
+        &previous_blob_bytes,
+        &retrieved.current_blob_id,
+        previous_blob_meta.id.as_str(),
+        &retrieved,
+        manifest_ctx
+            .as_ref()
+            .and_then(|m| m.verified_authority.as_ref()),
+        None,
+        false,
+        ctx.require_blob_commitments,
+        ctx.now(),
+    )
+    .await?;
+
     let pre_unlocked = manifest_ctx
         .as_ref()
         .map(UnlockedManifestContext::pre_unlocked_wkek);
@@ -1397,6 +1454,7 @@ async fn update_inner(
         &retrieved,
         &keypair_handle,
         pre_unlocked.as_ref(),
+        ctx.require_blob_commitments,
         ctx.now(),
         MemoryLockPolicy::BestEffort,
     )
@@ -1408,35 +1466,7 @@ async fn update_inner(
 
     let new_cipher: CipherSuite = args.cipher.map_or(existing_cipher, Into::into);
 
-    // Fetch existing blob to verify ADR-005 §3.5.3 commitment BEFORE decrypting DocumentMetadata.
-    let (previous_blob_bytes, previous_blob_meta) = backend
-        .get_blob(&old_blob_addr)
-        .await?
-        .into_bytes_bounded(MAX_DOCUMENT_BLOB_BYTES)
-        .await?;
-    if let Err(err) = verify_fetched_blob_commitment(
-        &ctx.api,
-        &ctx.store,
-        session,
-        core_ws_id,
-        resource_id,
-        &previous_blob_bytes,
-        &retrieved.current_blob_id,
-        previous_blob_meta.id.as_str(),
-        &retrieved,
-        manifest_ctx
-            .as_ref()
-            .and_then(|m| m.verified_authority.as_ref()),
-        None,
-        false,
-        ctx.now(),
-    )
-    .await
-    {
-        old_dek_handle.purge_now();
-        return Err(err);
-    }
-    let mut doc_meta = old_dek_handle.with_lock(|old_key| {
+    let meta_res = old_dek_handle.with_lock(|old_key| {
         decrypt_sealed_blob_metadata(
             crypto_ws_id,
             &old_blob_name,
@@ -1444,8 +1474,9 @@ async fn update_inner(
             resource_id.as_str().as_bytes(),
             Cursor::new(&previous_blob_bytes),
         )
-    })?;
+    });
     old_dek_handle.purge_now();
+    let mut doc_meta = meta_res?;
 
     doc_meta.record_revision(ctx.now(), Some(new_plaintext_len))?;
     let doc_virtual_path = doc_meta.virtual_path.clone();
@@ -1604,6 +1635,8 @@ async fn update_inner(
     )
     .await?;
 
+    let rotated_sha = sha256_bytes(&rotated_ciphertext);
+
     // Step 1: Write new ciphertext blob atomically under fresh opaque ID (old blob untouched).
     let new_blob_meta = backend
         .put_blob_atomic(
@@ -1616,7 +1649,7 @@ async fn update_inner(
     // Step 2: Commit rotation + new_blob_id on veil-server; delete staged blob ONLY on
     // definitive server rejection so an ambiguous network/5xx/408/429 error can never
     // destroy ciphertext that veil-server already committed.
-    let blob_comm_input = doc_blob_commitment.as_ref().map(|(dto, _)| dto);
+    let blob_comm_input = doc_blob_commitment.as_ref().map(|(dto, _, _)| dto);
     let rotate_res = if let Some(ref wwd) = rotated_workspace_dek {
         ctx.api
             .rotate_workspace_wrapped_dek_with_blob_commitment(
@@ -1673,7 +1706,24 @@ async fn update_inner(
         }
     };
 
-    if let Some((_, ref doc_pin)) = doc_blob_commitment {
+    if let Err(err) = verify_key_rotate_response(
+        core_ws_id,
+        resource_id,
+        &rotate_resp,
+        new_blob_name.as_str(),
+        new_key_version,
+        new_doc_rev,
+        &rotated_sha,
+        doc_blob_commitment.as_ref().map(|(_, signed, _)| signed),
+    ) {
+        if let Some(mctx) = manifest_ctx {
+            mctx.purge_now();
+        }
+        keypair_handle.purge_now();
+        return Err(err);
+    }
+
+    if let Some((_, _, ref doc_pin)) = doc_blob_commitment {
         let ws_store = WorkspaceStateStore::from_session_store(&ctx.store);
         persist_resource_commitment_pin(
             &ws_store,
@@ -1909,7 +1959,7 @@ async fn share_inner(
         )
         .await
         {
-            Ok(p) => p,
+            Ok(p) => p.with_require_blob_commitments(ctx.require_blob_commitments),
             Err(err) => {
                 keypair_handle.purge_now();
                 return Err(err.into_cli_error());
@@ -2450,7 +2500,7 @@ async fn share_and_record_in_manifest_best_effort(
     )
     .await
     {
-        Ok(p) => p,
+        Ok(p) => p.with_require_blob_commitments(ctx.require_blob_commitments),
         Err(crate::verification_gate::VerificationGateError::Security { code, message }) => {
             // NEVER swallow ADR-005 authority/commitment/roster security violations into Ok(false)!
             return Err(CliError::security_code(code, message));
@@ -2724,28 +2774,32 @@ async fn share_and_record_in_manifest_best_effort(
             current_prefetched.local_highest_wk_version =
                 refreshed_ws.security_pin.highest_wk_version;
         }
-        let mut caller_coords: Option<CallerCommitmentSignerCoords> = if current_prefetched
-            .signed_mode
-            && keypair_handle.with_lock(|kp| kp.has_signing_key())
-        {
-            let auth_view = VerifiedWorkspaceAuthorityChain {
-                statements: current_prefetched.verified_authority_chain.clone(),
-                hashes: current_prefetched.verified_authority_hashes.clone(),
-                genesis_wk_version: current_prefetched.genesis_wk_version,
+        let mut caller_coords: Option<CallerCommitmentSignerCoords> =
+            if current_prefetched.signed_mode {
+                if !keypair_handle.with_lock(|kp| kp.has_signing_key()) {
+                    return Err(CliError::Config(
+                        "signed workspace manifest update requires a v3 Ed25519 device keypair"
+                            .to_owned(),
+                    ));
+                }
+                let auth_view = VerifiedWorkspaceAuthorityChain {
+                    statements: current_prefetched.verified_authority_chain.clone(),
+                    hashes: current_prefetched.verified_authority_hashes.clone(),
+                    genesis_wk_version: current_prefetched.genesis_wk_version,
+                };
+                resolve_caller_commitment_signer_coords(
+                    &ctx.api,
+                    &ctx.store,
+                    session,
+                    core_ws_id,
+                    caller_device_id,
+                    Some(&auth_view),
+                    now,
+                )
+                .await?
+            } else {
+                None
             };
-            resolve_caller_commitment_signer_coords(
-                &ctx.api,
-                &ctx.store,
-                session,
-                core_ws_id,
-                caller_device_id,
-                Some(&auth_view),
-                now,
-            )
-            .await?
-        } else {
-            None
-        };
 
         for attempt in 0..MAX_MANIFEST_UPDATE_RETRIES {
             if attempt > 0 {
@@ -2772,10 +2826,15 @@ async fn share_and_record_in_manifest_best_effort(
                     now,
                 )
                 .await
-                .map_err(CliError::from)?;
-                if current_prefetched.signed_mode
-                    && keypair_handle.with_lock(|kp| kp.has_signing_key())
-                {
+                .map_err(CliError::from)?
+                .with_require_blob_commitments(ctx.require_blob_commitments);
+                if current_prefetched.signed_mode {
+                    if !keypair_handle.with_lock(|kp| kp.has_signing_key()) {
+                        return Err(CliError::Config(
+                            "signed workspace manifest update requires a v3 Ed25519 device keypair"
+                                .to_owned(),
+                        ));
+                    }
                     let auth_view = VerifiedWorkspaceAuthorityChain {
                         statements: current_prefetched.verified_authority_chain.clone(),
                         hashes: current_prefetched.verified_authority_hashes.clone(),
@@ -2868,13 +2927,13 @@ async fn share_and_record_in_manifest_best_effort(
                                     caller_coords,
                                 );
                                 scrub_stack_frame();
-                                req_res.map(|(commit_req, committed_auth_seq)| {
+                                req_res.map(|(commit_req, signed_commitment)| {
                                     StagedManifestShareCommit {
                                         wire,
                                         new_rev,
                                         wk_ver,
                                         commit_req,
-                                        committed_auth_seq,
+                                        signed_commitment,
                                         pin_updates: attempt_pin_updates,
                                     }
                                 })
@@ -2896,7 +2955,7 @@ async fn share_and_record_in_manifest_best_effort(
                 new_rev,
                 wk_ver,
                 commit_req,
-                committed_auth_seq,
+                signed_commitment,
                 pin_updates: attempt_pin_updates,
             } = match updated_res {
                 Ok(v) => v,
@@ -2953,7 +3012,7 @@ async fn share_and_record_in_manifest_best_effort(
                         wk_ver,
                         new_rev,
                         &new_sha,
-                        committed_auth_seq,
+                        signed_commitment.as_ref(),
                     )?;
                     persist_resource_commitment_pin(
                         &ws_store,
@@ -2997,7 +3056,7 @@ struct StagedManifestShareCommit {
     new_rev: u64,
     wk_ver: u32,
     commit_req: CommitResourceBlobRequestDto,
-    committed_auth_seq: Option<u64>,
+    signed_commitment: Option<SignedBlobFreshnessCommitment>,
     pin_updates: VerifiedEpochPinUpdates,
 }
 
@@ -3195,6 +3254,7 @@ async fn unlock_manifest_for_mutation(
                 Some(backend),
                 epoch_mode,
                 true,
+                ctx.require_blob_commitments,
                 ctx.now(),
                 MemoryLockPolicy::BestEffort,
             )
@@ -3284,6 +3344,7 @@ async fn read_tracked_collaborators(
         mctx.verified_authority.as_ref(),
         mctx.verified_head_commitment.as_ref(),
         false,
+        ctx.require_blob_commitments,
         now,
     )
     .await?;
@@ -3339,6 +3400,9 @@ pub(crate) fn compute_next_doc_commitment_transition(
 
 /// Signs a `BlobFreshnessCommitment` for a document create or rotate when the workspace has
 /// verified signed authority and the caller holds an active v3 Ed25519 device keypair.
+///
+/// Fails closed if the workspace has signed authority (`resolve_caller_commitment_signer_coords`
+/// returns `Some`) while the caller lacks a v3 Ed25519 signing key (`M-6`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn maybe_build_doc_blob_commitment(
     ctx: &CommandContext<'_>,
@@ -3355,10 +3419,14 @@ pub(crate) async fn maybe_build_doc_blob_commitment(
     prev_blob_sha256: [u8; 32],
     verified_authority: Option<&VerifiedWorkspaceAuthorityChain>,
     now: DateTime<Utc>,
-) -> Result<Option<(BlobFreshnessCommitmentInputDto, ResourceCommitmentPinV2)>, CliError> {
-    if !keypair_handle.with_lock(|kp| kp.has_signing_key()) {
-        return Ok(None);
-    }
+) -> Result<
+    Option<(
+        BlobFreshnessCommitmentInputDto,
+        SignedBlobFreshnessCommitment,
+        ResourceCommitmentPinV2,
+    )>,
+    CliError,
+> {
     let Some(coords) = resolve_caller_commitment_signer_coords(
         &ctx.api,
         &ctx.store,
@@ -3372,6 +3440,12 @@ pub(crate) async fn maybe_build_doc_blob_commitment(
     else {
         return Ok(None);
     };
+    if !keypair_handle.with_lock(|kp| kp.has_signing_key()) {
+        return Err(CliError::Config(format!(
+            "signed workspace `{}` requires a v3 Ed25519 device keypair to sign blob commitments",
+            core_ws_id.as_str()
+        )));
+    }
     let blob_sha256 = sha256_bytes(ciphertext_bytes);
     let signed = build_signed_blob_commitment(
         keypair_handle,
@@ -3393,7 +3467,7 @@ pub(crate) async fn maybe_build_doc_blob_commitment(
         last_commitment_authority_seq: Some(signed.authority_seq),
         last_key_version: Some(key_version),
     };
-    Ok(Some((dto, pin)))
+    Ok(Some((dto, signed, pin)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3410,7 +3484,13 @@ fn build_manifest_commit_request(
     device_id: &DeviceId,
     keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
     caller_coords: Option<CallerCommitmentSignerCoords>,
-) -> Result<(CommitResourceBlobRequestDto, Option<u64>), CliError> {
+) -> Result<
+    (
+        CommitResourceBlobRequestDto,
+        Option<SignedBlobFreshnessCommitment>,
+    ),
+    CliError,
+> {
     if signed_mode {
         let coords = caller_coords.ok_or_else(|| {
             CliError::Config(
@@ -3453,7 +3533,7 @@ fn build_manifest_commit_request(
             expected_rev,
             &signed,
         );
-        Ok((req, Some(signed.authority_seq)))
+        Ok((req, Some(signed)))
     } else {
         Ok((
             CommitResourceBlobRequestDto::legacy_unsigned_cas(
@@ -3536,21 +3616,25 @@ where
     let storage_ws_id = core_ws_id.to_storage_id()?;
     let ws_store = WorkspaceStateStore::from_session_store(&ctx.store);
 
-    let mut caller_coords: Option<CallerCommitmentSignerCoords> =
-        if mctx.signed_mode && keypair_handle.with_lock(|kp| kp.has_signing_key()) {
-            resolve_caller_commitment_signer_coords(
-                &ctx.api,
-                &ctx.store,
-                session,
-                core_ws_id,
-                device_id,
-                mctx.verified_authority.as_ref(),
-                now,
-            )
-            .await?
-        } else {
-            None
-        };
+    let mut caller_coords: Option<CallerCommitmentSignerCoords> = if mctx.signed_mode {
+        if !keypair_handle.with_lock(|kp| kp.has_signing_key()) {
+            return Err(CliError::Config(
+                "signed workspace manifest update requires a v3 Ed25519 device keypair".to_owned(),
+            ));
+        }
+        resolve_caller_commitment_signer_coords(
+            &ctx.api,
+            &ctx.store,
+            session,
+            core_ws_id,
+            device_id,
+            mctx.verified_authority.as_ref(),
+            now,
+        )
+        .await?
+    } else {
+        None
+    };
 
     for attempt in 0..MAX_MANIFEST_UPDATE_RETRIES {
         if attempt > 0 {
@@ -3594,18 +3678,16 @@ where
                 )
                 .await?;
                 mctx.verified_authority = Some(refreshed_auth);
-                if keypair_handle.with_lock(|kp| kp.has_signing_key()) {
-                    caller_coords = resolve_caller_commitment_signer_coords(
-                        &ctx.api,
-                        &ctx.store,
-                        session,
-                        core_ws_id,
-                        device_id,
-                        mctx.verified_authority.as_ref(),
-                        now,
-                    )
-                    .await?;
-                }
+                caller_coords = resolve_caller_commitment_signer_coords(
+                    &ctx.api,
+                    &ctx.store,
+                    session,
+                    core_ws_id,
+                    device_id,
+                    mctx.verified_authority.as_ref(),
+                    now,
+                )
+                .await?;
             }
         }
 
@@ -3629,6 +3711,7 @@ where
             mctx.verified_authority.as_ref(),
             mctx.verified_head_commitment.as_ref(),
             false,
+            ctx.require_blob_commitments,
             now,
         )
         .await?;
@@ -3680,7 +3763,7 @@ where
         let new_manifest_addr = BlobAddress::new(storage_ws_id.clone(), new_blob_id);
         let new_sha = sha256_bytes(&updated_wire);
 
-        let (commit_req, committed_auth_seq) = build_manifest_commit_request(
+        let (commit_req, signed_commitment) = build_manifest_commit_request(
             &mctx.manifest_retrieved,
             mctx.signed_mode,
             core_ws_id,
@@ -3723,7 +3806,7 @@ where
                     mctx.wk_version,
                     new_rev,
                     &new_sha,
-                    committed_auth_seq,
+                    signed_commitment.as_ref(),
                 )?;
                 mctx.manifest_addr = new_manifest_addr;
                 apply_committed_manifest_to_retrieved(&mut mctx.manifest_retrieved, &committed);

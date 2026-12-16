@@ -1159,6 +1159,7 @@ impl S5Harness {
                     keystore_memory_lock_policy: MemoryLockPolicy::BestEffort,
                     pinned_capability_key_fingerprint: None,
                     kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                    require_blob_commitments: false,
                 },
                 self.cli_clock(),
             )
@@ -2877,10 +2878,10 @@ async fn t2_f14_04_desktop_draft_ipc_manifest_rollback_not_swallowed() {
         &stack.lok,
         &NoopLokEventSink,
         RestoreDocumentDraftRequest {
-            workspace_id: ws_id,
-            resource_id: page.resource_id,
+            workspace_id: ws_id.clone(),
+            resource_id: page.resource_id.clone(),
             document_session_id: Some(opened.document.document_session_id),
-            device_id: Some(alice.device_id),
+            device_id: Some(alice.device_id.clone()),
             expected_session_id: Some(stack.session_id),
             target_editor: Some(DraftEditorKind::MarkdownWiki),
         },
@@ -2893,6 +2894,63 @@ async fn t2_f14_04_desktop_draft_ipc_manifest_rollback_not_swallowed() {
         ERR_MANIFEST_ROLLBACK_DETECTED,
         "draft_ipc MUST NOT swallow MANIFEST_ROLLBACK_DETECTED, got {err:?}"
     );
+
+    // M-10: When a document blob is missing AND blind storage also returns `StorageError::NotFound`
+    // for the workspace manifest blob, `verify_document_present_in_manifest_if_accessible` MUST
+    // fail closed on a signed pinned workspace (never silently degrading to `Unavailable`), AND
+    // MUST preserve `.vdraft` intact so recovery succeeds once storage returns!
+    let doc_disk_path = h.blob_disk_path(&ws_id, &page.opaque_blob_id);
+    let doc_backup_bytes = std::fs::read(&doc_disk_path).unwrap();
+    let man_disk_path = h.blob_disk_path(&ws_id, &man_blob);
+    let man_backup_bytes = std::fs::read(&man_disk_path).unwrap();
+    std::fs::remove_file(&doc_disk_path).unwrap();
+    std::fs::remove_file(&man_disk_path).unwrap();
+    let not_found_err = restore_document_draft_inner(
+        &stack.state,
+        &stack.editor,
+        &stack.editor_io,
+        &stack.lok,
+        &NoopLokEventSink,
+        RestoreDocumentDraftRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: page.resource_id.clone(),
+            document_session_id: Some(opened.document.document_session_id),
+            device_id: Some(alice.device_id.clone()),
+            expected_session_id: Some(stack.session_id),
+            target_editor: Some(DraftEditorKind::MarkdownWiki),
+        },
+    )
+    .await
+    .expect_err("M-10: blind-storage NotFound on signed pinned manifest MUST fail closed");
+    assert!(
+        matches!(
+            not_found_err,
+            veil_desktop::DesktopError::Storage(veil_storage::StorageError::NotFound { .. })
+        ),
+        "expected StorageError::NotFound fail-closed error, got {not_found_err:?}"
+    );
+
+    // Put both blobs back on disk -> `.vdraft` MUST still be intact and recoverable!
+    std::fs::write(&doc_disk_path, &doc_backup_bytes).unwrap();
+    std::fs::write(&man_disk_path, &man_backup_bytes).unwrap();
+    let recovered = restore_document_draft_inner(
+        &stack.state,
+        &stack.editor,
+        &stack.editor_io,
+        &stack.lok,
+        &NoopLokEventSink,
+        RestoreDocumentDraftRequest {
+            workspace_id: ws_id,
+            resource_id: page.resource_id,
+            document_session_id: Some(opened.document.document_session_id),
+            device_id: Some(alice.device_id),
+            expected_session_id: Some(stack.session_id),
+            target_editor: Some(DraftEditorKind::MarkdownWiki),
+        },
+    )
+    .await
+    .expect("M-10: .vdraft must remain intact and recoverable after transient manifest NotFound");
+    assert!(recovered.dirty);
 }
 
 #[tokio::test]

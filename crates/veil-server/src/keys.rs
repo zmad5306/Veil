@@ -792,6 +792,9 @@ pub struct CommitResourceBlobInput {
     pub signature: [u8; ED25519_SIGNATURE_LEN],
     /// Optional Phase-2 ML-DSA-65 signature (`None` in Phase 1).
     pub pq_signature: Option<Vec<u8>>,
+    /// Whether to reject writes when the workspace WKEK epoch is marked `stale`
+    /// (`VEIL_ENFORCE_STALE_WKEK_ON_REVOCATION`).
+    pub enforce_stale_wkek: bool,
     /// Server commit timestamp.
     pub now: DateTime<Utc>,
 }
@@ -833,6 +836,9 @@ pub struct CommitResourceBlobLegacyCasInput {
     pub expected_key_version: u32,
     /// Newly staged immutable blob identifier in blind storage.
     pub new_blob_id: BlobId,
+    /// Whether to reject writes when the workspace WKEK epoch is marked `stale`
+    /// (`VEIL_ENFORCE_STALE_WKEK_ON_REVOCATION`).
+    pub enforce_stale_wkek: bool,
     /// Server commit timestamp.
     pub now: DateTime<Utc>,
 }

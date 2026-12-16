@@ -385,6 +385,17 @@ pub struct PrefetchedWorkspaceEpoch {
     pub staged_identity_pins: IdentityPinsSnapshot,
     /// Next `WorkspaceSecurityPinV2` state to persist in Phase 3.
     pub workspace_pin_update: Option<WorkspaceSecurityPinV2>,
+    /// Phase-3 client-side enforcement: when `true`, fail closed on uncommitted manifest reads.
+    pub require_blob_commitments: bool,
+}
+
+impl PrefetchedWorkspaceEpoch {
+    /// Sets whether Phase 2 manifest verification must fail closed on uncommitted reads (`[H-6]`).
+    #[must_use]
+    pub const fn with_require_blob_commitments(mut self, require_blob_commitments: bool) -> Self {
+        self.require_blob_commitments = require_blob_commitments;
+        self
+    }
 }
 
 /// Non-secret pin updates emitted by Phase 2 for Phase 3 atomic disk persistence.
@@ -894,6 +905,7 @@ async fn prefetch_and_verify_workspace_epoch_metadata_inner(
             prefetched_manifest_signer_roster: None,
             staged_identity_pins: identity_pins,
             workspace_pin_update: None,
+            require_blob_commitments: false,
         });
     }
 
@@ -997,6 +1009,7 @@ async fn prefetch_and_verify_workspace_epoch_metadata_inner(
             prefetched_manifest_signer_roster,
             staged_identity_pins: identity_pins,
             workspace_pin_update: Some(next_pin),
+            require_blob_commitments: false,
         });
     };
 
@@ -1715,6 +1728,7 @@ async fn prefetch_and_verify_workspace_epoch_metadata_inner(
         prefetched_manifest_signer_roster,
         staged_identity_pins: identity_pins,
         workspace_pin_update: Some(next_pin),
+        require_blob_commitments: false,
     })
 }
 
@@ -1854,6 +1868,7 @@ pub fn verify_and_unwrap_prefetched_epoch(
             prefetched.prefetched_manifest_signer_roster.as_deref(),
             prefetched.head_commitment.as_ref(),
             false,
+            prefetched.require_blob_commitments,
         ) {
             Ok(outcome) => outcome,
             Err(err) => {
@@ -2269,6 +2284,7 @@ pub async fn verify_and_unlock_workspace_epoch(
     backend: Option<&dyn StorageBackend>,
     mode: EpochVerificationMode,
     persist_wkek_pin: bool,
+    require_blob_commitments: bool,
     now: DateTime<Utc>,
     policy: MemoryLockPolicy,
 ) -> Result<VerifiedUnlockedWorkspaceEpoch, VerificationGateError> {
@@ -2288,7 +2304,8 @@ pub async fn verify_and_unlock_workspace_epoch(
         mode,
         now,
     )
-    .await?;
+    .await?
+    .with_require_blob_commitments(require_blob_commitments);
 
     let unlocked = verify_and_unwrap_prefetched_epoch(
         prefetched,
@@ -2667,7 +2684,8 @@ async fn prefetch_manifest_blob_signer_roster(
     Ok(Some(stmts))
 }
 
-/// Helper to populate `WorkspaceSecurityPinV2` authority fields from a verified authority chain.
+/// Helper to populate `WorkspaceSecurityPinV2` authority fields from a verified authority chain,
+/// clamping monotonically if a concurrent writer already persisted a strictly higher `authority_seq`.
 pub fn update_authority_pin_fields(
     pin: &mut WorkspaceSecurityPinV2,
     authority: &VerifiedWorkspaceAuthorityChain,
@@ -2680,12 +2698,18 @@ pub fn update_authority_pin_fields(
     ) {
         pin.authority_genesis_hash_hex = Some(hex::encode(genesis_hash));
         pin.genesis_wk_version = Some(genesis.genesis_wk_version);
-        pin.last_authority_seq = Some(latest.authority_seq);
-        pin.last_authority_statement_hash_hex = Some(hex::encode(latest_hash));
+        let should_advance = pin
+            .last_authority_seq
+            .is_none_or(|existing_seq| latest.authority_seq >= existing_seq);
+        if should_advance {
+            pin.last_authority_seq = Some(latest.authority_seq);
+            pin.last_authority_statement_hash_hex = Some(hex::encode(latest_hash));
+        }
     }
 }
 
-/// Helper to populate `WorkspaceSecurityPinV2` WKEK commitment + offline `key_chain` baseline fields.
+/// Helper to populate `WorkspaceSecurityPinV2` WKEK commitment + offline `key_chain` baseline fields,
+/// clamping monotonically if a concurrent writer already persisted a strictly higher `wk_version`.
 pub fn update_wkek_pin_fields(
     pin: &mut WorkspaceSecurityPinV2,
     commitment: &WkekEpochCommitment,
@@ -2698,16 +2722,23 @@ pub fn update_wkek_pin_fields(
     {
         pin.genesis_commitment_hash_hex = Some(hex::encode(commitment_hash));
     }
-    pin.highest_wk_version = Some(commitment.wk_version);
-    pin.last_wkek_commitment_hash_hex = Some(hex::encode(commitment_hash));
-    pin.last_wkek_authority_seq = Some(commitment.authority_seq);
-    pin.last_wkek_key_commitment_hex = Some(hex::encode(commitment.wkek_key_commitment));
-    pin.last_wkek_prev_commitment_hash_hex = Some(hex::encode(commitment.prev_commitment_hash));
-    pin.last_wkek_authority_statement_hash_hex =
-        Some(hex::encode(commitment.authority_statement_hash));
-    pin.last_wkek_wrap_posture = Some(commitment.wrap_posture.as_str().to_owned());
-    pin.last_wkek_payload_cipher_suite = Some(commitment.payload_cipher_suite.as_str().to_owned());
-    pin.last_wkek_recipient_devices_hash_hex = Some(hex::encode(commitment.recipient_devices_hash));
+    let should_advance = pin
+        .highest_wk_version
+        .is_none_or(|existing_wk| commitment.wk_version >= existing_wk);
+    if should_advance {
+        pin.highest_wk_version = Some(commitment.wk_version);
+        pin.last_wkek_commitment_hash_hex = Some(hex::encode(commitment_hash));
+        pin.last_wkek_authority_seq = Some(commitment.authority_seq);
+        pin.last_wkek_key_commitment_hex = Some(hex::encode(commitment.wkek_key_commitment));
+        pin.last_wkek_prev_commitment_hash_hex = Some(hex::encode(commitment.prev_commitment_hash));
+        pin.last_wkek_authority_statement_hash_hex =
+            Some(hex::encode(commitment.authority_statement_hash));
+        pin.last_wkek_wrap_posture = Some(commitment.wrap_posture.as_str().to_owned());
+        pin.last_wkek_payload_cipher_suite =
+            Some(commitment.payload_cipher_suite.as_str().to_owned());
+        pin.last_wkek_recipient_devices_hash_hex =
+            Some(hex::encode(commitment.recipient_devices_hash));
+    }
 }
 
 fn decode_hex_32_gate(
@@ -3056,6 +3087,7 @@ mod tests {
             prefetched_manifest_signer_roster: None,
             staged_identity_pins: IdentityPinsSnapshot::default(),
             workspace_pin_update: None,
+            require_blob_commitments: false,
         };
         let err = verify_and_unwrap_prefetched_epoch(
             prefetched_unconfirmed,
@@ -3099,6 +3131,7 @@ mod tests {
             prefetched_manifest_signer_roster: None,
             staged_identity_pins: IdentityPinsSnapshot::default(),
             workspace_pin_update: None,
+            require_blob_commitments: false,
         };
         let unlocked = verify_and_unwrap_prefetched_epoch(
             prefetched_confirmed,
@@ -3160,6 +3193,7 @@ mod tests {
             prefetched_manifest_signer_roster: None,
             staged_identity_pins: IdentityPinsSnapshot::default(),
             workspace_pin_update: None,
+            require_blob_commitments: false,
         };
         let fake_err = verify_and_unwrap_prefetched_epoch(
             prefetched_fake_chain,
@@ -3230,6 +3264,7 @@ mod tests {
             prefetched_manifest_signer_roster: None,
             staged_identity_pins: IdentityPinsSnapshot::default(),
             workspace_pin_update: None,
+            require_blob_commitments: false,
         };
         let forged_err = verify_and_unwrap_prefetched_epoch(
             prefetched_forged,
@@ -3561,6 +3596,7 @@ mod tests {
             prefetched_manifest_signer_roster: None,
             staged_identity_pins: IdentityPinsSnapshot::default(),
             workspace_pin_update: None,
+            require_blob_commitments: false,
         };
         let err = verify_and_unwrap_prefetched_epoch(
             prefetched_missing_baseline,
@@ -3600,6 +3636,7 @@ mod tests {
             prefetched_manifest_signer_roster: None,
             staged_identity_pins: IdentityPinsSnapshot::default(),
             workspace_pin_update: None,
+            require_blob_commitments: false,
         };
         let bad_status_err = verify_and_unwrap_prefetched_epoch(
             prefetched_bad_status,
@@ -3734,6 +3771,7 @@ mod tests {
             prefetched_manifest_signer_roster: None,
             staged_identity_pins: IdentityPinsSnapshot::default(),
             workspace_pin_update: None,
+            require_blob_commitments: false,
         };
         let m4_err = verify_and_unwrap_prefetched_epoch(
             prefetched_missing_manifest,
@@ -3788,6 +3826,7 @@ mod tests {
             prefetched_manifest_signer_roster: None,
             staged_identity_pins: IdentityPinsSnapshot::default(),
             workspace_pin_update: None,
+            require_blob_commitments: false,
         };
         let m5_err = verify_and_unwrap_prefetched_epoch(
             prefetched_classical_downgrade,

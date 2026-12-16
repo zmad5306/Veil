@@ -170,6 +170,12 @@ export function formatFriendlyKeyRefreshError(err: unknown): string {
     if (isSessionEndedError(err)) {
       return "Your session has ended. Please sign in again to continue.";
     }
+    if (parsed.code === "BLOB_COMMITMENT_REQUIRED") {
+      return "This workspace requires an updated Veil app to save changes. Update Veil and try again.";
+    }
+    if (parsed.code === "BLOB_COMMITMENT_INVALID") {
+      return "Veil could not verify the security details for this save. Refresh your workspace and try again.";
+    }
     if (parsed.code === "transport_error" || parsed.code === "storage_error") {
       return "Unable to reach the Veil server right now. Check your connection and try again.";
     }

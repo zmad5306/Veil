@@ -2835,6 +2835,61 @@ async fn t07_admin_audit_checkpoint_pin_verify_worm_anchors_and_adversarial_roll
         );
     }
 
+    // Round-1 [H-2]: Multi-page `fetch_paginated_audit_checkpoint_snapshot` with tiny page bounds
+    // (`limit=2`, `checkpoints_limit=1`) stitches all entries & checkpoints across multiple HTTP
+    // pages and passes strict genesis + anchor verification!
+    {
+        let admin_sess = SessionStore::new(admin.config_dir.clone())
+            .load_for_server(&h.proxy_url)
+            .unwrap();
+        h.advance_totp();
+        let step_code = h.totp_code(&admin.totp_secret);
+        let mut api = VeilApiClient::new(&h.proxy_url)
+            .unwrap()
+            .with_clock(h.cli_clock());
+        let dev_id = DeviceId::new(&admin.device_id).unwrap();
+        let ks = EncryptedDeviceKeystore::load(
+            &SessionStore::new(admin.config_dir.clone()).device_keystore_path(&dev_id),
+        )
+        .unwrap();
+        let reg = PurgeRegistry::new();
+        let kp = reg.register_secret(
+            ks.unlock(&SecretText::new(&admin.dev_passphrase), &reg)
+                .unwrap(),
+        );
+        api.set_dpop_signer(dev_id, kp.clone());
+        let step_resp = api
+            .totp_verify(&admin_sess.access_token, &SecretText::new(&step_code))
+            .await
+            .unwrap();
+        h.counters.reset();
+        let stitched = veil_cli::fetch_paginated_audit_checkpoint_snapshot(
+            &api,
+            &admin_sess.access_token,
+            Some(&step_resp.step_up_token),
+            None,
+            None,
+            None,
+            2,
+            1,
+        )
+        .await
+        .expect("H-2 multi-page audit checkpoint fetch must stitch cleanly");
+        kp.purge_now();
+        assert!(!stitched.has_more_entries);
+        assert!(!stitched.has_more_checkpoints);
+        assert!(
+            h.counters.get_audit_checkpoint.load(Ordering::SeqCst) >= 3,
+            "expected multi-page fetch (>= 3 requests with limit=2, checkpoints_limit=1)"
+        );
+        let vk_bytes = BASE64_STANDARD
+            .decode(&stitched.checkpoint_verifying_key_b64)
+            .unwrap();
+        let vk = veil_crypto::Ed25519VerifyingKey::try_from_slice(&vk_bytes).unwrap();
+        veil_cli::verify_audit_checkpoint_snapshot_against_anchor(&stitched, &vk, None)
+            .expect("H-2 stitched multi-page snapshot must pass genesis verification");
+    }
+
     let _ = CapabilityClaimsDto::canonical_signing_bytes;
 }
 
@@ -3591,6 +3646,7 @@ async fn t10_iter3_wkek_fallback_offline_and_retry_forged_kv_rejected() {
             None,
             EpochVerificationMode::ReadOnlyUnwrap,
             false,
+            false,
             h.clock.now(),
             MemoryLockPolicy::NoLock,
         )
@@ -4006,6 +4062,7 @@ async fn t11_iter4_share_attempt0_second_get_equivocation_and_rollback_rejected(
             &reg,
             None,
             EpochVerificationMode::ReadOnlyUnwrap,
+            false,
             false,
             h.clock.now(),
             MemoryLockPolicy::NoLock,

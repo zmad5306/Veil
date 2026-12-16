@@ -23,7 +23,7 @@ use veil_cli::{
     BlobFreshnessCommitmentInputDto, CapabilityAccessMode, CommitResourceBlobRequestDto,
     ERR_BLOB_ROLLBACK_DETECTED, EpochVerificationMode, ResourceCommitmentPinV2, SecretText,
     build_signed_blob_commitment, ephemeral_retrieve_verified, sha256_bytes,
-    verify_commit_resource_blob_response,
+    verify_commit_resource_blob_response, verify_create_resource_envelopes_response,
 };
 use veil_core::{ResourceId, WorkspaceId};
 use veil_crypto::{
@@ -3665,9 +3665,10 @@ impl fmt::Debug for CreateWikiPageRequest {
 /// 1. Creating a subpage directly inside a folder (`"/"`, `"/Docs"`) or existing folder landing
 ///    page (`"/Docs/Readme.md"`, `"/Docs/README.md"`, `"/Docs/index.md"`).
 /// 2. Atomically promoting a leaf page (`"/Docs/Guide.md"`) into `"/Docs/Guide/Readme.md"`
-///    (preserving its `resource_id`, `opaque_blob_id`, `DEK`, `key_version`, and wrapping mode
-///    while updating encrypted `DocumentMetadata` in-place via `IfMatch`) and creating
-///    `"/Docs/Guide/<Subpage>.md"` in ONE atomic `WorkspaceManifest` revision.
+///    (preserving its `resource_id`, `DEK`, `key_version`, and wrapping mode while staging
+///    updated encrypted `DocumentMetadata` under a fresh opaque blob via `IfNotExists` +
+///    atomic `POST .../commitment` CAS) and creating `"/Docs/Guide/<Subpage>.md"` in ONE
+///    atomic `WorkspaceManifest` revision.
 #[derive(Deserialize)]
 pub struct CreateWikiSubpageRequest {
     /// Opaque workspace identifier.
@@ -4682,14 +4683,14 @@ pub async fn wiki_create_subpage_inner(
                         .to_owned(),
                 ));
             }
-            if parent_retrieved.current_blob_id != parent_blob_name.as_str() {
-                mctx.purge_now();
-                resolved_keypair.release_if_ephemeral();
-                return Err(DesktopError::Conflict(
-                    "parent wiki page was rotated concurrently; refresh workspace and retry"
-                        .to_owned(),
-                ));
-            }
+            // M-9: `parent_resource_id` was resolved strictly from `res:<leaf_path>` in the
+            // verified decrypted manifest. If a previous promotion attempt committed Step E3 on
+            // veil-server (advancing `current_blob_id`) before Step E4's manifest update failed
+            // transiently, reconcile cleanly to `parent_retrieved.current_blob_id` (matching
+            // `editor_io.rs`) so the retry downloads & verifies the live committed blob and
+            // completes Step E4 without wedging the leaf page.
+            let manifest_parent_blob_name = parent_blob_name;
+            let parent_blob_name = OpaqueBlobName::parse(&parent_retrieved.current_blob_id)?;
 
             if resolved_keypair.handle().is_purged() {
                 mctx.purge_now();
@@ -5128,7 +5129,7 @@ pub async fn wiki_create_subpage_inner(
                 )
                 .await?;
             let caller_user_id = session_handle.with_lock(|s| s.user_id.clone());
-            let (subpage_blob_commitment, parent_commit_req, parent_committed_auth_seq) =
+            let (subpage_blob_commitment, parent_commit_req, parent_signed_commitment) =
                 if let Some(coords) = signer_coords {
                     let signed_subpage = build_signed_blob_commitment(
                         resolved_keypair.handle(),
@@ -5175,9 +5176,9 @@ pub async fn wiki_create_subpage_inner(
                         &signed_parent,
                     );
                     (
-                        Some((sub_dto, sub_pin)),
+                        Some((sub_dto, signed_subpage, sub_pin)),
                         parent_req,
-                        Some(signed_parent.authority_seq),
+                        Some(signed_parent),
                     )
                 } else {
                     if parent_retrieved.has_any_blob_commitment_field()
@@ -5251,7 +5252,7 @@ pub async fn wiki_create_subpage_inner(
                             &[],
                             &device_id,
                             wwd,
-                            subpage_blob_commitment.as_ref().map(|(dto, _)| dto),
+                            subpage_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                         )
                         .await
                 } else {
@@ -5267,36 +5268,54 @@ pub async fn wiki_create_subpage_inner(
                             &device_id,
                             &subpage_envelopes,
                             None,
-                            subpage_blob_commitment.as_ref().map(|(dto, _)| dto),
+                            subpage_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                         )
                         .await
                 };
                 session_snapshot.purge();
                 res
             };
-            if let Err(err) = create_sub_env_res {
-                resolved_keypair.release_if_ephemeral();
-                if err.is_definitive_server_rejection() {
-                    rollback_uncommitted_blob(
-                        backend.as_ref(),
-                        &subpage_blob_addr,
-                        &committed_subpage_meta.version,
-                        Some(&mctx),
-                    )
-                    .await;
-                } else {
-                    mctx.purge_now();
-                    tracing::warn!(
-                        workspace_id = %core_ws_id,
-                        resource_id = %subpage_resource_id,
-                        opaque_blob_id = %subpage_blob_name,
-                        "preserving staged subpage blob after ambiguous Step E2 server outcome"
-                    );
+            let created_sub_resp = match create_sub_env_res {
+                Ok(resp) => resp,
+                Err(err) => {
+                    resolved_keypair.release_if_ephemeral();
+                    if err.is_definitive_server_rejection() {
+                        rollback_uncommitted_blob(
+                            backend.as_ref(),
+                            &subpage_blob_addr,
+                            &committed_subpage_meta.version,
+                            Some(&mctx),
+                        )
+                        .await;
+                    } else {
+                        mctx.purge_now();
+                        tracing::warn!(
+                            workspace_id = %core_ws_id,
+                            resource_id = %subpage_resource_id,
+                            opaque_blob_id = %subpage_blob_name,
+                            "preserving staged subpage blob after ambiguous Step E2 server outcome"
+                        );
+                    }
+                    return Err(map_dpop_missing_to_vault_locked(err));
                 }
-                return Err(map_dpop_missing_to_vault_locked(err));
+            };
+            if let Err(err) = verify_create_resource_envelopes_response(
+                &core_ws_id,
+                &subpage_resource_id,
+                &created_sub_resp,
+                subpage_blob_name.as_str(),
+                1,
+                1,
+                &subpage_sha256,
+                subpage_blob_commitment.as_ref().map(|(_, s, _)| s),
+            ) {
+                resolved_keypair.release_if_ephemeral();
+                mctx.purge_now();
+                session_handle.purge_now();
+                return Err(DesktopError::from(err));
             }
 
-            if let Some((_, subpage_pin)) = subpage_blob_commitment
+            if let Some((_, _, subpage_pin)) = subpage_blob_commitment
                 && let Err(persist_err) = persist_resource_commitment_pin_blocking(
                     state.session_store(),
                     &core_ws_id,
@@ -5416,10 +5435,10 @@ pub async fn wiki_create_subpage_inner(
                 parent_retrieved.current_key_version,
                 parent_new_revision,
                 &promoted_parent_sha256,
-                parent_committed_auth_seq,
+                parent_signed_commitment.as_ref(),
             )
             .map_err(DesktopError::from)?;
-            if parent_committed_auth_seq.is_some()
+            if parent_signed_commitment.is_some()
                 && let Err(persist_err) = persist_resource_commitment_pin_blocking(
                     state.session_store(),
                     &core_ws_id,
@@ -5460,7 +5479,15 @@ pub async fn wiki_create_subpage_inner(
                     )
                 },
                 |manifest| {
-                    if manifest.entries.get(&leaf_path) != Some(&parent_blob_name) {
+                    let current_entry = manifest.entries.get(&leaf_path);
+                    let current_res_id = manifest
+                        .custom_attributes
+                        .get(&manifest_resource_attr_key(&leaf_path))
+                        .map(String::as_str);
+                    let entry_matches = current_entry == Some(&parent_blob_name)
+                        || (current_entry == Some(&manifest_parent_blob_name)
+                            && current_res_id == Some(parent_resource_id.as_str()));
+                    if !entry_matches {
                         return Err(DesktopError::Conflict(
                             "parent wiki page changed concurrently before promotion commit"
                                 .to_owned(),
