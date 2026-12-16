@@ -36,11 +36,13 @@ use veil_crypto::{
     FileKeyEnvelope, HybridClientKeyPair, HybridPublicKey, KdfParams, ML_KEM_768_SEED_LEN,
     MemoryLockPolicy, MlKem768PublicKey, MlKem768SecretSeed, PACKED_V3_KEYSTORE_PLAINTEXT_LEN,
     PayloadKey, PurgeRegistry, Purgeable, SIGNING_ALGORITHM_ED25519, SecretBuffer,
-    SharedSecretHandle, UnsignedWkekEpochCommitment, WkekEpochCommitment, WorkspaceKeyEnvelope,
-    X25519_PUBLIC_KEY_LEN, X25519_SECRET_KEY_LEN, X25519PublicKey, X25519SecretKey,
-    decrypt_bytes_with_policy, derive_hybrid_public_key_from_packed_v3, derive_master_key,
-    ed25519_sign_with_packed_v3, ed25519_verifying_key_from_packed_v3, encrypt_bytes_pinned,
-    generate_symmetric_key, inspect_header, sign_wkek_epoch_commitment_with_packed_v3,
+    SharedSecretHandle, SignedBlobFreshnessCommitment, UnsignedBlobFreshnessCommitment,
+    UnsignedWkekEpochCommitment, WkekEpochCommitment, WorkspaceKeyEnvelope, X25519_PUBLIC_KEY_LEN,
+    X25519_SECRET_KEY_LEN, X25519PublicKey, X25519SecretKey, decrypt_bytes_with_policy,
+    derive_hybrid_public_key_from_packed_v3, derive_master_key, ed25519_sign_with_packed_v3,
+    ed25519_verifying_key_from_packed_v3, encrypt_bytes_pinned, generate_symmetric_key,
+    inspect_header, sign_blob_freshness_commitment_with_packed_v3,
+    sign_wkek_epoch_commitment_with_packed_v3,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -147,6 +149,16 @@ impl HybridSignedDeviceKeypair {
             ));
         }
         sign_wkek_epoch_commitment_with_packed_v3(unsigned, &self.secret)
+    }
+
+    /// Validates and signs an [`UnsignedBlobFreshnessCommitment`] directly from `[96..128]` of the
+    /// packed 128-byte v3 [`SecretBuffer`] (`DSK_d`), scrubbing transient stack frames and
+    /// allocating zero extra pinned OS pages (ADR-005 §3.5.1).
+    pub fn sign_blob_freshness_commitment(
+        &self,
+        unsigned: UnsignedBlobFreshnessCommitment,
+    ) -> Result<SignedBlobFreshnessCommitment, CryptoError> {
+        sign_blob_freshness_commitment_with_packed_v3(unsigned, &self.secret)
     }
 
     /// Returns a read-only reference to the single 128-byte packed [`SecretBuffer`].
@@ -337,6 +349,24 @@ impl UnlockedDeviceKeypair {
             Self::Classical(_) | Self::Hybrid(_) => Err(CryptoError::InvalidSignature(
                 "legacy v1/v2 device keystore does not contain an Ed25519 signing key for WKEK commitments"
                     .to_owned(),
+            )),
+        }
+    }
+
+    /// Validates and signs an [`UnsignedBlobFreshnessCommitment`] with this device's v3 Ed25519
+    /// signing key (`DSK_d`), allocating zero extra pinned pages and failing closed on legacy
+    /// v1/v2 keystores without Ed25519 signing keys.
+    pub fn sign_blob_freshness_commitment(
+        &self,
+        unsigned: UnsignedBlobFreshnessCommitment,
+    ) -> Result<SignedBlobFreshnessCommitment, CliError> {
+        match self {
+            Self::HybridSigned(kp) => Ok(kp.sign_blob_freshness_commitment(unsigned)?),
+            Self::Classical(_) | Self::Hybrid(_) => Err(CliError::Crypto(
+                CryptoError::InvalidSignature(
+                    "legacy v1/v2 device keystore does not contain an Ed25519 signing key for blob freshness commitments"
+                        .to_owned(),
+                ),
             )),
         }
     }

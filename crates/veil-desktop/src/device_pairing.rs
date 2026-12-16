@@ -629,12 +629,14 @@ pub async fn approve_paired_device_inner(
                 res
             };
             continuity.verify(state)?;
-            let prefetched = prefetched_res.map_err(|err| match err {
-                veil_cli::VerificationGateError::Cli(cli_err) => {
-                    map_dpop_missing_to_vault_locked(cli_err)
-                }
-                other => DesktopError::from(other),
-            })?;
+            let prefetched = prefetched_res
+                .map_err(|err| match err {
+                    veil_cli::VerificationGateError::Cli(cli_err) => {
+                        map_dpop_missing_to_vault_locked(cli_err)
+                    }
+                    other => DesktopError::from(other),
+                })?
+                .with_require_blob_commitments(state.require_blob_commitments());
 
             // Signed Authority Self-Membership & `RPK_u` Binding Check.
             if prefetched.signed_mode {

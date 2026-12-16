@@ -17,8 +17,8 @@
 //!   into swap-pinned / page-isolated [`SecretBuffer`] / [`ZeroizingPlaintext`] containers
 //!   tracked by [`PurgeRegistry`].
 //! - Standard saves re-encrypt with fresh 96-bit CSPRNG metadata and stream nonces
-//!   and commit atomically via [`StorageBackend::put_blob_atomic`] with
-//!   [`WriteCondition::IfMatch`] optimistic concurrency so concurrent remote edits
+//!   under a fresh [`OpaqueBlobName::random()`] staged via [`WriteCondition::IfNotExists`]
+//!   and atomically committed via `POST .../commitment` CAS so concurrent remote edits
 //!   surface a clean `storage_conflict` error without clobbering remote ciphertext.
 //! - Key-rotating saves (explicit or policy-triggered) follow Veil's crash-safe
 //!   rotation protocol: pre-check optimistic concurrency, generate fresh 256-bit DEK
@@ -26,8 +26,8 @@
 //!   nonces, wrap DEK for caller + surviving authorized collaborator devices, commit
 //!   new blob atomically (`IfNotExists`), submit `POST /v1/keys/rotate` (rolling back
 //!   and deleting the uncommitted new blob if server rotation fails), update the
-//!   encrypted [`WorkspaceManifest`] with `IfMatch` retry, and delete the superseded
-//!   old blob only after commit succeeds.
+//!   encrypted [`WorkspaceManifest`] via fresh-blob `IfNotExists` + atomic `POST .../commitment`
+//!   CAS retry, and delete the superseded old blob only after commit succeeds.
 //! - Close, document switch, workspace switch, session lock, logout, window close,
 //!   and application exit unconditionally scrub all plaintext buffers, close live OS
 //!   pipe handles, zeroize per-channel pipe tokens, staging buffers, and unwrapped keys
@@ -54,19 +54,24 @@ use veil_cli::envelope_codec::{
     wrap_file_dek_for_server,
 };
 use veil_cli::{
-    CapabilityAccessMode, CliError, DirectoryDeviceView, EpochVerificationMode,
-    KeyEnvelopeAccessResponseDto, LocalSession, MAX_DEVICE_KEY_PAGES, SecretText,
-    UnlockedDeviceKeypair, VerificationGateError, VerifiedWorkspaceAuthorityChain,
-    WrappedKeyEnvelopeDto, ephemeral_retrieve_verified, fetch_and_verify_workspace_authority,
+    BlobFreshnessCommitmentInputDto, CapabilityAccessMode, CliError, CommitResourceBlobRequestDto,
+    DirectoryDeviceView, ERR_BLOB_ROLLBACK_DETECTED, ERR_COMMITMENT_CONFLICT,
+    ERR_MANIFEST_ROLLBACK_DETECTED, EpochVerificationMode, KeyEnvelopeAccessResponseDto,
+    LocalSession, MAX_DEVICE_KEY_PAGES, ResourceCommitmentPinV2, SecretText, UnlockedDeviceKeypair,
+    VeilApiClient, VerificationGateError, VerifiedBlobCommitmentOutcome,
+    VerifiedWorkspaceAuthorityChain, WrappedKeyEnvelopeDto, build_signed_blob_commitment,
+    ephemeral_retrieve_verified, fetch_and_verify_workspace_authority, sha256_bytes,
+    verify_commit_resource_blob_response, verify_fetched_blob_commitment_sync,
+    verify_key_rotate_response, verify_opened_manifest_commitment_sync,
     verify_recipient_devices_against_roster,
 };
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
     CipherSuite, DEFAULT_CHUNK_SIZE, DocumentMetadata, EncryptedWorkspaceManifest,
     MemoryLockPolicy, OpaqueBlobName, PayloadKey, PurgeRegistry, Purgeable as _, SealedBlob,
-    SecretBuffer, SharedSecretHandle, WorkspaceManifest, ZeroizingPlaintext,
-    decrypt_sealed_blob_metadata, generate_symmetric_key, resolve_workspace_key_version,
-    scrub_stack_frame, seal_blob_stream,
+    SecretBuffer, SharedSecretHandle, SignedBlobFreshnessCommitment, WkekEpochCommitment,
+    WorkspaceManifest, ZeroizingPlaintext, decrypt_sealed_blob_metadata, generate_symmetric_key,
+    resolve_workspace_key_version, scrub_stack_frame, seal_blob_stream,
 };
 use veil_sandbox::{
     DEFAULT_IPC_MAX_FRAME_BYTES, DEFAULT_IPC_QUEUE_DEPTH, IPC_FLAG_CONTROL, IPC_FLAG_END_OF_STREAM,
@@ -79,9 +84,9 @@ use zeroize::Zeroizing;
 use crate::display_protection::DisplayProtectionManager;
 use crate::document_create::{
     MAX_DOCUMENT_BLOB_BYTES as CREATE_MAX_DOCUMENT_BLOB_BYTES, MAX_DOCUMENT_SEGMENT_BYTES,
-    MAX_UPLOAD_PLAINTEXT_BYTES, infer_document_mime_type, is_confirmed_server_rejection,
-    join_folder_and_filename, manifest_has_case_insensitive_path,
-    manifest_has_file_prefix_collision, normalize_target_folder_path, validate_document_filename,
+    MAX_UPLOAD_PLAINTEXT_BYTES, infer_document_mime_type, join_folder_and_filename,
+    manifest_has_case_insensitive_path, manifest_has_file_prefix_collision,
+    normalize_target_folder_path, validate_document_filename,
 };
 use crate::draft_store::DraftEditorKind;
 use crate::editor_runtime::{
@@ -96,6 +101,13 @@ use crate::state::{
     DesktopAppState, MAX_DOCUMENT_BLOB_BYTES as READ_MAX_DOCUMENT_BLOB_BYTES,
     MAX_MANIFEST_BLOB_BYTES, ReloadedDocumentCommit, SavedDocumentClaimUpdate, SavedDocumentCommit,
     map_dpop_missing_to_vault_locked,
+};
+use crate::verification_adapter::{
+    apply_committed_manifest_to_retrieved, build_manifest_commit_request_sync,
+    compute_next_doc_commitment_transition, load_workspace_and_identity_pins_blocking,
+    persist_resource_commitment_pin_blocking, prefetch_blob_verification_inputs_desktop,
+    resolve_caller_commitment_signer_coords_desktop, verify_doc_write_precommit_commitment_desktop,
+    verify_fetched_blob_commitment_desktop,
 };
 use crate::watermark::{
     CandidateWatermarkClaim, GetDocumentWatermarkSpecRequest, WatermarkSpecDto,
@@ -1565,11 +1577,31 @@ impl EditorIoService {
     /// - OS sandbox posture + display-capture protection + session/claim expiry + `Editable` check
     /// - Mandatory `#44` watermark verification & fail-closed latch check before & across awaits
     /// - Fresh CSPRNG nonces on every save (`seal_blob_stream`)
-    /// - Atomic `WriteCondition::IfMatch` / `WriteCondition::IfNotExists` commits
+    /// - Atomic `WriteCondition::IfNotExists` fresh-blob staging + `POST .../commitment` / `/v1/keys/rotate` CAS commits
     /// - Crash-safe DEK rotation + rollback on server failure
     /// - Collaborator envelope pruning ONLY on HTTP `404`; fail-closed save abort on HTTP `403`
-    #[allow(clippy::too_many_lines)]
     pub(crate) async fn save_plaintext_bytes(
+        self: &Arc<Self>,
+        state: &DesktopAppState,
+        request: EditorSaveDocumentRequest,
+        raw_plaintext_bytes: Zeroizing<Vec<u8>>,
+        max_bytes: usize,
+        stream_through_local_pipe: bool,
+        editor_sync: Option<(&Arc<EditorRuntimeManager>, u64)>,
+    ) -> Result<EditorSaveDocumentResponseDto, DesktopError> {
+        Box::pin(self.save_plaintext_bytes_inner(
+            state,
+            request,
+            raw_plaintext_bytes,
+            max_bytes,
+            stream_through_local_pipe,
+            editor_sync,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn save_plaintext_bytes_inner(
         self: &Arc<Self>,
         state: &DesktopAppState,
         request: EditorSaveDocumentRequest,
@@ -1934,7 +1966,7 @@ impl EditorIoService {
                 ));
             }
             // Unlock & verify workspace manifest via Path A ActiveWrite gate.
-            let manifest_ctx = Box::pin(unlock_manifest_for_rotation(
+            let manifest_ctx = match Box::pin(unlock_manifest_for_rotation(
                 state,
                 &op_registry,
                 &save_ctx.session_handle,
@@ -1951,7 +1983,20 @@ impl EditorIoService {
                     )
                 },
             ))
-            .await?;
+            .await
+            {
+                Ok(mctx) => mctx,
+                Err(err)
+                    if !is_workspace_wrapped
+                        && crate::draft_ipc::is_manifest_access_unavailable_error(&err) =>
+                {
+                    None
+                }
+                Err(err) => {
+                    resolved_keypair.release_if_ephemeral();
+                    return Err(err);
+                }
+            };
 
             state.verify_save_session_continuity(
                 expected_session_id,
@@ -1961,6 +2006,7 @@ impl EditorIoService {
 
             if is_workspace_wrapped {
                 let Some(mctx) = manifest_ctx.as_ref() else {
+                    resolved_keypair.release_if_ephemeral();
                     return Err(DesktopError::Config(
                         "workspace manifest is required to rotate a team-pool WKEK-wrapped document"
                             .to_owned(),
@@ -1969,6 +2015,7 @@ impl EditorIoService {
                 if let Some(prev_wk) = doc_wk_version
                     && mctx.wk_version < prev_wk
                 {
+                    resolved_keypair.release_if_ephemeral();
                     mctx.purge_now();
                     return Err(DesktopError::Conflict(format!(
                         "unlocked workspace wk_version {} is older than document wk_version {prev_wk}",
@@ -1979,6 +2026,9 @@ impl EditorIoService {
 
             if let Some(ref mctx) = manifest_ctx {
                 let pre_seal_live_path = read_live_manifest_path(
+                    state,
+                    &dpop_api,
+                    &save_ctx.session_handle,
                     backend.as_ref(),
                     &op_registry,
                     &crypto_ws_id,
@@ -1988,6 +2038,13 @@ impl EditorIoService {
                     &old_blob_name,
                     resource_id.as_str(),
                     Some(doc_virtual_path.as_str()),
+                    || {
+                        state.verify_save_session_continuity(
+                            expected_session_id,
+                            doc_id,
+                            initial_switch_epoch,
+                        )
+                    },
                 )
                 .await;
                 if let Err(err) = state.verify_save_session_continuity(
@@ -1995,12 +2052,14 @@ impl EditorIoService {
                     doc_id,
                     initial_switch_epoch,
                 ) {
+                    resolved_keypair.release_if_ephemeral();
                     mctx.purge_now();
                     return Err(err);
                 }
                 let pre_seal_live_path = match pre_seal_live_path {
                     Ok(path) => path,
                     Err(err) => {
+                        resolved_keypair.release_if_ephemeral();
                         mctx.purge_now();
                         return Err(err);
                     }
@@ -2040,6 +2099,9 @@ impl EditorIoService {
                                 .collect()
                         } else if let Some(mctx) = &manifest_ctx {
                             let from_manifest = read_tracked_collaborators(
+                                state,
+                                &dpop_api,
+                                &save_ctx.session_handle,
                                 backend.as_ref(),
                                 &op_registry,
                                 &crypto_ws_id,
@@ -2047,6 +2109,13 @@ impl EditorIoService {
                                 resolved_keypair.handle(),
                                 state.keystore_memory_lock_policy(),
                                 resource_id.as_str(),
+                                || {
+                                    state.verify_save_session_continuity(
+                                        expected_session_id,
+                                        doc_id,
+                                        initial_switch_epoch,
+                                    )
+                                },
                             )
                             .await?;
                             state.verify_save_session_continuity(
@@ -2118,6 +2187,7 @@ impl EditorIoService {
                 })
             })?;
             let ct_len = u64::try_from(rotated_ciphertext.len()).unwrap_or(u64::MAX);
+            let new_blob_sha256 = sha256_bytes(&rotated_ciphertext);
 
             let (rotated_envelopes, rotated_workspace_dek, target_wk_version) =
                 if is_workspace_wrapped {
@@ -2172,6 +2242,120 @@ impl EditorIoService {
             // Immediately scrub rotated DEK before network/storage I/O.
             new_dek_key_handle.purge_now();
             new_dek_buf_handle.purge_now();
+            scrub_stack_frame();
+
+            // Resolve caller commitment signer coordinates & enforce anti-stripping/non-regression
+            // BEFORE staging rotated ciphertext.
+            let (local_ws_for_rotate, caller_coords) =
+                resolve_caller_commitment_signer_coords_desktop(
+                    state,
+                    &dpop_api,
+                    &save_ctx.session_handle,
+                    &core_ws_id,
+                    &device_id,
+                    resolved_keypair.handle(),
+                    manifest_ctx
+                        .as_ref()
+                        .and_then(|m| m.verified_authority.as_ref()),
+                    !retrieved.has_any_blob_commitment_field(),
+                    save_ts,
+                    || {
+                        state.verify_save_session_continuity(
+                            expected_session_id,
+                            doc_id,
+                            initial_switch_epoch,
+                        )
+                    },
+                )
+                .await?;
+            let local_doc_pin = local_ws_for_rotate
+                .as_ref()
+                .and_then(|w| w.security_pin.resource_commitment_pin(resource_id.as_str()));
+            if let Err(err) = Box::pin(verify_doc_write_precommit_commitment_desktop(
+                state,
+                &dpop_api,
+                &save_ctx.session_handle,
+                backend.as_ref(),
+                &core_ws_id,
+                &resource_id,
+                &old_blob_addr,
+                &retrieved,
+                local_doc_pin,
+                manifest_ctx
+                    .as_ref()
+                    .and_then(|m| m.verified_authority.as_ref()),
+                || {
+                    state.verify_save_session_continuity(
+                        expected_session_id,
+                        doc_id,
+                        initial_switch_epoch,
+                    )
+                },
+            ))
+            .await
+            {
+                resolved_keypair.release_if_ephemeral();
+                if let Some(ref mctx) = manifest_ctx {
+                    mctx.purge_now();
+                }
+                return Err(err);
+            }
+
+            let rotate_blob_commitment: Option<(
+                BlobFreshnessCommitmentInputDto,
+                SignedBlobFreshnessCommitment,
+                ResourceCommitmentPinV2,
+            )> = if let Some(coords) = caller_coords {
+                let signer_user_id = save_ctx.session_handle.with_lock(|s| {
+                    if s.is_purged() || s.user_id.is_empty() {
+                        return Err(DesktopError::SessionLocked(
+                            "desktop session locked while signing rotation blob commitment"
+                                .to_owned(),
+                        ));
+                    }
+                    Ok(s.user_id.clone())
+                })?;
+                let (_, expected_rev, new_doc_rev, prev_sha) =
+                    compute_next_doc_commitment_transition(&retrieved, new_key_version)?;
+                let signed = build_signed_blob_commitment(
+                    resolved_keypair.handle(),
+                    &core_ws_id,
+                    &resource_id,
+                    new_key_version,
+                    new_doc_rev,
+                    new_blob_name.as_str(),
+                    new_blob_sha256,
+                    prev_sha,
+                    &signer_user_id,
+                    &device_id,
+                    coords,
+                )
+                .map_err(DesktopError::from)?;
+                let dto = BlobFreshnessCommitmentInputDto::from_signed(&signed, expected_rev);
+                let pin = ResourceCommitmentPinV2 {
+                    highest_revision: new_doc_rev,
+                    last_blob_sha256_hex: hex::encode(new_blob_sha256),
+                    last_commitment_authority_seq: Some(signed.authority_seq),
+                    last_key_version: Some(new_key_version),
+                };
+                Some((dto, signed, pin))
+            } else {
+                if retrieved.has_any_blob_commitment_field()
+                    || local_ws_for_rotate
+                        .as_ref()
+                        .is_some_and(|w| w.security_pin.has_any_signed_pin())
+                {
+                    resolved_keypair.release_if_ephemeral();
+                    if let Some(ref mctx) = manifest_ctx {
+                        mctx.purge_now();
+                    }
+                    return Err(DesktopError::security_verification(
+                        ERR_BLOB_ROLLBACK_DETECTED,
+                        "cannot submit unsigned key rotation on a signed workspace or committed document".to_owned(),
+                    ));
+                }
+                None
+            };
 
             state.verify_save_session_continuity(
                 expected_session_id,
@@ -2201,6 +2385,7 @@ impl EditorIoService {
                 doc_id,
                 initial_switch_epoch,
             ) {
+                resolved_keypair.release_if_ephemeral();
                 rollback_uncommitted_blob(
                     backend.as_ref(),
                     &new_blob_addr,
@@ -2217,6 +2402,7 @@ impl EditorIoService {
             let pre_rotate_blobs = match backend.list_blobs(&storage_ws_id).await {
                 Ok(b) => b,
                 Err(err) => {
+                    resolved_keypair.release_if_ephemeral();
                     rollback_uncommitted_blob(
                         backend.as_ref(),
                         &new_blob_addr,
@@ -2238,6 +2424,7 @@ impl EditorIoService {
                     )
                 })
             {
+                resolved_keypair.release_if_ephemeral();
                 rollback_uncommitted_blob(
                     backend.as_ref(),
                     &new_blob_addr,
@@ -2252,6 +2439,7 @@ impl EditorIoService {
                 .find(|m| m.id.as_str() == old_blob_name.as_str())
                 .map(|m| m.version.clone());
             if pre_rotate_remote_version.as_ref() != Some(&save_ctx.expected_blob_version) {
+                resolved_keypair.release_if_ephemeral();
                 rollback_uncommitted_blob(
                     backend.as_ref(),
                     &new_blob_addr,
@@ -2275,6 +2463,9 @@ impl EditorIoService {
                     .metadata_handle
                     .with_lock(|m| m.virtual_path.clone());
                 let pre_rotate_manifest_res = read_live_manifest_path(
+                    state,
+                    &dpop_api,
+                    &save_ctx.session_handle,
                     backend.as_ref(),
                     &op_registry,
                     &crypto_ws_id,
@@ -2284,6 +2475,13 @@ impl EditorIoService {
                     &old_blob_name,
                     resource_id.as_str(),
                     Some(pre_rotate_hint.as_str()),
+                    || {
+                        state.verify_save_session_continuity(
+                            expected_session_id,
+                            doc_id,
+                            initial_switch_epoch,
+                        )
+                    },
                 )
                 .await;
                 if let Err(err) = state.verify_save_session_continuity(
@@ -2291,6 +2489,7 @@ impl EditorIoService {
                     doc_id,
                     initial_switch_epoch,
                 ) {
+                    resolved_keypair.release_if_ephemeral();
                     rollback_uncommitted_blob(
                         backend.as_ref(),
                         &new_blob_addr,
@@ -2301,6 +2500,7 @@ impl EditorIoService {
                     return Err(err);
                 }
                 if let Err(err) = pre_rotate_manifest_res {
+                    resolved_keypair.release_if_ephemeral();
                     rollback_uncommitted_blob(
                         backend.as_ref(),
                         &new_blob_addr,
@@ -2313,12 +2513,13 @@ impl EditorIoService {
             }
 
             // Step A2: Submit rotated wrapped DEK (O(1) WKEK->DEK or restricted per-device)
-            // to veil-server; on ANY failure, immediately roll back and delete the uncommitted new blob!
+            // with signed BlobFreshnessCommitment to veil-server; delete uncommitted staged blob
+            // STRICTLY on definitive 4xx server rejection (excluding 408/429).
             let rotate_res = {
-                let session_snapshot = save_ctx.session_handle.with_lock(|s| s.clone());
+                let mut session_snapshot = save_ctx.session_handle.with_lock(|s| s.clone());
                 let res = if let Some(ref wwd) = rotated_workspace_dek {
                     dpop_api
-                        .rotate_workspace_wrapped_dek(
+                        .rotate_workspace_wrapped_dek_with_blob_commitment(
                             &session_snapshot.access_token,
                             session_snapshot.step_up_token.as_ref(),
                             &core_ws_id,
@@ -2328,11 +2529,12 @@ impl EditorIoService {
                             Some(current_key_version),
                             &device_id,
                             wwd,
+                            rotate_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                         )
                         .await
                 } else {
                     dpop_api
-                        .rotate_keys_checked(
+                        .rotate_keys_checked_with_blob_commitment(
                             &session_snapshot.access_token,
                             session_snapshot.step_up_token.as_ref(),
                             &core_ws_id,
@@ -2342,45 +2544,119 @@ impl EditorIoService {
                             Some(current_key_version),
                             &device_id,
                             &rotated_envelopes,
+                            rotated_effective_require_pq,
+                            None,
+                            rotate_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                         )
                         .await
                 };
-                drop(session_snapshot);
+                session_snapshot.purge();
                 res
             };
             let rotate_resp = match rotate_res {
                 Ok(resp) => resp,
                 Err(err) => {
                     resolved_keypair.release_if_ephemeral();
-                    rollback_uncommitted_blob(
-                        backend.as_ref(),
-                        &new_blob_addr,
-                        &committed_meta.version,
-                        manifest_ctx.as_ref(),
-                    )
-                    .await;
-                    return Err(err.into());
+                    if err.is_definitive_server_rejection() {
+                        rollback_uncommitted_blob(
+                            backend.as_ref(),
+                            &new_blob_addr,
+                            &committed_meta.version,
+                            manifest_ctx.as_ref(),
+                        )
+                        .await;
+                    } else {
+                        if let Some(ref mctx) = manifest_ctx {
+                            mctx.purge_now();
+                        }
+                        tracing::warn!(
+                            workspace_id = %core_ws_id,
+                            resource_id = %resource_id,
+                            opaque_blob_id = %new_blob_name,
+                            "preserving staged rotated blob after ambiguous server rotation outcome"
+                        );
+                    }
+                    return Err(match err {
+                        CliError::Server {
+                            status: 409,
+                            ref code,
+                            ref message,
+                            ..
+                        } if code == ERR_COMMITMENT_CONFLICT => {
+                            DesktopError::Conflict(message.clone())
+                        }
+                        other => map_dpop_missing_to_vault_locked(other),
+                    });
                 }
             };
+            let expected_rotate_rev = rotate_blob_commitment
+                .as_ref()
+                .map_or(u64::from(new_key_version.max(1)), |(_, s, _)| s.revision);
+            if let Err(err) = verify_key_rotate_response(
+                &core_ws_id,
+                &resource_id,
+                &rotate_resp,
+                new_blob_name.as_str(),
+                new_key_version,
+                expected_rotate_rev,
+                &new_blob_sha256,
+                rotate_blob_commitment.as_ref().map(|(_, s, _)| s),
+            ) {
+                resolved_keypair.release_if_ephemeral();
+                if let Some(ref mctx) = manifest_ctx {
+                    mctx.purge_now();
+                }
+                return Err(DesktopError::from(err));
+            }
             let committed_wk_version = rotate_resp.wk_version.or(target_wk_version);
 
-            // Step A3: Update WorkspaceManifest with optimistic-concurrency retry.
+            if let Some((_, _, new_doc_pin)) = rotate_blob_commitment {
+                if let Err(persist_err) = persist_resource_commitment_pin_blocking(
+                    state.session_store(),
+                    &core_ws_id,
+                    resource_id.as_str(),
+                    new_doc_pin,
+                    None,
+                    save_ts,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        workspace_id = %core_ws_id,
+                        resource_id = %resource_id,
+                        error = %persist_err,
+                        "post-commit document commitment pin persistence failed after key rotation"
+                    );
+                }
+            }
+
+            // Step A3: Update WorkspaceManifest with crash-safe fresh-blob CAS retry.
             // Resolve the live manifest path by matching `old_blob_name` + `res:<live_path> == resource_id`
             // on every retry so concurrent renames/moves never resurrect stale paths and concurrent
             // deletes fail closed with `DesktopError::Conflict`.
-            let updated_manifest_rev = if let Some(mctx) = manifest_ctx {
+            let updated_manifest_rev = if let Some(mut mctx) = manifest_ctx {
                 let hint_virtual_path = save_ctx
                     .metadata_handle
                     .with_lock(|m| m.virtual_path.clone());
                 let mut committed_live_path: Option<String> = None;
-                let rev_res = update_workspace_manifest_with_retry(
+                let rev_res = Box::pin(update_workspace_manifest_with_retry(
+                    state,
+                    &dpop_api,
+                    &save_ctx.session_handle,
                     backend.as_ref(),
                     &op_registry,
                     &crypto_ws_id,
-                    &mctx,
+                    &mut mctx,
                     resolved_keypair.handle(),
                     state.keystore_memory_lock_policy(),
                     save_ts,
+                    || {
+                        state.verify_save_session_continuity(
+                            expected_session_id,
+                            doc_id,
+                            initial_switch_epoch,
+                        )
+                    },
                     |manifest| {
                         let live_path = resolve_live_manifest_path_in_manifest(
                             manifest,
@@ -2403,7 +2679,7 @@ impl EditorIoService {
                         committed_live_path = Some(live_path);
                         Ok(())
                     },
-                )
+                ))
                 .await;
                 resolved_keypair.release_if_ephemeral();
                 mctx.purge_now();
@@ -2511,10 +2787,13 @@ impl EditorIoService {
             )
         } else {
             // -------------------------------------------------------------------
-            // Branch B: Standard Atomic Save with Fresh CSPRNG Nonces + IfMatch
+            // Branch B: Crash-Safe Fresh-Blob Save + POST .../commitment CAS
             // -------------------------------------------------------------------
-            resolved_keypair.release_if_ephemeral();
             let target_cipher = existing_cipher;
+            let new_blob_name = OpaqueBlobName::random();
+            let new_blob_id = BlobId::new(new_blob_name.as_str())?;
+            let new_blob_addr = BlobAddress::new(storage_ws_id.clone(), new_blob_id);
+
             let mut sealed_ciphertext = Vec::new();
             save_ctx.metadata_handle.with_lock(|meta| {
                 current_dek_handle.with_lock(|key| {
@@ -2522,7 +2801,7 @@ impl EditorIoService {
                         let slice = pt.try_as_slice()?;
                         seal_blob_stream(
                             &crypto_ws_id,
-                            &old_blob_name,
+                            &new_blob_name,
                             meta,
                             target_cipher,
                             key,
@@ -2534,6 +2813,8 @@ impl EditorIoService {
                     })
                 })
             })?;
+            let new_blob_sha256 = sha256_bytes(&sealed_ciphertext);
+            let ct_len = u64::try_from(sealed_ciphertext.len()).unwrap_or(u64::MAX);
             current_dek_handle.purge_now();
             scrub_stack_frame();
 
@@ -2560,7 +2841,210 @@ impl EditorIoService {
                 persist_res?;
             }
 
-            let ct_len = u64::try_from(sealed_ciphertext.len()).unwrap_or(u64::MAX);
+            // Pre-check optimistic concurrency on `old_blob_addr` before staging or committing.
+            let blobs = backend.list_blobs(&storage_ws_id).await?;
+            state.verify_save_session_continuity(
+                expected_session_id,
+                doc_id,
+                initial_switch_epoch,
+            )?;
+            let current_remote_version = blobs
+                .iter()
+                .find(|m| m.id.as_str() == old_blob_name.as_str())
+                .map(|m| m.version.clone());
+            if current_remote_version.as_ref() != Some(&save_ctx.expected_blob_version) {
+                resolved_keypair.release_if_ephemeral();
+                return Err(DesktopError::Storage(StorageError::Conflict {
+                    workspace_id: storage_ws_id.as_str().to_owned(),
+                    blob_id: old_blob_name.as_str().to_owned(),
+                    expected: Some(save_ctx.expected_blob_version.as_str().to_owned()),
+                    actual: current_remote_version.map(|v| v.as_str().to_owned()),
+                }));
+            }
+
+            if resolved_keypair.handle().is_purged() {
+                resolved_keypair.release_if_ephemeral();
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked while preparing standard save".to_owned(),
+                ));
+            }
+
+            // Unlock & verify workspace manifest when caller has manifest access (degrading to
+            // `None` ONLY for share-only non-workspace-wrapped collaborators on unavailable access).
+            let manifest_ctx = match Box::pin(unlock_manifest_for_rotation(
+                state,
+                &op_registry,
+                &save_ctx.session_handle,
+                &core_ws_id,
+                &storage_ws_id,
+                &device_id,
+                resolved_keypair.handle(),
+                Some(backend.as_ref()),
+                || {
+                    state.verify_save_session_continuity(
+                        expected_session_id,
+                        doc_id,
+                        initial_switch_epoch,
+                    )
+                },
+            ))
+            .await
+            {
+                Ok(mctx) => mctx,
+                Err(err)
+                    if !is_workspace_wrapped
+                        && crate::draft_ipc::is_manifest_access_unavailable_error(&err) =>
+                {
+                    None
+                }
+                Err(err) => {
+                    resolved_keypair.release_if_ephemeral();
+                    return Err(err);
+                }
+            };
+            state.verify_save_session_continuity(
+                expected_session_id,
+                doc_id,
+                initial_switch_epoch,
+            )?;
+            if is_workspace_wrapped && manifest_ctx.is_none() {
+                resolved_keypair.release_if_ephemeral();
+                return Err(DesktopError::Config(
+                    "workspace manifest is required to save a team-pool WKEK-wrapped document"
+                        .to_owned(),
+                ));
+            }
+
+            // Resolve caller commitment signer coordinates & enforce anti-stripping/non-regression.
+            let (local_ws_for_save, caller_coords) =
+                match resolve_caller_commitment_signer_coords_desktop(
+                    state,
+                    &dpop_api,
+                    &save_ctx.session_handle,
+                    &core_ws_id,
+                    &device_id,
+                    resolved_keypair.handle(),
+                    manifest_ctx
+                        .as_ref()
+                        .and_then(|m| m.verified_authority.as_ref()),
+                    !retrieved.has_any_blob_commitment_field(),
+                    save_ts,
+                    || {
+                        state.verify_save_session_continuity(
+                            expected_session_id,
+                            doc_id,
+                            initial_switch_epoch,
+                        )
+                    },
+                )
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        resolved_keypair.release_if_ephemeral();
+                        if let Some(ref mctx) = manifest_ctx {
+                            mctx.purge_now();
+                        }
+                        return Err(err);
+                    }
+                };
+            let local_doc_pin = local_ws_for_save
+                .as_ref()
+                .and_then(|w| w.security_pin.resource_commitment_pin(resource_id.as_str()));
+            if let Err(err) = Box::pin(verify_doc_write_precommit_commitment_desktop(
+                state,
+                &dpop_api,
+                &save_ctx.session_handle,
+                backend.as_ref(),
+                &core_ws_id,
+                &resource_id,
+                &old_blob_addr,
+                &retrieved,
+                local_doc_pin,
+                manifest_ctx
+                    .as_ref()
+                    .and_then(|m| m.verified_authority.as_ref()),
+                || {
+                    state.verify_save_session_continuity(
+                        expected_session_id,
+                        doc_id,
+                        initial_switch_epoch,
+                    )
+                },
+            ))
+            .await
+            {
+                resolved_keypair.release_if_ephemeral();
+                if let Some(ref mctx) = manifest_ctx {
+                    mctx.purge_now();
+                }
+                return Err(err);
+            }
+
+            let (commit_req, signed_commitment, target_doc_rev) = if let Some(coords) =
+                caller_coords
+            {
+                let signer_user_id = save_ctx.session_handle.with_lock(|s| {
+                    if s.is_purged() || s.user_id.is_empty() {
+                        return Err(DesktopError::SessionLocked(
+                            "desktop session locked while signing document blob commitment"
+                                .to_owned(),
+                        ));
+                    }
+                    Ok(s.user_id.clone())
+                })?;
+                let (expected_sha_hex, expected_rev, new_doc_rev, prev_sha) =
+                    compute_next_doc_commitment_transition(&retrieved, current_key_version)?;
+                let signed = build_signed_blob_commitment(
+                    resolved_keypair.handle(),
+                    &core_ws_id,
+                    &resource_id,
+                    current_key_version,
+                    new_doc_rev,
+                    new_blob_name.as_str(),
+                    new_blob_sha256,
+                    prev_sha,
+                    &signer_user_id,
+                    &device_id,
+                    coords,
+                )
+                .map_err(DesktopError::from)?;
+                (
+                    CommitResourceBlobRequestDto::signed(
+                        old_blob_name.as_str(),
+                        current_key_version,
+                        expected_sha_hex,
+                        expected_rev,
+                        &signed,
+                    ),
+                    Some(signed),
+                    new_doc_rev,
+                )
+            } else {
+                if retrieved.has_any_blob_commitment_field()
+                    || local_ws_for_save
+                        .as_ref()
+                        .is_some_and(|w| w.security_pin.has_any_signed_pin())
+                {
+                    resolved_keypair.release_if_ephemeral();
+                    if let Some(ref mctx) = manifest_ctx {
+                        mctx.purge_now();
+                    }
+                    return Err(DesktopError::security_verification(
+                            ERR_BLOB_ROLLBACK_DETECTED,
+                            "cannot submit unsigned blob commit on a signed workspace or committed document".to_owned(),
+                        ));
+                }
+                (
+                    CommitResourceBlobRequestDto::legacy_unsigned_cas(
+                        old_blob_name.as_str(),
+                        current_key_version,
+                        new_blob_name.as_str(),
+                    ),
+                    None,
+                    u64::from(current_key_version.max(1)),
+                )
+            };
 
             state.verify_save_session_continuity(
                 expected_session_id,
@@ -2574,16 +3058,255 @@ impl EditorIoService {
                 false,
             )?;
 
+            // Step B1: Stage fresh immutable blob (`WriteCondition::IfNotExists`).
             let committed_meta = backend
                 .put_blob_atomic(
-                    &old_blob_addr,
+                    &new_blob_addr,
                     BlobStream::from_bytes(sealed_ciphertext),
-                    WriteCondition::IfMatch(save_ctx.expected_blob_version.clone()),
+                    WriteCondition::IfNotExists,
                 )
                 .await?;
 
+            if let Err(err) = state
+                .verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)
+                .and_then(|()| {
+                    state.watermark_state().ensure_document_watermark_verified(
+                        state,
+                        doc_id,
+                        Some(expected_session_id),
+                        false,
+                    )
+                })
+            {
+                resolved_keypair.release_if_ephemeral();
+                rollback_uncommitted_blob(
+                    backend.as_ref(),
+                    &new_blob_addr,
+                    &committed_meta.version,
+                    manifest_ctx.as_ref(),
+                )
+                .await;
+                return Err(err);
+            }
+
+            // Step B2: Atomic `POST /v1/workspaces/{ws}/resources/{res}/commitment` CAS.
+            let commit_outcome = {
+                let mut session_snapshot = save_ctx.session_handle.with_lock(|s| s.clone());
+                let res = dpop_api
+                    .commit_resource_blob(
+                        &session_snapshot.access_token,
+                        session_snapshot.step_up_token.as_ref(),
+                        &core_ws_id,
+                        &resource_id,
+                        &commit_req,
+                    )
+                    .await;
+                session_snapshot.purge();
+                res
+            };
+            let committed_resp = match commit_outcome {
+                Ok(resp) => resp,
+                Err(cli_err) => {
+                    resolved_keypair.release_if_ephemeral();
+                    if cli_err.is_definitive_server_rejection() {
+                        rollback_uncommitted_blob(
+                            backend.as_ref(),
+                            &new_blob_addr,
+                            &committed_meta.version,
+                            manifest_ctx.as_ref(),
+                        )
+                        .await;
+                    } else {
+                        if let Some(ref mctx) = manifest_ctx {
+                            mctx.purge_now();
+                        }
+                        tracing::warn!(
+                            workspace_id = %core_ws_id,
+                            resource_id = %resource_id,
+                            opaque_blob_id = %new_blob_name,
+                            "preserving staged save blob after ambiguous server commitment CAS outcome"
+                        );
+                    }
+                    return Err(match cli_err {
+                        CliError::Server {
+                            status: 409,
+                            ref code,
+                            ref message,
+                            ..
+                        } if code == ERR_COMMITMENT_CONFLICT => {
+                            DesktopError::Conflict(message.clone())
+                        }
+                        other => map_dpop_missing_to_vault_locked(other),
+                    });
+                }
+            };
+
+            let committed_pin = verify_commit_resource_blob_response(
+                &core_ws_id,
+                &resource_id,
+                &committed_resp,
+                new_blob_name.as_str(),
+                current_key_version,
+                target_doc_rev,
+                &new_blob_sha256,
+                signed_commitment.as_ref(),
+            )
+            .map_err(DesktopError::from)?;
+            if signed_commitment.is_some()
+                && let Err(persist_err) = persist_resource_commitment_pin_blocking(
+                    state.session_store(),
+                    &core_ws_id,
+                    resource_id.as_str(),
+                    committed_pin,
+                    None,
+                    save_ts,
+                )
+                .await
+            {
+                tracing::warn!(
+                    workspace_id = %core_ws_id,
+                    resource_id = %resource_id,
+                    error = %persist_err,
+                    "post-commit document commitment pin persistence failed after Branch B CAS"
+                );
+            }
+
+            // Step B3: Update `WorkspaceManifest` if accessible.
+            let updated_manifest_rev = if let Some(mut mctx) = manifest_ctx {
+                let hint_virtual_path = save_ctx
+                    .metadata_handle
+                    .with_lock(|m| m.virtual_path.clone());
+                let mut committed_live_path: Option<String> = None;
+                let rev_res = Box::pin(update_workspace_manifest_with_retry(
+                    state,
+                    &dpop_api,
+                    &save_ctx.session_handle,
+                    backend.as_ref(),
+                    &op_registry,
+                    &crypto_ws_id,
+                    &mut mctx,
+                    resolved_keypair.handle(),
+                    state.keystore_memory_lock_policy(),
+                    save_ts,
+                    || {
+                        state.verify_save_session_continuity(
+                            expected_session_id,
+                            doc_id,
+                            initial_switch_epoch,
+                        )
+                    },
+                    |manifest| {
+                        let live_path = resolve_live_manifest_path_in_manifest(
+                            manifest,
+                            &old_blob_name,
+                            resource_id.as_str(),
+                            Some(hint_virtual_path.as_str()),
+                        )?;
+                        manifest.record_entry(&live_path, new_blob_name.clone())?;
+                        manifest.custom_attributes.insert(
+                            manifest_resource_attr_key(&live_path),
+                            resource_id.as_str().to_owned(),
+                        );
+                        committed_live_path = Some(live_path);
+                        Ok(())
+                    },
+                ))
+                .await;
+                resolved_keypair.release_if_ephemeral();
+                mctx.purge_now();
+                match rev_res {
+                    Ok(rev) => {
+                        if let Some(live_path) = committed_live_path {
+                            let live_leaf = leaf_filename_from_virtual_path(&live_path).to_owned();
+                            save_ctx.metadata_handle.with_lock(|meta| {
+                                meta.virtual_path.clone_from(&live_path);
+                                meta.original_filename.clone_from(&live_leaf);
+                            });
+                            if let Some((editor, _)) = editor_sync {
+                                let _ = editor.sync_session_path(doc_id, &live_path, &live_leaf);
+                            }
+                        }
+                        Some(rev)
+                    }
+                    Err(manifest_err) => {
+                        if request.close_after_save {
+                            if let Some((editor, _)) = editor_sync {
+                                let _ = editor.close_session(doc_id);
+                            }
+                            let _ = self.close_channel(doc_id);
+                            let _ = state.close_document_session(doc_id);
+                        } else if let Ok(next_plaintext) =
+                            plaintext_handle.with_lock(|pt| pt.try_clone())
+                        {
+                            let next_meta = save_ctx.metadata_handle.with_lock(|m| m.clone());
+                            let _ = state.commit_saved_document_state(
+                                expected_session_id,
+                                doc_id,
+                                initial_switch_epoch,
+                                SavedDocumentCommit {
+                                    opaque_blob_id: new_blob_name.as_str().to_owned(),
+                                    blob_version: committed_meta.version.clone(),
+                                    key_version: current_key_version,
+                                    cipher_suite: target_cipher.as_str().to_owned(),
+                                    is_workspace_wrapped,
+                                    wrapped_wk_version: doc_wk_version,
+                                    metadata: next_meta,
+                                    plaintext: next_plaintext,
+                                    plaintext_bytes: plaintext_len_u64,
+                                    plaintext_sha256: plaintext_sha256.clone(),
+                                    claim_expires_at: retrieved.capability_claim.claims.expires_at,
+                                    claim_update: None,
+                                },
+                            );
+                            if let Some((editor, saved_editor_revision)) = editor_sync {
+                                let _ = editor.mark_session_saved(
+                                    doc_id,
+                                    expected_session_id,
+                                    saved_editor_revision,
+                                    updated_modified_at,
+                                );
+                            }
+                        }
+                        if let Some(ref uid) = owner_user_id {
+                            let _ = state.delete_local_draft_best_effort(
+                                uid,
+                                &device_id,
+                                &core_ws_id,
+                                &resource_id,
+                            );
+                        }
+                        tracing::warn!(
+                            workspace_id = %core_ws_id,
+                            resource_id = %resource_id,
+                            new_blob_id = %new_blob_name,
+                            key_version = current_key_version,
+                            error = %manifest_err,
+                            "workspace manifest update failed after Branch B commitment CAS; local editor session synchronized to committed state"
+                        );
+                        return Err(manifest_err);
+                    }
+                }
+            } else {
+                resolved_keypair.release_if_ephemeral();
+                None
+            };
+
+            // Step B4: Best-effort delete superseded old blob ONLY post-commit.
+            if let Err(del_err) = backend
+                .delete_blob(&old_blob_addr, Some(&save_ctx.expected_blob_version))
+                .await
+            {
+                tracing::warn!(
+                    workspace_id = %core_ws_id,
+                    resource_id = %resource_id,
+                    old_blob_id = %old_blob_name,
+                    error = %del_err,
+                    "superseded old blob deletion failed after Branch B commitment CAS"
+                );
+            }
+
             (
-                old_blob_name.clone(),
+                new_blob_name,
                 committed_meta,
                 current_key_version,
                 target_cipher,
@@ -2591,7 +3314,7 @@ impl EditorIoService {
                 ct_len,
                 0u64,
                 0u64,
-                None,
+                updated_manifest_rev,
             )
         };
 
@@ -2791,7 +3514,10 @@ pub(crate) struct UnlockedManifestContext {
     pub(crate) manifest_addr: BlobAddress,
     pub(crate) manifest_cipher: CipherSuite,
     pub(crate) strict_pq_posture: bool,
+    pub(crate) signed_mode: bool,
     pub(crate) verified_authority: Option<VerifiedWorkspaceAuthorityChain>,
+    pub(crate) verified_head_commitment: Option<WkekEpochCommitment>,
+    pub(crate) manifest_retrieved: KeyEnvelopeAccessResponseDto,
 }
 
 impl UnlockedManifestContext {
@@ -3022,45 +3748,58 @@ where
     let wk_version = resp.current_key_version;
     let manifest_blob_id = BlobId::new(&resp.current_blob_id)?;
 
+    let manifest_retrieved = resp.clone();
+
     // Run full 3-phase §3.2.3 verification gate (Phase 0 spawn_blocking -> Phase 1 async ->
     // Phase 2 sync unwrap + HKDF (+ optional manifest decrypt when caller passed `Some(backend)`)
     // + UNCONDITIONAL purge -> Phase 3 spawn_blocking).
-    let (manifest_cipher, strict_pq_posture, verified_authority) =
-        crate::verification_adapter::run_verified_epoch_extract(
-            state,
-            &dpop_api,
-            session_handle,
-            core_ws_id,
-            device_id,
-            resp,
-            keypair_handle,
-            op_registry,
-            backend,
-            epoch_mode,
-            true,
-            check_continuity,
-            |unlocked| {
-                let strict_pq = unlocked
-                    .head_commitment
-                    .as_ref()
-                    .is_some_and(|c| c.wrap_posture.is_strict_pq_hybrid());
-                let authority =
-                    if unlocked.signed_mode && !unlocked.verified_authority_chain.is_empty() {
-                        Some(VerifiedWorkspaceAuthorityChain {
-                            statements: unlocked.verified_authority_chain.clone(),
-                            hashes: unlocked.verified_authority_hashes.clone(),
-                            genesis_wk_version: unlocked
-                                .verified_authority_chain
-                                .first()
-                                .map(|s| s.genesis_wk_version),
-                        })
-                    } else {
-                        None
-                    };
-                Ok((unlocked.manifest_cipher, strict_pq, authority))
-            },
-        )
-        .await?;
+    let (
+        manifest_cipher,
+        strict_pq_posture,
+        signed_mode,
+        verified_authority,
+        verified_head_commitment,
+    ) = crate::verification_adapter::run_verified_epoch_extract(
+        state,
+        &dpop_api,
+        session_handle,
+        core_ws_id,
+        device_id,
+        resp,
+        keypair_handle,
+        op_registry,
+        backend,
+        epoch_mode,
+        true,
+        check_continuity,
+        |unlocked| {
+            let strict_pq = unlocked
+                .head_commitment
+                .as_ref()
+                .is_some_and(|c| c.wrap_posture.is_strict_pq_hybrid());
+            let authority = if unlocked.signed_mode && !unlocked.verified_authority_chain.is_empty()
+            {
+                Some(VerifiedWorkspaceAuthorityChain {
+                    statements: unlocked.verified_authority_chain.clone(),
+                    hashes: unlocked.verified_authority_hashes.clone(),
+                    genesis_wk_version: unlocked
+                        .verified_authority_chain
+                        .first()
+                        .map(|s| s.genesis_wk_version),
+                })
+            } else {
+                None
+            };
+            Ok((
+                unlocked.manifest_cipher,
+                strict_pq,
+                unlocked.signed_mode,
+                authority,
+                unlocked.head_commitment.clone(),
+            ))
+        },
+    )
+    .await?;
 
     // Return strictly non-secret verified context (ZERO plaintext WKEK held across `.await`).
     Ok(Some(UnlockedManifestContext {
@@ -3071,11 +3810,18 @@ where
         manifest_addr: BlobAddress::new(storage_ws_id.clone(), manifest_blob_id),
         manifest_cipher,
         strict_pq_posture,
+        signed_mode,
         verified_authority,
+        verified_head_commitment,
+        manifest_retrieved,
     }))
 }
 
-pub(crate) async fn read_tracked_collaborators(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn read_tracked_collaborators<C>(
+    state: &DesktopAppState,
+    dpop_api: &VeilApiClient,
+    session_handle: &SharedSecretHandle<LocalSession>,
     backend: &dyn StorageBackend,
     registry: &PurgeRegistry,
     crypto_ws_id: &veil_crypto::WorkspaceId,
@@ -3083,22 +3829,72 @@ pub(crate) async fn read_tracked_collaborators(
     keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
     lock_policy: MemoryLockPolicy,
     resource_id: &str,
-) -> Result<BTreeSet<String>, DesktopError> {
-    let (manifest_bytes, _) = backend
-        .get_blob(&mctx.manifest_addr)
-        .await?
+    mut check_continuity: C,
+) -> Result<BTreeSet<String>, DesktopError>
+where
+    C: FnMut() -> Result<(), DesktopError>,
+{
+    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+    check_continuity()?;
+    let blob_obj = backend.get_blob(&mctx.manifest_addr).await?;
+    check_continuity()?;
+    let (manifest_bytes, manifest_meta) = blob_obj
         .into_bytes_bounded(crate::state::MAX_MANIFEST_BLOB_BYTES)
         .await?;
+    check_continuity()?;
+
+    let (fetched_outcome, local_manifest_pin) = verify_fetched_blob_commitment_desktop(
+        state,
+        dpop_api,
+        session_handle,
+        &mctx.core_ws_id,
+        &manifest_res_id,
+        &manifest_bytes,
+        mctx.manifest_addr.blob_id.as_str(),
+        manifest_meta.id.as_str(),
+        &mctx.manifest_retrieved,
+        mctx.verified_authority.as_ref(),
+        mctx.verified_head_commitment.as_ref(),
+        false,
+        &mut check_continuity,
+    )
+    .await?;
+
     let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
-    let shares =
+    let (shares, opened_pin) =
         mctx.with_ephemeral_wkek_key(keypair_handle, registry, lock_policy, |wkek_key| {
             let manifest =
                 encrypted.open(crypto_ws_id, wkek_key, WORKSPACE_MANIFEST_AAD_CONTEXT)?;
             let manifest_handle = registry.register_secret(manifest);
-            let shares = manifest_handle.with_lock(|m| parse_manifest_shares(m, resource_id));
+            let res = manifest_handle.with_lock(|m| {
+                let opened_pin = verify_opened_manifest_commitment_sync(
+                    &mctx.core_ws_id,
+                    m.revision,
+                    fetched_outcome.expected_server_revision,
+                    &fetched_outcome.blob_sha256_hex,
+                    fetched_outcome.commitment_authority_seq,
+                    Some(mctx.wk_version),
+                    local_manifest_pin.as_ref(),
+                )
+                .map_err(DesktopError::from)?;
+                Ok::<_, DesktopError>((parse_manifest_shares(m, resource_id), opened_pin))
+            });
             manifest_handle.purge_now();
-            Ok(shares)
+            res
         })?;
+
+    check_continuity()?;
+    let persist_res = persist_resource_commitment_pin_blocking(
+        state.session_store(),
+        &mctx.core_ws_id,
+        WORKSPACE_MANIFEST_RESOURCE_ID,
+        opened_pin,
+        Some(mctx.manifest_addr.blob_id.as_str().to_owned()),
+        state.now(),
+    )
+    .await;
+    check_continuity()?;
+    persist_res?;
     Ok(shares)
 }
 
@@ -3169,7 +3965,10 @@ fn resolve_live_manifest_path_in_manifest(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn read_live_manifest_path(
+async fn read_live_manifest_path<C>(
+    state: &DesktopAppState,
+    dpop_api: &VeilApiClient,
+    session_handle: &SharedSecretHandle<LocalSession>,
     backend: &dyn StorageBackend,
     registry: &PurgeRegistry,
     crypto_ws_id: &veil_crypto::WorkspaceId,
@@ -3179,22 +3978,79 @@ async fn read_live_manifest_path(
     expected_blob_name: &OpaqueBlobName,
     resource_id: &str,
     hint_path: Option<&str>,
-) -> Result<String, DesktopError> {
-    let (manifest_bytes, _) = backend
-        .get_blob(&mctx.manifest_addr)
-        .await?
+    mut check_continuity: C,
+) -> Result<String, DesktopError>
+where
+    C: FnMut() -> Result<(), DesktopError>,
+{
+    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+    check_continuity()?;
+    let blob_obj = backend.get_blob(&mctx.manifest_addr).await?;
+    check_continuity()?;
+    let (manifest_bytes, manifest_meta) = blob_obj
         .into_bytes_bounded(crate::state::MAX_MANIFEST_BLOB_BYTES)
         .await?;
+    check_continuity()?;
+
+    let (fetched_outcome, local_manifest_pin) = verify_fetched_blob_commitment_desktop(
+        state,
+        dpop_api,
+        session_handle,
+        &mctx.core_ws_id,
+        &manifest_res_id,
+        &manifest_bytes,
+        mctx.manifest_addr.blob_id.as_str(),
+        manifest_meta.id.as_str(),
+        &mctx.manifest_retrieved,
+        mctx.verified_authority.as_ref(),
+        mctx.verified_head_commitment.as_ref(),
+        false,
+        &mut check_continuity,
+    )
+    .await?;
+
     let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
-    mctx.with_ephemeral_wkek_key(keypair_handle, registry, lock_policy, |wkek_key| {
-        let manifest = encrypted.open(crypto_ws_id, wkek_key, WORKSPACE_MANIFEST_AAD_CONTEXT)?;
-        let manifest_handle = registry.register_secret(manifest);
-        let resolved = manifest_handle.with_lock(|m| {
-            resolve_live_manifest_path_in_manifest(m, expected_blob_name, resource_id, hint_path)
-        });
-        manifest_handle.purge_now();
-        resolved
-    })
+    let (resolved, opened_pin) =
+        mctx.with_ephemeral_wkek_key(keypair_handle, registry, lock_policy, |wkek_key| {
+            let manifest =
+                encrypted.open(crypto_ws_id, wkek_key, WORKSPACE_MANIFEST_AAD_CONTEXT)?;
+            let manifest_handle = registry.register_secret(manifest);
+            let res = manifest_handle.with_lock(|m| {
+                let opened_pin = verify_opened_manifest_commitment_sync(
+                    &mctx.core_ws_id,
+                    m.revision,
+                    fetched_outcome.expected_server_revision,
+                    &fetched_outcome.blob_sha256_hex,
+                    fetched_outcome.commitment_authority_seq,
+                    Some(mctx.wk_version),
+                    local_manifest_pin.as_ref(),
+                )
+                .map_err(DesktopError::from)?;
+                let live_path = resolve_live_manifest_path_in_manifest(
+                    m,
+                    expected_blob_name,
+                    resource_id,
+                    hint_path,
+                )?;
+                Ok::<_, DesktopError>((live_path, opened_pin))
+            });
+            manifest_handle.purge_now();
+            res
+        })?;
+
+    check_continuity()?;
+    let persist_res = persist_resource_commitment_pin_blocking(
+        state.session_store(),
+        &mctx.core_ws_id,
+        WORKSPACE_MANIFEST_RESOURCE_ID,
+        opened_pin,
+        Some(mctx.manifest_addr.blob_id.as_str().to_owned()),
+        state.now(),
+    )
+    .await;
+    check_continuity()?;
+    persist_res?;
+    Ok(resolved)
 }
 
 /// Best-effort reconciliation of a document's authoritative `(virtual_path, original_filename)`
@@ -3208,7 +4064,7 @@ async fn read_live_manifest_path(
 /// Degrades gracefully (`Ok(None)`) when no workspace manifest exists or the caller holds
 /// restricted document-only access without workspace manifest access, while still failing
 /// closed on session lock/purge.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) async fn resolve_authoritative_manifest_path_for_open(
     state: &DesktopAppState,
     op_registry: &PurgeRegistry,
@@ -3245,9 +4101,36 @@ pub(crate) async fn resolve_authoritative_manifest_path_for_open(
 
     let retrieved = match retrieve_res {
         Ok(resp) => resp,
-        Err(CliError::Server {
-            status: 403 | 404, ..
-        }) => return Ok(None),
+        Err(CliError::Server { status: 403, .. }) => return Ok(None),
+        Err(CliError::Server { status: 404, .. }) => {
+            // H-7: Close manifest-404 stripping attack — if local WorkspaceStateStore already pins
+            // any signed authority or WKEK commitment for this workspace, NEVER degrade to Ok(None).
+            if keypair_handle.is_purged() {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked while reconciling manifest path".to_owned(),
+                ));
+            }
+            let local_pin_res =
+                load_workspace_and_identity_pins_blocking(state.session_store(), core_ws_id).await;
+            if keypair_handle.is_purged() {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked while reconciling manifest path".to_owned(),
+                ));
+            }
+            let (local_ws, _) = local_pin_res?;
+            if local_ws
+                .as_ref()
+                .is_some_and(|w| w.security_pin.has_any_signed_pin())
+            {
+                return Err(DesktopError::security_verification(
+                    veil_cli::ERR_WKEK_COMMITMENT_INVALID,
+                    format!(
+                        "workspace manifest unexpectedly missing (404) for a signed pinned workspace `{core_ws_id}`"
+                    ),
+                ));
+            }
+            return Ok(None);
+        }
         Err(err) => {
             let derr = DesktopError::from(err);
             if matches!(derr, DesktopError::SessionLocked(_)) || derr.is_security_verification() {
@@ -3311,33 +4194,193 @@ pub(crate) async fn resolve_authoritative_manifest_path_for_open(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn update_workspace_manifest_with_retry<F>(
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) async fn update_workspace_manifest_with_retry<F, C>(
+    state: &DesktopAppState,
+    dpop_api: &VeilApiClient,
+    session_handle: &SharedSecretHandle<LocalSession>,
     backend: &dyn StorageBackend,
     registry: &PurgeRegistry,
     crypto_ws_id: &veil_crypto::WorkspaceId,
-    mctx: &UnlockedManifestContext,
+    mctx: &mut UnlockedManifestContext,
     keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
     lock_policy: MemoryLockPolicy,
     now: DateTime<Utc>,
+    mut check_continuity: C,
     mut mutate: F,
 ) -> Result<u64, DesktopError>
 where
+    C: FnMut() -> Result<(), DesktopError>,
     F: FnMut(&mut WorkspaceManifest) -> Result<(), DesktopError>,
 {
+    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+    let storage_ws_id = mctx.manifest_addr.workspace_id.clone();
+
+    let mut caller_coords = if mctx.signed_mode {
+        let (_, coords) = resolve_caller_commitment_signer_coords_desktop(
+            state,
+            dpop_api,
+            session_handle,
+            &mctx.core_ws_id,
+            &mctx.device_id,
+            keypair_handle,
+            mctx.verified_authority.as_ref(),
+            false,
+            now,
+            &mut check_continuity,
+        )
+        .await?;
+        coords
+    } else {
+        None
+    };
+
+    let mut last_conflict_err: Option<DesktopError> = None;
+
     for attempt in 0..MAX_MANIFEST_UPDATE_RETRIES {
-        let (manifest_bytes, manifest_meta) = backend
-            .get_blob(&mctx.manifest_addr)
-            .await?
+        if attempt > 0 {
+            check_continuity()?;
+            let fresh_res = {
+                let mut session_snapshot = snapshot_local_session(session_handle)?;
+                let res = ephemeral_retrieve_verified(
+                    dpop_api,
+                    state.session_store(),
+                    &session_snapshot,
+                    state.pinned_capability_key_fingerprint(),
+                    &mctx.core_ws_id,
+                    &manifest_res_id,
+                    &mctx.device_id,
+                    Some(CapabilityAccessMode::Editable),
+                    now,
+                )
+                .await;
+                session_snapshot.purge();
+                res
+            };
+            check_continuity()?;
+            let fresh_retrieved = fresh_res.map_err(map_dpop_missing_to_vault_locked)?;
+
+            if fresh_retrieved.current_key_version < mctx.wk_version {
+                return Err(DesktopError::security_verification(
+                    ERR_MANIFEST_ROLLBACK_DETECTED,
+                    format!(
+                        "workspace manifest key_version regressed from {} to {} during CAS retry",
+                        mctx.wk_version, fresh_retrieved.current_key_version
+                    ),
+                ));
+            }
+            if fresh_retrieved.current_key_version > mctx.wk_version {
+                return Err(DesktopError::Server {
+                    status: 409,
+                    code: ERR_COMMITMENT_CONFLICT.to_owned(),
+                    message: format!(
+                        "workspace manifest key_version advanced from {} to {} during CAS retry",
+                        mctx.wk_version, fresh_retrieved.current_key_version
+                    ),
+                    retry_after_seconds: None,
+                });
+            }
+
+            let fresh_blob_id = BlobId::new(&fresh_retrieved.current_blob_id)?;
+            mctx.manifest_addr = BlobAddress::new(storage_ws_id.clone(), fresh_blob_id);
+            mctx.manifest_retrieved = fresh_retrieved;
+
+            if mctx.signed_mode {
+                check_continuity()?;
+                let load_res = load_workspace_and_identity_pins_blocking(
+                    state.session_store(),
+                    &mctx.core_ws_id,
+                )
+                .await;
+                check_continuity()?;
+                let (local_ws, _) = load_res?;
+
+                check_continuity()?;
+                let auth_res = {
+                    let mut session_snapshot = snapshot_local_session(session_handle)?;
+                    let res = fetch_and_verify_workspace_authority(
+                        dpop_api,
+                        &session_snapshot,
+                        &mctx.core_ws_id,
+                        local_ws.as_ref(),
+                    )
+                    .await;
+                    session_snapshot.purge();
+                    res
+                };
+                check_continuity()?;
+                let refreshed_authority = match auth_res {
+                    Ok(chain) => chain,
+                    Err(VerificationGateError::Cli(cli_err)) => {
+                        return Err(map_dpop_missing_to_vault_locked(cli_err));
+                    }
+                    Err(other) => return Err(DesktopError::from(other)),
+                };
+                mctx.verified_authority = if refreshed_authority.statements.is_empty() {
+                    None
+                } else {
+                    Some(refreshed_authority)
+                };
+                let (_, refreshed_coords) = resolve_caller_commitment_signer_coords_desktop(
+                    state,
+                    dpop_api,
+                    session_handle,
+                    &mctx.core_ws_id,
+                    &mctx.device_id,
+                    keypair_handle,
+                    mctx.verified_authority.as_ref(),
+                    false,
+                    now,
+                    &mut check_continuity,
+                )
+                .await?;
+                caller_coords = refreshed_coords;
+            }
+        }
+
+        let old_manifest_addr = mctx.manifest_addr.clone();
+        check_continuity()?;
+        let blob_obj = backend.get_blob(&old_manifest_addr).await?;
+        check_continuity()?;
+        let (manifest_bytes, manifest_meta) = blob_obj
             .into_bytes_bounded(crate::state::MAX_MANIFEST_BLOB_BYTES)
             .await?;
-        let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
-        let (new_rev, updated_wire) =
+        check_continuity()?;
+
+        let (fetched_outcome, local_manifest_pin) = verify_fetched_blob_commitment_desktop(
+            state,
+            dpop_api,
+            session_handle,
+            &mctx.core_ws_id,
+            &manifest_res_id,
+            &manifest_bytes,
+            &mctx.manifest_retrieved.current_blob_id,
+            manifest_meta.id.as_str(),
+            &mctx.manifest_retrieved,
+            mctx.verified_authority.as_ref(),
+            mctx.verified_head_commitment.as_ref(),
+            false,
+            &mut check_continuity,
+        )
+        .await?;
+
+        let (new_rev, updated_wire, opened_pin) =
             mctx.with_ephemeral_wkek_key(keypair_handle, registry, lock_policy, |wkek_key| {
+                let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
                 let manifest =
                     encrypted.open(crypto_ws_id, wkek_key, WORKSPACE_MANIFEST_AAD_CONTEXT)?;
                 let manifest_handle = registry.register_secret(manifest);
                 let seal_res = manifest_handle.with_lock(|m| {
+                    let opened_pin = verify_opened_manifest_commitment_sync(
+                        &mctx.core_ws_id,
+                        m.revision,
+                        fetched_outcome.expected_server_revision,
+                        &fetched_outcome.blob_sha256_hex,
+                        fetched_outcome.commitment_authority_seq,
+                        Some(mctx.wk_version),
+                        local_manifest_pin.as_ref(),
+                    )
+                    .map_err(DesktopError::from)?;
                     mutate(m)?;
                     let effective_ts = now.max(m.created_at);
                     m.bump_revision(effective_ts)?;
@@ -3350,29 +4393,173 @@ where
                         WORKSPACE_MANIFEST_AAD_CONTEXT,
                     )?;
                     let wire = enc.to_bytes()?;
-                    Ok::<(u64, Vec<u8>), DesktopError>((rev, wire))
+                    Ok::<(u64, Vec<u8>, ResourceCommitmentPinV2), DesktopError>((
+                        rev, wire, opened_pin,
+                    ))
                 });
                 manifest_handle.purge_now();
                 seal_res
             })?;
 
-        match backend
+        // Persist opened manifest pin BEFORE staging/committing (ZERO plaintext WKEK in RAM).
+        check_continuity()?;
+        let persist_opened_res = persist_resource_commitment_pin_blocking(
+            state.session_store(),
+            &mctx.core_ws_id,
+            WORKSPACE_MANIFEST_RESOURCE_ID,
+            opened_pin,
+            Some(old_manifest_addr.blob_id.as_str().to_owned()),
+            now,
+        )
+        .await;
+        check_continuity()?;
+        persist_opened_res?;
+
+        let new_blob_name = OpaqueBlobName::random();
+        let new_blob_id = BlobId::new(new_blob_name.as_str())?;
+        let new_manifest_addr = BlobAddress::new(storage_ws_id.clone(), new_blob_id);
+        let new_sha256 = sha256_bytes(&updated_wire);
+
+        let signer_user_id = session_handle.with_lock(|s| {
+            if s.is_purged() || s.user_id.is_empty() {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked while signing manifest commitment".to_owned(),
+                ));
+            }
+            Ok(s.user_id.clone())
+        })?;
+        let (commit_req, signed_commitment) = build_manifest_commit_request_sync(
+            &mctx.manifest_retrieved,
+            mctx.signed_mode,
+            &mctx.core_ws_id,
+            &manifest_res_id,
+            mctx.wk_version,
+            new_rev,
+            new_blob_name.as_str(),
+            new_sha256,
+            &signer_user_id,
+            &mctx.device_id,
+            keypair_handle,
+            caller_coords,
+        )?;
+
+        check_continuity()?;
+        let staged_meta = match backend
             .put_blob_atomic(
-                &mctx.manifest_addr,
+                &new_manifest_addr,
                 BlobStream::from_bytes(updated_wire),
-                WriteCondition::IfMatch(manifest_meta.version),
+                WriteCondition::IfNotExists,
             )
             .await
         {
-            Ok(_) => return Ok(new_rev),
-            Err(err) if err.is_conflict() && attempt + 1 < MAX_MANIFEST_UPDATE_RETRIES => {}
+            Ok(meta) => meta,
+            Err(err) if err.is_conflict() && attempt + 1 < MAX_MANIFEST_UPDATE_RETRIES => {
+                last_conflict_err = Some(DesktopError::Storage(err));
+                continue;
+            }
             Err(err) => return Err(DesktopError::Storage(err)),
+        };
+
+        if let Err(err) = check_continuity() {
+            rollback_uncommitted_blob(backend, &new_manifest_addr, &staged_meta.version, None)
+                .await;
+            return Err(err);
+        }
+
+        let commit_outcome = {
+            let mut session_snapshot = match snapshot_local_session(session_handle) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    rollback_uncommitted_blob(
+                        backend,
+                        &new_manifest_addr,
+                        &staged_meta.version,
+                        None,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
+            let res = dpop_api
+                .commit_resource_blob(
+                    &session_snapshot.access_token,
+                    session_snapshot.step_up_token.as_ref(),
+                    &mctx.core_ws_id,
+                    &manifest_res_id,
+                    &commit_req,
+                )
+                .await;
+            session_snapshot.purge();
+            res
+        };
+
+        match commit_outcome {
+            Ok(committed) => {
+                let committed_pin = verify_commit_resource_blob_response(
+                    &mctx.core_ws_id,
+                    &manifest_res_id,
+                    &committed,
+                    new_blob_name.as_str(),
+                    mctx.wk_version,
+                    new_rev,
+                    &new_sha256,
+                    signed_commitment.as_ref(),
+                )
+                .map_err(DesktopError::from)?;
+                mctx.manifest_addr = new_manifest_addr;
+                apply_committed_manifest_to_retrieved(&mut mctx.manifest_retrieved, &committed);
+                let persist_res = persist_resource_commitment_pin_blocking(
+                    state.session_store(),
+                    &mctx.core_ws_id,
+                    WORKSPACE_MANIFEST_RESOURCE_ID,
+                    committed_pin,
+                    Some(new_blob_name.as_str().to_owned()),
+                    now,
+                )
+                .await;
+                if let Err(del_err) = backend
+                    .delete_blob(&old_manifest_addr, Some(&manifest_meta.version))
+                    .await
+                {
+                    tracing::warn!(
+                        workspace_id = %mctx.core_ws_id,
+                        old_manifest_blob_id = %old_manifest_addr.blob_id,
+                        error = %del_err,
+                        "superseded old manifest blob deletion failed after CAS commit"
+                    );
+                }
+                persist_res?;
+                check_continuity()?;
+                return Ok(new_rev);
+            }
+            Err(cli_err) => {
+                if cli_err.is_definitive_server_rejection() {
+                    let _ = backend
+                        .delete_blob(&new_manifest_addr, Some(&staged_meta.version))
+                        .await;
+                } else {
+                    tracing::warn!(
+                        workspace_id = %mctx.core_ws_id,
+                        staged_manifest_blob_id = %new_manifest_addr.blob_id,
+                        "preserving staged manifest blob after ambiguous server CAS outcome"
+                    );
+                }
+                if cli_err.server_code() == Some(ERR_COMMITMENT_CONFLICT)
+                    && attempt + 1 < MAX_MANIFEST_UPDATE_RETRIES
+                {
+                    last_conflict_err = Some(map_dpop_missing_to_vault_locked(cli_err));
+                    continue;
+                }
+                return Err(map_dpop_missing_to_vault_locked(cli_err));
+            }
         }
     }
 
-    Err(DesktopError::Conflict(
-        "exceeded optimistic-concurrency retries while updating workspace manifest".to_owned(),
-    ))
+    Err(last_conflict_err.unwrap_or_else(|| {
+        DesktopError::Conflict(
+            "exceeded optimistic-concurrency retries while updating workspace manifest".to_owned(),
+        )
+    }))
 }
 
 pub(crate) async fn rollback_uncommitted_blob(
@@ -4337,7 +5524,10 @@ struct FetchedManifestEnvelope {
     caller_env: WrappedKeyEnvelopeDto,
     is_wkek_stale: bool,
     strict_pq_posture: bool,
+    signed_mode: bool,
     verified_authority: Option<VerifiedWorkspaceAuthorityChain>,
+    verified_head_commitment: Option<WkekEpochCommitment>,
+    manifest_retrieved: KeyEnvelopeAccessResponseDto,
 }
 
 fn is_server_capability_denial_code(code: &str) -> bool {
@@ -4472,14 +5662,19 @@ where
             caller_env,
             is_wkek_stale: true,
             strict_pq_posture: false,
+            signed_mode: false,
             verified_authority: None,
+            verified_head_commitment: None,
+            manifest_retrieved: resp,
         }));
     }
+
+    let manifest_retrieved = resp.clone();
 
     // Run full 3-phase ADR-005 §3.2.3 verification gate (Phase 0 spawn_blocking -> Phase 1 async
     // -> Phase 2 sync unwrap + HKDF + manifest decrypt + Path B key_chain + UNCONDITIONAL purge
     // -> Phase 3 spawn_blocking pin persistence).
-    let (strict_pq_posture, verified_authority) =
+    let (strict_pq_posture, signed_mode, verified_authority, verified_head_commitment) =
         crate::verification_adapter::run_verified_epoch_extract(
             state,
             dpop_api,
@@ -4511,7 +5706,12 @@ where
                     } else {
                         None
                     };
-                Ok((strict_pq, authority))
+                Ok((
+                    strict_pq,
+                    unlocked.signed_mode,
+                    authority,
+                    unlocked.head_commitment.clone(),
+                ))
             },
         )
         .await?;
@@ -4522,7 +5722,10 @@ where
         caller_env,
         is_wkek_stale,
         strict_pq_posture,
+        signed_mode,
         verified_authority,
+        verified_head_commitment,
+        manifest_retrieved,
     }))
 }
 
@@ -4592,6 +5795,10 @@ impl SyncUnwrappedDek {
 }
 
 /// Purely synchronous dual-mode DEK unwrap (ZERO `.await` points while raw WKEK or DEK is live).
+///
+/// Precondition: Whenever `manifest_bytes` is `Some(_)`, the caller MUST have already verified
+/// `manifest_bytes` via `verify_fetched_blob_commitment_sync` and pass `manifest_fetched_outcome`
+/// so `verify_opened_manifest_commitment_sync` runs immediately after `encrypted_manifest.open`.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn unwrap_document_dek_sync(
     core_ws_id: &WorkspaceId,
@@ -4601,6 +5808,8 @@ fn unwrap_document_dek_sync(
     retrieved: &KeyEnvelopeAccessResponseDto,
     manifest_env: Option<&FetchedManifestEnvelope>,
     manifest_bytes: Option<&[u8]>,
+    manifest_fetched_outcome: Option<&VerifiedBlobCommitmentOutcome>,
+    local_manifest_pin: Option<&ResourceCommitmentPinV2>,
     keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
     op_registry: &PurgeRegistry,
     lock_policy: MemoryLockPolicy,
@@ -4640,7 +5849,17 @@ fn unwrap_document_dek_sync(
                             .to_owned(),
                     )
                 })?;
-                Some(EncryptedWorkspaceManifest::from_bytes(raw_manifest)?)
+                let fetched_outcome = manifest_fetched_outcome.ok_or_else(|| {
+                    DesktopError::security_verification(
+                        ERR_MANIFEST_ROLLBACK_DETECTED,
+                        "missing pre-decryption manifest commitment verification outcome"
+                            .to_owned(),
+                    )
+                })?;
+                Some((
+                    EncryptedWorkspaceManifest::from_bytes(raw_manifest)?,
+                    fetched_outcome,
+                ))
             }
         };
 
@@ -4654,22 +5873,34 @@ fn unwrap_document_dek_sync(
         )?;
 
         let unwrap_res: Result<(SecretBuffer, CipherSuite), DesktopError> = (|| {
-            if let Some(encrypted_manifest) = pre_parsed_manifest {
+            if let Some((encrypted_manifest, fetched_outcome)) = pre_parsed_manifest {
                 let opened_manifest = wkek_key_handle.with_lock(|key| {
                     encrypted_manifest.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
                 })?;
                 let manifest_handle = op_registry.register_secret(opened_manifest);
                 let resolved_wkek_res = manifest_handle.with_lock(|m| {
-                    wkek_buf_handle.with_lock(|current_wkek| {
-                        resolve_workspace_key_version(
-                            current_wkek,
-                            m_env.wk_version,
-                            wwd.wk_version,
-                            core_ws_id.as_str(),
-                            &m.key_chain,
-                            lock_policy,
-                        )
-                    })
+                    verify_opened_manifest_commitment_sync(
+                        core_ws_id,
+                        m.revision,
+                        fetched_outcome.expected_server_revision,
+                        &fetched_outcome.blob_sha256_hex,
+                        fetched_outcome.commitment_authority_seq,
+                        Some(m_env.wk_version),
+                        local_manifest_pin,
+                    )
+                    .map_err(DesktopError::from)?;
+                    wkek_buf_handle
+                        .with_lock(|current_wkek| {
+                            resolve_workspace_key_version(
+                                current_wkek,
+                                m_env.wk_version,
+                                wwd.wk_version,
+                                core_ws_id.as_str(),
+                                &m.key_chain,
+                                lock_policy,
+                            )
+                        })
+                        .map_err(DesktopError::from)
                 });
                 manifest_handle.purge_now();
                 let historical_wkek = resolved_wkek_res?;
@@ -4774,17 +6005,20 @@ fn unwrap_document_dek_sync(
     }
 }
 
-/// CAS manifest update loop with ZERO `.await` points while raw WKEK or decrypted
-/// [`WorkspaceManifest`] is live in RAM.
-#[allow(clippy::too_many_arguments)]
+/// Crash-safe fresh-blob CAS manifest update loop with ZERO `.await` points while raw WKEK or
+/// decrypted [`WorkspaceManifest`] is live in RAM.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn update_workspace_manifest_zero_await_cas<F, G>(
+    state: &DesktopAppState,
+    dpop_api: &VeilApiClient,
+    session_handle: &SharedSecretHandle<LocalSession>,
     backend: &dyn StorageBackend,
     op_registry: &PurgeRegistry,
     core_ws_id: &WorkspaceId,
     crypto_ws_id: &veil_crypto::WorkspaceId,
     device_id: &DeviceId,
     keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
-    manifest_env: &FetchedManifestEnvelope,
+    manifest_env: &mut FetchedManifestEnvelope,
     lock_policy: MemoryLockPolicy,
     now: DateTime<Utc>,
     mut verify_continuity: G,
@@ -4794,17 +6028,184 @@ where
     G: FnMut() -> Result<(), DesktopError>,
     F: FnMut(&mut WorkspaceManifest) -> Result<(), DesktopError>,
 {
+    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+    let storage_ws_id = manifest_env.manifest_addr.workspace_id.clone();
+
+    let mut caller_coords = if manifest_env.signed_mode {
+        let (_, coords) = resolve_caller_commitment_signer_coords_desktop(
+            state,
+            dpop_api,
+            session_handle,
+            core_ws_id,
+            device_id,
+            keypair_handle,
+            manifest_env.verified_authority.as_ref(),
+            false,
+            now,
+            &mut verify_continuity,
+        )
+        .await?;
+        coords
+    } else {
+        None
+    };
+
+    let mut last_conflict_err: Option<DesktopError> = None;
+
     for attempt in 0..MAX_MANIFEST_UPDATE_RETRIES {
+        if attempt > 0 {
+            verify_continuity()?;
+            let fresh_res = {
+                let mut session_snapshot = snapshot_local_session(session_handle)?;
+                let res = ephemeral_retrieve_verified(
+                    dpop_api,
+                    state.session_store(),
+                    &session_snapshot,
+                    state.pinned_capability_key_fingerprint(),
+                    core_ws_id,
+                    &manifest_res_id,
+                    device_id,
+                    Some(CapabilityAccessMode::Editable),
+                    now,
+                )
+                .await;
+                session_snapshot.purge();
+                res
+            };
+            verify_continuity()?;
+            let fresh_retrieved = fresh_res.map_err(map_dpop_missing_to_vault_locked)?;
+
+            if fresh_retrieved.current_key_version < manifest_env.wk_version {
+                return Err(DesktopError::security_verification(
+                    ERR_MANIFEST_ROLLBACK_DETECTED,
+                    format!(
+                        "workspace manifest key_version regressed from {} to {} during zero-await CAS retry",
+                        manifest_env.wk_version, fresh_retrieved.current_key_version
+                    ),
+                ));
+            }
+            if fresh_retrieved.current_key_version > manifest_env.wk_version {
+                return Err(DesktopError::Server {
+                    status: 409,
+                    code: ERR_COMMITMENT_CONFLICT.to_owned(),
+                    message: format!(
+                        "workspace manifest key_version advanced from {} to {} during zero-await CAS retry",
+                        manifest_env.wk_version, fresh_retrieved.current_key_version
+                    ),
+                    retry_after_seconds: None,
+                });
+            }
+
+            let fresh_blob_id = BlobId::new(&fresh_retrieved.current_blob_id)?;
+            manifest_env.manifest_addr = BlobAddress::new(storage_ws_id.clone(), fresh_blob_id);
+            manifest_env.manifest_retrieved = fresh_retrieved;
+
+            if manifest_env.signed_mode {
+                verify_continuity()?;
+                let load_res =
+                    load_workspace_and_identity_pins_blocking(state.session_store(), core_ws_id)
+                        .await;
+                verify_continuity()?;
+                let (local_ws, _) = load_res?;
+
+                verify_continuity()?;
+                let auth_res = {
+                    let mut session_snapshot = snapshot_local_session(session_handle)?;
+                    let res = fetch_and_verify_workspace_authority(
+                        dpop_api,
+                        &session_snapshot,
+                        core_ws_id,
+                        local_ws.as_ref(),
+                    )
+                    .await;
+                    session_snapshot.purge();
+                    res
+                };
+                verify_continuity()?;
+                let refreshed_authority = match auth_res {
+                    Ok(chain) => chain,
+                    Err(VerificationGateError::Cli(cli_err)) => {
+                        return Err(map_dpop_missing_to_vault_locked(cli_err));
+                    }
+                    Err(other) => return Err(DesktopError::from(other)),
+                };
+                manifest_env.verified_authority = if refreshed_authority.statements.is_empty() {
+                    None
+                } else {
+                    Some(refreshed_authority)
+                };
+                let (_, refreshed_coords) = resolve_caller_commitment_signer_coords_desktop(
+                    state,
+                    dpop_api,
+                    session_handle,
+                    core_ws_id,
+                    device_id,
+                    keypair_handle,
+                    manifest_env.verified_authority.as_ref(),
+                    false,
+                    now,
+                    &mut verify_continuity,
+                )
+                .await?;
+                caller_coords = refreshed_coords;
+            }
+        }
+
+        let old_manifest_addr = manifest_env.manifest_addr.clone();
         verify_continuity()?;
-        let blob_obj = backend.get_blob(&manifest_env.manifest_addr).await?;
+        let blob_obj = backend.get_blob(&old_manifest_addr).await?;
         verify_continuity()?;
         let (manifest_bytes, manifest_meta) =
             blob_obj.into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES).await?;
         verify_continuity()?;
 
-        // Synchronous zero-await crypto critical section: parse manifest wire format ->
-        // unwrap WKEK -> open manifest -> mutate -> bump revision -> seal -> purge WKEK & manifest.
-        let (new_rev, updated_wire) = {
+        let (local_ws, prefetched_inputs) = prefetch_blob_verification_inputs_desktop(
+            state,
+            dpop_api,
+            session_handle,
+            core_ws_id,
+            &manifest_env.manifest_retrieved,
+            manifest_env.verified_authority.as_ref(),
+            &mut verify_continuity,
+        )
+        .await?;
+        let local_manifest_pin = local_ws.as_ref().and_then(|w| {
+            w.security_pin
+                .resource_commitment_pin(WORKSPACE_MANIFEST_RESOURCE_ID)
+        });
+        let local_highest_wk_version = local_ws
+            .as_ref()
+            .and_then(|w| w.security_pin.highest_wk_version);
+
+        // Synchronous zero-await crypto critical section:
+        // verify fetched commitment -> parse manifest wire format -> unwrap WKEK -> open manifest
+        // -> verify opened manifest revision -> mutate -> bump revision -> seal -> purge WKEK & manifest.
+        let (
+            new_rev,
+            updated_wire,
+            opened_pin,
+            new_blob_name,
+            new_sha256,
+            commit_req,
+            signed_commitment,
+        ) = {
+            let fetched_outcome = verify_fetched_blob_commitment_sync(
+                core_ws_id,
+                &manifest_res_id,
+                &manifest_bytes,
+                &manifest_env.manifest_retrieved.current_blob_id,
+                manifest_meta.id.as_str(),
+                &manifest_env.manifest_retrieved,
+                local_manifest_pin,
+                local_highest_wk_version,
+                prefetched_inputs.authority_chain.as_ref(),
+                prefetched_inputs.signer_roster_statements.as_deref(),
+                manifest_env.verified_head_commitment.as_ref(),
+                false,
+                state.require_blob_commitments(),
+            )
+            .map_err(DesktopError::from)?;
+
             let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
             let (wkek_buf_handle, wkek_key_handle, manifest_cipher) = unwrap_wkek_sync(
                 manifest_env,
@@ -4827,6 +6228,16 @@ where
             };
             let manifest_handle = op_registry.register_secret(manifest);
             let seal_res = manifest_handle.with_lock(|m| {
+                let opened_pin = verify_opened_manifest_commitment_sync(
+                    core_ws_id,
+                    m.revision,
+                    fetched_outcome.expected_server_revision,
+                    &fetched_outcome.blob_sha256_hex,
+                    fetched_outcome.commitment_authority_seq,
+                    Some(manifest_env.wk_version),
+                    local_manifest_pin,
+                )
+                .map_err(DesktopError::from)?;
                 mutate(m)?;
                 let effective_ts = now.max(m.created_at);
                 m.bump_revision(effective_ts)?;
@@ -4841,36 +6252,186 @@ where
                     )?;
                     enc.to_bytes()
                 })?;
-                Ok::<(u64, Vec<u8>), DesktopError>((rev, wire))
+                Ok::<(u64, Vec<u8>, ResourceCommitmentPinV2), DesktopError>((rev, wire, opened_pin))
             });
             manifest_handle.purge_now();
             wkek_key_handle.purge_now();
             wkek_buf_handle.purge_now();
             scrub_stack_frame();
-            seal_res?
+            let (new_rev, updated_wire, opened_pin) = seal_res?;
+
+            let new_blob_name = OpaqueBlobName::random();
+            let new_sha256 = sha256_bytes(&updated_wire);
+            let signer_user_id = session_handle.with_lock(|s| {
+                if s.is_purged() || s.user_id.is_empty() {
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session locked while signing manifest commitment".to_owned(),
+                    ));
+                }
+                Ok(s.user_id.clone())
+            })?;
+            let (commit_req, signed_commitment) = build_manifest_commit_request_sync(
+                &manifest_env.manifest_retrieved,
+                manifest_env.signed_mode,
+                core_ws_id,
+                &manifest_res_id,
+                manifest_env.wk_version,
+                new_rev,
+                new_blob_name.as_str(),
+                new_sha256,
+                &signer_user_id,
+                device_id,
+                keypair_handle,
+                caller_coords,
+            )?;
+            (
+                new_rev,
+                updated_wire,
+                opened_pin,
+                new_blob_name,
+                new_sha256,
+                commit_req,
+                signed_commitment,
+            )
         };
 
+        // Persist opened manifest pin BEFORE staging/committing (ZERO WKEK/manifest in RAM).
         verify_continuity()?;
-        match backend
+        let persist_opened_res = persist_resource_commitment_pin_blocking(
+            state.session_store(),
+            core_ws_id,
+            WORKSPACE_MANIFEST_RESOURCE_ID,
+            opened_pin,
+            Some(old_manifest_addr.blob_id.as_str().to_owned()),
+            now,
+        )
+        .await;
+        verify_continuity()?;
+        persist_opened_res?;
+
+        let new_blob_id = BlobId::new(new_blob_name.as_str())?;
+        let new_manifest_addr = BlobAddress::new(storage_ws_id.clone(), new_blob_id);
+
+        verify_continuity()?;
+        let staged_meta = match backend
             .put_blob_atomic(
-                &manifest_env.manifest_addr,
+                &new_manifest_addr,
                 BlobStream::from_bytes(updated_wire),
-                WriteCondition::IfMatch(manifest_meta.version),
+                WriteCondition::IfNotExists,
             )
             .await
         {
-            Ok(_) => {
+            Ok(meta) => meta,
+            Err(err) if err.is_conflict() && attempt + 1 < MAX_MANIFEST_UPDATE_RETRIES => {
+                last_conflict_err = Some(DesktopError::Storage(err));
+                continue;
+            }
+            Err(err) => return Err(DesktopError::Storage(err)),
+        };
+
+        if let Err(err) = verify_continuity() {
+            rollback_uncommitted_blob(backend, &new_manifest_addr, &staged_meta.version, None)
+                .await;
+            return Err(err);
+        }
+
+        let commit_outcome = {
+            let mut session_snapshot = match snapshot_local_session(session_handle) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    rollback_uncommitted_blob(
+                        backend,
+                        &new_manifest_addr,
+                        &staged_meta.version,
+                        None,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
+            let res = dpop_api
+                .commit_resource_blob(
+                    &session_snapshot.access_token,
+                    session_snapshot.step_up_token.as_ref(),
+                    core_ws_id,
+                    &manifest_res_id,
+                    &commit_req,
+                )
+                .await;
+            session_snapshot.purge();
+            res
+        };
+
+        match commit_outcome {
+            Ok(committed) => {
+                let committed_pin = verify_commit_resource_blob_response(
+                    core_ws_id,
+                    &manifest_res_id,
+                    &committed,
+                    new_blob_name.as_str(),
+                    manifest_env.wk_version,
+                    new_rev,
+                    &new_sha256,
+                    signed_commitment.as_ref(),
+                )
+                .map_err(DesktopError::from)?;
+                manifest_env.manifest_addr = new_manifest_addr;
+                apply_committed_manifest_to_retrieved(
+                    &mut manifest_env.manifest_retrieved,
+                    &committed,
+                );
+                let persist_res = persist_resource_commitment_pin_blocking(
+                    state.session_store(),
+                    core_ws_id,
+                    WORKSPACE_MANIFEST_RESOURCE_ID,
+                    committed_pin,
+                    Some(new_blob_name.as_str().to_owned()),
+                    now,
+                )
+                .await;
+                if let Err(del_err) = backend
+                    .delete_blob(&old_manifest_addr, Some(&manifest_meta.version))
+                    .await
+                {
+                    tracing::warn!(
+                        workspace_id = %core_ws_id,
+                        old_manifest_blob_id = %old_manifest_addr.blob_id,
+                        error = %del_err,
+                        "superseded old manifest blob deletion failed after zero-await CAS commit"
+                    );
+                }
+                persist_res?;
                 verify_continuity()?;
                 return Ok(new_rev);
             }
-            Err(err) if err.is_conflict() && attempt + 1 < MAX_MANIFEST_UPDATE_RETRIES => {}
-            Err(err) => return Err(DesktopError::Storage(err)),
+            Err(cli_err) => {
+                if cli_err.is_definitive_server_rejection() {
+                    let _ = backend
+                        .delete_blob(&new_manifest_addr, Some(&staged_meta.version))
+                        .await;
+                } else {
+                    tracing::warn!(
+                        workspace_id = %core_ws_id,
+                        staged_manifest_blob_id = %new_manifest_addr.blob_id,
+                        "preserving staged manifest blob after ambiguous zero-await CAS outcome"
+                    );
+                }
+                if cli_err.server_code() == Some(ERR_COMMITMENT_CONFLICT)
+                    && attempt + 1 < MAX_MANIFEST_UPDATE_RETRIES
+                {
+                    last_conflict_err = Some(map_dpop_missing_to_vault_locked(cli_err));
+                    continue;
+                }
+                return Err(map_dpop_missing_to_vault_locked(cli_err));
+            }
         }
     }
 
-    Err(DesktopError::Conflict(
-        "exceeded optimistic-concurrency retries while updating workspace manifest".to_owned(),
-    ))
+    Err(last_conflict_err.unwrap_or_else(|| {
+        DesktopError::Conflict(
+            "exceeded optimistic-concurrency retries while updating workspace manifest".to_owned(),
+        )
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -5189,8 +6750,20 @@ async fn capture_active_editor_plaintext(
 /// matching `document_create.rs` and `veil-server`'s `require_totp_step_up` on resource creation),
 /// live `Editable` capability, `DPoP`, display protection, and `expected_session_id` continuity
 /// before and after every `.await`.
-#[allow(clippy::too_many_lines)]
 pub async fn save_document_as_copy_inner(
+    state: &DesktopAppState,
+    editor: &Arc<EditorRuntimeManager>,
+    lok_bridge: &Arc<LokBridgeManager>,
+    request: SaveDocumentAsCopyRequest,
+) -> Result<SaveDocumentAsCopyResponseDto, DesktopError> {
+    Box::pin(save_document_as_copy_boxed(
+        state, editor, lok_bridge, request,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn save_document_as_copy_boxed(
     state: &DesktopAppState,
     editor: &Arc<EditorRuntimeManager>,
     lok_bridge: &Arc<LokBridgeManager>,
@@ -5318,7 +6891,7 @@ pub async fn save_document_as_copy_inner(
     .await?;
     continuity.verify_editable_with_step_up(state)?;
 
-    let Some(manifest_env) = manifest_env else {
+    let Some(mut manifest_env) = manifest_env else {
         return Err(DesktopError::Config(
             "workspace manifest not initialized on server".to_owned(),
         ));
@@ -5376,10 +6949,30 @@ pub async fn save_document_as_copy_inner(
     continuity.verify_editable_with_step_up(state)?;
     let manifest_blob = backend.get_blob(&manifest_env.manifest_addr).await?;
     continuity.verify_editable_with_step_up(state)?;
-    let (manifest_bytes, _) = manifest_blob
+    let (manifest_bytes, manifest_meta) = manifest_blob
         .into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES)
         .await?;
     continuity.verify_editable_with_step_up(state)?;
+
+    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+    let (local_ws_for_copy, prefetched_manifest_inputs) =
+        prefetch_blob_verification_inputs_desktop(
+            state,
+            &dpop_api,
+            &session_handle,
+            &core_ws_id,
+            &manifest_env.manifest_retrieved,
+            manifest_env.verified_authority.as_ref(),
+            || continuity.verify_editable_with_step_up(state),
+        )
+        .await?;
+    let local_manifest_pin = local_ws_for_copy.as_ref().and_then(|w| {
+        w.security_pin
+            .resource_commitment_pin(WORKSPACE_MANIFEST_RESOURCE_ID)
+    });
+    let local_highest_wk_version = local_ws_for_copy
+        .as_ref()
+        .and_then(|w| w.security_pin.highest_wk_version);
 
     let now = state.now();
     let new_resource_id = ResourceId::new(format!("res_{}", Uuid::new_v4()))?;
@@ -5388,21 +6981,43 @@ pub async fn save_document_as_copy_inner(
     let new_blob_addr = BlobAddress::new(storage_ws_id.clone(), new_blob_id);
 
     // Synchronous Crypto Block #1 (ZERO `.await` while WKEK or DEK is live in RAM):
-    // 1. Parse manifest wire format -> unwrap WKEK -> open manifest -> heal original path & pick unique sibling conflict path.
+    // 1. Verify fetched manifest commitment -> parse manifest -> unwrap WKEK -> open manifest
+    //    -> verify opened manifest revision -> heal original path & pick unique sibling conflict path.
     // 2. Generate fresh 256-bit DEK -> seal ciphertext -> wrap DEK under WKEK or caller devices.
     // 3. Immediately purge ALL key, manifest, metadata, and plaintext handles + scrub stack.
     let (
+        opened_manifest_pin,
         base_virtual_path_for_cas,
         initial_virtual_path,
         initial_filename,
         mime_type,
         ciphertext,
         ciphertext_bytes,
+        new_blob_sha256,
         wrapped_envelopes,
         workspace_wrapped_dek,
         key_wrapping_mode,
         wrapped_wk_version,
     ) = {
+        let fetched_manifest_outcome = verify_fetched_blob_commitment_sync(
+            &core_ws_id,
+            &manifest_res_id,
+            &manifest_bytes,
+            &manifest_env.manifest_retrieved.current_blob_id,
+            manifest_meta.id.as_str(),
+            &manifest_env.manifest_retrieved,
+            local_manifest_pin,
+            local_highest_wk_version,
+            prefetched_manifest_inputs.authority_chain.as_ref(),
+            prefetched_manifest_inputs
+                .signer_roster_statements
+                .as_deref(),
+            manifest_env.verified_head_commitment.as_ref(),
+            false,
+            state.require_blob_commitments(),
+        )
+        .map_err(DesktopError::from)?;
+
         let encrypted_manifest = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
         let (wkek_buf_handle, wkek_key_handle, manifest_cipher) = unwrap_wkek_sync(
             &manifest_env,
@@ -5427,6 +7042,16 @@ pub async fn save_document_as_copy_inner(
         let manifest_handle = op_registry.register_secret(manifest);
 
         let path_selection_res = manifest_handle.with_lock(|m| {
+            let opened_pin = verify_opened_manifest_commitment_sync(
+                &core_ws_id,
+                m.revision,
+                fetched_manifest_outcome.expected_server_revision,
+                &fetched_manifest_outcome.blob_sha256_hex,
+                fetched_manifest_outcome.commitment_authority_seq,
+                Some(manifest_env.wk_version),
+                local_manifest_pin,
+            )
+            .map_err(DesktopError::from)?;
             // Heal moved/renamed original path from live manifest when still present; fall back
             // to the open session's path if the original was deleted concurrently so the user
             // can still rescue their unsaved edits into a sibling copy.
@@ -5439,17 +7064,23 @@ pub async fn save_document_as_copy_inner(
             .unwrap_or_else(|_| original_virtual_path.clone());
             let (chosen_path, chosen_file) =
                 select_non_colliding_conflict_copy_path(m, &healed_base, now)?;
-            Ok::<(String, String, String), DesktopError>((healed_base, chosen_path, chosen_file))
+            Ok::<(ResourceCommitmentPinV2, String, String, String), DesktopError>((
+                opened_pin,
+                healed_base,
+                chosen_path,
+                chosen_file,
+            ))
         });
         manifest_handle.purge_now();
-        let (healed_base_path, chosen_virtual_path, chosen_filename) = match path_selection_res {
-            Ok(v) => v,
-            Err(err) => {
-                wkek_buf_handle.purge_now();
-                scrub_stack_frame();
-                return Err(err);
-            }
-        };
+        let (opened_manifest_pin, healed_base_path, chosen_virtual_path, chosen_filename) =
+            match path_selection_res {
+                Ok(v) => v,
+                Err(err) => {
+                    wkek_buf_handle.purge_now();
+                    scrub_stack_frame();
+                    return Err(err);
+                }
+            };
 
         let mime_type = infer_document_mime_type(&chosen_virtual_path);
 
@@ -5531,6 +7162,7 @@ pub async fn save_document_as_copy_inner(
             )));
         }
         let ciphertext_bytes = u64::try_from(ciphertext.len()).unwrap_or(u64::MAX);
+        let new_blob_sha256 = sha256_bytes(&ciphertext);
 
         let wrap_res = if preserve_restricted {
             let mut envelopes = Vec::with_capacity(restricted_recipients.len());
@@ -5597,18 +7229,76 @@ pub async fn save_document_as_copy_inner(
         let (wrapped_envelopes, workspace_wrapped_dek, key_wrapping_mode, wrapped_wk_version) =
             wrap_res?;
         (
+            opened_manifest_pin,
             healed_base_path,
             chosen_virtual_path,
             chosen_filename,
             mime_type,
             ciphertext,
             ciphertext_bytes,
+            new_blob_sha256,
             wrapped_envelopes,
             workspace_wrapped_dek,
             key_wrapping_mode,
             wrapped_wk_version,
         )
     };
+
+    // Persist verified manifest pin via `spawn_blocking` (ZERO plaintext WKEK/DEK in RAM).
+    continuity.verify_editable_with_step_up(state)?;
+    let persist_manifest_pin_res = persist_resource_commitment_pin_blocking(
+        state.session_store(),
+        &core_ws_id,
+        WORKSPACE_MANIFEST_RESOURCE_ID,
+        opened_manifest_pin,
+        Some(manifest_env.manifest_addr.blob_id.as_str().to_owned()),
+        now,
+    )
+    .await;
+    continuity.verify_editable_with_step_up(state)?;
+    persist_manifest_pin_res?;
+
+    // Resolve caller commitment signer coords & sign initial BlobFreshnessCommitment (key_version=1, rev=1).
+    let (_, caller_coords) = Box::pin(resolve_caller_commitment_signer_coords_desktop(
+        state,
+        &dpop_api,
+        &session_handle,
+        &core_ws_id,
+        &device_id,
+        resolved_keypair.handle(),
+        manifest_env.verified_authority.as_ref(),
+        false,
+        now,
+        || continuity.verify_editable_with_step_up(state),
+    ))
+    .await?;
+    let create_blob_commitment: Option<(BlobFreshnessCommitmentInputDto, ResourceCommitmentPinV2)> =
+        if let Some(coords) = caller_coords {
+            let signed = build_signed_blob_commitment(
+                resolved_keypair.handle(),
+                &core_ws_id,
+                &new_resource_id,
+                1,
+                1,
+                new_blob_name.as_str(),
+                new_blob_sha256,
+                [0u8; 32],
+                &caller_user_id,
+                &device_id,
+                coords,
+            )
+            .map_err(DesktopError::from)?;
+            let dto = BlobFreshnessCommitmentInputDto::from_signed(&signed, None);
+            let pin = ResourceCommitmentPinV2 {
+                highest_revision: 1,
+                last_blob_sha256_hex: hex::encode(new_blob_sha256),
+                last_commitment_authority_seq: Some(signed.authority_seq),
+                last_key_version: Some(1),
+            };
+            Some((dto, pin))
+        } else {
+            None
+        };
 
     // .await #5: Stage opaque `.vblob` atomically via `WriteCondition::IfNotExists`.
     continuity.verify_editable_with_step_up(state)?;
@@ -5631,7 +7321,7 @@ pub async fn save_document_as_copy_inner(
         return Err(err);
     }
 
-    // .await #6: Register new resource + wrapped DEK(s) with `veil-server`.
+    // .await #6: Register new resource + wrapped DEK(s) + signed BlobFreshnessCommitment with `veil-server`.
     let register_res = {
         let mut session_snapshot = match snapshot_local_session(&session_handle) {
             Ok(snap) => snap,
@@ -5648,7 +7338,7 @@ pub async fn save_document_as_copy_inner(
         };
         let res = if let Some(ref wwd) = workspace_wrapped_dek {
             dpop_api
-                .create_workspace_wrapped_resource(
+                .create_workspace_wrapped_resource_with_blob_commitment(
                     &session_snapshot.access_token,
                     session_snapshot.step_up_token.as_ref(),
                     &core_ws_id,
@@ -5658,11 +7348,12 @@ pub async fn save_document_as_copy_inner(
                     &[],
                     &device_id,
                     wwd,
+                    create_blob_commitment.as_ref().map(|(dto, _)| dto),
                 )
                 .await
         } else {
             dpop_api
-                .create_resource_envelopes(
+                .create_resource_envelopes_with_blob_commitment(
                     &session_snapshot.access_token,
                     session_snapshot.step_up_token.as_ref(),
                     &core_ws_id,
@@ -5672,6 +7363,8 @@ pub async fn save_document_as_copy_inner(
                     &[],
                     &device_id,
                     &wrapped_envelopes,
+                    None,
+                    create_blob_commitment.as_ref().map(|(dto, _)| dto),
                 )
                 .await
         };
@@ -5680,8 +7373,8 @@ pub async fn save_document_as_copy_inner(
     };
 
     if let Err(cli_err) = register_res {
-        // Delete uncommitted staged blob STRICTLY on definitive 4xx server rejection (excluding 408).
-        if is_confirmed_server_rejection(&cli_err) {
+        // Delete uncommitted staged blob STRICTLY on definitive 4xx server rejection (excluding 408/429).
+        if cli_err.is_definitive_server_rejection() {
             rollback_uncommitted_blob(
                 backend.as_ref(),
                 &new_blob_addr,
@@ -5700,6 +7393,25 @@ pub async fn save_document_as_copy_inner(
         return Err(map_dpop_missing_to_vault_locked(cli_err));
     }
 
+    if let Some((_, new_doc_pin)) = create_blob_commitment
+        && let Err(persist_err) = persist_resource_commitment_pin_blocking(
+            state.session_store(),
+            &core_ws_id,
+            new_resource_id.as_str(),
+            new_doc_pin,
+            None,
+            now,
+        )
+        .await
+    {
+        tracing::warn!(
+            workspace_id = %core_ws_id,
+            resource_id = %new_resource_id,
+            error = %persist_err,
+            "post-commit document commitment pin persistence failed after conflict-copy creation"
+        );
+    }
+
     // Server registration committed; DO NOT roll back staged blob on any subsequent failure.
     // Use `verify_session_and_display` (not TOTP step-up) so mid-CAS step-up expiry cannot
     // orphan an already-committed server resource.
@@ -5708,14 +7420,17 @@ pub async fn save_document_as_copy_inner(
     // .await #7: Append conflict copy into encrypted `WorkspaceManifest` with zero-await CAS retry.
     let mut final_virtual_path = initial_virtual_path;
     let mut final_filename = initial_filename;
-    let manifest_revision = update_workspace_manifest_zero_await_cas(
+    let manifest_revision = Box::pin(update_workspace_manifest_zero_await_cas(
+        state,
+        &dpop_api,
+        &session_handle,
         backend.as_ref(),
         &op_registry,
         &core_ws_id,
         &crypto_ws_id,
         &device_id,
         resolved_keypair.handle(),
-        &manifest_env,
+        &mut manifest_env,
         lock_policy,
         now,
         || continuity.verify_session_and_display(state),
@@ -5745,7 +7460,7 @@ pub async fn save_document_as_copy_inner(
             final_filename = chosen_name;
             Ok(())
         },
-    )
+    ))
     .await?;
 
     continuity.verify_session_and_display(state)?;
@@ -5790,8 +7505,22 @@ pub async fn save_document_as_copy_inner(
 /// OOXML pre-validation and zombie-free deterministic worker reaping on failure), and Markdown
 /// Wiki, updates `ActiveDocumentSession` in place, and deletes any obsolete local `.vdraft`
 /// via `tokio::task::spawn_blocking` respecting `logout_epoch`.
-#[allow(clippy::too_many_lines)]
 pub async fn reload_document_session_inner(
+    state: &DesktopAppState,
+    editor: &Arc<EditorRuntimeManager>,
+    editor_io: &Arc<EditorIoService>,
+    lok_bridge: &Arc<LokBridgeManager>,
+    sink: &dyn LokEventSink,
+    request: ReloadDocumentSessionRequest,
+) -> Result<ReloadDocumentSessionResponseDto, DesktopError> {
+    Box::pin(reload_document_session_boxed(
+        state, editor, editor_io, lok_bridge, sink, request,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn reload_document_session_boxed(
     state: &DesktopAppState,
     editor: &Arc<EditorRuntimeManager>,
     editor_io: &Arc<EditorIoService>,
@@ -5979,21 +7708,65 @@ pub async fn reload_document_session_inner(
     };
     continuity.verify_session_and_display(state)?;
 
-    let manifest_bytes: Option<Vec<u8>> = if let Some(ref m_env) = manifest_env {
-        continuity.verify_session_and_display(state)?;
-        let m_blob = backend.get_blob(&m_env.manifest_addr).await?;
-        continuity.verify_session_and_display(state)?;
-        let (bytes, _) = m_blob.into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES).await?;
-        continuity.verify_session_and_display(state)?;
-        Some(bytes)
+    let manifest_blob_and_meta: Option<(Vec<u8>, veil_storage::BlobMetadata)> =
+        if let Some(ref m_env) = manifest_env {
+            continuity.verify_session_and_display(state)?;
+            let m_blob = backend.get_blob(&m_env.manifest_addr).await?;
+            continuity.verify_session_and_display(state)?;
+            let pair = m_blob.into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES).await?;
+            continuity.verify_session_and_display(state)?;
+            Some(pair)
+        } else {
+            None
+        };
+
+    // Prefetch document & manifest commitment verification inputs BEFORE entering the zero-await
+    // crypto block so verification runs strictly BEFORE unwrap/decrypt with ZERO `.await` while
+    // DEK or WKEK is live in RAM.
+    let (local_ws_for_doc, doc_prefetched_inputs) =
+        Box::pin(prefetch_blob_verification_inputs_desktop(
+            state,
+            &dpop_api,
+            &session_handle,
+            &core_ws_id,
+            &retrieved,
+            manifest_env
+                .as_ref()
+                .and_then(|m| m.verified_authority.as_ref()),
+            || continuity.verify_session_and_display(state),
+        ))
+        .await?;
+    let local_doc_pin = local_ws_for_doc
+        .as_ref()
+        .and_then(|w| w.security_pin.resource_commitment_pin(resource_id.as_str()));
+    let local_highest_wk_version = local_ws_for_doc
+        .as_ref()
+        .and_then(|w| w.security_pin.highest_wk_version);
+
+    let manifest_prefetch_bundle = if let Some(ref m_env) = manifest_env {
+        let (local_ws_m, m_prefetched) = Box::pin(prefetch_blob_verification_inputs_desktop(
+            state,
+            &dpop_api,
+            &session_handle,
+            &core_ws_id,
+            &m_env.manifest_retrieved,
+            m_env.verified_authority.as_ref(),
+            || continuity.verify_session_and_display(state),
+        ))
+        .await?;
+        Some((local_ws_m, m_prefetched))
     } else {
         None
     };
+    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
 
     // Synchronous Crypto Block (ZERO `.await` while WKEK or DEK is live in RAM):
-    // Unwrap DEK -> decrypt document blob -> heal live path from manifest -> copy into swap-pinned
-    // `SecretBuffer` -> immediately purge DEK/WKEK/manifest handles + scrub stack.
+    // Verify doc + manifest commitments BEFORE decryption -> unwrap DEK -> decrypt document blob
+    // -> verify & heal live path from manifest -> copy into swap-pinned `SecretBuffer` ->
+    // immediately purge DEK/WKEK/manifest handles + scrub stack.
     let (
+        doc_verified_pin,
+        opened_manifest_pin,
         live_doc_meta,
         live_plaintext,
         live_plaintext_bytes,
@@ -6003,6 +7776,60 @@ pub async fn reload_document_session_inner(
         live_doc_wk_version,
         reload_buf_handle,
     ) = {
+        let doc_outcome = verify_fetched_blob_commitment_sync(
+            &core_ws_id,
+            &resource_id,
+            &ciphertext_bytes,
+            &retrieved.current_blob_id,
+            live_blob_meta.id.as_str(),
+            &retrieved,
+            local_doc_pin,
+            local_highest_wk_version,
+            doc_prefetched_inputs.authority_chain.as_ref(),
+            doc_prefetched_inputs.signer_roster_statements.as_deref(),
+            None,
+            false,
+            state.require_blob_commitments(),
+        )
+        .map_err(DesktopError::from)?;
+
+        let manifest_local_pin = manifest_prefetch_bundle.as_ref().and_then(|(ws, _)| {
+            ws.as_ref().and_then(|w| {
+                w.security_pin
+                    .resource_commitment_pin(WORKSPACE_MANIFEST_RESOURCE_ID)
+            })
+        });
+        let manifest_fetched_outcome =
+            if let (Some(m_env), Some((m_bytes, m_meta)), Some((m_ws, m_prefetched))) = (
+                manifest_env.as_ref(),
+                manifest_blob_and_meta.as_ref(),
+                manifest_prefetch_bundle.as_ref(),
+            ) {
+                let m_highest_wk = m_ws
+                    .as_ref()
+                    .and_then(|w| w.security_pin.highest_wk_version);
+                Some(
+                    verify_fetched_blob_commitment_sync(
+                        &core_ws_id,
+                        &manifest_res_id,
+                        m_bytes,
+                        &m_env.manifest_retrieved.current_blob_id,
+                        m_meta.id.as_str(),
+                        &m_env.manifest_retrieved,
+                        manifest_local_pin,
+                        m_highest_wk,
+                        m_prefetched.authority_chain.as_ref(),
+                        m_prefetched.signer_roster_statements.as_deref(),
+                        m_env.verified_head_commitment.as_ref(),
+                        false,
+                        state.require_blob_commitments(),
+                    )
+                    .map_err(DesktopError::from)?,
+                )
+            } else {
+                None
+            };
+
         let unwrapped = unwrap_document_dek_sync(
             &core_ws_id,
             &crypto_ws_id,
@@ -6010,7 +7837,9 @@ pub async fn reload_document_session_inner(
             &device_id,
             &retrieved,
             manifest_env.as_ref(),
-            manifest_bytes.as_deref(),
+            manifest_blob_and_meta.as_ref().map(|(b, _)| b.as_slice()),
+            manifest_fetched_outcome.as_ref(),
+            manifest_local_pin,
             resolved_keypair.handle(),
             &op_registry,
             lock_policy,
@@ -6031,51 +7860,78 @@ pub async fn reload_document_session_inner(
         let (mut doc_meta, plaintext) = open_res?;
 
         // Reconcile authoritative live `(virtual_path, original_filename)` from manifest if available.
-        // Parse manifest wire format strictly BEFORE unwrapping WKEK. When the manifest decrypts
-        // cleanly, propagate `resolve_live_manifest_path_in_manifest` `Conflict` errors fail-closed
-        // so remotely deleted workspace documents are never silently reloaded (`M-4`).
-        let mut manifest_path_err: Option<DesktopError> = None;
-        if let (Some(m_env), Some(m_bytes)) = (manifest_env.as_ref(), manifest_bytes.as_deref())
-            && let Ok(enc) = EncryptedWorkspaceManifest::from_bytes(m_bytes)
-            && let Ok((wkek_buf_handle, wkek_key_handle, _)) = unwrap_wkek_sync(
+        // Fail closed on any manifest decode, open, revision rollback, or missing-entry conflict error.
+        let mut opened_manifest_pin: Option<ResourceCommitmentPinV2> = None;
+        if let (Some(m_env), Some((m_bytes, _)), Some(m_outcome)) = (
+            manifest_env.as_ref(),
+            manifest_blob_and_meta.as_ref(),
+            manifest_fetched_outcome.as_ref(),
+        ) {
+            let enc = match EncryptedWorkspaceManifest::from_bytes(m_bytes) {
+                Ok(enc) => enc,
+                Err(err) => {
+                    drop(plaintext);
+                    return Err(err.into());
+                }
+            };
+            let (wkek_buf_handle, wkek_key_handle, _) = match unwrap_wkek_sync(
                 m_env,
                 &core_ws_id,
                 &device_id,
                 resolved_keypair.handle(),
                 &op_registry,
                 lock_policy,
-            )
-        {
-            if let Ok(manifest) = wkek_key_handle
-                .with_lock(|key| enc.open(&crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT))
-            {
-                let mh = op_registry.register_secret(manifest);
-                match mh.with_lock(|m| {
-                    resolve_live_manifest_path_in_manifest(
-                        m,
-                        &live_blob_name,
-                        resource_id.as_str(),
-                        Some(doc_meta.virtual_path.as_str()),
-                    )
-                }) {
-                    Ok(live_path) => {
-                        leaf_filename_from_virtual_path(&live_path)
-                            .clone_into(&mut doc_meta.original_filename);
-                        doc_meta.virtual_path = live_path;
-                    }
-                    Err(err) => {
-                        manifest_path_err = Some(err);
-                    }
+            ) {
+                Ok(handles) => handles,
+                Err(err) => {
+                    drop(plaintext);
+                    return Err(err);
                 }
-                mh.purge_now();
-            }
+            };
+            let manifest_open_res = wkek_key_handle
+                .with_lock(|key| enc.open(&crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT));
+            let manifest_step_res = match manifest_open_res {
+                Ok(manifest) => {
+                    let mh = op_registry.register_secret(manifest);
+                    let res = mh.with_lock(|m| {
+                        let pin = verify_opened_manifest_commitment_sync(
+                            &core_ws_id,
+                            m.revision,
+                            m_outcome.expected_server_revision,
+                            &m_outcome.blob_sha256_hex,
+                            m_outcome.commitment_authority_seq,
+                            Some(m_env.wk_version),
+                            manifest_local_pin,
+                        )
+                        .map_err(DesktopError::from)?;
+                        let live_path = resolve_live_manifest_path_in_manifest(
+                            m,
+                            &live_blob_name,
+                            resource_id.as_str(),
+                            Some(doc_meta.virtual_path.as_str()),
+                        )?;
+                        Ok::<(String, ResourceCommitmentPinV2), DesktopError>((live_path, pin))
+                    });
+                    mh.purge_now();
+                    res
+                }
+                Err(err) => Err(err.into()),
+            };
             wkek_key_handle.purge_now();
             wkek_buf_handle.purge_now();
             scrub_stack_frame();
-        }
-        if let Some(err) = manifest_path_err {
-            drop(plaintext);
-            return Err(err);
+            match manifest_step_res {
+                Ok((live_path, pin)) => {
+                    leaf_filename_from_virtual_path(&live_path)
+                        .clone_into(&mut doc_meta.original_filename);
+                    doc_meta.virtual_path = live_path;
+                    opened_manifest_pin = Some(pin);
+                }
+                Err(err) => {
+                    drop(plaintext);
+                    return Err(err);
+                }
+            }
         }
 
         let (pt_len_u64, pt_sha256, reload_buf) = {
@@ -6088,6 +7944,8 @@ pub async fn reload_document_session_inner(
         let reload_buf_handle = op_registry.register_secret(reload_buf);
 
         (
+            doc_outcome.verified_commitment_pin,
+            opened_manifest_pin,
             doc_meta,
             plaintext,
             pt_len_u64,
@@ -6098,6 +7956,37 @@ pub async fn reload_document_session_inner(
             reload_buf_handle,
         )
     };
+
+    // Persist verified doc & manifest commitment pins via `spawn_blocking` (ZERO DEK/WKEK in RAM).
+    let reload_now = state.now();
+    if let Some(doc_pin) = doc_verified_pin {
+        continuity.verify_session_and_display(state)?;
+        let persist_res = persist_resource_commitment_pin_blocking(
+            state.session_store(),
+            &core_ws_id,
+            resource_id.as_str(),
+            doc_pin,
+            None,
+            reload_now,
+        )
+        .await;
+        continuity.verify_session_and_display(state)?;
+        persist_res?;
+    }
+    if let (Some(m_pin), Some(m_env)) = (opened_manifest_pin, manifest_env.as_ref()) {
+        continuity.verify_session_and_display(state)?;
+        let persist_res = persist_resource_commitment_pin_blocking(
+            state.session_store(),
+            &core_ws_id,
+            WORKSPACE_MANIFEST_RESOURCE_ID,
+            m_pin,
+            Some(m_env.manifest_addr.blob_id.as_str().to_owned()),
+            reload_now,
+        )
+        .await;
+        continuity.verify_session_and_display(state)?;
+        persist_res?;
+    }
 
     let live_format =
         EditableDocumentFormat::detect(&live_doc_meta.original_filename, &live_doc_meta.mime_hint)?;
@@ -6365,15 +8254,29 @@ pub async fn reload_document_session_inner(
 ///   (`expected_current_key_version = Some(retrieved.current_key_version)`) + zero-await
 ///   `WorkspaceManifest` CAS update + delete old blob ONLY after commit (rolling back newly staged
 ///   blob on server/continuity failure).
-/// - **Branch B (`"in_place_if_match"`)** if same key/wk/blob version: re-seal with current DEK +
-///   fresh CSPRNG nonces + `WriteCondition::IfMatch(fresh_remote_blob_version)` (cleanly returning
+/// - **Branch B (`"in_place_if_match"`)** if same key/wk/wrapping mode: re-seal with current DEK +
+///   fresh CSPRNG nonces under a fresh `OpaqueBlobName::random()` staged via
+///   `WriteCondition::IfNotExists` + atomic `POST .../commitment` CAS (cleanly returning
 ///   `storage_conflict` again if a *third* concurrent save raced in between).
 ///
 /// Zero `.await` points occur while raw plaintext DEK or WKEK is live in RAM. After commit,
 /// updates `ActiveDocumentSession`, resets editor `dirty = false`, and deletes any local `.vdraft`
 /// via `tokio::task::spawn_blocking` respecting `logout_epoch`.
-#[allow(clippy::too_many_lines)]
 pub async fn force_overwrite_document_session_inner(
+    state: &DesktopAppState,
+    editor: &Arc<EditorRuntimeManager>,
+    editor_io: &Arc<EditorIoService>,
+    lok_bridge: &Arc<LokBridgeManager>,
+    request: ForceOverwriteDocumentSessionRequest,
+) -> Result<ForceOverwriteDocumentSessionResponseDto, DesktopError> {
+    Box::pin(force_overwrite_document_session_boxed(
+        state, editor, editor_io, lok_bridge, request,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn force_overwrite_document_session_boxed(
     state: &DesktopAppState,
     editor: &Arc<EditorRuntimeManager>,
     editor_io: &Arc<EditorIoService>,
@@ -6591,6 +8494,7 @@ pub async fn force_overwrite_document_session_inner(
         .into_bytes_bounded(READ_MAX_DOCUMENT_BLOB_BYTES)
         .await?;
     continuity.verify_editable_with_step_up(state)?;
+    let remote_blob_meta_id = remote_blob_meta.id;
     let fresh_remote_blob_version = remote_blob_meta.version;
 
     // .await #4: Fetch encrypted workspace manifest envelope & bytes (if present) BEFORE unwrapping keys.
@@ -6599,7 +8503,7 @@ pub async fn force_overwrite_document_session_inner(
     } else {
         EpochVerificationMode::ReadOnlyUnwrap
     };
-    let manifest_env = match fetch_manifest_envelope_no_unwrap(
+    let mut manifest_env = match fetch_manifest_envelope_no_unwrap(
         state,
         &dpop_api,
         &session_handle,
@@ -6645,25 +8549,68 @@ pub async fn force_overwrite_document_session_inner(
         }
     }
 
-    let manifest_bytes: Option<Vec<u8>> = if let Some(ref m_env) = manifest_env {
-        continuity.verify_editable_with_step_up(state)?;
-        let m_blob = backend.get_blob(&m_env.manifest_addr).await?;
-        continuity.verify_editable_with_step_up(state)?;
-        let (bytes, _) = m_blob.into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES).await?;
-        continuity.verify_editable_with_step_up(state)?;
-        Some(bytes)
+    let manifest_blob_and_meta: Option<(Vec<u8>, veil_storage::BlobMetadata)> =
+        if let Some(ref m_env) = manifest_env {
+            continuity.verify_editable_with_step_up(state)?;
+            let m_blob = backend.get_blob(&m_env.manifest_addr).await?;
+            continuity.verify_editable_with_step_up(state)?;
+            let pair = m_blob.into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES).await?;
+            continuity.verify_editable_with_step_up(state)?;
+            Some(pair)
+        } else {
+            None
+        };
+
+    // Prefetch document & manifest commitment verification inputs BEFORE Crypto Block #1 so
+    // verification executes strictly BEFORE unwrap/decrypt with ZERO `.await` while keys are live.
+    let (local_ws_for_doc, doc_prefetched_inputs) =
+        Box::pin(prefetch_blob_verification_inputs_desktop(
+            state,
+            &dpop_api,
+            &session_handle,
+            &core_ws_id,
+            &retrieved,
+            manifest_env
+                .as_ref()
+                .and_then(|m| m.verified_authority.as_ref()),
+            || continuity.verify_editable_with_step_up(state),
+        ))
+        .await?;
+    let local_doc_pin = local_ws_for_doc
+        .as_ref()
+        .and_then(|w| w.security_pin.resource_commitment_pin(resource_id.as_str()));
+    let local_highest_wk_version = local_ws_for_doc
+        .as_ref()
+        .and_then(|w| w.security_pin.highest_wk_version);
+
+    let manifest_prefetch_bundle = if let Some(ref m_env) = manifest_env {
+        let (local_ws_m, m_prefetched) = Box::pin(prefetch_blob_verification_inputs_desktop(
+            state,
+            &dpop_api,
+            &session_handle,
+            &core_ws_id,
+            &m_env.manifest_retrieved,
+            m_env.verified_authority.as_ref(),
+            || continuity.verify_editable_with_step_up(state),
+        ))
+        .await?;
+        Some((local_ws_m, m_prefetched))
     } else {
         None
     };
+    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
 
     let save_ts = state.now();
 
     // Synchronous Crypto Block #1 (ZERO `.await` while WKEK or DEK is live in RAM):
-    // 1. Unwrap remote DEK -> read remote `DocumentMetadata.version` -> compute monotonic `next_version`.
-    // 2. Heal live path & read tracked collaborators from manifest (if present).
-    // 3. Decide Branch A vs Branch B; if Branch B, seal ciphertext immediately while DEK is live.
-    // 4. Purge ALL key & manifest handles + `scrub_stack_frame()`.
+    // 1. Verify fetched doc + manifest commitments strictly BEFORE decryption.
+    // 2. Unwrap remote DEK -> read remote `DocumentMetadata.version` -> compute monotonic `next_version`.
+    // 3. Verify opened manifest revision -> heal live path & read tracked collaborators from manifest (if present).
+    // 4. Decide Branch A vs Branch B; if Branch B, seal ciphertext under fresh `OpaqueBlobName::random()` while DEK is live.
+    // 5. Purge ALL key & manifest handles + `scrub_stack_frame()`.
     let (
+        doc_verified_pin,
+        opened_manifest_pin,
         existing_cipher,
         remote_doc_wk_version,
         use_branch_a,
@@ -6671,8 +8618,62 @@ pub async fn force_overwrite_document_session_inner(
         updated_modified_at,
         manifest_tracked_collaborators,
         manifest_missing_err,
-        branch_b_ciphertext,
+        branch_b_staged,
     ) = {
+        let doc_outcome = verify_fetched_blob_commitment_sync(
+            &core_ws_id,
+            &resource_id,
+            &remote_blob_bytes,
+            &retrieved.current_blob_id,
+            remote_blob_meta_id.as_str(),
+            &retrieved,
+            local_doc_pin,
+            local_highest_wk_version,
+            doc_prefetched_inputs.authority_chain.as_ref(),
+            doc_prefetched_inputs.signer_roster_statements.as_deref(),
+            None,
+            false,
+            state.require_blob_commitments(),
+        )
+        .map_err(DesktopError::from)?;
+
+        let manifest_local_pin = manifest_prefetch_bundle.as_ref().and_then(|(ws, _)| {
+            ws.as_ref().and_then(|w| {
+                w.security_pin
+                    .resource_commitment_pin(WORKSPACE_MANIFEST_RESOURCE_ID)
+            })
+        });
+        let manifest_fetched_outcome =
+            if let (Some(m_env), Some((m_bytes, m_meta)), Some((m_ws, m_prefetched))) = (
+                manifest_env.as_ref(),
+                manifest_blob_and_meta.as_ref(),
+                manifest_prefetch_bundle.as_ref(),
+            ) {
+                let m_highest_wk = m_ws
+                    .as_ref()
+                    .and_then(|w| w.security_pin.highest_wk_version);
+                Some(
+                    verify_fetched_blob_commitment_sync(
+                        &core_ws_id,
+                        &manifest_res_id,
+                        m_bytes,
+                        &m_env.manifest_retrieved.current_blob_id,
+                        m_meta.id.as_str(),
+                        &m_env.manifest_retrieved,
+                        manifest_local_pin,
+                        m_highest_wk,
+                        m_prefetched.authority_chain.as_ref(),
+                        m_prefetched.signer_roster_statements.as_deref(),
+                        m_env.verified_head_commitment.as_ref(),
+                        false,
+                        state.require_blob_commitments(),
+                    )
+                    .map_err(DesktopError::from)?,
+                )
+            } else {
+                None
+            };
+
         let unwrapped = unwrap_document_dek_sync(
             &core_ws_id,
             &crypto_ws_id,
@@ -6680,7 +8681,9 @@ pub async fn force_overwrite_document_session_inner(
             &device_id,
             &retrieved,
             manifest_env.as_ref(),
-            manifest_bytes.as_deref(),
+            manifest_blob_and_meta.as_ref().map(|(b, _)| b.as_slice()),
+            manifest_fetched_outcome.as_ref(),
+            manifest_local_pin,
             resolved_keypair.handle(),
             &op_registry,
             lock_policy,
@@ -6711,53 +8714,105 @@ pub async fn force_overwrite_document_session_inner(
         let remote_modified_at = remote_meta.modified_at;
         drop(remote_meta);
 
-        // Optionally inspect manifest (healed live path + legacy collaborator fallback), parsing
-        // wire format strictly BEFORE unwrapping WKEK and purging WKEK & manifest immediately.
+        // Inspect manifest (healed live path + legacy collaborator fallback), failing closed on
+        // any decode, open, or revision rollback error and purging WKEK & manifest immediately.
         let mut healed_live_path: Option<String> = None;
         let mut tracked_collabs = BTreeSet::new();
         let mut manifest_missing_err: Option<DesktopError> = None;
-        if let (Some(m_env), Some(m_bytes)) = (manifest_env.as_ref(), manifest_bytes.as_deref())
-            && let Ok(enc) = EncryptedWorkspaceManifest::from_bytes(m_bytes)
-            && let Ok((wkek_buf_handle, wkek_key_handle, _)) = unwrap_wkek_sync(
+        let mut opened_manifest_pin: Option<ResourceCommitmentPinV2> = None;
+        if let (Some(m_env), Some((m_bytes, _)), Some(m_outcome)) = (
+            manifest_env.as_ref(),
+            manifest_blob_and_meta.as_ref(),
+            manifest_fetched_outcome.as_ref(),
+        ) {
+            let enc = match EncryptedWorkspaceManifest::from_bytes(m_bytes) {
+                Ok(enc) => enc,
+                Err(err) => {
+                    unwrapped.purge_now();
+                    return Err(err.into());
+                }
+            };
+            let (wkek_buf_handle, wkek_key_handle, _) = match unwrap_wkek_sync(
                 m_env,
                 &core_ws_id,
                 &device_id,
                 resolved_keypair.handle(),
                 &op_registry,
                 lock_policy,
-            )
-        {
-            if let Ok(manifest) = wkek_key_handle
-                .with_lock(|key| enc.open(&crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT))
-            {
-                let mh = op_registry.register_secret(manifest);
-                let hint_path = save_ctx
-                    .metadata_handle
-                    .with_lock(|m| m.virtual_path.clone());
-                match mh.with_lock(|m| {
-                    resolve_live_manifest_path_in_manifest(
-                        m,
-                        &remote_blob_name,
-                        resource_id.as_str(),
-                        Some(hint_path.as_str()),
-                    )
-                }) {
-                    Ok(live_path) => {
-                        healed_live_path = Some(live_path);
-                    }
-                    Err(err) => {
-                        manifest_missing_err = Some(err);
-                    }
+            ) {
+                Ok(handles) => handles,
+                Err(err) => {
+                    unwrapped.purge_now();
+                    return Err(err);
                 }
-                if !is_workspace_wrapped && retrieved.active_recipient_user_ids.is_empty() {
-                    tracked_collabs =
-                        mh.with_lock(|m| parse_manifest_shares(m, resource_id.as_str()));
+            };
+            let manifest_open_res = wkek_key_handle
+                .with_lock(|key| enc.open(&crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT));
+            let manifest_step_res = match manifest_open_res {
+                Ok(manifest) => {
+                    let mh = op_registry.register_secret(manifest);
+                    let hint_path = save_ctx
+                        .metadata_handle
+                        .with_lock(|m| m.virtual_path.clone());
+                    let step_res = mh.with_lock(|m| {
+                        let pin = verify_opened_manifest_commitment_sync(
+                            &core_ws_id,
+                            m.revision,
+                            m_outcome.expected_server_revision,
+                            &m_outcome.blob_sha256_hex,
+                            m_outcome.commitment_authority_seq,
+                            Some(m_env.wk_version),
+                            manifest_local_pin,
+                        )
+                        .map_err(DesktopError::from)?;
+                        let path_res = resolve_live_manifest_path_in_manifest(
+                            m,
+                            &remote_blob_name,
+                            resource_id.as_str(),
+                            Some(hint_path.as_str()),
+                        );
+                        let collabs = if !is_workspace_wrapped
+                            && retrieved.active_recipient_user_ids.is_empty()
+                        {
+                            parse_manifest_shares(m, resource_id.as_str())
+                        } else {
+                            BTreeSet::new()
+                        };
+                        Ok::<
+                            (
+                                ResourceCommitmentPinV2,
+                                Result<String, DesktopError>,
+                                BTreeSet<String>,
+                            ),
+                            DesktopError,
+                        >((pin, path_res, collabs))
+                    });
+                    mh.purge_now();
+                    step_res
                 }
-                mh.purge_now();
-            }
+                Err(err) => Err(err.into()),
+            };
             wkek_key_handle.purge_now();
             wkek_buf_handle.purge_now();
             scrub_stack_frame();
+            match manifest_step_res {
+                Ok((pin, path_res, collabs)) => {
+                    opened_manifest_pin = Some(pin);
+                    tracked_collabs = collabs;
+                    match path_res {
+                        Ok(live_path) => {
+                            healed_live_path = Some(live_path);
+                        }
+                        Err(err) => {
+                            manifest_missing_err = Some(err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    unwrapped.purge_now();
+                    return Err(err);
+                }
+            }
         }
 
         // Update local DocumentMetadata with strictly monotonic `next_version = max(local, remote) + 1`.
@@ -6780,12 +8835,14 @@ pub async fn force_overwrite_document_session_inner(
             (Some(doc_wk), Some(latest_wk)) => latest_wk > doc_wk,
             _ => false,
         };
-        let remote_key_or_blob_or_mode_changed = remote_key_version != save_ctx.summary.key_version
-            || retrieved.current_blob_id != save_ctx.summary.opaque_blob_id
+        // Under Story 4, standard Branch B saves allocate a fresh `OpaqueBlobName::random()` while
+        // keeping `key_version` unchanged, so dispatch Branch A strictly on key_version or wrapping
+        // mode changes (NOT `current_blob_id` changes).
+        let remote_key_or_mode_changed = remote_key_version != save_ctx.summary.key_version
             || save_ctx.is_workspace_wrapped != is_workspace_wrapped
             || save_ctx.wrapped_wk_version != remote_doc_wk_version;
 
-        let use_branch_a = remote_key_or_blob_or_mode_changed
+        let use_branch_a = remote_key_or_mode_changed
             || wk_advanced
             || request
                 .cipher_suite
@@ -6795,9 +8852,10 @@ pub async fn force_overwrite_document_session_inner(
                 .save_policy()
                 .should_rotate(false, updated_doc_version);
 
-        let branch_b_ciphertext = if use_branch_a || manifest_missing_err.is_some() {
+        let branch_b_staged = if use_branch_a || manifest_missing_err.is_some() {
             None
         } else {
+            let branch_b_new_blob_name = OpaqueBlobName::random();
             let mut sealed_ct = Vec::new();
             let seal_res = save_ctx.metadata_handle.with_lock(|meta| {
                 unwrapped.dek_key_handle.with_lock(|key| {
@@ -6805,7 +8863,7 @@ pub async fn force_overwrite_document_session_inner(
                         let slice = pt.try_as_slice().map_err(DesktopError::from)?;
                         seal_blob_stream(
                             &crypto_ws_id,
-                            &remote_blob_name,
+                            &branch_b_new_blob_name,
                             meta,
                             existing_cipher,
                             key,
@@ -6828,11 +8886,13 @@ pub async fn force_overwrite_document_session_inner(
                     "encrypted document blob exceeds maximum size of {CREATE_MAX_DOCUMENT_BLOB_BYTES} bytes"
                 )));
             }
-            Some(sealed_ct)
+            Some((branch_b_new_blob_name, sealed_ct))
         };
 
         unwrapped.purge_now();
         (
+            doc_outcome.verified_commitment_pin,
+            opened_manifest_pin,
             existing_cipher,
             remote_doc_wk_version,
             use_branch_a,
@@ -6840,9 +8900,39 @@ pub async fn force_overwrite_document_session_inner(
             updated_modified_at,
             tracked_collabs,
             manifest_missing_err,
-            branch_b_ciphertext,
+            branch_b_staged,
         )
     };
+
+    // Persist verified doc & manifest commitment pins via `spawn_blocking` (ZERO DEK/WKEK in RAM).
+    if let Some(doc_pin) = doc_verified_pin {
+        continuity.verify_editable_with_step_up(state)?;
+        let persist_res = persist_resource_commitment_pin_blocking(
+            state.session_store(),
+            &core_ws_id,
+            resource_id.as_str(),
+            doc_pin,
+            None,
+            save_ts,
+        )
+        .await;
+        continuity.verify_editable_with_step_up(state)?;
+        persist_res?;
+    }
+    if let (Some(m_pin), Some(m_env)) = (opened_manifest_pin, manifest_env.as_ref()) {
+        continuity.verify_editable_with_step_up(state)?;
+        let persist_res = persist_resource_commitment_pin_blocking(
+            state.session_store(),
+            &core_ws_id,
+            WORKSPACE_MANIFEST_RESOURCE_ID,
+            m_pin,
+            Some(m_env.manifest_addr.blob_id.as_str().to_owned()),
+            save_ts,
+        )
+        .await;
+        continuity.verify_editable_with_step_up(state)?;
+        persist_res?;
+    }
 
     // H-1: Fail closed strictly BEFORE Branch A/B dispatch if the document was deleted from
     // `WorkspaceManifest` (preserving `manifest_env == None` for share-only restricted users).
@@ -6850,7 +8940,7 @@ pub async fn force_overwrite_document_session_inner(
         return Err(err);
     }
 
-    // Execute Branch A (Key Rotation) or Branch B (In-Place IfMatch) with ZERO DEK/WKEK across `.await`.
+    // Execute Branch A (Key Rotation) or Branch B (Fresh-Blob IfNotExists + Commitment CAS) with ZERO DEK/WKEK across `.await`.
     let (
         committed_blob_name,
         committed_blob_meta,
@@ -7069,6 +9159,66 @@ pub async fn force_overwrite_document_session_inner(
             (rotated_ct, ct_len, envelopes, wwd, target_wk)
         };
 
+        // Resolve caller commitment signer coords & build signed BlobFreshnessCommitment BEFORE staging.
+        let new_blob_sha256 = sha256_bytes(&rotated_ciphertext);
+        let (local_ws_for_ow_a, caller_coords_a) = resolve_caller_commitment_signer_coords_desktop(
+            state,
+            &dpop_api,
+            &session_handle,
+            &core_ws_id,
+            &device_id,
+            resolved_keypair.handle(),
+            manifest_env
+                .as_ref()
+                .and_then(|m| m.verified_authority.as_ref()),
+            !retrieved.has_any_blob_commitment_field(),
+            save_ts,
+            || continuity.verify_editable_with_step_up(state),
+        )
+        .await?;
+        let rotate_blob_commitment: Option<(
+            BlobFreshnessCommitmentInputDto,
+            SignedBlobFreshnessCommitment,
+            ResourceCommitmentPinV2,
+        )> = if let Some(coords) = caller_coords_a {
+            let (_, expected_rev, new_doc_rev, prev_sha) =
+                compute_next_doc_commitment_transition(&retrieved, new_key_version)?;
+            let signed = build_signed_blob_commitment(
+                resolved_keypair.handle(),
+                &core_ws_id,
+                &resource_id,
+                new_key_version,
+                new_doc_rev,
+                new_blob_name.as_str(),
+                new_blob_sha256,
+                prev_sha,
+                caller_user_id.as_str(),
+                &device_id,
+                coords,
+            )
+            .map_err(DesktopError::from)?;
+            let dto = BlobFreshnessCommitmentInputDto::from_signed(&signed, expected_rev);
+            let pin = ResourceCommitmentPinV2 {
+                highest_revision: new_doc_rev,
+                last_blob_sha256_hex: hex::encode(new_blob_sha256),
+                last_commitment_authority_seq: Some(signed.authority_seq),
+                last_key_version: Some(new_key_version),
+            };
+            Some((dto, signed, pin))
+        } else {
+            if retrieved.has_any_blob_commitment_field()
+                || local_ws_for_ow_a
+                    .as_ref()
+                    .is_some_and(|w| w.security_pin.has_any_signed_pin())
+            {
+                return Err(DesktopError::security_verification(
+                    ERR_BLOB_ROLLBACK_DETECTED,
+                    "cannot submit unsigned force-overwrite rotation on a signed workspace or committed document".to_owned(),
+                ));
+            }
+            None
+        };
+
         // Step A1: Stage rotated blob atomically via `WriteCondition::IfNotExists`.
         continuity.verify_editable_with_step_up(state)?;
         state.watermark_state().ensure_document_watermark_verified(
@@ -7096,7 +9246,7 @@ pub async fn force_overwrite_document_session_inner(
             return Err(err);
         }
 
-        // Step A2: Submit `POST /v1/keys/rotate` with CAS `expected_current_key_version`.
+        // Step A2: Submit `POST /v1/keys/rotate` with CAS `expected_current_key_version` & signed commitment.
         let rotate_res = {
             let mut session_snapshot = match snapshot_local_session(&session_handle) {
                 Ok(snap) => snap,
@@ -7113,7 +9263,7 @@ pub async fn force_overwrite_document_session_inner(
             };
             let res = if let Some(ref wwd) = rotated_workspace_dek {
                 dpop_api
-                    .rotate_workspace_wrapped_dek(
+                    .rotate_workspace_wrapped_dek_with_blob_commitment(
                         &session_snapshot.access_token,
                         session_snapshot.step_up_token.as_ref(),
                         &core_ws_id,
@@ -7123,11 +9273,12 @@ pub async fn force_overwrite_document_session_inner(
                         Some(remote_key_version),
                         &device_id,
                         wwd,
+                        rotate_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                     )
                     .await
             } else {
                 dpop_api
-                    .rotate_keys_checked(
+                    .rotate_keys_checked_with_blob_commitment(
                         &session_snapshot.access_token,
                         session_snapshot.step_up_token.as_ref(),
                         &core_ws_id,
@@ -7137,6 +9288,9 @@ pub async fn force_overwrite_document_session_inner(
                         Some(remote_key_version),
                         &device_id,
                         &rotated_envelopes,
+                        overwrite_require_pq,
+                        None,
+                        rotate_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                     )
                     .await
             };
@@ -7147,7 +9301,7 @@ pub async fn force_overwrite_document_session_inner(
         let rotate_resp = match rotate_res {
             Ok(resp) => resp,
             Err(cli_err) => {
-                if is_confirmed_server_rejection(&cli_err) {
+                if cli_err.is_definitive_server_rejection() {
                     rollback_uncommitted_blob(
                         backend.as_ref(),
                         &new_blob_addr,
@@ -7170,7 +9324,8 @@ pub async fn force_overwrite_document_session_inner(
                         ref message,
                         ..
                     } if code == "KEY_VERSION_CONFLICT"
-                        || code == "STALE_WORKSPACE_KEY_VERSION" =>
+                        || code == "STALE_WORKSPACE_KEY_VERSION"
+                        || code == ERR_COMMITMENT_CONFLICT =>
                     {
                         DesktopError::Conflict(message.clone())
                     }
@@ -7178,6 +9333,41 @@ pub async fn force_overwrite_document_session_inner(
                 });
             }
         };
+
+        let expected_rotate_rev = rotate_blob_commitment
+            .as_ref()
+            .map_or(u64::from(new_key_version.max(1)), |(_, s, _)| s.revision);
+        let _verified_rotate_pin = verify_key_rotate_response(
+            &core_ws_id,
+            &resource_id,
+            &rotate_resp,
+            new_blob_name.as_str(),
+            new_key_version,
+            expected_rotate_rev,
+            &new_blob_sha256,
+            rotate_blob_commitment.as_ref().map(|(_, s, _)| s),
+        )
+        .map_err(DesktopError::from)?;
+
+        if let Some((_, _, new_doc_pin)) = rotate_blob_commitment
+            && let Err(persist_err) = persist_resource_commitment_pin_blocking(
+                state.session_store(),
+                &core_ws_id,
+                resource_id.as_str(),
+                new_doc_pin,
+                None,
+                save_ts,
+            )
+            .await
+        {
+            tracing::warn!(
+                workspace_id = %core_ws_id,
+                resource_id = %resource_id,
+                error = %persist_err,
+                "post-commit document commitment pin persistence failed after force-overwrite rotation"
+            );
+        }
+
         if let Err(err) = continuity.verify_session_and_display(state) {
             // Server rotation already committed; best-effort delete obsolete `.vdraft`
             // (guarded by `initial_logout_epoch`) before failing closed.
@@ -7196,12 +9386,15 @@ pub async fn force_overwrite_document_session_inner(
 
         // Step A3: Update `WorkspaceManifest` via zero-await CAS retry (do NOT delete committed
         // `new_blob_addr` if manifest update fails after server key rotation committed).
-        let updated_manifest_rev = if let Some(ref m_env) = manifest_env {
+        let updated_manifest_rev = if let Some(ref mut m_env) = manifest_env {
             let hint_virtual_path = save_ctx
                 .metadata_handle
                 .with_lock(|m| m.virtual_path.clone());
             let mut committed_live_path: Option<String> = None;
-            let rev = match update_workspace_manifest_zero_await_cas(
+            let rev = match Box::pin(update_workspace_manifest_zero_await_cas(
+                state,
+                &dpop_api,
+                &session_handle,
                 backend.as_ref(),
                 &op_registry,
                 &core_ws_id,
@@ -7234,7 +9427,7 @@ pub async fn force_overwrite_document_session_inner(
                     committed_live_path = Some(live_path);
                     Ok(())
                 },
-            )
+            ))
             .await
             {
                 Ok(rev) => rev,
@@ -7377,12 +9570,93 @@ pub async fn force_overwrite_document_session_inner(
         )
     } else {
         // -------------------------------------------------------------------
-        // Branch B: In-Place Atomic Overwrite with Fresh Nonces + IfMatch(fresh_remote_blob_version)
+        // Branch B: Crash-Safe Fresh-Blob Overwrite + POST .../commitment CAS
+        // (Preserves `overwrite_branch: "in_place_if_match"` IPC wire tag!)
         // -------------------------------------------------------------------
-        let sealed_ct = branch_b_ciphertext.ok_or_else(|| {
+        if manifest_env.as_ref().is_some_and(|m| m.is_wkek_stale) {
+            return Err(DesktopError::Server {
+                status: 409,
+                code: "WKEK_EPOCH_STALE".to_owned(),
+                message:
+                    "workspace encryption keys are stale and must be refreshed before overwriting"
+                        .to_owned(),
+                retry_after_seconds: None,
+            });
+        }
+        let (new_blob_name, sealed_ct) = branch_b_staged.ok_or_else(|| {
             DesktopError::Runtime("missing sealed ciphertext for Branch B overwrite".to_owned())
         })?;
+        let new_blob_id = BlobId::new(new_blob_name.as_str())?;
+        let new_blob_addr = BlobAddress::new(storage_ws_id.clone(), new_blob_id);
         let ct_len = u64::try_from(sealed_ct.len()).unwrap_or(u64::MAX);
+        let new_blob_sha256 = sha256_bytes(&sealed_ct);
+
+        let (local_ws_for_ow_b, caller_coords_b) = resolve_caller_commitment_signer_coords_desktop(
+            state,
+            &dpop_api,
+            &session_handle,
+            &core_ws_id,
+            &device_id,
+            resolved_keypair.handle(),
+            manifest_env
+                .as_ref()
+                .and_then(|m| m.verified_authority.as_ref()),
+            !retrieved.has_any_blob_commitment_field(),
+            save_ts,
+            || continuity.verify_editable_with_step_up(state),
+        )
+        .await?;
+
+        let (commit_req, signed_commitment, target_doc_rev) = if let Some(coords) = caller_coords_b
+        {
+            let (expected_sha_hex, expected_rev, new_doc_rev, prev_sha) =
+                compute_next_doc_commitment_transition(&retrieved, remote_key_version)?;
+            let signed = build_signed_blob_commitment(
+                resolved_keypair.handle(),
+                &core_ws_id,
+                &resource_id,
+                remote_key_version,
+                new_doc_rev,
+                new_blob_name.as_str(),
+                new_blob_sha256,
+                prev_sha,
+                caller_user_id.as_str(),
+                &device_id,
+                coords,
+            )
+            .map_err(DesktopError::from)?;
+            (
+                CommitResourceBlobRequestDto::signed(
+                    remote_blob_name.as_str(),
+                    remote_key_version,
+                    expected_sha_hex,
+                    expected_rev,
+                    &signed,
+                ),
+                Some(signed),
+                new_doc_rev,
+            )
+        } else {
+            if retrieved.has_any_blob_commitment_field()
+                || local_ws_for_ow_b
+                    .as_ref()
+                    .is_some_and(|w| w.security_pin.has_any_signed_pin())
+            {
+                return Err(DesktopError::security_verification(
+                        ERR_BLOB_ROLLBACK_DETECTED,
+                        "cannot submit unsigned force-overwrite commit on a signed workspace or committed document".to_owned(),
+                    ));
+            }
+            (
+                CommitResourceBlobRequestDto::legacy_unsigned_cas(
+                    remote_blob_name.as_str(),
+                    remote_key_version,
+                    new_blob_name.as_str(),
+                ),
+                None,
+                u64::from(remote_key_version.max(1)),
+            )
+        };
 
         continuity.verify_editable_with_step_up(state)?;
         state.watermark_state().ensure_document_watermark_verified(
@@ -7392,16 +9666,290 @@ pub async fn force_overwrite_document_session_inner(
             false,
         )?;
 
+        // Step B1: Stage fresh immutable blob (`WriteCondition::IfNotExists`).
         let committed_meta = backend
             .put_blob_atomic(
-                &remote_blob_addr,
+                &new_blob_addr,
                 BlobStream::from_bytes(sealed_ct),
-                WriteCondition::IfMatch(fresh_remote_blob_version),
+                WriteCondition::IfNotExists,
             )
             .await?;
 
+        if let Err(err) = continuity.verify_editable_with_step_up(state) {
+            rollback_uncommitted_blob(
+                backend.as_ref(),
+                &new_blob_addr,
+                &committed_meta.version,
+                None,
+            )
+            .await;
+            return Err(err);
+        }
+
+        // Step B2: Atomic `POST /v1/workspaces/{ws}/resources/{res}/commitment` CAS.
+        let commit_outcome = {
+            let mut session_snapshot = match snapshot_local_session(&session_handle) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    rollback_uncommitted_blob(
+                        backend.as_ref(),
+                        &new_blob_addr,
+                        &committed_meta.version,
+                        None,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
+            let res = dpop_api
+                .commit_resource_blob(
+                    &session_snapshot.access_token,
+                    session_snapshot.step_up_token.as_ref(),
+                    &core_ws_id,
+                    &resource_id,
+                    &commit_req,
+                )
+                .await;
+            session_snapshot.purge();
+            res
+        };
+        let committed_resp = match commit_outcome {
+            Ok(resp) => resp,
+            Err(cli_err) => {
+                if cli_err.is_definitive_server_rejection() {
+                    rollback_uncommitted_blob(
+                        backend.as_ref(),
+                        &new_blob_addr,
+                        &committed_meta.version,
+                        None,
+                    )
+                    .await;
+                } else {
+                    tracing::warn!(
+                        workspace_id = %core_ws_id,
+                        resource_id = %resource_id,
+                        opaque_blob_id = %new_blob_name,
+                        "preserving staged overwrite blob after ambiguous server commitment CAS outcome"
+                    );
+                }
+                return Err(match cli_err {
+                    CliError::Server {
+                        status: 409,
+                        ref code,
+                        ref message,
+                        ..
+                    } if code == ERR_COMMITMENT_CONFLICT => DesktopError::Conflict(message.clone()),
+                    other => map_dpop_missing_to_vault_locked(other),
+                });
+            }
+        };
+
+        let committed_doc_pin = verify_commit_resource_blob_response(
+            &core_ws_id,
+            &resource_id,
+            &committed_resp,
+            new_blob_name.as_str(),
+            remote_key_version,
+            target_doc_rev,
+            &new_blob_sha256,
+            signed_commitment.as_ref(),
+        )
+        .map_err(DesktopError::from)?;
+        if signed_commitment.is_some()
+            && let Err(persist_err) = persist_resource_commitment_pin_blocking(
+                state.session_store(),
+                &core_ws_id,
+                resource_id.as_str(),
+                committed_doc_pin,
+                None,
+                save_ts,
+            )
+            .await
+        {
+            tracing::warn!(
+                workspace_id = %core_ws_id,
+                resource_id = %resource_id,
+                error = %persist_err,
+                "post-commit document commitment pin persistence failed after force-overwrite Branch B CAS"
+            );
+        }
+
+        if let Err(err) = continuity.verify_session_and_display(state) {
+            let _ = state
+                .delete_local_draft_async_best_effort(
+                    &caller_user_id,
+                    &device_id,
+                    &core_ws_id,
+                    &resource_id,
+                    initial_logout_epoch,
+                )
+                .await;
+            return Err(err);
+        }
+
+        // Step B3: Update `WorkspaceManifest` via zero-await CAS retry when accessible.
+        let updated_manifest_rev = if let Some(ref mut m_env) = manifest_env {
+            let hint_virtual_path = save_ctx
+                .metadata_handle
+                .with_lock(|m| m.virtual_path.clone());
+            let mut committed_live_path: Option<String> = None;
+            let rev = match Box::pin(update_workspace_manifest_zero_await_cas(
+                state,
+                &dpop_api,
+                &session_handle,
+                backend.as_ref(),
+                &op_registry,
+                &core_ws_id,
+                &crypto_ws_id,
+                &device_id,
+                resolved_keypair.handle(),
+                m_env,
+                lock_policy,
+                save_ts,
+                || continuity.verify_session_and_display(state),
+                |manifest| {
+                    let live_path = resolve_live_manifest_path_in_manifest(
+                        manifest,
+                        &remote_blob_name,
+                        resource_id.as_str(),
+                        Some(hint_virtual_path.as_str()),
+                    )?;
+                    manifest.record_entry(&live_path, new_blob_name.clone())?;
+                    manifest.custom_attributes.insert(
+                        manifest_resource_attr_key(&live_path),
+                        resource_id.as_str().to_owned(),
+                    );
+                    committed_live_path = Some(live_path);
+                    Ok(())
+                },
+            ))
+            .await
+            {
+                Ok(rev) => rev,
+                Err(manifest_err) => {
+                    if let Ok(next_plaintext) = plaintext_handle.with_lock(|pt| pt.try_clone()) {
+                        let next_meta = save_ctx.metadata_handle.with_lock(|m| m.clone());
+                        if state
+                            .commit_saved_document_state_with_continuity(
+                                active_session_id,
+                                doc_id,
+                                initial_switch_epoch,
+                                Some(initial_display_purge_epoch),
+                                continuity.initial_display_guard.as_ref(),
+                                SavedDocumentCommit {
+                                    opaque_blob_id: new_blob_name.as_str().to_owned(),
+                                    blob_version: committed_meta.version.clone(),
+                                    key_version: remote_key_version,
+                                    cipher_suite: existing_cipher.as_str().to_owned(),
+                                    is_workspace_wrapped,
+                                    wrapped_wk_version: remote_doc_wk_version,
+                                    metadata: next_meta,
+                                    plaintext: next_plaintext,
+                                    plaintext_bytes: plaintext_len_u64,
+                                    plaintext_sha256: plaintext_sha256_hex.clone(),
+                                    claim_expires_at: overwrite_claim.expires_at,
+                                    claim_update: Some(SavedDocumentClaimUpdate {
+                                        claim_id: overwrite_claim.claim_id,
+                                        server_key_id: overwrite_claim.server_key_id.clone(),
+                                        watermark_required: overwrite_claim.watermark_required,
+                                        watermark_label: overwrite_claim.watermark_label.clone(),
+                                    }),
+                                },
+                            )
+                            .is_ok()
+                        {
+                            if let Some(prepared_wm) = prepared_overwrite_watermark.take() {
+                                let _ = state
+                                    .watermark_state()
+                                    .commit_prepared_document_watermark(state, prepared_wm);
+                            }
+                            match &captured {
+                                CapturedEditorSource::BasicOrWiki { saved_revision, .. } => {
+                                    let _ = editor.mark_session_saved(
+                                        doc_id,
+                                        active_session_id,
+                                        *saved_revision,
+                                        updated_modified_at,
+                                    );
+                                }
+                                CapturedEditorSource::Lok {
+                                    edit_revision,
+                                    session_epoch,
+                                    owner_session_id,
+                                    ..
+                                } => {
+                                    lok_bridge.mark_session_saved_if_revision_matches(
+                                        doc_id,
+                                        *owner_session_id,
+                                        *session_epoch,
+                                        *edit_revision,
+                                        plaintext_sha256_bytes,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let _ = state
+                        .delete_local_draft_async_best_effort(
+                            &caller_user_id,
+                            &device_id,
+                            &core_ws_id,
+                            &resource_id,
+                            initial_logout_epoch,
+                        )
+                        .await;
+                    tracing::warn!(
+                        workspace_id = %core_ws_id,
+                        resource_id = %resource_id,
+                        new_blob_id = %new_blob_name,
+                        key_version = remote_key_version,
+                        error = %manifest_err,
+                        "workspace manifest update failed after force-overwrite Branch B commitment CAS; local editor session synchronized to committed state"
+                    );
+                    return Err(manifest_err);
+                }
+            };
+
+            if let Some(live_path) = committed_live_path {
+                let live_leaf = leaf_filename_from_virtual_path(&live_path).to_owned();
+                save_ctx.metadata_handle.with_lock(|meta| {
+                    meta.virtual_path.clone_from(&live_path);
+                    meta.original_filename.clone_from(&live_leaf);
+                });
+            }
+            Some(rev)
+        } else {
+            None
+        };
+
+        // Step B4: Best-effort delete superseded remote blob ONLY post-commit.
+        if let Err(err) = continuity.verify_session_and_display(state) {
+            let _ = state
+                .delete_local_draft_async_best_effort(
+                    &caller_user_id,
+                    &device_id,
+                    &core_ws_id,
+                    &resource_id,
+                    initial_logout_epoch,
+                )
+                .await;
+            return Err(err);
+        }
+        if let Err(del_err) = backend
+            .delete_blob(&remote_blob_addr, Some(&fresh_remote_blob_version))
+            .await
+        {
+            tracing::warn!(
+                workspace_id = %core_ws_id,
+                resource_id = %resource_id,
+                old_blob_id = %remote_blob_name,
+                error = %del_err,
+                "superseded old blob deletion failed after force-overwrite Branch B commitment CAS"
+            );
+        }
+
         (
-            remote_blob_name.clone(),
+            new_blob_name,
             committed_meta,
             remote_key_version,
             existing_cipher,
@@ -7409,7 +9957,7 @@ pub async fn force_overwrite_document_session_inner(
             ct_len,
             0u64,
             0u64,
-            None,
+            updated_manifest_rev,
             "in_place_if_match".to_owned(),
         )
     };

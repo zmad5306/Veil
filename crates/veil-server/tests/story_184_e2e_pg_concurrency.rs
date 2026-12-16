@@ -318,6 +318,17 @@ fn make_store_resource(
         wkek_epoch_status: WkekEpochStatus::Active,
         wkek_stale_reason: None,
         wkek_stale_since: None,
+        current_blob_sha256: None,
+        prev_blob_sha256: None,
+        current_revision: 1,
+        commitment_authority_seq: None,
+        commitment_signer_user_id: None,
+        commitment_signer_root_generation: None,
+        commitment_signer_roster_seq: None,
+        commitment_signer_device_id: None,
+        commitment_signature_algorithm: None,
+        commitment_signature: None,
+        commitment_pq_signature: None,
     }
 }
 

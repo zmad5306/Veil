@@ -14,6 +14,7 @@ import { createFileTypeIcon, createNavIcon } from "./icons.ts";
 import {
   formatDpopError,
   formatStory3SecurityError,
+  formatStory4SecurityError,
   isDpopDeviceRevokedError,
   isDpopError,
   isForbiddenError,
@@ -138,6 +139,10 @@ export function formatFriendlyMoveError(
   const story3Msg = formatStory3SecurityError(err);
   if (story3Msg) {
     return story3Msg;
+  }
+  const story4Msg = formatStory4SecurityError(err);
+  if (story4Msg) {
+    return story4Msg;
   }
   const parsed = parseIpcError(err);
   if (parsed) {

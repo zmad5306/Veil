@@ -19,16 +19,22 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use subtle::ConstantTimeEq as _;
 use uuid::Uuid;
 use veil_core::crypto::{
-    CipherSuite, ED25519_PUBLIC_KEY_LEN as CORE_ED25519_PUBLIC_KEY_LEN, Ed25519VerifyingKey,
-    KeyWrapAlgorithm, ML_KEM_768_CIPHERTEXT_LEN, ML_KEM_768_PUBLIC_KEY_LEN, MlKem768PublicKey,
+    BLOB_FRESHNESS_COMMITMENT_FORMAT_VERSION, CipherSuite, CryptoError, DeviceRosterStatement,
+    ED25519_PUBLIC_KEY_LEN as CORE_ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN, Ed25519Signature,
+    Ed25519VerifyingKey, KeyWrapAlgorithm, ML_DSA_65_SIGNATURE_LEN, ML_KEM_768_CIPHERTEXT_LEN,
+    ML_KEM_768_PUBLIC_KEY_LEN, MlKem768PublicKey, RosterDeviceStatus,
+    SignedBlobFreshnessCommitment, SigningAlgorithm, WorkspaceAuthorityRole,
+    WorkspaceAuthorityStatement, verify_blob_freshness_commitment,
 };
 use veil_core::storage::BlobId;
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId, is_workspace_manifest_resource_id};
 use x25519_dalek::{PublicKey as DalekPublicKey, StaticSecret};
 
 use crate::error::ServerError;
+use crate::signed_rosters::{AccountRootIdentityRecord, decode_ed25519_sig_b64, decode_hex_32};
 
 /// Required byte length for an X25519 public key.
 pub const X25519_PUBLIC_KEY_LEN: usize = 32;
@@ -553,6 +559,31 @@ pub struct OpaqueResourceRecord {
     pub wkek_stale_reason: Option<String>,
     /// Earliest stale transition timestamp (present iff `wkek_epoch_status == WkekEpochStatus::Stale`).
     pub wkek_stale_since: Option<DateTime<Utc>>,
+    /// SHA-256 of exact wire ciphertext at `current_blob_id` (`None` on uncommitted pre-ADR-005 rows).
+    pub current_blob_sha256: Option<[u8; 32]>,
+    /// SHA-256 of immediately preceding committed ciphertext (`[0u8; 32]` on rev 1 or one-time legacy backfill).
+    pub prev_blob_sha256: Option<[u8; 32]>,
+    /// Unified monotonic revision (`>= 1`, SQL `DEFAULT 1`).
+    ///
+    /// CRITICAL ADR-005 §3.5.1 invariant: when `current_blob_sha256.is_none()`, `CapabilityClaims`
+    /// and `KeyEnvelopeAccessResponse` MUST emit `current_revision = None` (NEVER `Some(1)`!).
+    pub current_revision: u64,
+    /// Referenced `workspace_authority_statements.authority_seq` (`>= 1`).
+    pub commitment_authority_seq: Option<u64>,
+    /// Writer user ID who signed the commitment (`accounts.user_id`).
+    pub commitment_signer_user_id: Option<UserId>,
+    /// Writer's account root generation (`>= 1`).
+    pub commitment_signer_root_generation: Option<u64>,
+    /// Writer's device roster sequence (`>= 1`, always device-signed by `DSK_d`).
+    pub commitment_signer_roster_seq: Option<u64>,
+    /// Writer's signing device ID (`device_public_keys.device_id`).
+    pub commitment_signer_device_id: Option<DeviceId>,
+    /// Commitment signature algorithm (`ed25519` or Phase-2 `ed25519-mldsa65`).
+    pub commitment_signature_algorithm: Option<SigningAlgorithm>,
+    /// 64-byte Ed25519 signature over canonical `BlobFreshnessCommitment` transcript.
+    pub commitment_signature: Option<[u8; ED25519_SIGNATURE_LEN]>,
+    /// Reserved Phase-2 3,309-byte ML-DSA-65 signature (`None` for `ed25519`).
+    pub commitment_pq_signature: Option<Vec<u8>>,
 }
 
 impl OpaqueResourceRecord {
@@ -566,6 +597,805 @@ impl OpaqueResourceRecord {
             stale_since: self.wkek_stale_since,
         }
     }
+
+    /// Returns `true` iff this opaque resource has a persisted `BlobFreshnessCommitment`.
+    #[must_use]
+    pub const fn is_blob_committed(&self) -> bool {
+        self.current_blob_sha256.is_some()
+    }
+
+    /// Projects `(current_blob_sha256_hex, current_revision)` enforcing the ADR-005 §3.5.1
+    /// Pre-ADR-005 Legacy Row Emission Invariant: whenever `current_blob_sha256` is `None`,
+    /// returns `(None, None)` — NEVER emitting the uninitialized Migration `0013` default `Some(1)`.
+    #[must_use]
+    pub fn capability_freshness_fields(&self) -> (Option<String>, Option<u64>) {
+        if let Some(sha) = self.current_blob_sha256 {
+            (Some(hex::encode(sha)), Some(self.current_revision))
+        } else {
+            (None, None)
+        }
+    }
+
+    /// Projects this resource's persisted `BlobFreshnessCommitment` columns, returning `Ok(None)`
+    /// on uncommitted pre-ADR-005 legacy rows and failing closed with `ServerError::Internal` if
+    /// a committed row is missing any paired commitment column.
+    pub fn blob_commitment(&self) -> Result<Option<BlobCommitmentRecord>, ServerError> {
+        let Some(current_blob_sha256) = self.current_blob_sha256 else {
+            return Ok(None);
+        };
+        let prev_blob_sha256 = self.prev_blob_sha256.ok_or_else(|| {
+            ServerError::Internal("committed opaque_resource missing prev_blob_sha256".to_owned())
+        })?;
+        let authority_seq = self.commitment_authority_seq.ok_or_else(|| {
+            ServerError::Internal(
+                "committed opaque_resource missing commitment_authority_seq".to_owned(),
+            )
+        })?;
+        let signer_user_id = self.commitment_signer_user_id.clone().ok_or_else(|| {
+            ServerError::Internal(
+                "committed opaque_resource missing commitment_signer_user_id".to_owned(),
+            )
+        })?;
+        let signer_root_generation = self.commitment_signer_root_generation.ok_or_else(|| {
+            ServerError::Internal(
+                "committed opaque_resource missing commitment_signer_root_generation".to_owned(),
+            )
+        })?;
+        let signer_roster_seq = self.commitment_signer_roster_seq.ok_or_else(|| {
+            ServerError::Internal(
+                "committed opaque_resource missing commitment_signer_roster_seq".to_owned(),
+            )
+        })?;
+        let signer_device_id = self.commitment_signer_device_id.clone().ok_or_else(|| {
+            ServerError::Internal(
+                "committed opaque_resource missing commitment_signer_device_id".to_owned(),
+            )
+        })?;
+        let signature_algorithm = self.commitment_signature_algorithm.ok_or_else(|| {
+            ServerError::Internal(
+                "committed opaque_resource missing commitment_signature_algorithm".to_owned(),
+            )
+        })?;
+        let signature = self.commitment_signature.ok_or_else(|| {
+            ServerError::Internal(
+                "committed opaque_resource missing commitment_signature".to_owned(),
+            )
+        })?;
+        Ok(Some(BlobCommitmentRecord {
+            current_blob_sha256,
+            prev_blob_sha256,
+            current_revision: self.current_revision,
+            authority_seq,
+            signer_user_id,
+            signer_root_generation,
+            signer_roster_seq,
+            signer_device_id,
+            signature_algorithm,
+            signature,
+            pq_signature: self.commitment_pq_signature.clone(),
+        }))
+    }
+
+    /// Atomically applies a verified [`BlobCommitmentSubmission`] and authoritative
+    /// `prev_blob_sha256` onto this [`OpaqueResourceRecord`].
+    pub fn apply_blob_commitment(
+        &mut self,
+        prev_blob_sha256: [u8; 32],
+        submission: &BlobCommitmentSubmission,
+    ) {
+        self.current_blob_sha256 = Some(submission.blob_sha256);
+        self.prev_blob_sha256 = Some(prev_blob_sha256);
+        self.current_revision = submission.revision;
+        self.commitment_authority_seq = Some(submission.authority_seq);
+        self.commitment_signer_user_id = Some(submission.signer_user_id.clone());
+        self.commitment_signer_root_generation = Some(submission.signer_root_generation);
+        self.commitment_signer_roster_seq = Some(submission.signer_roster_seq);
+        self.commitment_signer_device_id = Some(submission.signer_device_id.clone());
+        self.commitment_signature_algorithm = Some(submission.signature_algorithm);
+        self.commitment_signature = Some(submission.signature);
+        self.commitment_pq_signature
+            .clone_from(&submission.pq_signature);
+    }
+}
+
+/// Projected snapshot of a committed resource's `BlobFreshnessCommitment` columns (ADR-005 §3.5.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobCommitmentRecord {
+    /// SHA-256 of the exact ciphertext stored at `current_blob_id`.
+    pub current_blob_sha256: [u8; 32],
+    /// SHA-256 of the immediately preceding committed ciphertext (`[0u8; 32]` on rev 1 or backfill).
+    pub prev_blob_sha256: [u8; 32],
+    /// Unified monotonic revision (`>= 1`).
+    pub current_revision: u64,
+    /// Referenced `workspace_authority_statements.authority_seq` (`>= 1`).
+    pub authority_seq: u64,
+    /// Writer user ID who signed the commitment.
+    pub signer_user_id: UserId,
+    /// Writer's account root generation (`>= 1`).
+    pub signer_root_generation: u64,
+    /// Writer's device roster sequence (`>= 1`).
+    pub signer_roster_seq: u64,
+    /// Writer's signing device ID.
+    pub signer_device_id: DeviceId,
+    /// Signature algorithm (`ed25519` in Phase 1).
+    pub signature_algorithm: SigningAlgorithm,
+    /// Raw 64-byte Ed25519 signature over canonical `BlobFreshnessCommitment` transcript.
+    pub signature: [u8; ED25519_SIGNATURE_LEN],
+    /// Reserved Phase-2 ML-DSA-65 signature (`None` for `ed25519`).
+    pub pq_signature: Option<Vec<u8>>,
+}
+
+/// Verified input for attaching a `BlobFreshnessCommitment` on resource create
+/// (`POST .../envelopes`) or key rotation (`POST /v1/keys/rotate`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobCommitmentSubmission {
+    /// Expected current revision before rotation (`None` on create or one-time legacy backfill;
+    /// `Some(rev)` when rotating an already-committed resource).
+    pub expected_revision: Option<u64>,
+    /// Target revision (`1` on create; `old + 1` on committed rotate; `>= 1` on legacy backfill).
+    pub revision: u64,
+    /// SHA-256 of the newly staged ciphertext blob.
+    pub blob_sha256: [u8; 32],
+    /// Referenced `workspace_authority_statements.authority_seq` (`>= 1`).
+    pub authority_seq: u64,
+    /// Authenticated caller user ID (`claims.user_id`).
+    pub signer_user_id: UserId,
+    /// Signer's account root generation (`>= 1`).
+    pub signer_root_generation: u64,
+    /// Signer's device roster sequence (`>= 1`).
+    pub signer_roster_seq: u64,
+    /// DPoP-authenticated caller device ID (`pop.device.device_id`).
+    pub signer_device_id: DeviceId,
+    /// Signature algorithm (`Ed25519` in Phase 1).
+    pub signature_algorithm: SigningAlgorithm,
+    /// Raw 64-byte Ed25519 signature over canonical `BlobFreshnessCommitment` transcript.
+    pub signature: [u8; ED25519_SIGNATURE_LEN],
+    /// Optional Phase-2 ML-DSA-65 signature (`None` in Phase 1).
+    pub pq_signature: Option<Vec<u8>>,
+}
+
+/// Atomic CAS input for `KeyVaultStore::commit_resource_blob`
+/// (`POST /v1/workspaces/{workspace_id}/resources/{resource_id}/commitment`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitResourceBlobInput {
+    /// Target workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Target resource identifier (document or workspace manifest).
+    pub resource_id: ResourceId,
+    /// Expected current `opaque_resources.current_blob_id` (`409 COMMITMENT_CONFLICT` on mismatch).
+    pub expected_blob_id: BlobId,
+    /// Expected current `opaque_resources.current_key_version` (`409 COMMITMENT_CONFLICT` on mismatch).
+    pub expected_key_version: u32,
+    /// Expected current `opaque_resources.current_blob_sha256` (`Some` iff committed; `None` iff legacy backfill).
+    pub expected_blob_sha256: Option<[u8; 32]>,
+    /// Expected current `opaque_resources.current_revision` (`Some` iff committed; `None` iff legacy backfill).
+    pub expected_revision: Option<u64>,
+    /// Newly staged immutable blob identifier in blind storage.
+    pub new_blob_id: BlobId,
+    /// SHA-256 of the newly staged wire ciphertext.
+    pub new_blob_sha256: [u8; 32],
+    /// Target monotonic revision (`old + 1` on committed rows; `>= 1` on legacy backfill).
+    pub new_revision: u64,
+    /// Referenced `workspace_authority_statements.authority_seq` (`>= 1`).
+    pub authority_seq: u64,
+    /// Authenticated caller user ID (`claims.user_id`).
+    pub signer_user_id: UserId,
+    /// Signer's account root generation (`>= 1`).
+    pub signer_root_generation: u64,
+    /// Signer's device roster sequence (`>= 1`).
+    pub signer_roster_seq: u64,
+    /// DPoP-authenticated caller device ID (`pop.device.device_id`).
+    pub signer_device_id: DeviceId,
+    /// Signature algorithm (`Ed25519` in Phase 1).
+    pub signature_algorithm: SigningAlgorithm,
+    /// Raw 64-byte Ed25519 signature over canonical `BlobFreshnessCommitment` transcript.
+    pub signature: [u8; ED25519_SIGNATURE_LEN],
+    /// Optional Phase-2 ML-DSA-65 signature (`None` in Phase 1).
+    pub pq_signature: Option<Vec<u8>>,
+    /// Whether to reject writes when the workspace WKEK epoch is marked `stale`
+    /// (`VEIL_ENFORCE_STALE_WKEK_ON_REVOCATION`).
+    pub enforce_stale_wkek: bool,
+    /// Server commit timestamp.
+    pub now: DateTime<Utc>,
+}
+
+impl CommitResourceBlobInput {
+    /// Projects this CAS input as a [`BlobCommitmentSubmission`] for shared verification helpers.
+    #[must_use]
+    pub fn as_submission(&self) -> BlobCommitmentSubmission {
+        BlobCommitmentSubmission {
+            expected_revision: self.expected_revision,
+            revision: self.new_revision,
+            blob_sha256: self.new_blob_sha256,
+            authority_seq: self.authority_seq,
+            signer_user_id: self.signer_user_id.clone(),
+            signer_root_generation: self.signer_root_generation,
+            signer_roster_seq: self.signer_roster_seq,
+            signer_device_id: self.signer_device_id.clone(),
+            signature_algorithm: self.signature_algorithm,
+            signature: self.signature,
+            pq_signature: self.pq_signature.clone(),
+        }
+    }
+}
+
+/// Atomic rolling-compatibility CAS input for `KeyVaultStore::commit_resource_blob_legacy_unsigned`
+/// (`POST /v1/workspaces/{workspace_id}/resources/{resource_id}/commitment` without commitment fields).
+///
+/// Strictly permitted ONLY when `VEIL_REQUIRE_BLOB_COMMITMENTS=false`, `VEIL_REQUIRE_SIGNED_ROSTERS=false`,
+/// the workspace has ZERO `WorkspaceAuthorityStatement` rows, and `opaque_resources.current_blob_sha256 IS NULL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitResourceBlobLegacyCasInput {
+    /// Target workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Target resource identifier (document or workspace manifest).
+    pub resource_id: ResourceId,
+    /// Expected current `opaque_resources.current_blob_id` (`409 COMMITMENT_CONFLICT` on mismatch).
+    pub expected_blob_id: BlobId,
+    /// Expected current `opaque_resources.current_key_version` (`409 COMMITMENT_CONFLICT` on mismatch).
+    pub expected_key_version: u32,
+    /// Newly staged immutable blob identifier in blind storage.
+    pub new_blob_id: BlobId,
+    /// Whether to reject writes when the workspace WKEK epoch is marked `stale`
+    /// (`VEIL_ENFORCE_STALE_WKEK_ON_REVOCATION`).
+    pub enforce_stale_wkek: bool,
+    /// Server commit timestamp.
+    pub now: DateTime<Utc>,
+}
+
+/// Validates that an [`OpaqueResourceRecord`]'s 11 Migration `0013` commitment columns
+/// satisfy `chk_opaque_resources_commitment_consistency` and all positive-bound `CHECK` constraints.
+pub fn validate_opaque_resource_commitment_state(
+    resource: &OpaqueResourceRecord,
+) -> Result<(), ServerError> {
+    if resource.current_revision == 0 || i64::try_from(resource.current_revision).is_err() {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "current_revision must be >= 1 and fit in 64-bit signed integer".to_owned(),
+        });
+    }
+    if resource.current_blob_sha256.is_none() {
+        if resource.prev_blob_sha256.is_some()
+            || resource.commitment_authority_seq.is_some()
+            || resource.commitment_signer_user_id.is_some()
+            || resource.commitment_signer_root_generation.is_some()
+            || resource.commitment_signer_roster_seq.is_some()
+            || resource.commitment_signer_device_id.is_some()
+            || resource.commitment_signature_algorithm.is_some()
+            || resource.commitment_signature.is_some()
+            || resource.commitment_pq_signature.is_some()
+        {
+            return Err(ServerError::BadRequest {
+                code: "BLOB_COMMITMENT_INVALID",
+                message: "uncommitted opaque_resource must have all commitment columns null"
+                    .to_owned(),
+            });
+        }
+        return Ok(());
+    }
+
+    let (
+        Some(_prev_sha),
+        Some(auth_seq),
+        Some(_signer_uid),
+        Some(root_gen),
+        Some(roster_seq),
+        Some(_signer_dev),
+        Some(sig_alg),
+        Some(_sig),
+    ) = (
+        resource.prev_blob_sha256,
+        resource.commitment_authority_seq,
+        resource.commitment_signer_user_id.as_ref(),
+        resource.commitment_signer_root_generation,
+        resource.commitment_signer_roster_seq,
+        resource.commitment_signer_device_id.as_ref(),
+        resource.commitment_signature_algorithm,
+        resource.commitment_signature,
+    )
+    else {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "committed opaque_resource requires all commitment columns to be present"
+                .to_owned(),
+        });
+    };
+
+    if auth_seq == 0 || i64::try_from(auth_seq).is_err() {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "commitment_authority_seq must be >= 1 and fit in 64-bit signed integer"
+                .to_owned(),
+        });
+    }
+    if root_gen == 0 || i64::try_from(root_gen).is_err() {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message:
+                "commitment_signer_root_generation must be >= 1 and fit in 64-bit signed integer"
+                    .to_owned(),
+        });
+    }
+    if roster_seq == 0 || i64::try_from(roster_seq).is_err() {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "commitment_signer_roster_seq must be >= 1 and fit in 64-bit signed integer"
+                .to_owned(),
+        });
+    }
+
+    match (sig_alg, resource.commitment_pq_signature.as_deref()) {
+        (SigningAlgorithm::Ed25519, None) => Ok(()),
+        (SigningAlgorithm::Ed25519MlDsa65, Some(pq)) if pq.len() == ML_DSA_65_SIGNATURE_LEN => {
+            Ok(())
+        }
+        (SigningAlgorithm::Ed25519, Some(_)) => Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "commitment_pq_signature must be null when commitment_signature_algorithm is `ed25519`".to_owned(),
+        }),
+        (SigningAlgorithm::Ed25519MlDsa65, _) => Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: format!(
+                "commitment_pq_signature must be exactly {ML_DSA_65_SIGNATURE_LEN} bytes for `ed25519-mldsa65`"
+            ),
+        }),
+    }
+}
+
+/// Decodes a 64-character hex SHA-256 blob digest, mapping errors to `400 BLOB_COMMITMENT_INVALID`.
+pub fn decode_blob_sha256_hex(raw: &str, field: &str) -> Result<[u8; 32], ServerError> {
+    decode_hex_32(raw, field, "BLOB_COMMITMENT_INVALID")
+}
+
+/// Decodes a standard Base64-encoded 64-byte Ed25519 `BlobFreshnessCommitment` signature,
+/// mapping errors to `400 BLOB_COMMITMENT_INVALID`.
+pub fn decode_blob_commitment_signature_b64(
+    raw: &str,
+) -> Result<[u8; ED25519_SIGNATURE_LEN], ServerError> {
+    Ok(*decode_ed25519_sig_b64(raw, "BLOB_COMMITMENT_INVALID")?.as_bytes())
+}
+
+/// Parses and Phase-1 validates a `BlobFreshnessCommitment` signature algorithm and optional
+/// PQ signature field, failing closed with `400 BLOB_COMMITMENT_INVALID` on Phase-2 `ed25519-mldsa65`
+/// or non-null `commitment_pq_signature_b64`.
+pub fn parse_blob_commitment_algorithm(
+    raw_alg: &str,
+    raw_pq_sig_b64: Option<&str>,
+) -> Result<(SigningAlgorithm, Option<Vec<u8>>), ServerError> {
+    let alg =
+        SigningAlgorithm::from_str_name(raw_alg.trim()).map_err(|err| ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: format!("unsupported commitment_signature_algorithm: {err}"),
+        })?;
+    alg.ensure_phase1_supported()
+        .map_err(|err| ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: err.to_string(),
+        })?;
+    if let Some(raw_pq) = raw_pq_sig_b64 {
+        let decoded =
+            BASE64_STANDARD
+                .decode(raw_pq.trim())
+                .map_err(|_| ServerError::BadRequest {
+                    code: "BLOB_COMMITMENT_INVALID",
+                    message: "commitment_pq_signature_b64 is not valid standard Base64".to_owned(),
+                })?;
+        if decoded.len() != ML_DSA_65_SIGNATURE_LEN {
+            return Err(ServerError::BadRequest {
+                code: "BLOB_COMMITMENT_INVALID",
+                message: format!(
+                    "commitment_pq_signature must be exactly {ML_DSA_65_SIGNATURE_LEN} bytes"
+                ),
+            });
+        }
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message:
+                "commitment_pq_signature_b64 must be omitted when commitment_signature_algorithm is `ed25519`"
+                    .to_owned(),
+        });
+    }
+    Ok((alg, None))
+}
+
+fn ct_eq_32_keys(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    bool::from(a.ct_eq(b))
+}
+
+fn ct_eq_slice_keys(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+fn map_blob_commitment_crypto_err(err: &CryptoError) -> ServerError {
+    ServerError::BadRequest {
+        code: "BLOB_COMMITMENT_INVALID",
+        message: err.to_string(),
+    }
+}
+
+/// Evaluates ADR-005 §3.5.2 normal vs one-time legacy backfill CAS transition rules for
+/// `POST /v1/workspaces/{ws}/resources/{res}/commitment` and `POST /v1/keys/rotate`.
+///
+/// Returns the authoritative `prev_blob_sha256` that the commitment MUST bind (`old_sha256` on
+/// already-committed rows, `[0u8; 32]` on one-time legacy backfill).
+///
+/// When `check_expected_sha256` is `true` (used by `/commitment`), also enforces
+/// `expected_blob_sha256 == Some(old_sha256)` on committed rows and `expected_blob_sha256.is_none()`
+/// on legacy rows.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn evaluate_blob_commitment_transition(
+    old_blob_sha256: Option<[u8; 32]>,
+    old_revision: u64,
+    old_authority_seq: Option<u64>,
+    expected_blob_sha256: Option<[u8; 32]>,
+    expected_revision: Option<u64>,
+    new_revision: u64,
+    new_authority_seq: u64,
+    check_expected_sha256: bool,
+) -> Result<[u8; 32], ServerError> {
+    if new_revision == 0 || i64::try_from(new_revision).is_err() {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "new_revision must be >= 1 and fit in 64-bit signed integer".to_owned(),
+        });
+    }
+    if new_authority_seq == 0 || i64::try_from(new_authority_seq).is_err() {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "commitment_authority_seq must be >= 1 and fit in 64-bit signed integer"
+                .to_owned(),
+        });
+    }
+    if let Some(exp_rev) = expected_revision
+        && (exp_rev == 0 || i64::try_from(exp_rev).is_err())
+    {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message:
+                "expected_revision must be >= 1 and fit in 64-bit signed integer when provided"
+                    .to_owned(),
+        });
+    }
+
+    if let Some(old_sha) = old_blob_sha256 {
+        // Normal committed row: strict CAS on sha256 (when requested), expected_revision,
+        // new_revision == old + 1, and monotonic commitment_authority_seq >= old.
+        if check_expected_sha256 {
+            let Some(exp_sha) = expected_blob_sha256 else {
+                return Err(ServerError::Conflict {
+                    code: "COMMITMENT_CONFLICT",
+                    message:
+                        "expected_blob_sha256_hex is required when updating an already-committed resource"
+                            .to_owned(),
+                });
+            };
+            if !ct_eq_32_keys(&exp_sha, &old_sha) {
+                return Err(ServerError::Conflict {
+                    code: "COMMITMENT_CONFLICT",
+                    message: "expected_blob_sha256_hex does not match server's current_blob_sha256"
+                        .to_owned(),
+                });
+            }
+        }
+        let Some(exp_rev) = expected_revision else {
+            return Err(ServerError::Conflict {
+                code: "COMMITMENT_CONFLICT",
+                message:
+                    "expected_revision is required when updating an already-committed resource"
+                        .to_owned(),
+            });
+        };
+        if exp_rev != old_revision {
+            return Err(ServerError::Conflict {
+                code: "COMMITMENT_CONFLICT",
+                message: format!(
+                    "expected_revision {exp_rev} does not match server's current_revision {old_revision}"
+                ),
+            });
+        }
+        let next_rev = old_revision
+            .checked_add(1)
+            .ok_or_else(|| ServerError::Conflict {
+                code: "COMMITMENT_CONFLICT",
+                message: "current_revision overflow".to_owned(),
+            })?;
+        if new_revision != next_rev {
+            return Err(ServerError::Conflict {
+                code: "COMMITMENT_CONFLICT",
+                message: format!(
+                    "new_revision {new_revision} must equal current_revision + 1 ({next_rev})"
+                ),
+            });
+        }
+        let old_auth = old_authority_seq.ok_or_else(|| {
+            ServerError::Internal(
+                "committed opaque_resource missing commitment_authority_seq".to_owned(),
+            )
+        })?;
+        if new_authority_seq < old_auth {
+            return Err(ServerError::Conflict {
+                code: "COMMITMENT_CONFLICT",
+                message: format!(
+                    "commitment_authority_seq {new_authority_seq} cannot regress below committed authority_seq {old_auth}"
+                ),
+            });
+        }
+        Ok(old_sha)
+    } else {
+        // One-time legacy backfill on pre-ADR-005 row (`current_blob_sha256 IS NULL`):
+        // client MUST omit `expected_blob_sha256_hex` and `expected_revision`, and bind `prev = [0u8; 32]`.
+        if check_expected_sha256 && expected_blob_sha256.is_some() {
+            return Err(ServerError::Conflict {
+                code: "COMMITMENT_CONFLICT",
+                message:
+                    "expected_blob_sha256_hex must be omitted for one-time legacy commitment backfill"
+                        .to_owned(),
+            });
+        }
+        if expected_revision.is_some() {
+            return Err(ServerError::Conflict {
+                code: "COMMITMENT_CONFLICT",
+                message:
+                    "expected_revision must be omitted for one-time legacy commitment backfill"
+                        .to_owned(),
+            });
+        }
+        Ok([0u8; 32])
+    }
+}
+
+/// Resolves the authorized active device signing verifying key (`DPK_d`) for a
+/// `BlobFreshnessCommitment` against `authority_stmt`, `latest_authority_stmt`,
+/// `signer_root`, `signer_roster_at_seq`, `signer_latest_roster`, and `signer_db_device`
+/// (ADR-005 §3.5.1–§3.5.2).
+///
+/// Role policy:
+/// - `require_admin_or_owner = true` (manifest create & manifest key-version bump):
+///   requires `Owner` or `Admin` in BOTH `authority_stmt` and `latest_authority_stmt`.
+/// - `require_admin_or_owner = false` (non-manifest docs & same-key manifest `/commitment`):
+///   requires `Owner`, `Admin`, or `Editor` — STRICTLY rejecting `Viewer` with `403 Forbidden`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn resolve_blob_commitment_signer_vk(
+    submission: &BlobCommitmentSubmission,
+    require_admin_or_owner: bool,
+    authority_stmt: &WorkspaceAuthorityStatement,
+    latest_authority_stmt: &WorkspaceAuthorityStatement,
+    signer_root: Option<&AccountRootIdentityRecord>,
+    signer_roster_at_seq: Option<&DeviceRosterStatement>,
+    signer_latest_roster: Option<&DeviceRosterStatement>,
+    signer_db_device: Option<&DevicePublicKeyRecord>,
+) -> Result<Ed25519VerifyingKey, ServerError> {
+    if submission.authority_seq == 0
+        || i64::try_from(submission.authority_seq).is_err()
+        || submission.signer_root_generation == 0
+        || i64::try_from(submission.signer_root_generation).is_err()
+        || submission.signer_roster_seq == 0
+        || i64::try_from(submission.signer_roster_seq).is_err()
+    {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "BlobFreshnessCommitment requires commitment_authority_seq, signer_root_generation, and signer_roster_seq >= 1 and within 64-bit signed integer range"
+                .to_owned(),
+        });
+    }
+
+    let role_allowed = |role: WorkspaceAuthorityRole| -> bool {
+        if require_admin_or_owner {
+            matches!(
+                role,
+                WorkspaceAuthorityRole::Owner | WorkspaceAuthorityRole::Admin
+            )
+        } else {
+            matches!(
+                role,
+                WorkspaceAuthorityRole::Owner
+                    | WorkspaceAuthorityRole::Admin
+                    | WorkspaceAuthorityRole::Editor
+            )
+        }
+    };
+
+    let role_err_msg = if require_admin_or_owner {
+        "only workspace owners or admins may sign manifest key-epoch blob commitments"
+    } else {
+        "blob commitment signer must hold a write-capable role (owner, admin, or editor); viewers cannot sign blob commitments"
+    };
+
+    let member = authority_stmt
+        .members
+        .iter()
+        .find(|m| m.user_id == submission.signer_user_id.as_str())
+        .ok_or_else(|| {
+            ServerError::Forbidden(
+                "blob commitment signer is not a member in the referenced workspace authority statement"
+                    .to_owned(),
+            )
+        })?;
+    if !role_allowed(member.role) {
+        return Err(ServerError::Forbidden(role_err_msg.to_owned()));
+    }
+
+    let latest_member = latest_authority_stmt
+        .members
+        .iter()
+        .find(|m| m.user_id == submission.signer_user_id.as_str())
+        .ok_or_else(|| {
+            ServerError::Forbidden(
+                "blob commitment signer is no longer a member in the latest workspace authority statement"
+                    .to_owned(),
+            )
+        })?;
+    if !role_allowed(latest_member.role) {
+        return Err(ServerError::Forbidden(role_err_msg.to_owned()));
+    }
+    if !ct_eq_slice_keys(&latest_member.member_root_pk, &member.member_root_pk) {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "blob commitment signer member_root_pk has been superseded in the latest workspace authority statement"
+                .to_owned(),
+        });
+    }
+
+    let signer_root = signer_root.ok_or_else(|| ServerError::BadRequest {
+        code: "BLOB_COMMITMENT_INVALID",
+        message: "blob commitment signer does not have an active registered root identity"
+            .to_owned(),
+    })?;
+    if submission.signer_root_generation != signer_root.root_generation {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: format!(
+                "commitment_signer_root_generation {} does not match signer's active root_generation {}",
+                submission.signer_root_generation, signer_root.root_generation
+            ),
+        });
+    }
+    if !ct_eq_slice_keys(&signer_root.root_signing_pk_ed25519, &member.member_root_pk) {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "blob commitment signer member_root_pk does not match signer's active registered root identity"
+                .to_owned(),
+        });
+    }
+
+    let db_dev = signer_db_device.ok_or(ServerError::DpopDeviceRevoked)?;
+    if db_dev.user_id != submission.signer_user_id || db_dev.status != DeviceKeyStatus::Active {
+        return Err(ServerError::DpopDeviceRevoked);
+    }
+    let Some(db_dpk) = db_dev.public_key_ed25519.as_ref() else {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "signer device lacks an enrolled Ed25519 signing key".to_owned(),
+        });
+    };
+
+    let roster_stmt = signer_roster_at_seq.ok_or_else(|| ServerError::BadRequest {
+        code: "BLOB_COMMITMENT_INVALID",
+        message: "referenced signer device roster statement not found".to_owned(),
+    })?;
+    if !ct_eq_slice_keys(&roster_stmt.root_pk, &member.member_root_pk) {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "signer device roster root_pk does not match member_root_pk pinned in workspace authority"
+                .to_owned(),
+        });
+    }
+    let entry = roster_stmt
+        .entries
+        .iter()
+        .find(|e| e.device_id == submission.signer_device_id.as_str())
+        .ok_or_else(|| ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "signer_device_id not present in referenced signer device roster".to_owned(),
+        })?;
+    if entry.status != RosterDeviceStatus::Active {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "signer_device_id is not active in referenced signer device roster".to_owned(),
+        });
+    }
+
+    let latest_roster = signer_latest_roster.ok_or_else(|| ServerError::BadRequest {
+        code: "BLOB_COMMITMENT_INVALID",
+        message: "signer latest device roster not found".to_owned(),
+    })?;
+    if !ct_eq_slice_keys(&latest_roster.root_pk, &member.member_root_pk) {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "signer latest device roster root_pk does not match workspace authority member_root_pk"
+                .to_owned(),
+        });
+    }
+    let latest_entry = latest_roster
+        .entries
+        .iter()
+        .find(|e| e.device_id == submission.signer_device_id.as_str())
+        .ok_or_else(|| ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "signer_device_id not present in signer's latest device roster".to_owned(),
+        })?;
+    if latest_entry.status != RosterDeviceStatus::Active {
+        return Err(ServerError::DpopDeviceRevoked);
+    }
+
+    if !ct_eq_32_keys(db_dpk, &entry.device_signing_pk)
+        || !ct_eq_32_keys(db_dpk, &latest_entry.device_signing_pk)
+    {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message: "signer_device_id Ed25519 key mismatch between DB and device roster"
+                .to_owned(),
+        });
+    }
+
+    entry
+        .device_verifying_key()
+        .map_err(|err| map_blob_commitment_crypto_err(&err))
+}
+
+/// Resolves the authorized signer's active `DPK_d` and verifies the canonical
+/// `BlobFreshnessCommitment` Ed25519 signature via strict `verify_strict`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_blob_commitment_cryptographic_binding(
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    key_version: u32,
+    blob_id: &BlobId,
+    prev_blob_sha256: [u8; 32],
+    submission: &BlobCommitmentSubmission,
+    require_admin_or_owner: bool,
+    authority_stmt: &WorkspaceAuthorityStatement,
+    latest_authority_stmt: &WorkspaceAuthorityStatement,
+    signer_root: Option<&AccountRootIdentityRecord>,
+    signer_roster_at_seq: Option<&DeviceRosterStatement>,
+    signer_latest_roster: Option<&DeviceRosterStatement>,
+    signer_db_device: Option<&DevicePublicKeyRecord>,
+) -> Result<(), ServerError> {
+    if submission.revision == 0 || i64::try_from(submission.revision).is_err() {
+        return Err(ServerError::BadRequest {
+            code: "BLOB_COMMITMENT_INVALID",
+            message:
+                "BlobFreshnessCommitment revision must be >= 1 and fit in 64-bit signed integer"
+                    .to_owned(),
+        });
+    }
+    submission
+        .signature_algorithm
+        .ensure_phase1_supported()
+        .map_err(|err| map_blob_commitment_crypto_err(&err))?;
+
+    let signer_vk = resolve_blob_commitment_signer_vk(
+        submission,
+        require_admin_or_owner,
+        authority_stmt,
+        latest_authority_stmt,
+        signer_root,
+        signer_roster_at_seq,
+        signer_latest_roster,
+        signer_db_device,
+    )?;
+
+    let signed = SignedBlobFreshnessCommitment {
+        format_version: BLOB_FRESHNESS_COMMITMENT_FORMAT_VERSION,
+        signature_algorithm: submission.signature_algorithm,
+        workspace_id: workspace_id.as_str().to_owned(),
+        resource_id: resource_id.as_str().to_owned(),
+        key_version,
+        revision: submission.revision,
+        blob_id: blob_id.as_str().to_owned(),
+        blob_sha256: submission.blob_sha256,
+        prev_blob_sha256,
+        authority_seq: submission.authority_seq,
+        signer_user_id: submission.signer_user_id.as_str().to_owned(),
+        signer_root_generation: submission.signer_root_generation,
+        signer_roster_seq: submission.signer_roster_seq,
+        signer_device_id: submission.signer_device_id.as_str().to_owned(),
+        signature: Ed25519Signature::from_bytes(submission.signature),
+        pq_signature: submission.pq_signature.clone(),
+    };
+
+    verify_blob_freshness_commitment(&signed, &signer_vk)
+        .map_err(|err| map_blob_commitment_crypto_err(&err))
 }
 
 /// Returns `true` if `reason` is one of the four canonical ADR-005 `wkek_stale_reason` constants.
@@ -1511,6 +2341,89 @@ mod tests {
             ),
             Err(ServerError::BadRequest {
                 code: "WRAP_ALGORITHM_DEVICE_MISMATCH",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn opaque_resource_commitment_state_and_legacy_emission_invariant() {
+        let now = Utc::now();
+        let legacy = OpaqueResourceRecord {
+            workspace_id: WorkspaceId::new("ws_leg").unwrap(),
+            resource_id: ResourceId::new("res_workspace_manifest").unwrap(),
+            current_blob_id: BlobId::new("blob_legacy_01").unwrap(),
+            current_key_version: 1,
+            classification_tags: vec![],
+            created_by: UserId::new("usr_owner").unwrap(),
+            created_at: now,
+            updated_at: now,
+            wkek_epoch_status: WkekEpochStatus::Active,
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
+            current_blob_sha256: None,
+            prev_blob_sha256: None,
+            current_revision: 1,
+            commitment_authority_seq: None,
+            commitment_signer_user_id: None,
+            commitment_signer_root_generation: None,
+            commitment_signer_roster_seq: None,
+            commitment_signer_device_id: None,
+            commitment_signature_algorithm: None,
+            commitment_signature: None,
+            commitment_pq_signature: None,
+        };
+        assert!(validate_opaque_resource_commitment_state(&legacy).is_ok());
+        assert!(!legacy.is_blob_committed());
+        // Pre-ADR-005 legacy row MUST emit (None, None), NEVER (None, Some(1))!
+        assert_eq!(legacy.capability_freshness_fields(), (None, None));
+        assert!(legacy.blob_commitment().unwrap().is_none());
+
+        // Partial commitment columns MUST fail validation.
+        let mut partial = legacy.clone();
+        partial.commitment_authority_seq = Some(1);
+        assert!(matches!(
+            validate_opaque_resource_commitment_state(&partial),
+            Err(ServerError::BadRequest {
+                code: "BLOB_COMMITMENT_INVALID",
+                ..
+            })
+        ));
+
+        // Fully committed row passes validation and projects both sha256 & revision.
+        let mut committed = legacy;
+        committed.current_blob_sha256 = Some([0xAB; 32]);
+        committed.prev_blob_sha256 = Some([0x00; 32]);
+        committed.current_revision = 7;
+        committed.commitment_authority_seq = Some(2);
+        committed.commitment_signer_user_id = Some(UserId::new("usr_owner").unwrap());
+        committed.commitment_signer_root_generation = Some(1);
+        committed.commitment_signer_roster_seq = Some(1);
+        committed.commitment_signer_device_id = Some(DeviceId::new("dev_owner_1").unwrap());
+        committed.commitment_signature_algorithm = Some(SigningAlgorithm::Ed25519);
+        committed.commitment_signature = Some([0xCD; ED25519_SIGNATURE_LEN]);
+        assert!(validate_opaque_resource_commitment_state(&committed).is_ok());
+        assert!(committed.is_blob_committed());
+        assert_eq!(
+            committed.capability_freshness_fields(),
+            (Some("ab".repeat(32)), Some(7))
+        );
+        assert_eq!(
+            committed
+                .blob_commitment()
+                .unwrap()
+                .unwrap()
+                .current_revision,
+            7
+        );
+
+        // Non-null pq_signature under ed25519 MUST fail.
+        let mut bad_pq = committed;
+        bad_pq.commitment_pq_signature = Some(vec![0x11; ML_DSA_65_SIGNATURE_LEN]);
+        assert!(matches!(
+            validate_opaque_resource_commitment_state(&bad_pq),
+            Err(ServerError::BadRequest {
+                code: "BLOB_COMMITMENT_INVALID",
                 ..
             })
         ));

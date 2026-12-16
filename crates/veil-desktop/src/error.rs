@@ -8,9 +8,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 use veil_cli::{
-    CliError, ERR_DEVICE_PAIRING_SAS_MISMATCH, ERR_DEVICE_ROSTER_EQUIVOCATION,
-    ERR_DEVICE_ROSTER_ROLLBACK, ERR_DEVICE_ROSTER_UNVERIFIED, ERR_IDENTITY_KEY_MISMATCH,
-    ERR_PQ_HYBRID_KEM_REQUIRED, ERR_SIGNED_AUTHORITY_REQUIRED, ERR_WKEK_COMMITMENT_INVALID,
+    CliError, ERR_BLOB_ROLLBACK_DETECTED, ERR_COMMITMENT_CONFLICT, ERR_DEVICE_PAIRING_SAS_MISMATCH,
+    ERR_DEVICE_ROSTER_EQUIVOCATION, ERR_DEVICE_ROSTER_ROLLBACK, ERR_DEVICE_ROSTER_UNVERIFIED,
+    ERR_IDENTITY_KEY_MISMATCH, ERR_MANIFEST_ROLLBACK_DETECTED, ERR_PQ_HYBRID_KEM_REQUIRED,
+    ERR_SIGNED_AUTHORITY_REQUIRED, ERR_WKEK_COMMITMENT_INVALID,
     ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED, ERR_WORKSPACE_AUTHORITY_INVALID,
     StaleRevokedSignerWarning, VerificationGateError,
 };
@@ -20,9 +21,9 @@ use veil_lok_worker::LokError;
 use veil_sandbox::SandboxError;
 use veil_storage::StorageError;
 
-/// Canonical ADR-005 Story 3 machine-readable error codes propagated verbatim in
+/// Canonical ADR-005 Story 3 & Story 4 machine-readable error codes propagated verbatim in
 /// [`IpcErrorDto::code`].
-const STORY3_SECURITY_ERROR_CODES: [&str; 10] = [
+const STORY3_SECURITY_ERROR_CODES: [&str; 12] = [
     ERR_WORKSPACE_AUTHORITY_INVALID,
     ERR_WKEK_COMMITMENT_INVALID,
     ERR_IDENTITY_KEY_MISMATCH,
@@ -33,6 +34,8 @@ const STORY3_SECURITY_ERROR_CODES: [&str; 10] = [
     ERR_PQ_HYBRID_KEM_REQUIRED,
     ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED,
     ERR_DEVICE_PAIRING_SAS_MISMATCH,
+    ERR_BLOB_ROLLBACK_DETECTED,
+    ERR_MANIFEST_ROLLBACK_DETECTED,
 ];
 
 /// Extracts a canonical ADR-005 Story 3 security error code prefix (`"{CODE}: {message}"`)
@@ -316,13 +319,16 @@ impl DesktopError {
         )
     }
 
-    /// Returns `true` if this error represents an optimistic concurrency storage conflict.
+    /// Returns `true` if this error represents an optimistic concurrency storage or commitment conflict.
     #[must_use]
-    pub const fn is_conflict(&self) -> bool {
-        matches!(
-            self,
-            Self::Conflict(_) | Self::Storage(StorageError::Conflict { .. })
-        )
+    pub fn is_conflict(&self) -> bool {
+        match self {
+            Self::Conflict(_) | Self::Storage(StorageError::Conflict { .. }) => true,
+            Self::Server {
+                status: 409, code, ..
+            } if code == ERR_COMMITMENT_CONFLICT => true,
+            _ => false,
+        }
     }
 
     /// Returns a stable machine-readable error code for IPC consumers.
@@ -508,5 +514,67 @@ mod tests {
         assert!(matches!(desktop_err, DesktopError::CapabilityDenied(_)));
         assert_eq!(desktop_err.ipc_code(), "capability_denied");
         assert!(!desktop_err.is_security_verification());
+    }
+
+    #[test]
+    fn story4_error_codes_round_trip_through_desktop_error_and_ipc_dto() {
+        use veil_cli::{
+            ERR_AUDIT_ANCHORING_UNAVAILABLE, ERR_BLOB_COMMITMENT_INVALID,
+            ERR_BLOB_COMMITMENT_REQUIRED,
+        };
+
+        for rollback_code in [ERR_BLOB_ROLLBACK_DETECTED, ERR_MANIFEST_ROLLBACK_DETECTED] {
+            let desktop_err =
+                DesktopError::from(CliError::security_code(rollback_code, "rollback detected"));
+            assert!(desktop_err.is_security_verification());
+            assert!(!desktop_err.is_conflict());
+            assert_eq!(desktop_err.ipc_code(), rollback_code);
+            let dto = desktop_err.to_ipc_dto();
+            assert_eq!(dto.code, rollback_code);
+            assert_eq!(dto.status, None);
+            assert_eq!(dto.message, "rollback detected");
+            let json = serde_json::to_value(&dto).expect("serialize rollback IpcErrorDto");
+            assert_eq!(json["code"], rollback_code);
+            assert!(json.get("status").is_none());
+        }
+
+        let conflict_err = DesktopError::from(CliError::Server {
+            status: 409,
+            code: ERR_COMMITMENT_CONFLICT.to_owned(),
+            message: "expected revision mismatch".to_owned(),
+            retry_after_seconds: None,
+        });
+        assert!(conflict_err.is_conflict());
+        assert!(!conflict_err.is_security_verification());
+        assert_eq!(conflict_err.ipc_code(), ERR_COMMITMENT_CONFLICT);
+        let conflict_dto = conflict_err.to_ipc_dto();
+        assert_eq!(conflict_dto.code, ERR_COMMITMENT_CONFLICT);
+        assert_eq!(conflict_dto.status, Some(409));
+        let conflict_json =
+            serde_json::to_value(&conflict_dto).expect("serialize conflict IpcErrorDto");
+        assert_eq!(conflict_json["code"], ERR_COMMITMENT_CONFLICT);
+        assert_eq!(conflict_json["status"], 409);
+
+        for (status, code) in [
+            (409u16, ERR_BLOB_COMMITMENT_REQUIRED),
+            (400u16, ERR_BLOB_COMMITMENT_INVALID),
+            (503u16, ERR_AUDIT_ANCHORING_UNAVAILABLE),
+        ] {
+            let err = DesktopError::from(CliError::Server {
+                status,
+                code: code.to_owned(),
+                message: "server policy error".to_owned(),
+                retry_after_seconds: None,
+            });
+            assert!(!err.is_conflict());
+            assert!(!err.is_security_verification());
+            assert_eq!(err.ipc_code(), code);
+            let dto = err.to_ipc_dto();
+            assert_eq!(dto.code, code);
+            assert_eq!(dto.status, Some(status));
+            let json = serde_json::to_value(&dto).expect("serialize server IpcErrorDto");
+            assert_eq!(json["code"], code);
+            assert_eq!(json["status"], status);
+        }
     }
 }
