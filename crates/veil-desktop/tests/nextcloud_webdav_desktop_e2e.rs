@@ -1224,7 +1224,21 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
     assert_eq!(parsed_wiki.display_title, "Architecture Overview");
     assert_eq!(parsed_wiki.toc.len(), 1);
 
-    let wiki_blob_after = dav.lock().blobs.get(&wiki_blob_path).unwrap().bytes.clone();
+    assert_ne!(
+        wiki_saved.opaque_blob_id, opened_wiki.document.opaque_blob_id,
+        "Story 4 Branch B save must commit a fresh immutable opaque blob ID"
+    );
+    let wiki_blob_after_path = format!(
+        "/remote.php/dav/files/{WEBDAV_USER}/Veil/{ws_id}/{}",
+        wiki_saved.opaque_blob_id
+    );
+    let wiki_blob_after = dav
+        .lock()
+        .blobs
+        .get(&wiki_blob_after_path)
+        .unwrap()
+        .bytes
+        .clone();
     assert_ne!(
         wiki_blob_after, wiki_blob_before,
         "saving wiki page must update encrypted ciphertext blob on mock WebDAV server"
@@ -1285,7 +1299,10 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
     assert!(!docx_save_std.rotated);
     assert!(docx_save_std.nonce_refreshed);
     assert_eq!(docx_save_std.document_version, 2);
-    assert_eq!(docx_save_std.opaque_blob_id, initial_docx_blob_id);
+    assert_ne!(
+        docx_save_std.opaque_blob_id, initial_docx_blob_id,
+        "Story 4 Branch B save must commit a fresh immutable opaque blob ID"
+    );
 
     // 4b. Key-rotating save (new opaque blob PUT + manifest update + DELETE old blob over WebDAV).
     let docx_sentinel_p0_updated = "BOARD_MEMO_ROTATED_EXECUTIVE_SUMMARY_3003";
@@ -1417,12 +1434,18 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
         .unwrap_err();
     assert!(
         std_conflict.is_conflict(),
-        "expected conflict error on 412, got: {std_conflict:?}"
+        "expected conflict error on remote ETag drift, got: {std_conflict:?}"
     );
     assert_eq!(std_conflict.ipc_code(), "storage_conflict");
-    assert!(
-        dav.lock().precondition_failures > pre_412_count,
-        "mock WebDAV server must have returned HTTP 412 Precondition Failed"
+    assert_eq!(
+        dav.lock().precondition_failures,
+        pre_412_count,
+        "Story 4 Branch B must fail closed on ETag drift without sending an in-place If-Match PUT"
+    );
+    assert_eq!(
+        dav.lock().blobs.get(&rotated_docx_path).unwrap().bytes,
+        remote_mutated_bytes,
+        "conflicting Branch B save must never clobber the remote blob"
     );
 
     // Key-rotating save ALSO fails closed with `storage_conflict` without clobbering remote blob.

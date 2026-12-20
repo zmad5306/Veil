@@ -153,6 +153,8 @@ struct MockDavState {
     etag_counter: u64,
     /// Number of upcoming `PUT` requests carrying `If-Match` to reject with `412 Precondition Failed`.
     fail_next_if_match_puts: usize,
+    /// Total number of `PUT` requests carrying `If-Match` observed (MUST be 0 under ADR-005 §3.5.2!).
+    if_match_put_count: usize,
 }
 
 impl MockDavState {
@@ -167,6 +169,7 @@ impl MockDavState {
             recorded: Vec::new(),
             etag_counter: 0,
             fail_next_if_match_puts: 0,
+            if_match_put_count: 0,
         }
     }
 
@@ -459,6 +462,7 @@ async fn handle_webdav_request(
                 return empty_response(StatusCode::PRECONDITION_FAILED);
             }
             if let Some(expected_if_match) = if_match_hdr.as_deref() {
+                st.if_match_put_count += 1;
                 if st.fail_next_if_match_puts > 0 {
                     st.fail_next_if_match_puts -= 1;
                     // Advance remote ETag so the retried GET observes a newer VersionToken.
@@ -553,6 +557,7 @@ struct WebDavE2eHarness {
     clock: Arc<TestClock>,
     http: Client,
     dav: MockDavServer,
+    fail_next_commitment_conflicts: Arc<std::sync::atomic::AtomicUsize>,
     work_dir: TempDir,
     _server_handle: tokio::task::JoinHandle<()>,
 }
@@ -593,7 +598,49 @@ impl WebDavE2eHarness {
         )
         .unwrap();
 
-        let router = build_router(state);
+        let fail_next_commitment_conflicts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conflict_counter = Arc::clone(&fail_next_commitment_conflicts);
+        let router = build_router(state).layer(axum::middleware::from_fn(
+            move |req: axum::http::Request<Body>, next: axum::middleware::Next| {
+                let counter = Arc::clone(&conflict_counter);
+                async move {
+                    if req.method() == axum::http::Method::POST
+                        && req.uri().path().ends_with("/commitment")
+                    {
+                        let mut cur = counter.load(std::sync::atomic::Ordering::SeqCst);
+                        let mut injected = false;
+                        while cur > 0 {
+                            match counter.compare_exchange(
+                                cur,
+                                cur - 1,
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::SeqCst,
+                            ) {
+                                Ok(_) => {
+                                    injected = true;
+                                    break;
+                                }
+                                Err(actual) => cur = actual,
+                            }
+                        }
+                        if injected {
+                            let body = serde_json::json!({
+                                "error": {
+                                    "code": "COMMITMENT_CONFLICT",
+                                    "message": "injected transient CAS conflict"
+                                }
+                            });
+                            let mut resp = Response::new(Body::from(body.to_string()));
+                            *resp.status_mut() = StatusCode::CONFLICT;
+                            resp.headers_mut()
+                                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                            return resp;
+                        }
+                    }
+                    next.run(req).await
+                }
+            },
+        ));
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
             .unwrap();
@@ -613,6 +660,7 @@ impl WebDavE2eHarness {
             clock,
             http: Client::new(),
             dav,
+            fail_next_commitment_conflicts,
             work_dir: tempfile::tempdir().unwrap(),
             _server_handle: server_handle,
         }
@@ -1487,10 +1535,17 @@ async fn cli_direct_nextcloud_webdav_handles_412_conflict_retry_and_persistent_f
     h.admin_assign_role(&mut admin, &ws_id, &alice.user_id, "owner")
         .await;
 
-    // 1. Single stale `412 Precondition Failed` on manifest `If-Match` PUT -> automatic retry succeeds!
-    h.dav.lock().fail_next_if_match_puts = 1;
+    // 1. Single transient `409 COMMITMENT_CONFLICT` on manifest CAS (`POST .../commitment`)
+    //    -> automatic retry cleans up staged blob, writes fresh `If-None-Match: *` blob, and succeeds
+    //    with ZERO `If-Match` PUTs (ADR-005 §3.5.2)!
+    h.fail_next_commitment_conflicts
+        .store(1, std::sync::atomic::Ordering::SeqCst);
     let doc1 = h.work_dir.path().join("retry_ok.txt");
-    fs::write(&doc1, b"document surviving single stale 412").unwrap();
+    fs::write(
+        &doc1,
+        b"document surviving single stale 409 commitment conflict",
+    )
+    .unwrap();
 
     h.advance_totp_window();
     let totp = h.generate_totp_code(&alice.totp_secret);
@@ -1519,15 +1574,26 @@ async fn cli_direct_nextcloud_webdav_handles_412_conflict_retry_and_persistent_f
         .unwrap();
     assert_eq!(enc1.json()["manifest_revision"], 2);
     assert_eq!(
-        h.dav.lock().fail_next_if_match_puts,
+        h.fail_next_commitment_conflicts
+            .load(std::sync::atomic::Ordering::SeqCst),
         0,
-        "injected 412 must have been triggered and retried"
+        "injected 409 COMMITMENT_CONFLICT must have been triggered and retried"
+    );
+    assert_eq!(
+        h.dav.lock().if_match_put_count,
+        0,
+        "manifest CAS must emit ZERO If-Match PUTs under ADR-005 §3.5.2"
     );
 
-    // 2. Persistent `412 Precondition Failed` exhausting all retries -> fails cleanly with Conflict.
-    h.dav.lock().fail_next_if_match_puts = 10;
-    let doc2 = h.work_dir.path().join("persistent_412.txt");
-    fs::write(&doc2, b"document hitting persistent 412").unwrap();
+    // 2. Persistent `409 COMMITMENT_CONFLICT` exhausting all retries -> fails cleanly with COMMITMENT_CONFLICT.
+    h.fail_next_commitment_conflicts
+        .store(10, std::sync::atomic::Ordering::SeqCst);
+    let doc2 = h.work_dir.path().join("persistent_409.txt");
+    fs::write(
+        &doc2,
+        b"document hitting persistent 409 commitment conflict",
+    )
+    .unwrap();
 
     h.advance_totp_window();
     let totp = h.generate_totp_code(&alice.totp_secret);
@@ -1555,8 +1621,20 @@ async fn cli_direct_nextcloud_webdav_handles_412_conflict_retry_and_persistent_f
         .await
         .unwrap_err();
     assert!(
-        matches!(err, CliError::Storage(StorageError::Conflict { .. })),
-        "expected StorageError::Conflict on persistent 412, got {err:?}"
+        matches!(
+            &err,
+            CliError::Server {
+                status: 409,
+                code,
+                ..
+            } if code == "COMMITMENT_CONFLICT"
+        ),
+        "expected HTTP 409 COMMITMENT_CONFLICT on persistent conflict, got {err:?}"
+    );
+    assert_eq!(
+        h.dav.lock().if_match_put_count,
+        0,
+        "persistent conflict retries must emit ZERO If-Match PUTs"
     );
 }
 

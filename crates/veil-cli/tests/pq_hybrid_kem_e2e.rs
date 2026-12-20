@@ -869,42 +869,6 @@ async fn mixed_fleet_legacy_v1_pq_v2_interop_and_one_step_rotate_wkek_upgrade() 
         .await
         .unwrap();
 
-    // Upload a pre-PQ historical document wrapped under WKEK(v1).
-    let staging = tempfile::tempdir().unwrap();
-    let pre_pq_file = staging.path().join("historical.txt");
-    fs::write(
-        &pre_pq_file,
-        b"Historical document created before PQ upgrade",
-    )
-    .unwrap();
-    h.advance_totp_window();
-    let mut up_in = ScriptedSecretInput::from_stdin_lines([
-        user_b.passphrase.clone(),
-        h.generate_totp_code(&user_b.totp_secret),
-    ]);
-    let pre_pq_res_id = h
-        .run_cli(
-            &user_b.config_dir,
-            &[
-                "upload",
-                "--workspace-id",
-                &ws_id,
-                "--input",
-                &pre_pq_file.display().to_string(),
-                "--virtual-path",
-                "/Archive/Historical.txt",
-                "--passphrase-stdin",
-                "--totp-stdin",
-            ],
-            &mut up_in,
-        )
-        .await
-        .unwrap()
-        .json()["resource_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
     // Confirm WKEK(v1) envelope for legacy device is classical `x25519-hkdf-sha256-*`.
     let core_ws_id = WorkspaceId::new(&ws_id).unwrap();
     let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap();
@@ -919,6 +883,44 @@ async fn mixed_fleet_legacy_v1_pq_v2_interop_and_one_step_rotate_wkek_upgrade() 
         "x25519-hkdf-sha256-aes-256-gcm"
     );
     assert!(v1_envs[0].kem_ciphertext.is_none());
+
+    // Round-1 [H-3]: `POST /v1/workspaces/{ws}/resources/{res}/commitment` unconditionally requires
+    // an active Ed25519 DPoP device proof, so a legacy v1 device without Ed25519 DPoP fails closed
+    // with `401 DPOP_PROOF_MISSING` when committing the workspace manifest.
+    let staging = tempfile::tempdir().unwrap();
+    let pre_pq_file = staging.path().join("historical.txt");
+    fs::write(
+        &pre_pq_file,
+        b"Historical document created before PQ upgrade",
+    )
+    .unwrap();
+    h.advance_totp_window();
+    let mut legacy_up_in = ScriptedSecretInput::from_stdin_lines([
+        user_b.passphrase.clone(),
+        h.generate_totp_code(&user_b.totp_secret),
+    ]);
+    let legacy_up_err = h
+        .run_cli(
+            &user_b.config_dir,
+            &[
+                "upload",
+                "--workspace-id",
+                &ws_id,
+                "--input",
+                &pre_pq_file.display().to_string(),
+                "--virtual-path",
+                "/Archive/LegacyBlocked.txt",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut legacy_up_in,
+        )
+        .await
+        .expect_err(
+            "H-3: v1 non-DPoP manifest commit must fail closed with 401 DPOP_PROOF_MISSING",
+        );
+    assert_eq!(legacy_up_err.http_status(), Some(401));
+    assert_eq!(legacy_up_err.server_code(), Some("DPOP_PROOF_MISSING"));
 
     // 2. User B enrolls a new v3 PQ hybrid+DPoP device (`dev_b_pq_v2`) in its own config_dir/session
     //    so legacy v1 `dev_b_classic_v1` keeps its own unbound mixed-fleet session!
@@ -1013,6 +1015,56 @@ async fn mixed_fleet_legacy_v1_pq_v2_interop_and_one_step_rotate_wkek_upgrade() 
         pq_v1_env.kem_ciphertext.as_deref().map(<[u8]>::len),
         Some(ML_KEM_768_CIPHERTEXT_LEN)
     );
+
+    // Mount workspace on `dev_b_pq_v2` and upload the historical pre-upgrade document under WKEK(v1)!
+    h.advance_totp_window();
+    let mut pq_mount_in = ScriptedSecretInput::from_stdin_lines([
+        pq_passphrase.to_owned(),
+        h.generate_totp_code(&user_b.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &pq_config_dir,
+            &[
+                "workspace",
+                "mount",
+                "--workspace-id",
+                &ws_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut pq_mount_in,
+        )
+        .await
+        .unwrap();
+
+    h.advance_totp_window();
+    let mut up_in = ScriptedSecretInput::from_stdin_lines([
+        pq_passphrase.to_owned(),
+        h.generate_totp_code(&user_b.totp_secret),
+    ]);
+    let pre_pq_res_id = h
+        .run_cli(
+            &pq_config_dir,
+            &[
+                "upload",
+                "--workspace-id",
+                &ws_id,
+                "--input",
+                &pre_pq_file.display().to_string(),
+                "--virtual-path",
+                "/Archive/Historical.txt",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut up_in,
+        )
+        .await
+        .unwrap()
+        .json()["resource_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     // 4. Revoke legacy classical device and run 1-step `workspace rotate-wkek --require-pq` from `dev_b_pq_v2`.
     h.advance_totp_window();

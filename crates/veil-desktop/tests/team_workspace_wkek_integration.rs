@@ -397,6 +397,7 @@ impl M5DesktopHarness {
                     keystore_memory_lock_policy: veil_crypto::MemoryLockPolicy::Required,
                     pinned_capability_key_fingerprint: None,
                     kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                    require_blob_commitments: false,
                 },
                 self.cli_clock(),
             )
@@ -1942,6 +1943,7 @@ async fn desktop_rotate_wkek_and_list_devices_paginate_over_100_devices_and_reje
                 keystore_memory_lock_policy: MemoryLockPolicy::Required,
                 pinned_capability_key_fingerprint: None,
                 kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                require_blob_commitments: false,
             },
             h.cli_clock(),
         )
@@ -2514,6 +2516,7 @@ async fn desktop_rotate_wkek_handles_409_strict_pq_roster_incomplete_and_5xx_sta
                 keystore_memory_lock_policy: MemoryLockPolicy::Required,
                 pinned_capability_key_fingerprint: None,
                 kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                require_blob_commitments: false,
             },
             h.cli_clock(),
         )

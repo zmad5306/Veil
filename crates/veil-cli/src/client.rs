@@ -36,8 +36,8 @@ use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId, is_workspace_manifest
 use veil_crypto::{
     CipherSuite, CryptoError, DeviceRosterEntry, DeviceRosterStatement, ED25519_PUBLIC_KEY_LEN,
     ED25519_SIGNATURE_LEN, Ed25519Signature, RosterDeviceStatus, RosterKemAlgorithm,
-    SharedSecretHandle, SigningAlgorithm, WkekEpochCommitment, WkekWrapPosture,
-    WorkspaceAuthorityMember, WorkspaceAuthorityRole, WorkspaceAuthorityStatement,
+    SharedSecretHandle, SignedBlobFreshnessCommitment, SigningAlgorithm, WkekEpochCommitment,
+    WkekWrapPosture, WorkspaceAuthorityMember, WorkspaceAuthorityRole, WorkspaceAuthorityStatement,
     X25519_PUBLIC_KEY_LEN, constant_time_eq_digest, hash_device_roster_statement,
     hash_wkek_epoch_commitment, hash_workspace_authority_statement,
 };
@@ -46,8 +46,8 @@ use zeroize::{Zeroize as _, ZeroizeOnDrop, Zeroizing};
 use crate::capability::{CapabilityAccessMode, CapabilityPublicKeyDto, SignedCapabilityClaimDto};
 use crate::commands::CliClock;
 use crate::error::{
-    CliError, ERR_DEVICE_ROSTER_UNVERIFIED, ERR_WKEK_COMMITMENT_INVALID,
-    ERR_WORKSPACE_AUTHORITY_INVALID,
+    CliError, ERR_BLOB_ROLLBACK_DETECTED, ERR_DEVICE_ROSTER_UNVERIFIED,
+    ERR_MANIFEST_ROLLBACK_DETECTED, ERR_WKEK_COMMITMENT_INVALID, ERR_WORKSPACE_AUTHORITY_INVALID,
 };
 use crate::keystore::UnlockedDeviceKeypair;
 use crate::secret::SecretText;
@@ -576,6 +576,39 @@ pub struct CreateResourceEnvelopesResponseDto {
     /// Optional signed [`WkekEpochCommitmentDto`] atomically recorded on manifest creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wkek_commitment: Option<WkekEpochCommitmentDto>,
+    /// Lowercase 64-hex SHA-256 of the committed ciphertext blob (`None` on legacy uncommitted rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_blob_sha256_hex: Option<String>,
+    /// Lowercase 64-hex SHA-256 of the previous ciphertext blob (`00..00` on create).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_blob_sha256_hex: Option<String>,
+    /// Committed monotonic resource revision (`>= 1`; `None` on legacy uncommitted rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_revision: Option<u64>,
+    /// Signature algorithm of the active `BlobFreshnessCommitment` (`"ed25519"` in Phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signature_algorithm: Option<String>,
+    /// `WorkspaceAuthorityStatement.authority_seq` referenced by the commitment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_authority_seq: Option<u64>,
+    /// User ID of the device that signed the `BlobFreshnessCommitment`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_user_id: Option<String>,
+    /// Account root generation of the signer at signing time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_root_generation: Option<u64>,
+    /// Device roster sequence of the signer at signing time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_roster_seq: Option<u64>,
+    /// Device ID of the signer at signing time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_device_id: Option<String>,
+    /// Standard Base64-encoded 64-byte Ed25519 signature over the `BlobFreshnessCommitment`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signature_b64: Option<String>,
+    /// Optional Phase-2 ML-DSA-65 signature over the `BlobFreshnessCommitment`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_pq_signature_b64: Option<String>,
 }
 
 /// Response returned by `POST /v1/keys/exchange/session`.
@@ -666,6 +699,39 @@ pub struct KeyEnvelopeAccessResponseDto {
     /// Signed [`WkekEpochCommitmentDto`] embedded by `veil-server` on workspace manifest reads.
     #[serde(default)]
     pub wkek_commitment: Option<WkekEpochCommitmentDto>,
+    /// Lowercase 64-hex SHA-256 of the committed ciphertext blob (`None` on legacy uncommitted rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_blob_sha256_hex: Option<String>,
+    /// Lowercase 64-hex SHA-256 of the previous ciphertext blob (`00..00` on rev 1 or legacy backfill).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_blob_sha256_hex: Option<String>,
+    /// Committed monotonic resource revision (`>= 1`; `None` on legacy uncommitted rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_revision: Option<u64>,
+    /// Signature algorithm of the active `BlobFreshnessCommitment` (`"ed25519"` in Phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signature_algorithm: Option<String>,
+    /// `WorkspaceAuthorityStatement.authority_seq` referenced by the commitment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_authority_seq: Option<u64>,
+    /// User ID of the device that signed the `BlobFreshnessCommitment`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_user_id: Option<String>,
+    /// Account root generation of the signer at signing time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_root_generation: Option<u64>,
+    /// Device roster sequence of the signer at signing time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_roster_seq: Option<u64>,
+    /// Device ID of the signer at signing time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_device_id: Option<String>,
+    /// Standard Base64-encoded 64-byte Ed25519 signature over the `BlobFreshnessCommitment`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signature_b64: Option<String>,
+    /// Optional Phase-2 ML-DSA-65 signature over the `BlobFreshnessCommitment`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_pq_signature_b64: Option<String>,
 }
 
 impl KeyEnvelopeAccessResponseDto {
@@ -682,6 +748,474 @@ impl KeyEnvelopeAccessResponseDto {
         is_workspace_manifest_resource_id(&self.resource_id)
             && !self.active_recipient_user_ids.is_empty()
     }
+
+    /// Returns `true` iff this response carries any `BlobFreshnessCommitment` wire fields.
+    #[must_use]
+    pub fn has_any_blob_commitment_field(&self) -> bool {
+        self.current_blob_sha256_hex.is_some()
+            || self.prev_blob_sha256_hex.is_some()
+            || self.current_revision.is_some()
+            || self.commitment_signature_algorithm.is_some()
+            || self.commitment_authority_seq.is_some()
+            || self.commitment_signer_user_id.is_some()
+            || self.commitment_signer_root_generation.is_some()
+            || self.commitment_signer_roster_seq.is_some()
+            || self.commitment_signer_device_id.is_some()
+            || self.commitment_signature_b64.is_some()
+            || self.commitment_pq_signature_b64.is_some()
+    }
+
+    /// Cross-checks that top-level blob freshness / commitment fields on this response are
+    /// structurally complete (all-or-none) and strictly match the server-signed
+    /// `capability_claim.claims.{current_blob_id, current_blob_sha256_hex, current_revision}`
+    /// (anti-MITM stripping, ADR-005 §3.5.1 & §3.5.3).
+    #[allow(clippy::too_many_lines)]
+    pub fn verify_capability_freshness_consistency(&self) -> Result<(), CliError> {
+        let rollback_code = if is_workspace_manifest_resource_id(&self.resource_id) {
+            ERR_MANIFEST_ROLLBACK_DETECTED
+        } else {
+            ERR_BLOB_ROLLBACK_DETECTED
+        };
+        let claims = &self.capability_claim.claims;
+
+        if self.workspace_id != claims.workspace_id {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "signed capability claim workspace_id `{}` does not match response workspace_id `{}`",
+                    claims.workspace_id, self.workspace_id
+                ),
+            ));
+        }
+        if self.resource_id != claims.resource_id {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "signed capability claim resource_id `{}` does not match response resource_id `{}`",
+                    claims.resource_id, self.resource_id
+                ),
+            ));
+        }
+        if self.current_key_version != claims.key_version {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "signed capability claim key_version {} does not match response current_key_version {}",
+                    claims.key_version, self.current_key_version
+                ),
+            ));
+        }
+
+        if let Some(ref claim_blob_id) = claims.current_blob_id
+            && claim_blob_id != &self.current_blob_id
+        {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "signed capability claim current_blob_id `{claim_blob_id}` does not match response current_blob_id `{}`",
+                    self.current_blob_id
+                ),
+            ));
+        }
+
+        let any_resp_comm = self.has_any_blob_commitment_field();
+        if !any_resp_comm {
+            if claims.current_blob_sha256_hex.is_some() || claims.current_revision.is_some() {
+                return Err(CliError::security_code(
+                    rollback_code,
+                    "response stripped blob commitment fields that are present in the signed capability claim",
+                ));
+            }
+            return Ok(());
+        }
+
+        // Committed response: require ALL 10 Phase-1 commitment fields to be present.
+        let (Some(resp_sha_hex), Some(resp_rev)) = (
+            self.current_blob_sha256_hex.as_deref(),
+            self.current_revision,
+        ) else {
+            return Err(CliError::security_code(
+                rollback_code,
+                "partial blob commitment fields on retrieve response (missing current_blob_sha256_hex or current_revision)",
+            ));
+        };
+        if self.prev_blob_sha256_hex.is_none()
+            || self.commitment_signature_algorithm.is_none()
+            || self.commitment_authority_seq.is_none()
+            || self.commitment_signer_user_id.is_none()
+            || self.commitment_signer_root_generation.is_none()
+            || self.commitment_signer_roster_seq.is_none()
+            || self.commitment_signer_device_id.is_none()
+            || self.commitment_signature_b64.is_none()
+        {
+            return Err(CliError::security_code(
+                rollback_code,
+                "incomplete BlobFreshnessCommitment wire fields on retrieve response",
+            ));
+        }
+        if resp_rev == 0 {
+            return Err(CliError::security_code(
+                rollback_code,
+                "committed retrieve response has invalid current_revision 0",
+            ));
+        }
+        if claims.current_blob_id.as_deref() != Some(self.current_blob_id.as_str()) {
+            return Err(CliError::security_code(
+                rollback_code,
+                "committed retrieve response missing matching signed capability_claim.current_blob_id",
+            ));
+        }
+        if claims.current_revision != Some(resp_rev) {
+            return Err(CliError::security_code(
+                rollback_code,
+                format!(
+                    "signed capability claim current_revision {:?} does not match response current_revision {resp_rev}",
+                    claims.current_revision
+                ),
+            ));
+        }
+        let Some(claim_sha_hex) = claims.current_blob_sha256_hex.as_deref() else {
+            return Err(CliError::security_code(
+                rollback_code,
+                "signed capability claim missing current_blob_sha256_hex for committed response",
+            ));
+        };
+        let resp_sha =
+            decode_sha256_hex_32(resp_sha_hex, rollback_code, "current_blob_sha256_hex")?;
+        let claim_sha = decode_sha256_hex_32(
+            claim_sha_hex,
+            rollback_code,
+            "capability_claim.current_blob_sha256_hex",
+        )?;
+        if !constant_time_eq_digest(&resp_sha, &claim_sha) {
+            return Err(CliError::security_code(
+                rollback_code,
+                "signed capability claim current_blob_sha256_hex does not match response current_blob_sha256_hex",
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+fn decode_sha256_hex_32(
+    raw: &str,
+    error_code: &'static str,
+    field: &str,
+) -> Result<[u8; 32], CliError> {
+    if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(CliError::security_code(
+            error_code,
+            format!("{field} must be 64-character lowercase hex"),
+        ));
+    }
+    let decoded = hex::decode(raw).map_err(|_| {
+        CliError::security_code(error_code, format!("{field} is not valid hexadecimal"))
+    })?;
+    decoded.try_into().map_err(|_| {
+        CliError::security_code(
+            error_code,
+            format!("{field} must decode to exactly 32 bytes"),
+        )
+    })
+}
+
+/// Signed `BlobFreshnessCommitment` wire input attached to create (`POST .../envelopes`) or
+/// rotate (`POST /v1/keys/rotate`) requests (ADR-005 §3.5.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobFreshnessCommitmentInputDto {
+    /// Lowercase 64-hex SHA-256 of the newly staged wire ciphertext.
+    pub blob_ciphertext_sha256_hex: String,
+    /// Optional expected current revision (`Some(old_rev)` on committed rotate; `None` on create or legacy backfill).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    /// Monotonic revision (`1` on create; `old_rev + 1` on normal rotate; `>= 1` on one-time legacy backfill).
+    pub revision: u64,
+    /// Signature algorithm (`"ed25519"` in Phase 1).
+    pub commitment_signature_algorithm: String,
+    /// Referenced `WorkspaceAuthorityStatement.authority_seq` (`>= 1`).
+    pub commitment_authority_seq: u64,
+    /// Signer's account root generation (`>= 1`).
+    pub commitment_signer_root_generation: u64,
+    /// Signer's device roster sequence (`>= 1`).
+    pub commitment_signer_roster_seq: u64,
+    /// Standard Base64-encoded 64-byte Ed25519 signature over canonical `BlobFreshnessCommitment` transcript.
+    pub commitment_signature_b64: String,
+    /// Optional Phase-2 ML-DSA-65 signature (`None` in Phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_pq_signature_b64: Option<String>,
+}
+
+impl BlobFreshnessCommitmentInputDto {
+    /// Converts a signed [`SignedBlobFreshnessCommitment`] into its wire DTO form.
+    #[must_use]
+    pub fn from_signed(
+        signed: &SignedBlobFreshnessCommitment,
+        expected_revision: Option<u64>,
+    ) -> Self {
+        Self {
+            blob_ciphertext_sha256_hex: hex::encode(signed.blob_sha256),
+            expected_revision,
+            revision: signed.revision,
+            commitment_signature_algorithm: signed.signature_algorithm.as_str().to_owned(),
+            commitment_authority_seq: signed.authority_seq,
+            commitment_signer_root_generation: signed.signer_root_generation,
+            commitment_signer_roster_seq: signed.signer_roster_seq,
+            commitment_signature_b64: BASE64_STANDARD.encode(signed.signature.as_bytes()),
+            commitment_pq_signature_b64: signed
+                .pq_signature
+                .as_deref()
+                .map(|pq| BASE64_STANDARD.encode(pq)),
+        }
+    }
+}
+
+/// Request payload for `POST /v1/workspaces/{workspace_id}/resources/{resource_id}/commitment`
+/// (ADR-005 §3.5.2 atomic same-key CAS, plus rolling-compat Option 1 unsigned legacy CAS).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitResourceBlobRequestDto {
+    /// Expected current `opaque_resources.current_blob_id` (`409 COMMITMENT_CONFLICT` on mismatch).
+    pub expected_blob_id: String,
+    /// Expected current `opaque_resources.current_key_version` (`409 COMMITMENT_CONFLICT` on mismatch).
+    pub expected_key_version: u32,
+    /// Expected current `current_blob_sha256` (`Some` on committed rows; `None` on one-time legacy backfill or unsigned legacy CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_blob_sha256_hex: Option<String>,
+    /// Expected current `current_revision` (`Some` on committed rows; `None` on one-time legacy backfill or unsigned legacy CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    /// Newly staged immutable blob identifier in blind storage (`WriteCondition::IfNotExists`).
+    pub new_blob_id: String,
+    /// Lowercase 64-hex SHA-256 of the newly staged ciphertext (`None` only on Option 1 legacy unsigned CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_blob_sha256_hex: Option<String>,
+    /// Target monotonic revision (`None` only on Option 1 legacy unsigned CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_revision: Option<u64>,
+    /// Signature algorithm (`"ed25519"` in Phase 1; `None` only on Option 1 legacy unsigned CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signature_algorithm: Option<String>,
+    /// Referenced `WorkspaceAuthorityStatement.authority_seq` (`None` only on Option 1 legacy unsigned CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_authority_seq: Option<u64>,
+    /// Signer's account root generation (`None` only on Option 1 legacy unsigned CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_root_generation: Option<u64>,
+    /// Signer's device roster sequence (`None` only on Option 1 legacy unsigned CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_roster_seq: Option<u64>,
+    /// Standard Base64-encoded 64-byte Ed25519 signature (`None` only on Option 1 legacy unsigned CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signature_b64: Option<String>,
+    /// Optional Phase-2 ML-DSA-65 signature (`None` in Phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_pq_signature_b64: Option<String>,
+}
+
+impl CommitResourceBlobRequestDto {
+    /// Builds a signed `POST .../commitment` request from a [`SignedBlobFreshnessCommitment`].
+    #[must_use]
+    pub fn signed(
+        expected_blob_id: impl Into<String>,
+        expected_key_version: u32,
+        expected_blob_sha256_hex: Option<String>,
+        expected_revision: Option<u64>,
+        signed: &SignedBlobFreshnessCommitment,
+    ) -> Self {
+        Self {
+            expected_blob_id: expected_blob_id.into(),
+            expected_key_version,
+            expected_blob_sha256_hex,
+            expected_revision,
+            new_blob_id: signed.blob_id.clone(),
+            new_blob_sha256_hex: Some(hex::encode(signed.blob_sha256)),
+            new_revision: Some(signed.revision),
+            commitment_signature_algorithm: Some(signed.signature_algorithm.as_str().to_owned()),
+            commitment_authority_seq: Some(signed.authority_seq),
+            commitment_signer_root_generation: Some(signed.signer_root_generation),
+            commitment_signer_roster_seq: Some(signed.signer_roster_seq),
+            commitment_signature_b64: Some(BASE64_STANDARD.encode(signed.signature.as_bytes())),
+            commitment_pq_signature_b64: signed
+                .pq_signature
+                .as_deref()
+                .map(|pq| BASE64_STANDARD.encode(pq)),
+        }
+    }
+
+    /// Builds a rolling-compatibility Option 1 unsigned legacy CAS request (only permitted on
+    /// pre-Story-3 unsigned workspaces with zero authority statements and uncommitted resources).
+    #[must_use]
+    pub fn legacy_unsigned_cas(
+        expected_blob_id: impl Into<String>,
+        expected_key_version: u32,
+        new_blob_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            expected_blob_id: expected_blob_id.into(),
+            expected_key_version,
+            expected_blob_sha256_hex: None,
+            expected_revision: None,
+            new_blob_id: new_blob_id.into(),
+            new_blob_sha256_hex: None,
+            new_revision: None,
+            commitment_signature_algorithm: None,
+            commitment_authority_seq: None,
+            commitment_signer_root_generation: None,
+            commitment_signer_roster_seq: None,
+            commitment_signature_b64: None,
+            commitment_pq_signature_b64: None,
+        }
+    }
+}
+
+/// Response returned by `POST /v1/workspaces/{workspace_id}/resources/{resource_id}/commitment`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitResourceBlobResponseDto {
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Opaque resource identifier.
+    pub resource_id: String,
+    /// Newly committed opaque blob identifier.
+    pub current_blob_id: String,
+    /// Unchanged resource key version.
+    pub current_key_version: u32,
+    /// Committed monotonic resource revision (`None` on legacy unsigned CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_revision: Option<u64>,
+    /// Lowercase 64-hex SHA-256 of the committed ciphertext (`None` on legacy unsigned CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_blob_sha256_hex: Option<String>,
+    /// Lowercase 64-hex SHA-256 of the previous ciphertext (`None` on legacy unsigned CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_blob_sha256_hex: Option<String>,
+    /// Signature algorithm of the commitment (`None` on legacy unsigned CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signature_algorithm: Option<String>,
+    /// Referenced `authority_seq` (`None` on legacy unsigned CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_authority_seq: Option<u64>,
+    /// Signer user ID (`None` on legacy unsigned CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_user_id: Option<String>,
+    /// Signer root generation (`None` on legacy unsigned CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_root_generation: Option<u64>,
+    /// Signer device roster sequence (`None` on legacy unsigned CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_roster_seq: Option<u64>,
+    /// Signer device ID (`None` on legacy unsigned CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_device_id: Option<String>,
+    /// Standard Base64-encoded 64-byte Ed25519 signature (`None` on legacy unsigned CAS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signature_b64: Option<String>,
+    /// Optional Phase-2 ML-DSA-65 signature (`None` in Phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_pq_signature_b64: Option<String>,
+    /// Server commit timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Wire DTO mirroring `veil-server::audit::AuditLogEntry` (1:1 JSON compatibility).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditLogEntryDto {
+    /// Monotonic audit log sequence number (`>= 1`).
+    pub seq: i64,
+    /// Unique event identifier.
+    pub event_id: Uuid,
+    /// Microsecond-truncated UTC timestamp when the event was logged.
+    pub occurred_at: DateTime<Utc>,
+    /// Actor user ID (or system sentinel).
+    pub actor_user_id: String,
+    /// Optional actor device ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_device_id: Option<String>,
+    /// Optional workspace ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Optional resource ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    /// Audited action name.
+    pub action: String,
+    /// Policy/handler decision (`"allow"` / `"deny"`).
+    pub decision: String,
+    /// Stable reason code.
+    pub reason_code: String,
+    /// Structured metadata JSON object hashed via canonical JSON.
+    pub metadata_json: serde_json::Value,
+    /// SHA-256 hash of the previous audit entry (`[0u8; 32]` at genesis `seq == 1`).
+    pub prev_hash: [u8; 32],
+    /// SHA-256 hash of this audit entry.
+    pub entry_hash: [u8; 32],
+}
+
+/// Wire DTO mirroring `veil-server::audit_checkpoint::AuditCheckpointDto`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditCheckpointDto {
+    /// Canonical transcript format version (`1`).
+    pub format_version: u16,
+    /// Signature algorithm (`"ed25519"` in Phase 1).
+    pub signature_algorithm: String,
+    /// Monotonic checkpoint identifier (`>= 1`).
+    pub checkpoint_id: u64,
+    /// Audit log head sequence covered by this checkpoint (`>= 1`).
+    pub head_seq: i64,
+    /// Lowercase 64-hex SHA-256 `entry_hash` at `head_seq`.
+    pub head_entry_hash_hex: String,
+    /// Lowercase 64-hex SHA-256 `checkpoint_hash` of checkpoint `checkpoint_id - 1` (`00..00` for `1`).
+    pub prev_checkpoint_hash_hex: String,
+    /// Lowercase 64-hex SHA-256 `checkpoint_hash` of this checkpoint.
+    pub checkpoint_hash_hex: String,
+    /// Microsecond-truncated UTC capture timestamp.
+    pub captured_at: DateTime<Utc>,
+    /// Exact `captured_at` timestamp in microseconds since Unix epoch.
+    pub captured_at_micros: i64,
+    /// Audit checkpoint signer key identifier.
+    pub signer_key_id: String,
+    /// Standard Base64-encoded 64-byte Ed25519 signature over canonical checkpoint transcript.
+    pub signature_b64: String,
+    /// Optional Phase-2 ML-DSA-65 signature (`None` in Phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature_b64: Option<String>,
+    /// Optional external WORM anchor URI once anchored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_anchor_uri: Option<String>,
+    /// Optional external anchor receipt/ETag once anchored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_anchor_receipt: Option<String>,
+}
+
+/// Wire DTO returned by `GET /v1/admin/audit-log/checkpoint` (single `REPEATABLE READ` snapshot).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditCheckpointSnapshotResponseDto {
+    /// Standard Base64-encoded 32-byte Ed25519 verifying key for audit checkpoints.
+    pub checkpoint_verifying_key_b64: String,
+    /// Active audit checkpoint signer key identifier.
+    pub signer_key_id: String,
+    /// Current `MAX(seq)` of `audit_log` inside the snapshot (`0` if empty).
+    pub head_seq: i64,
+    /// Latest captured checkpoint in the snapshot, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_checkpoint: Option<AuditCheckpointDto>,
+    /// Requested anchor checkpoint (`anchor_checkpoint_id`), if found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_checkpoint: Option<AuditCheckpointDto>,
+    /// Lowercase 64-hex `audit_log.entry_hash` at `anchor_checkpoint.head_seq` (or `since_seq`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_head_entry_hash_hex: Option<String>,
+    /// Contiguous sequence of checkpoints from `since_checkpoint_id` through `latest_checkpoint`.
+    #[serde(default)]
+    pub checkpoints: Vec<AuditCheckpointDto>,
+    /// Contiguous segment of audit log entries strictly after `since_seq` through `head_seq`.
+    #[serde(default)]
+    pub chain_entries_segment: Vec<AuditLogEntryDto>,
+    /// Whether additional audit log entries exist beyond this page.
+    #[serde(default)]
+    pub has_more_entries: bool,
+    /// Whether additional audit checkpoints exist beyond this page.
+    #[serde(default)]
+    pub has_more_checkpoints: bool,
 }
 
 /// Response returned by `POST /v1/keys/rotate`.
@@ -713,6 +1247,39 @@ pub struct KeyRotateResponseDto {
     /// Optional signed [`WkekEpochCommitmentDto`] atomically recorded on manifest rotation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wkek_commitment: Option<WkekEpochCommitmentDto>,
+    /// Lowercase 64-hex SHA-256 of the committed ciphertext blob (`None` on legacy uncommitted rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_blob_sha256_hex: Option<String>,
+    /// Lowercase 64-hex SHA-256 of the previous ciphertext blob (`00..00` on legacy backfill).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_blob_sha256_hex: Option<String>,
+    /// Committed monotonic resource revision (`>= 1`; `None` on legacy uncommitted rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_revision: Option<u64>,
+    /// Signature algorithm of the active `BlobFreshnessCommitment` (`"ed25519"` in Phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signature_algorithm: Option<String>,
+    /// `WorkspaceAuthorityStatement.authority_seq` referenced by the commitment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_authority_seq: Option<u64>,
+    /// User ID of the device that signed the `BlobFreshnessCommitment`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_user_id: Option<String>,
+    /// Account root generation of the signer at signing time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_root_generation: Option<u64>,
+    /// Device roster sequence of the signer at signing time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_roster_seq: Option<u64>,
+    /// Device ID of the signer at signing time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signer_device_id: Option<String>,
+    /// Standard Base64-encoded 64-byte Ed25519 signature over the `BlobFreshnessCommitment`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_signature_b64: Option<String>,
+    /// Optional Phase-2 ML-DSA-65 signature over the `BlobFreshnessCommitment`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_pq_signature_b64: Option<String>,
 }
 
 /// Workspace RBAC role assignment item returned by `GET /v1/policies/{workspace_id}/roles`.
@@ -1927,6 +2494,22 @@ struct CreateResourceEnvelopesPayload<'a> {
     workspace_wrapped_dek: Option<&'a WorkspaceWrappedDekInputDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wkek_commitment: Option<&'a WkekEpochCommitmentInputDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blob_ciphertext_sha256_hex: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commitment_signature_algorithm: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commitment_authority_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commitment_signer_root_generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commitment_signer_roster_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commitment_signature_b64: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commitment_pq_signature_b64: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -1965,6 +2548,24 @@ struct KeyRotatePayload<'a> {
     require_pq: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     wkek_commitment: Option<&'a WkekEpochCommitmentInputDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_blob_ciphertext_sha256_hex: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commitment_signature_algorithm: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commitment_authority_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commitment_signer_root_generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commitment_signer_roster_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commitment_signature_b64: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commitment_pq_signature_b64: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -2795,6 +3396,39 @@ impl VeilApiClient {
         envelopes: &[WrappedEnvelopeInputDto],
         wkek_commitment: Option<&WkekEpochCommitmentInputDto>,
     ) -> Result<CreateResourceEnvelopesResponseDto, CliError> {
+        self.create_resource_envelopes_with_blob_commitment(
+            access_token,
+            step_up_token,
+            workspace_id,
+            resource_id,
+            current_blob_id,
+            key_version,
+            classification_tags,
+            device_id,
+            envelopes,
+            wkek_commitment,
+            None,
+        )
+        .await
+    }
+
+    /// Publishes an opaque resource and initial per-device wrapped key envelopes with optional
+    /// inline [`WkekEpochCommitmentInputDto`] and [`BlobFreshnessCommitmentInputDto`] (ADR-005 §3.5.1).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_resource_envelopes_with_blob_commitment(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        current_blob_id: &str,
+        key_version: u32,
+        classification_tags: &[String],
+        device_id: &DeviceId,
+        envelopes: &[WrappedEnvelopeInputDto],
+        wkek_commitment: Option<&WkekEpochCommitmentInputDto>,
+        blob_commitment: Option<&BlobFreshnessCommitmentInputDto>,
+    ) -> Result<CreateResourceEnvelopesResponseDto, CliError> {
         let path = format!(
             "/v1/workspaces/{}/resources/{}/envelopes",
             workspace_id.as_str(),
@@ -2808,6 +3442,18 @@ impl VeilApiClient {
             envelopes,
             workspace_wrapped_dek: None,
             wkek_commitment,
+            blob_ciphertext_sha256_hex: blob_commitment
+                .map(|c| c.blob_ciphertext_sha256_hex.as_str()),
+            revision: blob_commitment.map(|c| c.revision),
+            commitment_signature_algorithm: blob_commitment
+                .map(|c| c.commitment_signature_algorithm.as_str()),
+            commitment_authority_seq: blob_commitment.map(|c| c.commitment_authority_seq),
+            commitment_signer_root_generation: blob_commitment
+                .map(|c| c.commitment_signer_root_generation),
+            commitment_signer_roster_seq: blob_commitment.map(|c| c.commitment_signer_roster_seq),
+            commitment_signature_b64: blob_commitment.map(|c| c.commitment_signature_b64.as_str()),
+            commitment_pq_signature_b64: blob_commitment
+                .and_then(|c| c.commitment_pq_signature_b64.as_deref()),
         };
         let resp = self
             .send_json(
@@ -2836,6 +3482,38 @@ impl VeilApiClient {
         device_id: &DeviceId,
         workspace_wrapped_dek: &WorkspaceWrappedDekInputDto,
     ) -> Result<CreateResourceEnvelopesResponseDto, CliError> {
+        self.create_workspace_wrapped_resource_with_blob_commitment(
+            access_token,
+            step_up_token,
+            workspace_id,
+            resource_id,
+            current_blob_id,
+            key_version,
+            classification_tags,
+            device_id,
+            workspace_wrapped_dek,
+            None,
+        )
+        .await
+    }
+
+    /// Publishes an opaque team-pool resource with a single `O(1)` `WKEK -> DEK` wrapped key and
+    /// optional inline [`BlobFreshnessCommitmentInputDto`] via
+    /// `POST /v1/workspaces/{workspace_id}/resources/{resource_id}/envelopes`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_workspace_wrapped_resource_with_blob_commitment(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        current_blob_id: &str,
+        key_version: u32,
+        classification_tags: &[String],
+        device_id: &DeviceId,
+        workspace_wrapped_dek: &WorkspaceWrappedDekInputDto,
+        blob_commitment: Option<&BlobFreshnessCommitmentInputDto>,
+    ) -> Result<CreateResourceEnvelopesResponseDto, CliError> {
         let path = format!(
             "/v1/workspaces/{}/resources/{}/envelopes",
             workspace_id.as_str(),
@@ -2849,6 +3527,18 @@ impl VeilApiClient {
             envelopes: &[],
             workspace_wrapped_dek: Some(workspace_wrapped_dek),
             wkek_commitment: None,
+            blob_ciphertext_sha256_hex: blob_commitment
+                .map(|c| c.blob_ciphertext_sha256_hex.as_str()),
+            revision: blob_commitment.map(|c| c.revision),
+            commitment_signature_algorithm: blob_commitment
+                .map(|c| c.commitment_signature_algorithm.as_str()),
+            commitment_authority_seq: blob_commitment.map(|c| c.commitment_authority_seq),
+            commitment_signer_root_generation: blob_commitment
+                .map(|c| c.commitment_signer_root_generation),
+            commitment_signer_roster_seq: blob_commitment.map(|c| c.commitment_signer_roster_seq),
+            commitment_signature_b64: blob_commitment.map(|c| c.commitment_signature_b64.as_str()),
+            commitment_pq_signature_b64: blob_commitment
+                .and_then(|c| c.commitment_pq_signature_b64.as_deref()),
         };
         let resp = self
             .send_json(
@@ -3034,6 +3724,42 @@ impl VeilApiClient {
         require_pq: bool,
         wkek_commitment: Option<&WkekEpochCommitmentInputDto>,
     ) -> Result<KeyRotateResponseDto, CliError> {
+        self.rotate_keys_checked_with_blob_commitment(
+            access_token,
+            step_up_token,
+            workspace_id,
+            resource_id,
+            new_blob_id,
+            new_key_version,
+            expected_current_key_version,
+            device_id,
+            envelopes,
+            require_pq,
+            wkek_commitment,
+            None,
+        )
+        .await
+    }
+
+    /// Publishes rotated per-device wrapped key envelopes with optional inline
+    /// [`WkekEpochCommitmentInputDto`] and [`BlobFreshnessCommitmentInputDto`] via
+    /// `POST /v1/keys/rotate`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rotate_keys_checked_with_blob_commitment(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: &str,
+        new_key_version: u32,
+        expected_current_key_version: Option<u32>,
+        device_id: &DeviceId,
+        envelopes: &[WrappedEnvelopeInputDto],
+        require_pq: bool,
+        wkek_commitment: Option<&WkekEpochCommitmentInputDto>,
+        blob_commitment: Option<&BlobFreshnessCommitmentInputDto>,
+    ) -> Result<KeyRotateResponseDto, CliError> {
         let payload = KeyRotatePayload {
             workspace_id: workspace_id.as_str(),
             resource_id: resource_id.as_str(),
@@ -3045,6 +3771,19 @@ impl VeilApiClient {
             workspace_wrapped_dek: None,
             require_pq,
             wkek_commitment,
+            new_blob_ciphertext_sha256_hex: blob_commitment
+                .map(|c| c.blob_ciphertext_sha256_hex.as_str()),
+            expected_revision: blob_commitment.and_then(|c| c.expected_revision),
+            new_revision: blob_commitment.map(|c| c.revision),
+            commitment_signature_algorithm: blob_commitment
+                .map(|c| c.commitment_signature_algorithm.as_str()),
+            commitment_authority_seq: blob_commitment.map(|c| c.commitment_authority_seq),
+            commitment_signer_root_generation: blob_commitment
+                .map(|c| c.commitment_signer_root_generation),
+            commitment_signer_roster_seq: blob_commitment.map(|c| c.commitment_signer_roster_seq),
+            commitment_signature_b64: blob_commitment.map(|c| c.commitment_signature_b64.as_str()),
+            commitment_pq_signature_b64: blob_commitment
+                .and_then(|c| c.commitment_pq_signature_b64.as_deref()),
         };
         let resp = self
             .send_json(
@@ -3073,6 +3812,37 @@ impl VeilApiClient {
         device_id: &DeviceId,
         workspace_wrapped_dek: &WorkspaceWrappedDekInputDto,
     ) -> Result<KeyRotateResponseDto, CliError> {
+        self.rotate_workspace_wrapped_dek_with_blob_commitment(
+            access_token,
+            step_up_token,
+            workspace_id,
+            resource_id,
+            new_blob_id,
+            new_key_version,
+            expected_current_key_version,
+            device_id,
+            workspace_wrapped_dek,
+            None,
+        )
+        .await
+    }
+
+    /// Publishes a rotated `O(1)` team-pool `WKEK -> DEK` wrapped key with an optional inline
+    /// [`BlobFreshnessCommitmentInputDto`] via `POST /v1/keys/rotate`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rotate_workspace_wrapped_dek_with_blob_commitment(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: &str,
+        new_key_version: u32,
+        expected_current_key_version: Option<u32>,
+        device_id: &DeviceId,
+        workspace_wrapped_dek: &WorkspaceWrappedDekInputDto,
+        blob_commitment: Option<&BlobFreshnessCommitmentInputDto>,
+    ) -> Result<KeyRotateResponseDto, CliError> {
         let payload = KeyRotatePayload {
             workspace_id: workspace_id.as_str(),
             resource_id: resource_id.as_str(),
@@ -3084,6 +3854,19 @@ impl VeilApiClient {
             workspace_wrapped_dek: Some(workspace_wrapped_dek),
             require_pq: false,
             wkek_commitment: None,
+            new_blob_ciphertext_sha256_hex: blob_commitment
+                .map(|c| c.blob_ciphertext_sha256_hex.as_str()),
+            expected_revision: blob_commitment.and_then(|c| c.expected_revision),
+            new_revision: blob_commitment.map(|c| c.revision),
+            commitment_signature_algorithm: blob_commitment
+                .map(|c| c.commitment_signature_algorithm.as_str()),
+            commitment_authority_seq: blob_commitment.map(|c| c.commitment_authority_seq),
+            commitment_signer_root_generation: blob_commitment
+                .map(|c| c.commitment_signer_root_generation),
+            commitment_signer_roster_seq: blob_commitment.map(|c| c.commitment_signer_roster_seq),
+            commitment_signature_b64: blob_commitment.map(|c| c.commitment_signature_b64.as_str()),
+            commitment_pq_signature_b64: blob_commitment
+                .and_then(|c| c.commitment_pq_signature_b64.as_deref()),
         };
         let resp = self
             .send_json(
@@ -3092,6 +3875,100 @@ impl VeilApiClient {
                 Some(access_token),
                 step_up_token,
                 &payload,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Atomically commits a newly staged blind-storage blob pointer (and signed
+    /// `BlobFreshnessCommitment` on signed workspaces) via
+    /// `POST /v1/workspaces/{workspace_id}/resources/{resource_id}/commitment` (ADR-005 §3.5.2).
+    pub async fn commit_resource_blob(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        request: &CommitResourceBlobRequestDto,
+    ) -> Result<CommitResourceBlobResponseDto, CliError> {
+        let path = format!(
+            "/v1/workspaces/{}/resources/{}/commitment",
+            workspace_id.as_str(),
+            resource_id.as_str()
+        );
+        let resp = self
+            .send_json(
+                Method::POST,
+                &path,
+                Some(access_token),
+                step_up_token,
+                request,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Fetches a single `REPEATABLE READ` snapshot of server audit-log checkpoints and the
+    /// Fetches a single `REPEATABLE READ` page of audit checkpoint state and verified
+    /// audit hash-chain segment via `GET /v1/admin/audit-log/checkpoint` (ADR-005 §3.5.4).
+    pub async fn get_admin_audit_checkpoint(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        since_seq: Option<i64>,
+        anchor_checkpoint_id: Option<u64>,
+        since_checkpoint_id: Option<u64>,
+    ) -> Result<AuditCheckpointSnapshotResponseDto, CliError> {
+        self.get_admin_audit_checkpoint_page(
+            access_token,
+            step_up_token,
+            since_seq,
+            anchor_checkpoint_id,
+            since_checkpoint_id,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Fetches a bounded page of audit checkpoint state and verified audit hash-chain segment
+    /// via `GET /v1/admin/audit-log/checkpoint` with explicit `limit` / `checkpoints_limit`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_admin_audit_checkpoint_page(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        since_seq: Option<i64>,
+        anchor_checkpoint_id: Option<u64>,
+        since_checkpoint_id: Option<u64>,
+        limit: Option<u32>,
+        checkpoints_limit: Option<u32>,
+    ) -> Result<AuditCheckpointSnapshotResponseDto, CliError> {
+        let mut query_pairs: Vec<(&str, String)> = Vec::new();
+        if let Some(seq) = since_seq {
+            query_pairs.push(("since_seq", seq.to_string()));
+        }
+        if let Some(anchor_id) = anchor_checkpoint_id {
+            query_pairs.push(("anchor_checkpoint_id", anchor_id.to_string()));
+        }
+        if let Some(since_id) = since_checkpoint_id {
+            query_pairs.push(("since_checkpoint_id", since_id.to_string()));
+        }
+        if let Some(entries_lim) = limit {
+            query_pairs.push(("limit", entries_lim.to_string()));
+        }
+        if let Some(cp_lim) = checkpoints_limit {
+            query_pairs.push(("checkpoints_limit", cp_lim.to_string()));
+        }
+        let resp = self
+            .send_request(
+                Method::GET,
+                "/v1/admin/audit-log/checkpoint",
+                &query_pairs,
+                Some(access_token),
+                step_up_token,
+                true,
+                None,
             )
             .await?;
         parse_json_response(resp).await

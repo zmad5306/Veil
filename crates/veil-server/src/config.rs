@@ -109,6 +109,27 @@ pub const MIN_DPOP_MAX_SKEW_SECS: i64 = 15;
 /// Maximum allowed `VEIL_DPOP_MAX_SKEW_SECS` value after clamping (ADR-005 §3.3.2).
 pub const MAX_DPOP_MAX_SKEW_SECS: i64 = 300;
 
+/// Default key identifier for signed audit-log checkpoints (`VEIL_AUDIT_CHECKPOINT_KEY_ID`).
+pub const DEFAULT_AUDIT_CHECKPOINT_KEY_ID: &str = "audit-ckpt-v1";
+
+/// Default audit event interval before capturing a new signed checkpoint (`VEIL_AUDIT_CHECKPOINT_INTERVAL_EVENTS`).
+pub const DEFAULT_AUDIT_CHECKPOINT_INTERVAL_EVENTS: u64 = 100;
+
+/// Default time interval in seconds before capturing a new signed checkpoint (`VEIL_AUDIT_CHECKPOINT_INTERVAL_SECS`).
+pub const DEFAULT_AUDIT_CHECKPOINT_INTERVAL_SECS: u64 = 300;
+
+/// Default fail-closed grace window in seconds for unanchored external audit checkpoints (`VEIL_AUDIT_CHECKPOINT_GRACE_SECS`).
+pub const DEFAULT_AUDIT_CHECKPOINT_GRACE_SECS: u64 = 60;
+
+/// Default S3 Object Lock WORM retention period in days (`VEIL_AUDIT_CHECKPOINT_S3_RETENTION_DAYS`).
+pub const DEFAULT_AUDIT_CHECKPOINT_S3_RETENTION_DAYS: u32 = 365;
+
+/// Maximum allowed S3 Object Lock retention period in days (~100 years) to prevent timestamp overflow.
+const MAX_AUDIT_CHECKPOINT_S3_RETENTION_DAYS: u32 = 36_500;
+
+/// Maximum allowed byte length for `VEIL_AUDIT_CHECKPOINT_KEY_ID`.
+const MAX_AUDIT_CHECKPOINT_KEY_ID_LEN: usize = 128;
+
 /// OWASP-aligned memory-hard Argon2id parameters for password hashing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Argon2Config {
@@ -195,6 +216,99 @@ impl fmt::Debug for TlsConfig {
     }
 }
 
+/// S3 Object Lock WORM retention mode for external audit checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum S3ObjectLockMode {
+    /// Strict compliance-mode WORM lock (cannot be overwritten or deleted even by root).
+    Compliance,
+    /// Governance-mode WORM lock.
+    Governance,
+}
+
+impl S3ObjectLockMode {
+    /// Returns the canonical AWS `x-amz-object-lock-mode` header value.
+    #[must_use]
+    pub const fn as_header_value(self) -> &'static str {
+        match self {
+            Self::Compliance => "COMPLIANCE",
+            Self::Governance => "GOVERNANCE",
+        }
+    }
+}
+
+/// Configuration for the S3 Object Lock WORM external audit checkpoint sink.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuditCheckpointS3Config {
+    /// S3-compatible endpoint URL (`https://`, or `http://` strictly on loopback).
+    pub endpoint: String,
+    /// S3 bucket configured with Object Lock enabled.
+    pub bucket: String,
+    /// AWS `SigV4` signing region (e.g. `us-east-1`).
+    pub region: String,
+    /// S3 access key identifier (redacted in `Debug`).
+    pub access_key_id: SecretString,
+    /// S3 secret access key (redacted in `Debug`).
+    pub secret_access_key: SecretString,
+    /// S3 Object Lock retention mode (`COMPLIANCE` or `GOVERNANCE`).
+    pub object_lock_mode: S3ObjectLockMode,
+    /// Retention period in days (`1..=36500`).
+    pub retention_days: u32,
+    /// Optional explicit S3 addressing style override (`Some(true)` = path-style,
+    /// `Some(false)` = virtual-hosted style, `None` = auto virtual-hosted for `*.amazonaws.com`,
+    /// path-style otherwise).
+    pub force_path_style: Option<bool>,
+}
+
+impl fmt::Debug for AuditCheckpointS3Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditCheckpointS3Config")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &self.secret_access_key)
+            .field("object_lock_mode", &self.object_lock_mode)
+            .field("retention_days", &self.retention_days)
+            .field("force_path_style", &self.force_path_style)
+            .finish()
+    }
+}
+
+/// Strips any userinfo, query string, and fragment from a URL string so credentials embedded
+/// in query parameters can never leak into `Debug`, logs, or persisted `external_anchor_uri`.
+#[must_use]
+pub fn sanitize_url_without_query_or_fragment(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => "<invalid-url>".to_owned(),
+    }
+}
+
+/// Configuration for the transparency witness webhook external audit checkpoint sink.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuditCheckpointWitnessConfig {
+    /// Witness webhook endpoint URL (`https://`, or `http://` strictly on loopback).
+    pub url: String,
+    /// Optional Bearer authorization token (redacted in `Debug`).
+    pub bearer_token: Option<SecretString>,
+}
+
+impl fmt::Debug for AuditCheckpointWitnessConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sanitized_url = sanitize_url_without_query_or_fragment(&self.url);
+        f.debug_struct("AuditCheckpointWitnessConfig")
+            .field("url", &sanitized_url)
+            .field("bearer_token", &self.bearer_token)
+            .finish()
+    }
+}
+
 /// Runtime configuration for `veil-server`.
 #[derive(Clone, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
@@ -261,6 +375,11 @@ pub struct ServerConfig {
     /// signed `WkekEpochCommitment` records on workspace manifest create/rotate and team-pool
     /// writes (`409 WKEK_COMMITMENT_REQUIRED`), and rejects non-Ed25519 device enrollments.
     pub require_signed_rosters: bool,
+    /// When `true` (`VEIL_REQUIRE_BLOB_COMMITMENTS`, default `false`), fails closed with
+    /// HTTP `409 BLOB_COMMITMENT_REQUIRED` when a signed `BlobFreshnessCommitment` is omitted
+    /// on resource create (`POST .../envelopes`) or key rotation (`POST /v1/keys/rotate`), or
+    /// when attempting to retrieve key envelopes for an uncommitted pre-ADR-005 legacy row.
+    pub require_blob_commitments: bool,
     /// Memory-hard `Argon2id` parameters for password hashing.
     pub argon2: Argon2Config,
     /// Maximum concurrent `Argon2id` hash/verify operations (`VEIL_ARGON2_MAX_CONCURRENCY`).
@@ -293,6 +412,26 @@ pub struct ServerConfig {
     pub audit_denial_burst: u32,
     /// Per-principal denied-request audit throttle window in seconds (`VEIL_AUDIT_DENIAL_WINDOW_SECS`).
     pub audit_denial_window_secs: i64,
+    /// Optional dedicated 256-bit Ed25519 seed for signing audit-log checkpoints
+    /// (`VEIL_AUDIT_CHECKPOINT_SIGNING_KEY`). When `None`, the server generates a fresh
+    /// ephemeral Ed25519 keypair in `SecretBuffer` at startup.
+    pub audit_checkpoint_signing_key: Option<SecretBytes32>,
+    /// Key identifier bound into every signed audit-log checkpoint (`VEIL_AUDIT_CHECKPOINT_KEY_ID`).
+    pub audit_checkpoint_key_id: String,
+    /// Audit event threshold between automatic checkpoints (`VEIL_AUDIT_CHECKPOINT_INTERVAL_EVENTS`).
+    pub audit_checkpoint_interval_events: u64,
+    /// Time interval in seconds between automatic checkpoints (`VEIL_AUDIT_CHECKPOINT_INTERVAL_SECS`).
+    pub audit_checkpoint_interval_secs: u64,
+    /// When `true` (`VEIL_AUDIT_CHECKPOINT_FAIL_CLOSED`), pauses audit-protected write
+    /// mutations with HTTP `503 AUDIT_ANCHORING_UNAVAILABLE` if the oldest unanchored
+    /// checkpoint exceeds `audit_checkpoint_grace_secs`.
+    pub audit_checkpoint_fail_closed: bool,
+    /// Grace window in seconds before fail-closed gating activates (`VEIL_AUDIT_CHECKPOINT_GRACE_SECS`).
+    pub audit_checkpoint_grace_secs: u64,
+    /// Optional S3 Object Lock WORM external audit checkpoint sink configuration.
+    pub audit_checkpoint_s3: Option<AuditCheckpointS3Config>,
+    /// Optional transparency witness webhook external audit checkpoint sink configuration.
+    pub audit_checkpoint_witness: Option<AuditCheckpointWitnessConfig>,
 }
 
 impl ServerConfig {
@@ -438,6 +577,10 @@ impl ServerConfig {
             "VEIL_REQUIRE_SIGNED_ROSTERS",
             lookup("VEIL_REQUIRE_SIGNED_ROSTERS").as_deref(),
         )?;
+        let require_blob_commitments = parse_bool_flag(
+            "VEIL_REQUIRE_BLOB_COMMITMENTS",
+            lookup("VEIL_REQUIRE_BLOB_COMMITMENTS").as_deref(),
+        )?;
 
         let argon2_max_concurrency = parse_positive_usize(
             "VEIL_ARGON2_MAX_CONCURRENCY",
@@ -522,6 +665,78 @@ impl ServerConfig {
             DEFAULT_AUDIT_DENIAL_WINDOW_SECS,
         )?;
 
+        let audit_checkpoint_signing_key = if let Some(raw_hex) =
+            lookup("VEIL_AUDIT_CHECKPOINT_SIGNING_KEY").filter(|v| !v.trim().is_empty())
+        {
+            let parsed = parse_hex_key32("VEIL_AUDIT_CHECKPOINT_SIGNING_KEY", &raw_hex)?;
+            if parsed == zero_totp_key {
+                return Err(CoreError::InvalidConfig(
+                    "VEIL_AUDIT_CHECKPOINT_SIGNING_KEY must not be all-zero".to_owned(),
+                ));
+            }
+            if capability_signing_key
+                .as_ref()
+                .is_some_and(|cap| cap == &parsed)
+            {
+                return Err(CoreError::InvalidConfig(
+                        "VEIL_AUDIT_CHECKPOINT_SIGNING_KEY must be distinct from VEIL_CAPABILITY_SIGNING_KEY"
+                            .to_owned(),
+                    ));
+            }
+            Some(parsed)
+        } else {
+            None
+        };
+
+        let audit_checkpoint_key_id =
+            parse_audit_checkpoint_key_id(lookup("VEIL_AUDIT_CHECKPOINT_KEY_ID").as_deref())?;
+        let audit_checkpoint_interval_events = parse_positive_u64_max(
+            "VEIL_AUDIT_CHECKPOINT_INTERVAL_EVENTS",
+            lookup("VEIL_AUDIT_CHECKPOINT_INTERVAL_EVENTS").as_deref(),
+            DEFAULT_AUDIT_CHECKPOINT_INTERVAL_EVENTS,
+            u64::try_from(i64::MAX).unwrap_or(u64::MAX),
+        )?;
+        let audit_checkpoint_interval_secs = parse_positive_u64_max(
+            "VEIL_AUDIT_CHECKPOINT_INTERVAL_SECS",
+            lookup("VEIL_AUDIT_CHECKPOINT_INTERVAL_SECS").as_deref(),
+            DEFAULT_AUDIT_CHECKPOINT_INTERVAL_SECS,
+            u64::try_from(MAX_CONFIG_DURATION_SECS).unwrap_or(u64::MAX),
+        )?;
+        let audit_checkpoint_fail_closed = parse_bool_flag(
+            "VEIL_AUDIT_CHECKPOINT_FAIL_CLOSED",
+            lookup("VEIL_AUDIT_CHECKPOINT_FAIL_CLOSED").as_deref(),
+        )?;
+        let audit_checkpoint_grace_secs = parse_positive_u64_max(
+            "VEIL_AUDIT_CHECKPOINT_GRACE_SECS",
+            lookup("VEIL_AUDIT_CHECKPOINT_GRACE_SECS").as_deref(),
+            DEFAULT_AUDIT_CHECKPOINT_GRACE_SECS,
+            u64::try_from(MAX_CONFIG_DURATION_SECS).unwrap_or(u64::MAX),
+        )?;
+        let audit_checkpoint_s3 = parse_audit_checkpoint_s3_config(
+            lookup("VEIL_AUDIT_CHECKPOINT_S3_ENDPOINT"),
+            lookup("VEIL_AUDIT_CHECKPOINT_S3_BUCKET"),
+            lookup("VEIL_AUDIT_CHECKPOINT_S3_REGION"),
+            lookup("VEIL_AUDIT_CHECKPOINT_S3_ACCESS_KEY_ID"),
+            lookup("VEIL_AUDIT_CHECKPOINT_S3_SECRET_ACCESS_KEY"),
+            lookup("VEIL_AUDIT_CHECKPOINT_S3_OBJECT_LOCK_MODE"),
+            lookup("VEIL_AUDIT_CHECKPOINT_S3_RETENTION_DAYS"),
+            lookup("VEIL_AUDIT_CHECKPOINT_S3_FORCE_PATH_STYLE"),
+        )?;
+        let audit_checkpoint_witness = parse_audit_checkpoint_witness_config(
+            lookup("VEIL_AUDIT_CHECKPOINT_WITNESS_URL"),
+            lookup("VEIL_AUDIT_CHECKPOINT_WITNESS_BEARER_TOKEN"),
+        )?;
+        if audit_checkpoint_fail_closed
+            && audit_checkpoint_s3.is_none()
+            && audit_checkpoint_witness.is_none()
+        {
+            return Err(CoreError::InvalidConfig(
+                "VEIL_AUDIT_CHECKPOINT_FAIL_CLOSED=true requires at least one external audit checkpoint sink \
+                 (S3 Object Lock WORM or transparency witness webhook)"
+                    .to_owned(),
+            ));
+        }
+
         Ok(Self {
             bind_addr,
             database_url,
@@ -545,6 +760,7 @@ impl ServerConfig {
             dpop_max_skew_secs,
             enforce_stale_wkek_on_revocation,
             require_signed_rosters,
+            require_blob_commitments,
             argon2: Argon2Config::default(),
             argon2_max_concurrency,
             argon2_max_queue_waiters,
@@ -561,7 +777,22 @@ impl ServerConfig {
             max_exchange_sessions_per_user,
             audit_denial_burst,
             audit_denial_window_secs,
+            audit_checkpoint_signing_key,
+            audit_checkpoint_key_id,
+            audit_checkpoint_interval_events,
+            audit_checkpoint_interval_secs,
+            audit_checkpoint_fail_closed,
+            audit_checkpoint_grace_secs,
+            audit_checkpoint_s3,
+            audit_checkpoint_witness,
         })
+    }
+
+    /// Returns `true` when at least one external audit checkpoint sink (S3 Object Lock WORM
+    /// or transparency witness webhook) is configured.
+    #[must_use]
+    pub const fn has_external_audit_sink(&self) -> bool {
+        self.audit_checkpoint_s3.is_some() || self.audit_checkpoint_witness.is_some()
     }
 
     /// Fails closed if in-process TLS certificate/key paths are configured,
@@ -725,6 +956,322 @@ fn parse_non_negative_u64(name: &str, raw: Option<&str>, default: u64) -> Result
         .map_err(|err| CoreError::InvalidConfig(format!("invalid {name} `{value}`: {err}")))
 }
 
+fn parse_positive_u64_max(
+    name: &str,
+    raw: Option<&str>,
+    default: u64,
+    max: u64,
+) -> Result<u64, CoreError> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(default);
+    };
+    let parsed = value
+        .parse::<u64>()
+        .map_err(|err| CoreError::InvalidConfig(format!("invalid {name} `{value}`: {err}")))?;
+    if parsed == 0 {
+        return Err(CoreError::InvalidConfig(format!(
+            "{name} must be a positive integer"
+        )));
+    }
+    if parsed > max {
+        return Err(CoreError::InvalidConfig(format!(
+            "{name} must not exceed {max}"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn parse_audit_checkpoint_key_id(raw: Option<&str>) -> Result<String, CoreError> {
+    let Some(value) = raw else {
+        return Ok(DEFAULT_AUDIT_CHECKPOINT_KEY_ID.to_owned());
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "VEIL_AUDIT_CHECKPOINT_KEY_ID must not be empty or whitespace when set".to_owned(),
+        ));
+    }
+    if trimmed.len() > MAX_AUDIT_CHECKPOINT_KEY_ID_LEN {
+        return Err(CoreError::InvalidConfig(format!(
+            "VEIL_AUDIT_CHECKPOINT_KEY_ID must not exceed {MAX_AUDIT_CHECKPOINT_KEY_ID_LEN} bytes"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(CoreError::InvalidConfig(
+            "VEIL_AUDIT_CHECKPOINT_KEY_ID must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn is_loopback_url_host(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+}
+
+fn validate_external_sink_url(
+    name: &str,
+    raw: &str,
+    allow_query: bool,
+) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidConfig(format!(
+            "{name} must not be empty"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(CoreError::InvalidConfig(format!(
+            "{name} must not contain control characters"
+        )));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| CoreError::InvalidConfig(format!("{name} must be a valid HTTP(S) URL")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CoreError::InvalidConfig(format!(
+            "{name} must not contain embedded userinfo credentials"
+        )));
+    }
+    if parsed.fragment().is_some() {
+        return Err(CoreError::InvalidConfig(format!(
+            "{name} must not contain a URL fragment"
+        )));
+    }
+    if !allow_query && parsed.query().is_some() {
+        return Err(CoreError::InvalidConfig(format!(
+            "{name} must not contain a URL query string"
+        )));
+    }
+    if parsed.host_str().is_none() {
+        return Err(CoreError::InvalidConfig(format!(
+            "{name} must include a valid host"
+        )));
+    }
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback_url_host(&parsed) => {}
+        "http" => {
+            return Err(CoreError::InvalidConfig(format!(
+                "{name} plaintext http:// is only permitted for loopback hosts (127.0.0.1, localhost, [::1])"
+            )));
+        }
+        _ => {
+            return Err(CoreError::InvalidConfig(format!(
+                "{name} must use https:// (or http:// strictly for loopback)"
+            )));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_s3_bucket(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if !(3..=63).contains(&bytes.len()) {
+        return Err(CoreError::InvalidConfig(
+            "VEIL_AUDIT_CHECKPOINT_S3_BUCKET must be 3..=63 characters".to_owned(),
+        ));
+    }
+    let is_alnum_lower = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let first = bytes.first().copied().unwrap_or(0);
+    let last = bytes.last().copied().unwrap_or(0);
+    if !is_alnum_lower(first) || !is_alnum_lower(last) {
+        return Err(CoreError::InvalidConfig(
+            "VEIL_AUDIT_CHECKPOINT_S3_BUCKET must start and end with [a-z0-9]".to_owned(),
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|&b| is_alnum_lower(b) || b == b'-' || b == b'.')
+        || trimmed.contains("..")
+    {
+        return Err(CoreError::InvalidConfig(
+            "VEIL_AUDIT_CHECKPOINT_S3_BUCKET must contain only [a-z0-9.-] without `..`".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_s3_region(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err(CoreError::InvalidConfig(
+            "VEIL_AUDIT_CHECKPOINT_S3_REGION must be 1..=64 characters".to_owned(),
+        ));
+    }
+    let is_alnum_lower = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let first = bytes.first().copied().unwrap_or(0);
+    let last = bytes.last().copied().unwrap_or(0);
+    if !is_alnum_lower(first)
+        || !is_alnum_lower(last)
+        || !bytes.iter().all(|&b| is_alnum_lower(b) || b == b'-')
+    {
+        return Err(CoreError::InvalidConfig(
+            "VEIL_AUDIT_CHECKPOINT_S3_REGION must contain only [a-z0-9-] and start/end with [a-z0-9]"
+                .to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_audit_checkpoint_s3_config(
+    raw_endpoint: Option<String>,
+    raw_bucket: Option<String>,
+    raw_region: Option<String>,
+    raw_access_key_id: Option<String>,
+    raw_secret_access_key: Option<String>,
+    raw_lock_mode: Option<String>,
+    raw_retention_days: Option<String>,
+    raw_force_path_style: Option<String>,
+) -> Result<Option<AuditCheckpointS3Config>, CoreError> {
+    let endpoint = raw_endpoint.filter(|v| !v.trim().is_empty());
+    let bucket = raw_bucket.filter(|v| !v.trim().is_empty());
+    let region = raw_region.filter(|v| !v.trim().is_empty());
+    let access_key_id = raw_access_key_id.filter(|v| !v.trim().is_empty());
+    let secret_access_key = raw_secret_access_key.filter(|v| !v.trim().is_empty());
+    let lock_mode = raw_lock_mode.filter(|v| !v.trim().is_empty());
+    let retention_days = raw_retention_days.filter(|v| !v.trim().is_empty());
+    let force_path_style_raw = raw_force_path_style.filter(|v| !v.trim().is_empty());
+
+    let any_set = endpoint.is_some()
+        || bucket.is_some()
+        || region.is_some()
+        || access_key_id.is_some()
+        || secret_access_key.is_some()
+        || lock_mode.is_some()
+        || retention_days.is_some()
+        || force_path_style_raw.is_some();
+
+    if !any_set {
+        return Ok(None);
+    }
+
+    let (Some(raw_ep), Some(raw_bkt), Some(raw_reg), Some(access_key_raw), Some(secret_key_raw)) =
+        (endpoint, bucket, region, access_key_id, secret_access_key)
+    else {
+        return Err(CoreError::InvalidConfig(
+            "partial S3 audit checkpoint configuration: VEIL_AUDIT_CHECKPOINT_S3_ENDPOINT, \
+             BUCKET, REGION, ACCESS_KEY_ID, and SECRET_ACCESS_KEY must all be set together"
+                .to_owned(),
+        ));
+    };
+
+    let endpoint = validate_external_sink_url("VEIL_AUDIT_CHECKPOINT_S3_ENDPOINT", &raw_ep, false)?;
+    let bucket = validate_s3_bucket(&raw_bkt)?;
+    let region = validate_s3_region(&raw_reg)?;
+
+    if access_key_raw.chars().any(char::is_control) {
+        return Err(CoreError::InvalidConfig(
+            "VEIL_AUDIT_CHECKPOINT_S3_ACCESS_KEY_ID must not contain control characters".to_owned(),
+        ));
+    }
+    let ak_trimmed = access_key_raw.trim();
+    if ak_trimmed.is_empty() || !ak_trimmed.chars().all(|ch| ch.is_ascii_graphic()) {
+        return Err(CoreError::InvalidConfig(
+            "VEIL_AUDIT_CHECKPOINT_S3_ACCESS_KEY_ID must be non-empty printable ASCII without whitespace or control characters"
+                .to_owned(),
+        ));
+    }
+    if secret_key_raw.chars().any(char::is_control) {
+        return Err(CoreError::InvalidConfig(
+            "VEIL_AUDIT_CHECKPOINT_S3_SECRET_ACCESS_KEY must not contain control characters"
+                .to_owned(),
+        ));
+    }
+
+    let object_lock_mode = match lock_mode.as_deref().map(str::trim) {
+        None => S3ObjectLockMode::Compliance,
+        Some(raw) if raw.eq_ignore_ascii_case("COMPLIANCE") => S3ObjectLockMode::Compliance,
+        Some(raw) if raw.eq_ignore_ascii_case("GOVERNANCE") => S3ObjectLockMode::Governance,
+        Some(raw) => {
+            return Err(CoreError::InvalidConfig(format!(
+                "invalid VEIL_AUDIT_CHECKPOINT_S3_OBJECT_LOCK_MODE `{raw}`: expected COMPLIANCE or GOVERNANCE"
+            )));
+        }
+    };
+
+    let retention_days = match retention_days.as_deref().map(str::trim) {
+        None => DEFAULT_AUDIT_CHECKPOINT_S3_RETENTION_DAYS,
+        Some(raw) => {
+            let parsed = raw.parse::<u32>().map_err(|err| {
+                CoreError::InvalidConfig(format!(
+                    "invalid VEIL_AUDIT_CHECKPOINT_S3_RETENTION_DAYS `{raw}`: {err}"
+                ))
+            })?;
+            if parsed == 0 || parsed > MAX_AUDIT_CHECKPOINT_S3_RETENTION_DAYS {
+                return Err(CoreError::InvalidConfig(format!(
+                    "VEIL_AUDIT_CHECKPOINT_S3_RETENTION_DAYS must be within 1..={MAX_AUDIT_CHECKPOINT_S3_RETENTION_DAYS}"
+                )));
+            }
+            parsed
+        }
+    };
+
+    let force_path_style = match force_path_style_raw.as_deref() {
+        None => None,
+        Some(raw) => Some(parse_bool_flag(
+            "VEIL_AUDIT_CHECKPOINT_S3_FORCE_PATH_STYLE",
+            Some(raw),
+        )?),
+    };
+
+    Ok(Some(AuditCheckpointS3Config {
+        endpoint,
+        bucket,
+        region,
+        access_key_id: SecretString::new(ak_trimmed.to_owned()),
+        secret_access_key: SecretString::new(secret_key_raw),
+        object_lock_mode,
+        retention_days,
+        force_path_style,
+    }))
+}
+
+fn parse_audit_checkpoint_witness_config(
+    raw_url: Option<String>,
+    raw_bearer_token: Option<String>,
+) -> Result<Option<AuditCheckpointWitnessConfig>, CoreError> {
+    let url = raw_url.filter(|v| !v.trim().is_empty());
+    let token = raw_bearer_token.filter(|v| !v.trim().is_empty());
+
+    match (url, token) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(CoreError::InvalidConfig(
+            "VEIL_AUDIT_CHECKPOINT_WITNESS_BEARER_TOKEN requires VEIL_AUDIT_CHECKPOINT_WITNESS_URL"
+                .to_owned(),
+        )),
+        (Some(raw_u), maybe_tok) => {
+            // Reject query strings/fragments/userinfo so credentials cannot leak into logs,
+            // Debug output, or persisted `audit_log_checkpoints.external_anchor_uri`.
+            let validated_url =
+                validate_external_sink_url("VEIL_AUDIT_CHECKPOINT_WITNESS_URL", &raw_u, false)?;
+            let bearer_token = match maybe_tok {
+                None => None,
+                Some(raw_t) => {
+                    if raw_t
+                        .chars()
+                        .any(|ch| !ch.is_ascii() || ch.is_ascii_control())
+                    {
+                        return Err(CoreError::InvalidConfig(
+                            "VEIL_AUDIT_CHECKPOINT_WITNESS_BEARER_TOKEN must contain only non-control ASCII characters"
+                                .to_owned(),
+                        ));
+                    }
+                    Some(SecretString::new(raw_t.trim().to_owned()))
+                }
+            };
+            Ok(Some(AuditCheckpointWitnessConfig {
+                url: validated_url,
+                bearer_token,
+            }))
+        }
+    }
+}
+
 fn default_trusted_proxy_cidrs() -> Vec<IpCidr> {
     vec![
         IpCidr::V4 {
@@ -804,6 +1351,7 @@ impl fmt::Debug for ServerConfig {
                 &self.enforce_stale_wkek_on_revocation,
             )
             .field("require_signed_rosters", &self.require_signed_rosters)
+            .field("require_blob_commitments", &self.require_blob_commitments)
             .field("argon2", &self.argon2)
             .field("argon2_max_concurrency", &self.argon2_max_concurrency)
             .field("argon2_max_queue_waiters", &self.argon2_max_queue_waiters)
@@ -844,6 +1392,29 @@ impl fmt::Debug for ServerConfig {
             )
             .field("audit_denial_burst", &self.audit_denial_burst)
             .field("audit_denial_window_secs", &self.audit_denial_window_secs)
+            .field(
+                "audit_checkpoint_signing_key",
+                &self.audit_checkpoint_signing_key,
+            )
+            .field("audit_checkpoint_key_id", &self.audit_checkpoint_key_id)
+            .field(
+                "audit_checkpoint_interval_events",
+                &self.audit_checkpoint_interval_events,
+            )
+            .field(
+                "audit_checkpoint_interval_secs",
+                &self.audit_checkpoint_interval_secs,
+            )
+            .field(
+                "audit_checkpoint_fail_closed",
+                &self.audit_checkpoint_fail_closed,
+            )
+            .field(
+                "audit_checkpoint_grace_secs",
+                &self.audit_checkpoint_grace_secs,
+            )
+            .field("audit_checkpoint_s3", &self.audit_checkpoint_s3)
+            .field("audit_checkpoint_witness", &self.audit_checkpoint_witness)
             .finish()
     }
 }
@@ -1161,6 +1732,54 @@ mod tests {
     }
 
     #[test]
+    fn require_blob_commitments_defaults_false_and_parses_strictly() {
+        let default_cfg = from_lookup_with_test_key(|_| None).unwrap();
+        assert!(!default_cfg.require_blob_commitments);
+        assert!(format!("{default_cfg:?}").contains("require_blob_commitments: false"));
+
+        let blank_cfg = from_lookup_with_test_key(|key| {
+            (key == "VEIL_REQUIRE_BLOB_COMMITMENTS").then(|| "   ".to_owned())
+        })
+        .unwrap();
+        assert!(!blank_cfg.require_blob_commitments);
+
+        for enabled_val in ["true", "1", "yes", "TRUE", "Yes"] {
+            let cfg = from_lookup_with_test_key(|key| {
+                (key == "VEIL_REQUIRE_BLOB_COMMITMENTS").then(|| enabled_val.to_owned())
+            })
+            .unwrap();
+            assert!(
+                cfg.require_blob_commitments,
+                "expected `{enabled_val}` to enable blob commitment enforcement"
+            );
+            assert!(format!("{cfg:?}").contains("require_blob_commitments: true"));
+        }
+
+        for disabled_val in ["false", "0", "no", "FALSE", "No"] {
+            let cfg = from_lookup_with_test_key(|key| {
+                (key == "VEIL_REQUIRE_BLOB_COMMITMENTS").then(|| disabled_val.to_owned())
+            })
+            .unwrap();
+            assert!(
+                !cfg.require_blob_commitments,
+                "expected `{disabled_val}` to disable blob commitment enforcement"
+            );
+            assert!(format!("{cfg:?}").contains("require_blob_commitments: false"));
+        }
+
+        for bad_val in ["maybe", "2", "off", "on", "invalid"] {
+            let err = from_lookup_with_test_key(|key| {
+                (key == "VEIL_REQUIRE_BLOB_COMMITMENTS").then(|| bad_val.to_owned())
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, CoreError::InvalidConfig(_)),
+                "invalid VEIL_REQUIRE_BLOB_COMMITMENTS=`{bad_val}` must fail closed"
+            );
+        }
+    }
+
+    #[test]
     fn server_config_redacts_database_url_in_debug() {
         let cfg = ServerConfig::from_lookup(|key| match key {
             "DATABASE_URL" => {
@@ -1307,5 +1926,201 @@ mod tests {
         })
         .unwrap();
         assert!(zero_ok.using_dev_totp_key);
+    }
+
+    #[test]
+    fn audit_checkpoint_config_defaults_and_valid_sinks_with_debug_redaction() {
+        let default_cfg = from_lookup_with_test_key(|_| None).unwrap();
+        assert!(default_cfg.audit_checkpoint_signing_key.is_none());
+        assert_eq!(
+            default_cfg.audit_checkpoint_key_id,
+            DEFAULT_AUDIT_CHECKPOINT_KEY_ID
+        );
+        assert_eq!(
+            default_cfg.audit_checkpoint_interval_events,
+            DEFAULT_AUDIT_CHECKPOINT_INTERVAL_EVENTS
+        );
+        assert_eq!(
+            default_cfg.audit_checkpoint_interval_secs,
+            DEFAULT_AUDIT_CHECKPOINT_INTERVAL_SECS
+        );
+        assert!(!default_cfg.audit_checkpoint_fail_closed);
+        assert_eq!(
+            default_cfg.audit_checkpoint_grace_secs,
+            DEFAULT_AUDIT_CHECKPOINT_GRACE_SECS
+        );
+        assert!(default_cfg.audit_checkpoint_s3.is_none());
+        assert!(default_cfg.audit_checkpoint_witness.is_none());
+        assert!(!default_cfg.has_external_audit_sink());
+
+        let ckpt_key_hex = "cc".repeat(32);
+        let cap_key_hex = "dd".repeat(32);
+        let cfg = from_lookup_with_test_key(|key| match key {
+            "VEIL_CAPABILITY_SIGNING_KEY" => Some(cap_key_hex.clone()),
+            "VEIL_AUDIT_CHECKPOINT_SIGNING_KEY" => Some(ckpt_key_hex.clone()),
+            "VEIL_AUDIT_CHECKPOINT_KEY_ID" => Some("prod-audit-2026".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_INTERVAL_EVENTS" => Some("25".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_INTERVAL_SECS" => Some("120".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_FAIL_CLOSED" => Some("true".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_GRACE_SECS" => Some("45".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_S3_ENDPOINT" => Some("http://127.0.0.1:9000".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_S3_BUCKET" => Some("veil-audit-worm".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_S3_REGION" => Some("us-east-1".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_S3_ACCESS_KEY_ID" => Some("AKIA_SECRET_KEY_ID".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_S3_SECRET_ACCESS_KEY" => {
+                Some("super_secret_s3_access_key".to_owned())
+            }
+            "VEIL_AUDIT_CHECKPOINT_S3_OBJECT_LOCK_MODE" => Some("governance".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_S3_RETENTION_DAYS" => Some("730".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_WITNESS_URL" => {
+                Some("https://witness.example.com/v1/checkpoints".to_owned())
+            }
+            "VEIL_AUDIT_CHECKPOINT_WITNESS_BEARER_TOKEN" => {
+                Some("witness_secret_bearer_token".to_owned())
+            }
+            _ => None,
+        })
+        .unwrap();
+
+        assert!(cfg.has_external_audit_sink());
+        assert_eq!(cfg.audit_checkpoint_key_id, "prod-audit-2026");
+        assert_eq!(cfg.audit_checkpoint_interval_events, 25);
+        assert_eq!(cfg.audit_checkpoint_interval_secs, 120);
+        assert!(cfg.audit_checkpoint_fail_closed);
+        assert_eq!(cfg.audit_checkpoint_grace_secs, 45);
+        let s3 = cfg.audit_checkpoint_s3.as_ref().unwrap();
+        assert_eq!(s3.object_lock_mode, S3ObjectLockMode::Governance);
+        assert_eq!(s3.retention_days, 730);
+        let witness = cfg.audit_checkpoint_witness.as_ref().unwrap();
+        assert_eq!(witness.url, "https://witness.example.com/v1/checkpoints");
+        assert!(witness.bearer_token.is_some());
+
+        let debug_str = format!("{cfg:?}");
+        assert!(!debug_str.contains(&ckpt_key_hex));
+        assert!(!debug_str.contains("AKIA_SECRET_KEY_ID"));
+        assert!(!debug_str.contains("super_secret_s3_access_key"));
+        assert!(!debug_str.contains("witness_secret_bearer_token"));
+    }
+
+    #[test]
+    fn audit_checkpoint_config_rejects_invalid_keys_bounds_and_partial_sinks() {
+        // All-zero signing key must be rejected even with VEIL_ALLOW_INSECURE_DEV_DEFAULTS=true.
+        let err_zero = ServerConfig::from_lookup(|key| match key {
+            "VEIL_ALLOW_INSECURE_DEV_DEFAULTS" => Some("true".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_SIGNING_KEY" => Some("00".repeat(32)),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(matches!(err_zero, CoreError::InvalidConfig(_)));
+
+        // Malformed signing key fails closed.
+        for bad_hex in ["deadbeef", &"zz".repeat(32)] {
+            let err = from_lookup_with_test_key(|key| {
+                (key == "VEIL_AUDIT_CHECKPOINT_SIGNING_KEY").then(|| bad_hex.to_owned())
+            })
+            .unwrap_err();
+            assert!(matches!(err, CoreError::InvalidConfig(_)));
+        }
+
+        // Reusing VEIL_CAPABILITY_SIGNING_KEY as checkpoint signing key fails closed.
+        let same_key = "ab".repeat(32);
+        let err_same = from_lookup_with_test_key(|key| match key {
+            "VEIL_CAPABILITY_SIGNING_KEY" | "VEIL_AUDIT_CHECKPOINT_SIGNING_KEY" => {
+                Some(same_key.clone())
+            }
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(matches!(err_same, CoreError::InvalidConfig(_)));
+
+        // Empty/whitespace or control-char key_id when explicitly present fails closed.
+        for bad_id in ["", "   ", "bad\nid"] {
+            let err = from_lookup_with_test_key(|key| {
+                (key == "VEIL_AUDIT_CHECKPOINT_KEY_ID").then(|| bad_id.to_owned())
+            })
+            .unwrap_err();
+            assert!(matches!(err, CoreError::InvalidConfig(_)));
+        }
+
+        // Zero, negative, or out-of-range numeric intervals/grace fail closed.
+        for (env_k, bad_v) in [
+            ("VEIL_AUDIT_CHECKPOINT_INTERVAL_EVENTS", "0"),
+            ("VEIL_AUDIT_CHECKPOINT_INTERVAL_EVENTS", "-1"),
+            ("VEIL_AUDIT_CHECKPOINT_INTERVAL_SECS", "0"),
+            ("VEIL_AUDIT_CHECKPOINT_INTERVAL_SECS", "999999999"),
+            ("VEIL_AUDIT_CHECKPOINT_GRACE_SECS", "0"),
+            ("VEIL_AUDIT_CHECKPOINT_GRACE_SECS", "999999999"),
+            ("VEIL_AUDIT_CHECKPOINT_FAIL_CLOSED", "maybe"),
+        ] {
+            let err = from_lookup_with_test_key(|key| (key == env_k).then(|| bad_v.to_owned()))
+                .unwrap_err();
+            assert!(
+                matches!(err, CoreError::InvalidConfig(_)),
+                "{env_k}={bad_v} must fail closed"
+            );
+        }
+
+        // Fail-closed=true with no external sink fails closed.
+        let err_no_sink = from_lookup_with_test_key(|key| {
+            (key == "VEIL_AUDIT_CHECKPOINT_FAIL_CLOSED").then(|| "true".to_owned())
+        })
+        .unwrap_err();
+        assert!(matches!(err_no_sink, CoreError::InvalidConfig(_)));
+
+        // Partial S3 config fails closed.
+        let err_partial_s3 = from_lookup_with_test_key(|key| match key {
+            "VEIL_AUDIT_CHECKPOINT_S3_BUCKET" => Some("veil-audit-worm".to_owned()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(matches!(err_partial_s3, CoreError::InvalidConfig(_)));
+
+        // Non-loopback plaintext HTTP S3 endpoint or invalid lock mode/retention fails closed.
+        let err_http_remote = from_lookup_with_test_key(|key| match key {
+            "VEIL_AUDIT_CHECKPOINT_S3_ENDPOINT" => Some("http://s3.example.com".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_S3_BUCKET" => Some("veil-audit-worm".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_S3_REGION" => Some("us-east-1".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_S3_ACCESS_KEY_ID" => Some("AKIA123".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_S3_SECRET_ACCESS_KEY" => Some("secret123".to_owned()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(matches!(err_http_remote, CoreError::InvalidConfig(_)));
+
+        // Witness bearer token without URL or non-loopback http:// fails closed.
+        let err_orphan_token = from_lookup_with_test_key(|key| {
+            (key == "VEIL_AUDIT_CHECKPOINT_WITNESS_BEARER_TOKEN").then(|| "tok".to_owned())
+        })
+        .unwrap_err();
+        assert!(matches!(err_orphan_token, CoreError::InvalidConfig(_)));
+
+        let err_witness_http = from_lookup_with_test_key(|key| {
+            (key == "VEIL_AUDIT_CHECKPOINT_WITNESS_URL")
+                .then(|| "http://witness.example.com/hook".to_owned())
+        })
+        .unwrap_err();
+        assert!(matches!(err_witness_http, CoreError::InvalidConfig(_)));
+
+        // Non-ASCII S3 access key ID and witness bearer token must fail closed at config load.
+        let err_s3_non_ascii = from_lookup_with_test_key(|key| match key {
+            "VEIL_AUDIT_CHECKPOINT_S3_ENDPOINT" => Some("http://127.0.0.1:9000".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_S3_BUCKET" => Some("veil-audit-worm".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_S3_REGION" => Some("us-east-1".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_S3_ACCESS_KEY_ID" => Some("AKIA_é_NONASCII".to_owned()),
+            "VEIL_AUDIT_CHECKPOINT_S3_SECRET_ACCESS_KEY" => Some("secret123".to_owned()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(matches!(err_s3_non_ascii, CoreError::InvalidConfig(_)));
+
+        let err_witness_non_ascii = from_lookup_with_test_key(|key| match key {
+            "VEIL_AUDIT_CHECKPOINT_WITNESS_URL" => {
+                Some("https://witness.example.com/hook".to_owned())
+            }
+            "VEIL_AUDIT_CHECKPOINT_WITNESS_BEARER_TOKEN" => Some("tok_é_nonascii".to_owned()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(matches!(err_witness_non_ascii, CoreError::InvalidConfig(_)));
     }
 }

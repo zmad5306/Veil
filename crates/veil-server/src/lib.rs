@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod audit;
+pub mod audit_checkpoint;
 pub mod auth;
 pub mod capability;
 pub mod config;
@@ -24,7 +25,19 @@ pub mod totp;
 
 pub use audit::{
     AuditChainViolation, AuditLogEntry, GENESIS_AUDIT_HASH, NewAuditEvent,
-    compute_audit_entry_hash, verify_audit_chain,
+    compute_audit_entry_hash, truncate_to_micros, verify_audit_chain, verify_audit_chain_segment,
+};
+pub use audit_checkpoint::{
+    AUDIT_ANCHOR_CONFLICT_CODE, AUDIT_ANCHORING_UNAVAILABLE_CODE, AUDIT_ROLLBACK_DETECTED_CODE,
+    AuditCheckpointAnchorError, AuditCheckpointAnchorReceipt, AuditCheckpointCoordinator,
+    AuditCheckpointDto, AuditCheckpointFlushReport, AuditCheckpointRecord, AuditCheckpointSigner,
+    AuditCheckpointSink, AuditCheckpointSnapshot, AuditCheckpointSnapshotResponse,
+    AuditRollbackDetected, CompositeAuditCheckpointSink,
+    DEFAULT_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT, DEFAULT_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+    MAX_AUDIT_CHECKPOINT_CHECKPOINTS_LIMIT, MAX_AUDIT_CHECKPOINT_ENTRIES_LIMIT,
+    S3ObjectLockAuditCheckpointSink, WitnessWebhookAuditCheckpointSink,
+    build_audit_checkpoint_sink_from_config, spawn_audit_checkpoint_worker,
+    verify_audit_checkpoint_snapshot_against_anchor,
 };
 pub use auth::{
     AccountRole, AccountStatus, AccountSummary, AuthService, CredentialRotationResult,
@@ -37,9 +50,12 @@ pub use capability::{
     MAX_CACHED_EXCHANGE_SESSIONS, SignedCapabilityClaim,
 };
 pub use config::{
-    Argon2Config, DEFAULT_DPOP_MAX_SKEW_SECS, DEFAULT_EDIT_LEASE_RATE_LIMIT_MAX_REQUESTS,
-    DEFAULT_EDIT_LEASE_RATE_LIMIT_WINDOW_SECS, MAX_DPOP_MAX_SKEW_SECS, MIN_DPOP_MAX_SKEW_SECS,
-    ServerConfig, TlsConfig,
+    Argon2Config, AuditCheckpointS3Config, AuditCheckpointWitnessConfig,
+    DEFAULT_AUDIT_CHECKPOINT_GRACE_SECS, DEFAULT_AUDIT_CHECKPOINT_INTERVAL_EVENTS,
+    DEFAULT_AUDIT_CHECKPOINT_INTERVAL_SECS, DEFAULT_AUDIT_CHECKPOINT_KEY_ID,
+    DEFAULT_AUDIT_CHECKPOINT_S3_RETENTION_DAYS, DEFAULT_DPOP_MAX_SKEW_SECS,
+    DEFAULT_EDIT_LEASE_RATE_LIMIT_MAX_REQUESTS, DEFAULT_EDIT_LEASE_RATE_LIMIT_WINDOW_SECS,
+    MAX_DPOP_MAX_SKEW_SECS, MIN_DPOP_MAX_SKEW_SECS, S3ObjectLockMode, ServerConfig, TlsConfig,
 };
 pub use dpop::{
     DEFAULT_DPOP_MAX_BODY_BYTES, DEFAULT_MAX_DPOP_NONCES, DEVICE_ID_HEADER, DPOP_HEADER,

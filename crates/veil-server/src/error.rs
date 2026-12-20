@@ -135,6 +135,13 @@ pub enum ServerError {
         /// Safe client-facing description.
         message: String,
     },
+    /// Required external durability or anchoring dependency is unavailable (fail-closed `503`).
+    ServiceUnavailable {
+        /// Deterministic error code (e.g. `AUDIT_ANCHORING_UNAVAILABLE`).
+        code: &'static str,
+        /// Safe client-facing description.
+        message: String,
+    },
     /// Internal server or database failure (safe to log, redacted externally).
     Internal(String),
 }
@@ -183,6 +190,7 @@ impl ServerError {
             Self::TooManyRequests { code, .. } => (StatusCode::TOO_MANY_REQUESTS, code),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             Self::NotFoundCoded { code, .. } => (StatusCode::NOT_FOUND, code),
+            Self::ServiceUnavailable { code, .. } => (StatusCode::SERVICE_UNAVAILABLE, code),
             Self::AccountInactive {
                 status: AccountStatus::Active,
             }
@@ -261,7 +269,8 @@ impl fmt::Display for ServerError {
             | Self::Conflict { message, .. }
             | Self::PolicyDenied { message, .. }
             | Self::TooManyRequests { message, .. }
-            | Self::NotFoundCoded { message, .. } => f.write_str(message),
+            | Self::NotFoundCoded { message, .. }
+            | Self::ServiceUnavailable { message, .. } => f.write_str(message),
             Self::PayloadTooLarge(detail) => write!(f, "payload too large: {detail}"),
             Self::Unauthorized(detail) => write!(f, "unauthorized: {detail}"),
             Self::InvalidCredentials => f.write_str("invalid username or password"),

@@ -962,7 +962,7 @@ pub async fn reload_document_session(
 
 /// Explicitly overwrites the remote version of an active editable document after `confirm_overwrite:
 /// true` and fresh TOTP step-up, automatically selecting Branch A (fresh DEK + `POST /v1/keys/rotate`
-/// CAS) vs Branch B (`IfMatch` against freshly fetched `blob_version`) (`#193`).
+/// CAS) vs Branch B (fresh opaque blob `IfNotExists` + atomic `POST .../commitment` CAS) (`#193`, `#185`).
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub async fn force_overwrite_document_session(
@@ -1100,6 +1100,7 @@ mod tests {
             keystore_memory_lock_policy: veil_crypto::MemoryLockPolicy::Required,
             pinned_capability_key_fingerprint: None,
             kdf_params: veil_crypto::KdfParams::new(1024, 1, 1).expect("kdf"),
+            require_blob_commitments: false,
         };
         let state = DesktopAppState::new(cfg).expect("state");
 

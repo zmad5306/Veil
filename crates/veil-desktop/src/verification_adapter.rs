@@ -8,30 +8,42 @@
 
 use chrono::{DateTime, Utc};
 use veil_cli::envelope_codec::{
-    DekWrappingMode, UnwrappedDocumentDek, WORKSPACE_MANIFEST_RESOURCE_ID,
-    find_active_device_envelope, manifest_resource_attr_key,
+    DekWrappingMode, UnwrappedDocumentDek, WORKSPACE_MANIFEST_AAD_CONTEXT,
+    WORKSPACE_MANIFEST_RESOURCE_ID, find_active_device_envelope, manifest_resource_attr_key,
     unwrap_dek_with_workspace_key_from_server, unwrap_file_dek_from_server,
 };
 use veil_cli::{
-    CliError, ERR_DEVICE_ROSTER_UNVERIFIED, ERR_IDENTITY_KEY_MISMATCH, ERR_WKEK_COMMITMENT_INVALID,
+    CallerCommitmentSignerCoords, CliError, CommitResourceBlobRequestDto,
+    CommitResourceBlobResponseDto, DirectoryDeviceView, ERR_BLOB_ROLLBACK_DETECTED,
+    ERR_DEVICE_ROSTER_UNVERIFIED, ERR_IDENTITY_KEY_MISMATCH, ERR_WKEK_COMMITMENT_INVALID,
     ERR_WORKSPACE_AUTHORITY_INVALID, EpochVerificationMode, IdentityPinStore, IdentityPinsSnapshot,
-    KeyEnvelopeAccessResponseDto, LocalSession, LocalWorkspaceStateV2, RootKeystore, SessionStore,
-    UnlockedDeviceKeypair, VeilApiClient, VerifiedEpochPinUpdates, VerifiedUnlockedWorkspaceEpoch,
-    VerifiedWorkspaceAuthorityChain, WorkspaceStateStore, ephemeral_retrieve_verified,
-    persist_verified_epoch_pins, prefetch_and_verify_workspace_epoch_metadata,
-    verify_and_unwrap_prefetched_epoch,
+    KeyEnvelopeAccessResponseDto, LocalSession, LocalWorkspaceStateV2,
+    PrefetchedBlobVerificationInputs, ResourceCommitmentPinV2, RootKeystore, SessionStore,
+    UnlockedDeviceKeypair, VeilApiClient, VerificationGateError, VerifiedBlobCommitmentOutcome,
+    VerifiedEpochPinUpdates, VerifiedUnlockedWorkspaceEpoch, VerifiedWorkspaceAuthorityChain,
+    WorkspaceStateStore, build_signed_blob_commitment, ephemeral_retrieve_verified,
+    extract_and_cross_check_blob_commitment, fetch_and_verify_workspace_authority,
+    persist_resource_commitment_pin, persist_verified_epoch_pins,
+    prefetch_and_verify_workspace_epoch_metadata, prefetch_commitment_verification_inputs,
+    update_authority_pin_fields, verify_and_unwrap_prefetched_epoch,
+    verify_fetched_blob_commitment_sync, verify_opened_manifest_commitment_sync,
+    verify_recipient_devices_against_roster,
 };
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
-    DeviceRosterStatement, Ed25519VerifyingKey, MemoryLockPolicy, PurgeRegistry, Purgeable as _,
-    RosterDeviceStatus, SharedSecretHandle, SigningAlgorithm, WkekEpochCommitment,
-    WorkspaceAuthorityRole, constant_time_eq_digest, resolve_workspace_key_version,
-    scrub_stack_frame, verify_device_roster_chain, verify_wkek_epoch_commitment,
+    DeviceRosterStatement, Ed25519VerifyingKey, EncryptedWorkspaceManifest, MemoryLockPolicy,
+    PurgeRegistry, Purgeable as _, RosterDeviceStatus, SharedSecretHandle,
+    SignedBlobFreshnessCommitment, SigningAlgorithm, WkekEpochCommitment, WorkspaceAuthorityRole,
+    WorkspaceManifest, constant_time_eq_digest, resolve_workspace_key_version, scrub_stack_frame,
+    verify_device_roster_chain, verify_wkek_epoch_commitment,
 };
-use veil_storage::StorageBackend;
+use veil_storage::{BlobAddress, StorageBackend};
 
 use crate::error::DesktopError;
-use crate::state::{DesktopAppState, map_dpop_missing_to_vault_locked};
+use crate::state::{
+    DesktopAppState, MAX_DOCUMENT_BLOB_BYTES, MAX_MANIFEST_BLOB_BYTES,
+    map_dpop_missing_to_vault_locked,
+};
 
 /// Sanitizes local pin/keystore persistence `CliError`s so no local filesystem path crosses IPC,
 /// while preserving ALL canonical Story 3 security error codes verbatim.
@@ -917,10 +929,14 @@ where
         res
     };
     check_continuity()?;
-    let prefetched = prefetched_res.map_err(|err| match err {
-        veil_cli::VerificationGateError::Cli(cli_err) => map_dpop_missing_to_vault_locked(cli_err),
-        other => DesktopError::from(other),
-    })?;
+    let prefetched = prefetched_res
+        .map_err(|err| match err {
+            veil_cli::VerificationGateError::Cli(cli_err) => {
+                map_dpop_missing_to_vault_locked(cli_err)
+            }
+            other => DesktopError::from(other),
+        })?
+        .with_require_blob_commitments(state.require_blob_commitments());
 
     if keypair_handle.is_purged() {
         return Err(DesktopError::SessionLocked(
@@ -1150,12 +1166,14 @@ where
             res
         };
         check_continuity()?;
-        let prefetched = prefetched_res.map_err(|err| match err {
-            veil_cli::VerificationGateError::Cli(cli_err) => {
-                map_dpop_missing_to_vault_locked(cli_err)
-            }
-            other => DesktopError::from(other),
-        })?;
+        let prefetched = prefetched_res
+            .map_err(|err| match err {
+                veil_cli::VerificationGateError::Cli(cli_err) => {
+                    map_dpop_missing_to_vault_locked(cli_err)
+                }
+                other => DesktopError::from(other),
+            })?
+            .with_require_blob_commitments(state.require_blob_commitments());
 
         if keypair_handle.is_purged() {
             return Err(DesktopError::SessionLocked(
@@ -1297,4 +1315,869 @@ where
         deferred_pin_updates: None,
         manifest_path_candidates: None,
     })
+}
+
+/// Atomically persists a verified monotonic [`ResourceCommitmentPinV2`] strictly off Tokio async
+/// worker threads (`tokio::task::spawn_blocking`).
+///
+/// Caller MUST have already purged all plaintext WKEK/DEK/manifest handles before awaiting.
+pub(crate) async fn persist_resource_commitment_pin_blocking(
+    session_store: &SessionStore,
+    workspace_id: &WorkspaceId,
+    resource_id: &str,
+    pin: ResourceCommitmentPinV2,
+    manifest_blob_id: Option<String>,
+    now: DateTime<Utc>,
+) -> Result<(), DesktopError> {
+    let store = session_store.clone();
+    let ws_id = workspace_id.clone();
+    let res_id = resource_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let ws_store = WorkspaceStateStore::from_session_store(&store);
+        persist_resource_commitment_pin(
+            &ws_store,
+            &ws_id,
+            &res_id,
+            &pin,
+            manifest_blob_id.as_deref(),
+            now,
+        )
+        .map_err(|err| sanitize_local_store_error(err, "resource commitment pin"))
+    })
+    .await
+    .map_err(|_| DesktopError::Runtime("failed to persist resource commitment pin".to_owned()))?
+}
+
+/// Desktop-safe async prefetcher for [`verify_fetched_blob_commitment_sync`]:
+/// loads `LocalWorkspaceStateV2` via `spawn_blocking` and fetches verified authority +
+/// historical signer roster using a short-lived immediately-purged session snapshot,
+/// bracketing every `.await` with `check_continuity`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prefetch_blob_verification_inputs_desktop<C>(
+    state: &DesktopAppState,
+    dpop_api: &VeilApiClient,
+    session_handle: &SharedSecretHandle<LocalSession>,
+    core_ws_id: &WorkspaceId,
+    retrieved: &KeyEnvelopeAccessResponseDto,
+    existing_authority: Option<&VerifiedWorkspaceAuthorityChain>,
+    mut check_continuity: C,
+) -> Result<
+    (
+        Option<LocalWorkspaceStateV2>,
+        PrefetchedBlobVerificationInputs,
+    ),
+    DesktopError,
+>
+where
+    C: FnMut() -> Result<(), DesktopError>,
+{
+    check_continuity()?;
+    let load_res =
+        load_workspace_and_identity_pins_blocking(state.session_store(), core_ws_id).await;
+    check_continuity()?;
+    let (local_ws, _) = load_res?;
+
+    check_continuity()?;
+    let prefetch_res = {
+        let mut session_snapshot = session_handle.with_lock(|s| {
+            if s.is_purged() || s.access_token.is_empty() {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked while verifying blob commitment".to_owned(),
+                ));
+            }
+            Ok(s.clone())
+        })?;
+        let res = prefetch_commitment_verification_inputs(
+            dpop_api,
+            &session_snapshot,
+            core_ws_id,
+            retrieved,
+            local_ws.as_ref(),
+            existing_authority,
+        )
+        .await;
+        session_snapshot.purge();
+        res
+    };
+    check_continuity()?;
+    let prefetched = prefetch_res.map_err(map_dpop_missing_to_vault_locked)?;
+    Ok((local_ws, prefetched))
+}
+
+/// Desktop-safe composition of [`prefetch_blob_verification_inputs_desktop`] and
+/// [`verify_fetched_blob_commitment_sync`], executing strictly BEFORE any decryption (`SealedBlob::open`
+/// or `EncryptedWorkspaceManifest::from_bytes`).
+///
+/// Returns `(outcome, local_pin)` so manifest callers can immediately invoke
+/// [`verify_opened_manifest_commitment_sync`] without a second disk read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn verify_fetched_blob_commitment_desktop<C>(
+    state: &DesktopAppState,
+    dpop_api: &VeilApiClient,
+    session_handle: &SharedSecretHandle<LocalSession>,
+    core_ws_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    fetched_bytes: &[u8],
+    expected_blob_id: &str,
+    actual_blob_id: &str,
+    retrieved: &KeyEnvelopeAccessResponseDto,
+    existing_authority: Option<&VerifiedWorkspaceAuthorityChain>,
+    verified_wkek_commitment: Option<&WkekEpochCommitment>,
+    require_owner_or_admin_for_manifest_kv_bump: bool,
+    mut check_continuity: C,
+) -> Result<
+    (
+        VerifiedBlobCommitmentOutcome,
+        Option<ResourceCommitmentPinV2>,
+    ),
+    DesktopError,
+>
+where
+    C: FnMut() -> Result<(), DesktopError>,
+{
+    let (local_ws, prefetched) = prefetch_blob_verification_inputs_desktop(
+        state,
+        dpop_api,
+        session_handle,
+        core_ws_id,
+        retrieved,
+        existing_authority,
+        &mut check_continuity,
+    )
+    .await?;
+
+    let local_pin = local_ws
+        .as_ref()
+        .and_then(|w| w.security_pin.resource_commitment_pin(resource_id.as_str()));
+    let local_highest_wk_version = local_ws
+        .as_ref()
+        .and_then(|w| w.security_pin.highest_wk_version);
+
+    let outcome = verify_fetched_blob_commitment_sync(
+        core_ws_id,
+        resource_id,
+        fetched_bytes,
+        expected_blob_id,
+        actual_blob_id,
+        retrieved,
+        local_pin,
+        local_highest_wk_version,
+        prefetched.authority_chain.as_ref(),
+        prefetched.signer_roster_statements.as_deref(),
+        verified_wkek_commitment,
+        require_owner_or_admin_for_manifest_kv_bump,
+        state.require_blob_commitments(),
+    )
+    .map_err(DesktopError::from)?;
+
+    // M-5: Atomically persist verified workspace authority pins so future reads on this device
+    // detect genesis/authority downgrade or split-view attacks even if no manifest open ran yet.
+    if let Some(chain) = prefetched.authority_chain
+        && !chain.statements.is_empty()
+    {
+        check_continuity()?;
+        let store = state.session_store().clone();
+        let ws_id = core_ws_id.clone();
+        let now = state.now();
+        let persist_res = tokio::task::spawn_blocking(move || {
+            let ws_store = WorkspaceStateStore::from_session_store(&store);
+            ws_store
+                .update_security_pin(&ws_id, None, now, |sec| {
+                    update_authority_pin_fields(sec, &chain);
+                    Ok(())
+                })
+                .map_err(|err| sanitize_local_store_error(err, "workspace security pin"))
+        })
+        .await
+        .map_err(|_| {
+            DesktopError::Runtime("failed to persist workspace authority pin".to_owned())
+        })?;
+        check_continuity()?;
+        persist_res?;
+    }
+
+    Ok((outcome, local_pin.cloned()))
+}
+
+/// Desktop-safe resolver for the authenticated caller's verified
+/// `(authority_seq, signer_root_generation, signer_roster_seq)` commitment signing coordinates.
+///
+/// All `WorkspaceStateStore` / `IdentityPinStore` / device keystore disk I/O runs strictly inside
+/// `tokio::task::spawn_blocking`. When `allow_share_only_unsigned_fallback` is `true` AND the
+/// workspace has no local signed security pin, HTTP `403` from `GET /v1/workspaces/{ws}/authority`
+/// (share-only non-member collaborator on an unsigned/uncommitted workspace) degrades to `Ok(None)`;
+/// signed workspaces and committed resources ALWAYS fail closed.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) async fn resolve_caller_commitment_signer_coords_desktop<C>(
+    state: &DesktopAppState,
+    dpop_api: &VeilApiClient,
+    session_handle: &SharedSecretHandle<LocalSession>,
+    core_ws_id: &WorkspaceId,
+    device_id: &DeviceId,
+    keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
+    verified_authority: Option<&VerifiedWorkspaceAuthorityChain>,
+    allow_share_only_unsigned_fallback: bool,
+    now: DateTime<Utc>,
+    mut check_continuity: C,
+) -> Result<
+    (
+        Option<LocalWorkspaceStateV2>,
+        Option<CallerCommitmentSignerCoords>,
+    ),
+    DesktopError,
+>
+where
+    C: FnMut() -> Result<(), DesktopError>,
+{
+    check_continuity()?;
+    let load_res =
+        load_workspace_and_identity_pins_blocking(state.session_store(), core_ws_id).await;
+    check_continuity()?;
+    let (local_ws, mut identity_pins) = load_res?;
+
+    let local_has_signed_pin = local_ws
+        .as_ref()
+        .is_some_and(|w| w.security_pin.has_any_signed_pin());
+
+    let authority_chain = match verified_authority {
+        Some(existing) if !existing.statements.is_empty() => existing.clone(),
+        _ => {
+            check_continuity()?;
+            let auth_res = {
+                let mut session_snapshot = session_handle.with_lock(|s| {
+                    if s.is_purged() || s.access_token.is_empty() {
+                        return Err(DesktopError::SessionLocked(
+                            "desktop session locked while verifying workspace authority".to_owned(),
+                        ));
+                    }
+                    Ok(s.clone())
+                })?;
+                let res = fetch_and_verify_workspace_authority(
+                    dpop_api,
+                    &session_snapshot,
+                    core_ws_id,
+                    local_ws.as_ref(),
+                )
+                .await;
+                session_snapshot.purge();
+                res
+            };
+            check_continuity()?;
+            match auth_res {
+                Ok(chain) => chain,
+                Err(VerificationGateError::Cli(CliError::Server { status: 403, .. }))
+                    if allow_share_only_unsigned_fallback && !local_has_signed_pin =>
+                {
+                    return Ok((local_ws, None));
+                }
+                Err(VerificationGateError::Cli(cli_err)) => {
+                    return Err(map_dpop_missing_to_vault_locked(cli_err));
+                }
+                Err(other) => return Err(DesktopError::from(other)),
+            }
+        }
+    };
+
+    let Some(latest_auth) = authority_chain.latest() else {
+        // Legacy unsigned workspace (0 WorkspaceAuthorityStatement rows).
+        return Ok((local_ws, None));
+    };
+
+    let has_signing_key = keypair_handle.with_lock(|kp| {
+        if kp.is_purged() {
+            return Err(DesktopError::SessionLocked(
+                "desktop session locked while preparing blob commitment signature".to_owned(),
+            ));
+        }
+        Ok(kp.has_signing_key())
+    })?;
+    if !has_signing_key {
+        return Err(DesktopError::Config(
+            "signed workspace requires a v3 Ed25519 device signing key to commit encrypted updates"
+                .to_owned(),
+        ));
+    }
+
+    let caller_uid_str = session_handle.with_lock(|s| {
+        if s.is_purged() || s.user_id.is_empty() {
+            return Err(DesktopError::SessionLocked(
+                "desktop session locked while preparing blob commitment signature".to_owned(),
+            ));
+        }
+        Ok(s.user_id.clone())
+    })?;
+    let caller_uid = UserId::new(&caller_uid_str)?;
+    let Some(caller_auth_rpk) = authority_chain
+        .member_root_pk(caller_uid.as_str())
+        .map_err(DesktopError::from)?
+    else {
+        return Err(DesktopError::security_verification(
+            ERR_WORKSPACE_AUTHORITY_INVALID,
+            format!(
+                "authenticated user `{}` is not a member of verified WorkspaceAuthorityStatement[{}] for workspace `{}`",
+                caller_uid.as_str(),
+                latest_auth.authority_seq,
+                core_ws_id.as_str()
+            ),
+        ));
+    };
+
+    check_continuity()?;
+    let own_devices_res = {
+        let mut session_snapshot = session_handle.with_lock(|s| {
+            if s.is_purged() || s.access_token.is_empty() {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked while verifying caller device roster".to_owned(),
+                ));
+            }
+            Ok(s.clone())
+        })?;
+        let res = dpop_api
+            .list_all_devices(&session_snapshot.access_token)
+            .await;
+        session_snapshot.purge();
+        res
+    };
+    check_continuity()?;
+    let own_devices = own_devices_res.map_err(map_dpop_missing_to_vault_locked)?;
+
+    let store = state.session_store().clone();
+    let base_url = dpop_api.base_url().to_owned();
+    let dev_id = device_id.clone();
+    let ws_id_for_pin = core_ws_id.clone();
+    let auth_chain_for_pin = authority_chain.clone();
+    check_continuity()?;
+    let roster_res = tokio::task::spawn_blocking(move || {
+        let own_views: Vec<DirectoryDeviceView<'_>> = own_devices
+            .devices
+            .iter()
+            .map(DirectoryDeviceView::from)
+            .collect();
+        let (_, caller_roster_head) = verify_recipient_devices_against_roster(
+            &base_url,
+            &caller_uid,
+            &own_views,
+            own_devices.root_identity.as_ref(),
+            own_devices.roster_statement.as_ref(),
+            &own_devices.roster_statements,
+            Some(&caller_auth_rpk),
+            &mut identity_pins,
+            Some((&store, &dev_id)),
+            false,
+            now,
+        )
+        .map_err(|err| sanitize_local_store_error(err, "caller device roster"))?;
+        if identity_pins.is_dirty() {
+            let pin_store = IdentityPinStore::from_session_store(&store);
+            pin_store
+                .save_snapshot(&identity_pins)
+                .map_err(|err| sanitize_local_store_error(err, "identity pin store"))?;
+        }
+        let ws_store = WorkspaceStateStore::from_session_store(&store);
+        ws_store
+            .update_security_pin(&ws_id_for_pin, None, now, |sec| {
+                update_authority_pin_fields(sec, &auth_chain_for_pin);
+                Ok(())
+            })
+            .map_err(|err| sanitize_local_store_error(err, "workspace security pin"))?;
+        Ok::<_, DesktopError>(caller_roster_head)
+    })
+    .await
+    .map_err(|_| DesktopError::Runtime("failed to verify caller device roster".to_owned()))?;
+    check_continuity()?;
+    let caller_roster_head = roster_res?;
+
+    let Some(roster_head) = caller_roster_head else {
+        return Err(DesktopError::security_verification(
+            ERR_DEVICE_ROSTER_UNVERIFIED,
+            "signed workspace requires an active signed caller device roster to commit blob updates"
+                .to_owned(),
+        ));
+    };
+
+    Ok((
+        local_ws,
+        Some(CallerCommitmentSignerCoords {
+            authority_seq: latest_auth.authority_seq,
+            signer_root_generation: roster_head.root_generation,
+            signer_roster_seq: roster_head.roster_seq,
+        }),
+    ))
+}
+
+/// Pre-commit transition baseline `(expected_blob_sha256_hex, expected_revision, new_revision, prev_blob_sha256)`.
+pub(crate) type CommitBaseline = (Option<String>, Option<u64>, u64, [u8; 32]);
+
+/// Computes `(expected_blob_sha256_hex, expected_revision, new_revision, prev_blob_sha256)` for
+/// a document `POST .../commitment` or `POST /v1/keys/rotate` transition.
+pub(crate) fn compute_next_doc_commitment_transition(
+    retrieved: &KeyEnvelopeAccessResponseDto,
+    target_key_version: u32,
+) -> Result<CommitBaseline, DesktopError> {
+    if let (Some(old_sha_hex), Some(old_rev)) = (
+        retrieved.current_blob_sha256_hex.as_deref(),
+        retrieved.current_revision,
+    ) {
+        let prev_bytes = hex::decode(old_sha_hex).map_err(|_| {
+            DesktopError::security_verification(
+                ERR_BLOB_ROLLBACK_DETECTED,
+                "invalid hex encoding in server current_blob_sha256_hex".to_owned(),
+            )
+        })?;
+        let prev_sha: [u8; 32] = prev_bytes.try_into().map_err(|_| {
+            DesktopError::security_verification(
+                ERR_BLOB_ROLLBACK_DETECTED,
+                "server current_blob_sha256_hex must decode to 32 bytes".to_owned(),
+            )
+        })?;
+        let next_rev = old_rev.checked_add(1).ok_or_else(|| {
+            DesktopError::Config("document commitment revision overflow".to_owned())
+        })?;
+        Ok((
+            Some(old_sha_hex.to_owned()),
+            Some(old_rev),
+            next_rev,
+            prev_sha,
+        ))
+    } else {
+        // Fail closed on half-populated commitment fields.
+        let _ = extract_and_cross_check_blob_commitment(retrieved).map_err(DesktopError::from)?;
+        // One-time legacy backfill: prev_blob_sha256 = [0u8; 32].
+        Ok((None, None, u64::from(target_key_version.max(1)), [0u8; 32]))
+    }
+}
+
+/// Enforces anti-stripping, key-version/revision/authority non-regression, single-step fork
+/// detection, and the immutable-blob invariant for document writes that verify against an already
+/// opened `old_blob_id` (`retrieved.current_blob_id == save_ctx.summary.opaque_blob_id`).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn check_doc_write_anti_stripping_and_non_regression(
+    resource_id: &ResourceId,
+    retrieved: &KeyEnvelopeAccessResponseDto,
+    local_pin: Option<&ResourceCommitmentPinV2>,
+) -> Result<(), DesktopError> {
+    let extracted =
+        extract_and_cross_check_blob_commitment(retrieved).map_err(DesktopError::from)?;
+    let Some(pin) = local_pin else {
+        return Ok(());
+    };
+    if let Some(pin_kv) = pin.last_key_version
+        && retrieved.current_key_version < pin_kv
+    {
+        return Err(DesktopError::security_verification(
+            ERR_BLOB_ROLLBACK_DETECTED,
+            format!(
+                "server key_version {} regressed below locally pinned {} for `{resource_id}`",
+                retrieved.current_key_version, pin_kv
+            ),
+        ));
+    }
+    if pin.last_commitment_authority_seq.is_some() && extracted.is_none() {
+        return Err(DesktopError::security_verification(
+            ERR_BLOB_ROLLBACK_DETECTED,
+            format!(
+                "server stripped blob freshness commitment for previously committed resource `{resource_id}`"
+            ),
+        ));
+    }
+    if let Some(comm) = extracted {
+        if comm.current_revision < pin.highest_revision {
+            return Err(DesktopError::security_verification(
+                ERR_BLOB_ROLLBACK_DETECTED,
+                format!(
+                    "server revision {} regressed below locally pinned revision {} for `{resource_id}`",
+                    comm.current_revision, pin.highest_revision
+                ),
+            ));
+        }
+        if let Some(pinned_auth_seq) = pin.last_commitment_authority_seq
+            && comm.authority_seq < pinned_auth_seq
+        {
+            return Err(DesktopError::security_verification(
+                ERR_BLOB_ROLLBACK_DETECTED,
+                format!(
+                    "server commitment authority_seq {} regressed below locally pinned {} for `{resource_id}`",
+                    comm.authority_seq, pinned_auth_seq
+                ),
+            ));
+        }
+        let server_sha = decode_hex_32_commitment_pin(
+            &comm.current_blob_sha256_hex,
+            "server blob sha256",
+        )
+        .map_err(|_| {
+            DesktopError::security_verification(
+                ERR_BLOB_ROLLBACK_DETECTED,
+                format!(
+                    "malformed server current_blob_sha256_hex for `{resource_id}` at revision {}",
+                    comm.current_revision
+                ),
+            )
+        })?;
+        let pinned_sha = decode_hex_32_commitment_pin(
+            &pin.last_blob_sha256_hex,
+            "pinned blob sha256",
+        )
+        .map_err(|_| {
+            DesktopError::security_verification(
+                ERR_BLOB_ROLLBACK_DETECTED,
+                format!(
+                    "malformed locally pinned blob sha256 for `{resource_id}` at revision {}",
+                    comm.current_revision
+                ),
+            )
+        })?;
+        let prev_is_zero = constant_time_eq_digest(&comm.prev_blob_sha256, &[0u8; 32]);
+        if pin.last_commitment_authority_seq.is_some() {
+            if (comm.current_revision > 1 || comm.current_revision != pin.highest_revision)
+                && prev_is_zero
+            {
+                return Err(DesktopError::security_verification(
+                    ERR_BLOB_ROLLBACK_DETECTED,
+                    format!(
+                        "server commitment at revision {} used all-zero prev_blob_sha256 for already-committed resource `{resource_id}` (pinned revision {})",
+                        comm.current_revision, pin.highest_revision
+                    ),
+                ));
+            }
+            if comm.current_revision == pin.highest_revision.saturating_add(1)
+                && !constant_time_eq_digest(&comm.prev_blob_sha256, &pinned_sha)
+            {
+                return Err(DesktopError::security_verification(
+                    ERR_BLOB_ROLLBACK_DETECTED,
+                    format!(
+                        "single-step fork detected on document write for `{resource_id}` advancing {} -> {} (prev_blob_sha256 does not chain from pinned digest)",
+                        pin.highest_revision, comm.current_revision
+                    ),
+                ));
+            }
+            // Immutable-blob invariant: `save_plaintext_bytes` guarantees
+            // `retrieved.current_blob_id == save_ctx.summary.opaque_blob_id`, so an already-pinned
+            // immutable blob at `pin.highest_revision` can NEVER legitimately advance to a higher
+            // revision under the exact same `blob_id`.
+            if comm.current_revision != pin.highest_revision {
+                return Err(DesktopError::security_verification(
+                    ERR_BLOB_ROLLBACK_DETECTED,
+                    format!(
+                        "server commitment revision {} changed for unchanged immutable blob `{}` on already-pinned resource `{resource_id}` (pinned revision {})",
+                        comm.current_revision, retrieved.current_blob_id, pin.highest_revision
+                    ),
+                ));
+            }
+            if !constant_time_eq_digest(&server_sha, &pinned_sha) {
+                return Err(DesktopError::security_verification(
+                    ERR_BLOB_ROLLBACK_DETECTED,
+                    format!(
+                        "same-revision ciphertext digest equivocation detected for `{resource_id}` at revision {}",
+                        comm.current_revision
+                    ),
+                ));
+            }
+        } else if comm.current_revision == pin.highest_revision {
+            if !constant_time_eq_digest(&server_sha, &pinned_sha) {
+                return Err(DesktopError::security_verification(
+                    ERR_BLOB_ROLLBACK_DETECTED,
+                    format!(
+                        "same-revision ciphertext digest equivocation detected for `{resource_id}` at revision {}",
+                        comm.current_revision
+                    ),
+                ));
+            }
+        } else if comm.current_revision == pin.highest_revision.saturating_add(1)
+            && !prev_is_zero
+            && !constant_time_eq_digest(&comm.prev_blob_sha256, &pinned_sha)
+        {
+            return Err(DesktopError::security_verification(
+                ERR_BLOB_ROLLBACK_DETECTED,
+                format!(
+                    "single-step fork detected on document write for `{resource_id}` advancing {} -> {}",
+                    pin.highest_revision, comm.current_revision
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Full pre-commit document commitment verification before chaining `prev_blob_sha256` on
+/// `save_plaintext_bytes` (Branch A & Branch B).
+///
+/// 1. Always runs [`check_doc_write_anti_stripping_and_non_regression`] against the local pin.
+/// 2. If `retrieved` carries a `BlobFreshnessCommitment` AND we do NOT already have a locally
+///    verified committed pin (`local_pin.is_none_or(|p| p.last_commitment_authority_seq.is_none())`),
+///    downloads `old_blob_addr` and runs full cryptographic [`verify_fetched_blob_commitment_desktop`]
+///    (ciphertext SHA-256, workspace authority chain, non-`Viewer` writer role, `/historical-signers`
+///    roster, and Ed25519 `verify_strict`) BEFORE allowing the writer to sign a new commitment
+///    chaining off `retrieved.current_blob_sha256_hex`.
+///
+/// Caller MUST have already purged all plaintext DEK/WKEK handles before calling this async fn.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn verify_doc_write_precommit_commitment_desktop<C>(
+    state: &DesktopAppState,
+    dpop_api: &VeilApiClient,
+    session_handle: &SharedSecretHandle<LocalSession>,
+    backend: &dyn StorageBackend,
+    core_ws_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    old_blob_addr: &BlobAddress,
+    retrieved: &KeyEnvelopeAccessResponseDto,
+    local_pin: Option<&ResourceCommitmentPinV2>,
+    existing_authority: Option<&VerifiedWorkspaceAuthorityChain>,
+    mut check_continuity: C,
+) -> Result<(), DesktopError>
+where
+    C: FnMut() -> Result<(), DesktopError>,
+{
+    check_doc_write_anti_stripping_and_non_regression(resource_id, retrieved, local_pin)?;
+
+    let extracted =
+        extract_and_cross_check_blob_commitment(retrieved).map_err(DesktopError::from)?;
+    if extracted.is_some() && local_pin.is_none_or(|p| p.last_commitment_authority_seq.is_none()) {
+        check_continuity()?;
+        let blob_obj = backend.get_blob(old_blob_addr).await?;
+        check_continuity()?;
+        let (old_bytes, old_meta) = blob_obj.into_bytes_bounded(MAX_DOCUMENT_BLOB_BYTES).await?;
+        check_continuity()?;
+        let _ = verify_fetched_blob_commitment_desktop(
+            state,
+            dpop_api,
+            session_handle,
+            core_ws_id,
+            resource_id,
+            &old_bytes,
+            old_blob_addr.blob_id.as_str(),
+            old_meta.id.as_str(),
+            retrieved,
+            existing_authority,
+            None,
+            false,
+            &mut check_continuity,
+        )
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// Builds a `CommitResourceBlobRequestDto` for a workspace manifest update (signed commitment
+/// in signed workspaces, or Option 1 legacy unsigned CAS on pre-Story-3 unsigned workspaces).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_manifest_commit_request_sync(
+    manifest_retrieved: &KeyEnvelopeAccessResponseDto,
+    signed_mode: bool,
+    core_ws_id: &WorkspaceId,
+    manifest_res_id: &ResourceId,
+    wk_version: u32,
+    new_revision: u64,
+    new_blob_id: &str,
+    new_sha256: [u8; 32],
+    signer_user_id: &str,
+    device_id: &DeviceId,
+    keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
+    caller_coords: Option<CallerCommitmentSignerCoords>,
+) -> Result<
+    (
+        CommitResourceBlobRequestDto,
+        Option<SignedBlobFreshnessCommitment>,
+    ),
+    DesktopError,
+> {
+    if signed_mode {
+        let coords = caller_coords.ok_or_else(|| {
+            DesktopError::Config(
+                "signed workspace manifest update requires verified caller device roster coordinates and v3 Ed25519 device key".to_owned(),
+            )
+        })?;
+        let (expected_sha_hex, expected_rev, prev_sha) = if let (Some(old_sha_hex), Some(old_rev)) = (
+            manifest_retrieved.current_blob_sha256_hex.as_deref(),
+            manifest_retrieved.current_revision,
+        ) {
+            let prev_bytes = hex::decode(old_sha_hex).map_err(|_| {
+                DesktopError::Config("invalid hex in manifest current_blob_sha256_hex".to_owned())
+            })?;
+            let prev_arr: [u8; 32] = prev_bytes.try_into().map_err(|_| {
+                DesktopError::Config("manifest current_blob_sha256_hex must be 32 bytes".to_owned())
+            })?;
+            (Some(old_sha_hex.to_owned()), Some(old_rev), prev_arr)
+        } else {
+            // One-time legacy backfill: prev_blob_sha256 = [0u8; 32], adopting manifest.revision.
+            (None, None, [0u8; 32])
+        };
+        let signed = build_signed_blob_commitment(
+            keypair_handle,
+            core_ws_id,
+            manifest_res_id,
+            wk_version,
+            new_revision,
+            new_blob_id,
+            new_sha256,
+            prev_sha,
+            signer_user_id,
+            device_id,
+            coords,
+        )
+        .map_err(DesktopError::from)?;
+        let req = CommitResourceBlobRequestDto::signed(
+            &manifest_retrieved.current_blob_id,
+            wk_version,
+            expected_sha_hex,
+            expected_rev,
+            &signed,
+        );
+        Ok((req, Some(signed)))
+    } else {
+        if manifest_retrieved.has_any_blob_commitment_field() {
+            return Err(DesktopError::security_verification(
+                veil_cli::ERR_MANIFEST_ROLLBACK_DETECTED,
+                "cannot commit unsigned manifest update to an already-committed manifest"
+                    .to_owned(),
+            ));
+        }
+        Ok((
+            CommitResourceBlobRequestDto::legacy_unsigned_cas(
+                &manifest_retrieved.current_blob_id,
+                wk_version,
+                new_blob_id,
+            ),
+            None,
+        ))
+    }
+}
+
+/// Applies a verified [`CommitResourceBlobResponseDto`] onto the cached manifest
+/// [`KeyEnvelopeAccessResponseDto`] so in-memory metadata reflects the newly committed blob.
+pub(crate) fn apply_committed_manifest_to_retrieved(
+    retrieved: &mut KeyEnvelopeAccessResponseDto,
+    committed: &CommitResourceBlobResponseDto,
+) {
+    retrieved
+        .current_blob_id
+        .clone_from(&committed.current_blob_id);
+    retrieved.current_key_version = committed.current_key_version;
+    retrieved.current_revision = committed.current_revision;
+    retrieved
+        .current_blob_sha256_hex
+        .clone_from(&committed.current_blob_sha256_hex);
+    retrieved
+        .prev_blob_sha256_hex
+        .clone_from(&committed.prev_blob_sha256_hex);
+    retrieved
+        .commitment_signature_algorithm
+        .clone_from(&committed.commitment_signature_algorithm);
+    retrieved.commitment_authority_seq = committed.commitment_authority_seq;
+    retrieved
+        .commitment_signer_user_id
+        .clone_from(&committed.commitment_signer_user_id);
+    retrieved.commitment_signer_root_generation = committed.commitment_signer_root_generation;
+    retrieved.commitment_signer_roster_seq = committed.commitment_signer_roster_seq;
+    retrieved
+        .commitment_signer_device_id
+        .clone_from(&committed.commitment_signer_device_id);
+    retrieved
+        .commitment_signature_b64
+        .clone_from(&committed.commitment_signature_b64);
+    retrieved
+        .commitment_pq_signature_b64
+        .clone_from(&committed.commitment_pq_signature_b64);
+    retrieved.capability_claim.claims.current_blob_id = Some(committed.current_blob_id.clone());
+    retrieved
+        .capability_claim
+        .claims
+        .current_blob_sha256_hex
+        .clone_from(&committed.current_blob_sha256_hex);
+    retrieved.capability_claim.claims.current_revision = committed.current_revision;
+}
+
+/// Shared Desktop-safe verified manifest reader & synchronous extractor replacing unverified
+/// direct reads in `document_create.rs` and `markdown_wiki.rs`.
+///
+/// Enforces:
+/// 1. Pre-decryption `BlobFreshnessCommitment` verification BEFORE
+///    `EncryptedWorkspaceManifest::from_bytes`.
+/// 2. `verify_opened_manifest_commitment_sync` IMMEDIATELY AFTER `encrypted.open`.
+/// 3. Strictly synchronous extraction via `extract_sync` while the decrypted `WorkspaceManifest`
+///    is registered in `op_registry`, followed by unconditional `manifest_handle.purge_now()` +
+///    `scrub_stack_frame()` strictly BEFORE `persist_resource_commitment_pin_blocking(...).await`
+///    (ZERO plaintext WKEK or decrypted `WorkspaceManifest` across any `.await`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn read_verified_decrypted_manifest_snapshot_desktop<C, F, T>(
+    state: &DesktopAppState,
+    dpop_api: &VeilApiClient,
+    session_handle: &SharedSecretHandle<LocalSession>,
+    backend: &dyn StorageBackend,
+    op_registry: &PurgeRegistry,
+    crypto_ws_id: &veil_crypto::WorkspaceId,
+    mctx: &crate::editor_io::UnlockedManifestContext,
+    keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
+    mut check_continuity: C,
+    extract_sync: F,
+) -> Result<T, DesktopError>
+where
+    C: FnMut() -> Result<(), DesktopError>,
+    F: FnOnce(&WorkspaceManifest) -> Result<T, DesktopError>,
+{
+    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+    check_continuity()?;
+    let blob_obj = backend.get_blob(&mctx.manifest_addr).await?;
+    check_continuity()?;
+    let (manifest_bytes, manifest_meta) =
+        blob_obj.into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES).await?;
+    check_continuity()?;
+
+    let (fetched_outcome, local_manifest_pin) = verify_fetched_blob_commitment_desktop(
+        state,
+        dpop_api,
+        session_handle,
+        &mctx.core_ws_id,
+        &manifest_res_id,
+        &manifest_bytes,
+        mctx.manifest_addr.blob_id.as_str(),
+        manifest_meta.id.as_str(),
+        &mctx.manifest_retrieved,
+        mctx.verified_authority.as_ref(),
+        mctx.verified_head_commitment.as_ref(),
+        false,
+        &mut check_continuity,
+    )
+    .await?;
+
+    let lock_policy = state.keystore_memory_lock_policy();
+    let (extract_res, opened_pin) =
+        mctx.with_ephemeral_wkek_key(keypair_handle, op_registry, lock_policy, |key| {
+            let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
+            let manifest = encrypted.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)?;
+            let manifest_handle = op_registry.register_secret(manifest);
+            let res = manifest_handle.with_lock(|m| {
+                let opened_pin = verify_opened_manifest_commitment_sync(
+                    &mctx.core_ws_id,
+                    m.revision,
+                    fetched_outcome.expected_server_revision,
+                    &fetched_outcome.blob_sha256_hex,
+                    fetched_outcome.commitment_authority_seq,
+                    Some(mctx.wk_version),
+                    local_manifest_pin.as_ref(),
+                )
+                .map_err(DesktopError::from)?;
+                let extracted = extract_sync(m);
+                Ok::<_, DesktopError>((extracted, opened_pin))
+            });
+            manifest_handle.purge_now();
+            scrub_stack_frame();
+            res
+        })?;
+
+    check_continuity()?;
+    let persist_res = persist_resource_commitment_pin_blocking(
+        state.session_store(),
+        &mctx.core_ws_id,
+        WORKSPACE_MANIFEST_RESOURCE_ID,
+        opened_pin,
+        Some(mctx.manifest_addr.blob_id.as_str().to_owned()),
+        state.now(),
+    )
+    .await;
+    check_continuity()?;
+    persist_res?;
+
+    extract_res
 }

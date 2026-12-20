@@ -500,6 +500,7 @@ impl EditorIoHarness {
                     keystore_memory_lock_policy: veil_crypto::MemoryLockPolicy::Required,
                     pinned_capability_key_fingerprint: None,
                     kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                    require_blob_commitments: false,
                 },
                 self.cli_clock(),
             )
@@ -1204,10 +1205,17 @@ async fn scenario_3_atomic_save_generates_unique_csprng_nonces_and_roundtrips() 
     assert!(!save_1.rotated);
     assert!(save_1.nonce_refreshed);
     assert_eq!(save_1.document_version, 2);
-    assert_eq!(save_1.opaque_blob_id, blob_id);
+    assert_ne!(
+        save_1.opaque_blob_id, blob_id,
+        "Story 4 Branch B save must commit a fresh immutable opaque blob ID"
+    );
 
+    let save_1_addr = BlobAddress::new(
+        storage_ws.clone(),
+        BlobId::new(&save_1.opaque_blob_id).unwrap(),
+    );
     let (raw_save_1, _) = backend
-        .get_blob(&blob_addr)
+        .get_blob(&save_1_addr)
         .await
         .unwrap()
         .into_bytes()
@@ -1238,9 +1246,14 @@ async fn scenario_3_atomic_save_generates_unique_csprng_nonces_and_roundtrips() 
         .unwrap();
     assert_eq!(save_2.document_version, 3);
     assert_eq!(save_2.plaintext_sha256, save_1.plaintext_sha256);
+    assert_ne!(save_2.opaque_blob_id, save_1.opaque_blob_id);
 
+    let save_2_addr = BlobAddress::new(
+        storage_ws.clone(),
+        BlobId::new(&save_2.opaque_blob_id).unwrap(),
+    );
     let (raw_save_2, _) = backend
-        .get_blob(&blob_addr)
+        .get_blob(&save_2_addr)
         .await
         .unwrap()
         .into_bytes()
@@ -1296,8 +1309,13 @@ async fn scenario_3_atomic_save_generates_unique_csprng_nonces_and_roundtrips() 
     assert_eq!(editor.active_session_count(), 0);
     assert_eq!(state.open_document_session_count(), 0);
 
+    assert_ne!(save_3.opaque_blob_id, save_2.opaque_blob_id);
+    let save_3_addr = BlobAddress::new(
+        storage_ws.clone(),
+        BlobId::new(&save_3.opaque_blob_id).unwrap(),
+    );
     let (raw_save_3, _) = backend
-        .get_blob(&blob_addr)
+        .get_blob(&save_3_addr)
         .await
         .unwrap()
         .into_bytes()
@@ -1346,7 +1364,7 @@ async fn scenario_3_atomic_save_generates_unique_csprng_nonces_and_roundtrips() 
 struct FaultProxyState {
     upstream_url: String,
     http: Client,
-    fail_rotate: Arc<AtomicBool>,
+    fail_rotate: Arc<AtomicUsize>,
     rotate_attempts: Arc<AtomicUsize>,
 }
 
@@ -1360,20 +1378,24 @@ async fn proxy_handler(AxumState(proxy): AxumState<FaultProxyState>, req: Reques
 
     if method == axum::http::Method::POST && path_and_query == "/v1/keys/rotate" {
         proxy.rotate_attempts.fetch_add(1, Ordering::SeqCst);
-        if proxy.fail_rotate.load(Ordering::SeqCst) {
+        let mode = proxy.fail_rotate.load(Ordering::SeqCst);
+        if mode != 0 {
+            let (status, code) = if mode == 1 {
+                (AxumStatusCode::CONFLICT, "injected_definitive_rejection")
+            } else {
+                (
+                    AxumStatusCode::INTERNAL_SERVER_ERROR,
+                    "injected_rotation_failure",
+                )
+            };
             let body = serde_json::json!({
                 "error": {
-                    "code": "injected_rotation_failure",
+                    "code": code,
                     "message": "simulated server failure during key rotation commit"
                 }
             })
             .to_string();
-            return (
-                AxumStatusCode::INTERNAL_SERVER_ERROR,
-                [("content-type", "application/json")],
-                body,
-            )
-                .into_response();
+            return (status, [("content-type", "application/json")], body).into_response();
         }
     }
 
@@ -1414,8 +1436,9 @@ async fn scenario_4_key_rotation_advances_key_version_updates_manifest_and_rolls
     let harness = EditorIoHarness::spawn().await;
     let mut admin = harness.bootstrap_admin().await;
 
-    // Spin up live forwarding proxy to inject controlled POST /v1/keys/rotate failures.
-    let fail_rotate = Arc::new(AtomicBool::new(false));
+    // Spin up live forwarding proxy to inject controlled POST /v1/keys/rotate failures
+    // (0 = pass, 1 = definitive 409 rejection, 2 = ambiguous 500 server error).
+    let fail_rotate = Arc::new(AtomicUsize::new(0));
     let rotate_attempts = Arc::new(AtomicUsize::new(0));
     let proxy_state = FaultProxyState {
         upstream_url: harness.server_url.clone(),
@@ -1653,8 +1676,9 @@ async fn scenario_4_key_rotation_advances_key_version_updates_manifest_and_rolls
         )
         .unwrap();
 
-    fail_rotate.store(true, Ordering::SeqCst);
-    let failed_res = editor_io
+    // 4c-i: Definitive 409 rejection -> uncommitted staged blob MUST be rolled back/deleted!
+    fail_rotate.store(1, Ordering::SeqCst);
+    let failed_409 = editor_io
         .save_document(
             &state,
             &editor,
@@ -1670,31 +1694,71 @@ async fn scenario_4_key_rotation_advances_key_version_updates_manifest_and_rolls
             },
         )
         .await;
-    fail_rotate.store(false, Ordering::SeqCst);
+    fail_rotate.store(0, Ordering::SeqCst);
 
     assert!(
         matches!(
-            failed_res,
+            failed_409,
+            Err(DesktopError::Server {
+                status: 409,
+                ref code,
+                ..
+            }) if code == "injected_definitive_rejection"
+        ),
+        "expected injected 409 definitive rejection, got: {failed_409:?}"
+    );
+    assert!(rotate_attempts.load(Ordering::SeqCst) >= 3);
+
+    // Prove ZERO uncommitted orphan blob exists in storage after definitive 4xx and v3 is untouched!
+    let blobs_after_409 = backend.list_blobs(&storage_ws).await.unwrap();
+    let actual_blob_ids_409: Vec<String> = blobs_after_409
+        .iter()
+        .map(|b| b.id.as_str().to_owned())
+        .collect();
+    assert_eq!(
+        actual_blob_ids_409, expected_blob_ids,
+        "uncommitted rotated blob MUST be rolled back/deleted on definitive 4xx server rejection"
+    );
+
+    // 4c-ii: Ambiguous HTTP 500 server failure -> staged blob MUST be preserved (ADR-005 §3.5.2),
+    // while v3 blob bytes remain 100% untouched!
+    fail_rotate.store(2, Ordering::SeqCst);
+    let failed_500 = editor_io
+        .save_document(
+            &state,
+            &editor,
+            EditorSaveDocumentRequest {
+                document_session_id: doc_id,
+                passphrase: Some(SecretText::new(alice_pass)),
+                device_id: Some("dev_alice_s4".to_owned()),
+                expected_session_id: Some(session_id),
+                rotate_key: true,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: false,
+            },
+        )
+        .await;
+    fail_rotate.store(0, Ordering::SeqCst);
+
+    assert!(
+        matches!(
+            failed_500,
             Err(DesktopError::Server {
                 status: 500,
                 ref code,
                 ..
             }) if code == "injected_rotation_failure"
         ),
-        "expected injected 500 server failure, got: {failed_res:?}"
+        "expected injected 500 server failure, got: {failed_500:?}"
     );
-    assert!(rotate_attempts.load(Ordering::SeqCst) >= 3);
-
-    // Prove ZERO uncommitted orphan blob exists in storage and v3 blob bytes are untouched!
-    let blobs_after_fail = backend.list_blobs(&storage_ws).await.unwrap();
-    let actual_blob_ids: Vec<String> = blobs_after_fail
-        .iter()
-        .map(|b| b.id.as_str().to_owned())
-        .collect();
+    let blobs_after_500 = backend.list_blobs(&storage_ws).await.unwrap();
     assert_eq!(
-        actual_blob_ids, expected_blob_ids,
-        "uncommitted rotated blob MUST be rolled back/deleted on server rotation failure"
+        blobs_after_500.len(),
+        expected_blob_ids.len() + 1,
+        "ambiguous HTTP 500 rotation failure MUST preserve staged blob rather than deleting it"
     );
+
     let (v3_bytes_after, _) = backend
         .get_blob(&v3_addr)
         .await
@@ -2813,7 +2877,7 @@ async fn scenario_8_lock_session_mid_rotation_after_put_blob_atomic_rolls_back_w
     let harness = EditorIoHarness::spawn().await;
     let mut admin = harness.bootstrap_admin().await;
 
-    let fail_rotate = Arc::new(AtomicBool::new(false));
+    let fail_rotate = Arc::new(AtomicUsize::new(0));
     let rotate_attempts = Arc::new(AtomicUsize::new(0));
     let proxy_state = FaultProxyState {
         upstream_url: harness.server_url.clone(),
@@ -3121,15 +3185,19 @@ async fn scenario_9_post_rotation_manifest_update_failure_syncs_local_editor_ses
         )
         .unwrap();
 
-    // Inject failure on manifest `put_blob_atomic(IfMatch)` while allowing `IfNotExists` (new doc blob)!
+    // Inject failure on the 2nd `put_blob_atomic` (the fresh manifest blob staging put) while
+    // allowing the 1st `IfNotExists` put (the new rotated document blob) to succeed!
     let inner_backend = Arc::new(harness.nextcloud_backend());
     let fail_manifest = Arc::new(AtomicBool::new(true));
     let fail_manifest_clone = Arc::clone(&fail_manifest);
+    let put_counter = Arc::new(AtomicUsize::new(0));
+    let put_counter_clone = Arc::clone(&put_counter);
     let hooked = Arc::new(HookedStorageBackend {
         inner: Arc::clone(&inner_backend),
         before_put: Some(Arc::new(move |_addr, cond| {
-            if matches!(cond, WriteCondition::IfMatch(_))
-                && fail_manifest_clone.load(Ordering::SeqCst)
+            let n = put_counter_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            if fail_manifest_clone.load(Ordering::SeqCst)
+                && (matches!(cond, WriteCondition::IfMatch(_)) || n >= 2)
             {
                 return Err(StorageError::BackendUnavailable(
                     "simulated transient manifest storage outage".to_owned(),
@@ -3217,7 +3285,7 @@ async fn scenario_10_concurrent_standard_save_mid_rotation_rolls_back_and_surfac
     let harness = EditorIoHarness::spawn().await;
     let mut admin = harness.bootstrap_admin().await;
 
-    let fail_rotate = Arc::new(AtomicBool::new(false));
+    let fail_rotate = Arc::new(AtomicUsize::new(0));
     let rotate_attempts = Arc::new(AtomicUsize::new(0));
     let proxy_state = FaultProxyState {
         upstream_url: harness.server_url.clone(),
@@ -3610,6 +3678,7 @@ async fn scenario_11_failed_open_preserves_unsaved_editor_session_and_clock_skew
                 keystore_memory_lock_policy: veil_crypto::MemoryLockPolicy::Required,
                 pinned_capability_key_fingerprint: None,
                 kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                require_blob_commitments: false,
             },
             Arc::new(move || harness_clk_for_skew.now() - chrono::Duration::seconds(15)),
         )

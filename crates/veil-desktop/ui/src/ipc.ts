@@ -1261,7 +1261,10 @@ export function isDraftAccessRevokedError(err: unknown): boolean {
 
 export function isStorageConflictError(err: unknown): boolean {
   const parsed = parseIpcError(err);
-  return parsed?.code === "storage_conflict";
+  return (
+    parsed?.code === "storage_conflict" ||
+    parsed?.code === "COMMITMENT_CONFLICT"
+  );
 }
 
 const ACCOUNT_INACTIVE_ERROR_CODES = new Set([
@@ -1289,7 +1292,8 @@ export function isSessionEndedError(err: unknown): boolean {
     INVALID_TOTP_ERROR_CODES.has(parsed.code) ||
     parsed.code === "INVALID_CREDENTIALS" ||
     isDpopError(err) ||
-    isStory3SecurityError(err)
+    isStory3SecurityError(err) ||
+    isStory4SecurityError(err)
   ) {
     return false;
   }
@@ -1314,7 +1318,11 @@ export function isSessionRefreshAuthError(err: unknown): boolean {
   if (!parsed) {
     return false;
   }
-  if (isDpopError(err) || isStory3SecurityError(err)) {
+  if (
+    isDpopError(err) ||
+    isStory3SecurityError(err) ||
+    isStory4SecurityError(err)
+  ) {
     return false;
   }
   return (
@@ -1353,6 +1361,7 @@ export function isForbiddenError(err: unknown): boolean {
     isTotpStepUpError(err) ||
     isDpopError(err) ||
     isStory3SecurityError(err) ||
+    isStory4SecurityError(err) ||
     parsed.code === "TOTP_ENROLLMENT_REQUIRED" ||
     ACCOUNT_INACTIVE_ERROR_CODES.has(parsed.code)
   ) {
@@ -1484,11 +1493,32 @@ export const STORY3_SECURITY_ERROR_MESSAGES: Readonly<Record<string, string>> = 
     STALE_REVOKED_SIGNER_CONFIRMATION_ERROR_MESSAGE,
 };
 
+export const BLOB_ROLLBACK_DETECTED_ERROR_MESSAGE =
+  "Veil detected an outdated or tampered version of this file from cloud storage and blocked opening it to protect your data. Refresh your workspace or contact your administrator before continuing.";
+
+export const MANIFEST_ROLLBACK_DETECTED_ERROR_MESSAGE =
+  "Veil detected an outdated or tampered version of this workspace's file list from cloud storage and paused access to protect your workspace. Refresh the workspace or contact your administrator.";
+
+export const COMMITMENT_CONFLICT_ERROR_MESSAGE =
+  "This item was updated elsewhere while your changes were being saved. Refresh the workspace and try again.";
+
+export const AUDIT_ANCHORING_UNAVAILABLE_ERROR_MESSAGE =
+  "Veil could not complete this action because security activity logging is temporarily unavailable on the server. Wait a moment and try again, or contact your administrator.";
+
+export const STORY4_SECURITY_ERROR_MESSAGES: Readonly<Record<string, string>> = {
+  BLOB_ROLLBACK_DETECTED: BLOB_ROLLBACK_DETECTED_ERROR_MESSAGE,
+  MANIFEST_ROLLBACK_DETECTED: MANIFEST_ROLLBACK_DETECTED_ERROR_MESSAGE,
+  COMMITMENT_CONFLICT: COMMITMENT_CONFLICT_ERROR_MESSAGE,
+  AUDIT_ANCHORING_UNAVAILABLE: AUDIT_ANCHORING_UNAVAILABLE_ERROR_MESSAGE,
+};
+
 const WORKSPACE_INTEGRITY_ERROR_CODES = new Set([
   "WORKSPACE_AUTHORITY_INVALID",
   "WKEK_COMMITMENT_INVALID",
   "SIGNED_AUTHORITY_REQUIRED",
   "PQ_HYBRID_KEM_REQUIRED",
+  "BLOB_ROLLBACK_DETECTED",
+  "MANIFEST_ROLLBACK_DETECTED",
 ]);
 
 const IDENTITY_VERIFICATION_ERROR_CODES = new Set([
@@ -1505,6 +1535,17 @@ export function isStory3SecurityError(err: unknown): boolean {
   }
   return Object.prototype.hasOwnProperty.call(
     STORY3_SECURITY_ERROR_MESSAGES,
+    parsed.code,
+  );
+}
+
+export function isStory4SecurityError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  if (!parsed) {
+    return false;
+  }
+  return Object.prototype.hasOwnProperty.call(
+    STORY4_SECURITY_ERROR_MESSAGES,
     parsed.code,
   );
 }
@@ -1560,6 +1601,22 @@ export function formatStory3SecurityError(err: unknown): string | null {
   return null;
 }
 
+export function formatStory4SecurityError(err: unknown): string | null {
+  const parsed = parseIpcError(err);
+  if (!parsed) {
+    return null;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(
+      STORY4_SECURITY_ERROR_MESSAGES,
+      parsed.code,
+    )
+  ) {
+    return STORY4_SECURITY_ERROR_MESSAGES[parsed.code] ?? null;
+  }
+  return null;
+}
+
 export const UNEXPECTED_IPC_ERROR_MESSAGE =
   "An unexpected error occurred. Please try again.";
 
@@ -1583,6 +1640,10 @@ export function formatFriendlyAuthError(
   const story3Msg = formatStory3SecurityError(err);
   if (story3Msg) {
     return story3Msg;
+  }
+  const story4Msg = formatStory4SecurityError(err);
+  if (story4Msg) {
+    return story4Msg;
   }
   if (parsed.code === "TOTP_RATE_LIMITED" || parsed.status === 429) {
     const wait = parsed.retry_after_seconds;
@@ -1677,6 +1738,16 @@ export function formatIpcError(err: unknown): string {
     const story3Msg = formatStory3SecurityError(err);
     if (story3Msg) {
       return story3Msg;
+    }
+    const story4Msg = formatStory4SecurityError(err);
+    if (story4Msg) {
+      return story4Msg;
+    }
+    if (rawCode === "BLOB_COMMITMENT_REQUIRED") {
+      return "This workspace requires an updated Veil app to save changes. Update Veil and try again.";
+    }
+    if (rawCode === "BLOB_COMMITMENT_INVALID") {
+      return "Veil could not verify the security details for this save. Refresh your workspace and try again.";
     }
     if (rawCode === "storage_conflict") {
       return "This item already exists or was changed elsewhere. Refresh the workspace and try again.";

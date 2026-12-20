@@ -953,6 +953,7 @@ pub async fn pair_init(
                 sync_root: ctx.sync_root.clone(),
                 storage: ctx.storage.clone(),
                 pinned_capability_key_fingerprint: ctx.pinned_capability_key_fingerprint.clone(),
+                require_blob_commitments: ctx.require_blob_commitments,
                 json: false,
                 kdf_params: ctx.kdf_params,
                 registry: ctx.registry.clone(),

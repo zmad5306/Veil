@@ -101,6 +101,30 @@ pub const ERR_WKEK_STALE_REVOKED_SIGNER_CONFIRMATION_REQUIRED: &str =
 /// Canonical machine-readable security error code: Epic #124 pairing SAS/digest mismatch.
 pub const ERR_DEVICE_PAIRING_SAS_MISMATCH: &str = "DEVICE_PAIRING_SAS_MISMATCH";
 
+/// Canonical machine-readable security error code: blind-storage blob rollback, replay, fork,
+/// equivocation, downgrade, or invalid/forged `BlobFreshnessCommitment` detected (ADR-005 §3.5.3).
+pub const ERR_BLOB_ROLLBACK_DETECTED: &str = "BLOB_ROLLBACK_DETECTED";
+
+/// Canonical machine-readable security error code: workspace manifest rollback, replay,
+/// revision mismatch, equivocation, or downgrade detected (ADR-005 §3.5.3).
+pub const ERR_MANIFEST_ROLLBACK_DETECTED: &str = "MANIFEST_ROLLBACK_DETECTED";
+
+/// Canonical machine-readable security error code: server audit-log checkpoint rollback,
+/// truncation, hash-chain tampering, or anchor mismatch detected (ADR-005 §3.5.4).
+pub const ERR_AUDIT_ROLLBACK_DETECTED: &str = "AUDIT_ROLLBACK_DETECTED";
+
+/// Canonical server error code: optimistic CAS conflict on `POST .../commitment` or `/v1/keys/rotate`.
+pub const ERR_COMMITMENT_CONFLICT: &str = "COMMITMENT_CONFLICT";
+
+/// Canonical server error code: signed `BlobFreshnessCommitment` required by server policy or ratchet.
+pub const ERR_BLOB_COMMITMENT_REQUIRED: &str = "BLOB_COMMITMENT_REQUIRED";
+
+/// Canonical server error code: malformed or cryptographically invalid `BlobFreshnessCommitment`.
+pub const ERR_BLOB_COMMITMENT_INVALID: &str = "BLOB_COMMITMENT_INVALID";
+
+/// Canonical server error code: audit checkpoint external anchoring grace window exceeded (HTTP 503).
+pub const ERR_AUDIT_ANCHORING_UNAVAILABLE: &str = "AUDIT_ANCHORING_UNAVAILABLE";
+
 impl CliError {
     /// Constructs a local fail-closed security verification error carrying a stable machine-readable
     /// `code` prefix inside [`CliError::CapabilityDenied`] (preserving `is_definitive_server_rejection() == false`

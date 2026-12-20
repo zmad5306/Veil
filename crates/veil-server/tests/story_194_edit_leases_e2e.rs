@@ -645,6 +645,17 @@ impl Story194Server {
                 wkek_epoch_status: WkekEpochStatus::Active,
                 wkek_stale_reason: None,
                 wkek_stale_since: None,
+                current_blob_sha256: None,
+                prev_blob_sha256: None,
+                current_revision: 1,
+                commitment_authority_seq: None,
+                commitment_signer_user_id: None,
+                commitment_signer_root_generation: None,
+                commitment_signer_roster_seq: None,
+                commitment_signer_device_id: None,
+                commitment_signature_algorithm: None,
+                commitment_signature: None,
+                commitment_pq_signature: None,
                 created_by: UserId::new("usr_seed").unwrap(),
                 created_at: now,
                 updated_at: now,
@@ -1054,7 +1065,7 @@ async fn t1_f01_01_migration_0014_creates_table_pk_and_not_null_columns() {
 }
 
 /// `T1-F01-02`: Disk SQL `0014_document_edit_leases.sql` has valid `;`-delimited DDL with zero
-/// `DO $$` / `$$`; Postgres `_veil_schema_migrations` records 13 migrations with `(14, "0014_document_edit_leases")`.
+/// `DO $$` / `$$`; Postgres `_veil_schema_migrations` records 14 migrations with `(14, "0014_document_edit_leases")`.
 #[tokio::test]
 async fn t1_f01_02_migration_0014_sql_standalone_and_schema_migrations_recorded() {
     let sql_path =
@@ -1099,7 +1110,7 @@ async fn t1_f01_02_migration_0014_sql_standalone_and_schema_migrations_recorded(
         .fetch_one(&guard.scoped_pool)
         .await
         .unwrap();
-    assert_eq!(total, 13, "expected 13 applied migrations (1..=12 + 14)");
+    assert_eq!(total, 14, "expected 14 applied migrations (1..=14)");
 
     let name: String =
         sqlx::query_scalar("SELECT name FROM _veil_schema_migrations WHERE version = 14")
@@ -2543,13 +2554,13 @@ async fn t1_f07_05_cascade_release_on_workspace_authority_removal_and_viewer_dow
 
 // ---- F8: Opportunistic Pruning, Rate Limiting & OpenAPI 3.1.0 Sync ----
 
-/// `T1-F08-01`: `API_ROUTES.len() == 53` and includes all 4 edit-lease route tuples.
+/// `T1-F08-01`: `API_ROUTES.len() == 55` and includes all 4 edit-lease route tuples.
 #[test]
 fn t1_f08_01_api_routes_manifest_contains_53_routes_and_all_4_lease_routes() {
     assert_eq!(
         API_ROUTES.len(),
-        53,
-        "expected exact 53 registered API routes"
+        55,
+        "expected exact 55 registered API routes"
     );
     for expected in [
         (
@@ -2573,7 +2584,7 @@ fn t1_f08_01_api_routes_manifest_contains_53_routes_and_all_4_lease_routes() {
     }
 }
 
-/// `T1-F08-02`: `docs/openapi/veil-server-v1.json` is valid `OpenAPI` `3.1.0`, matches all 53
+/// `T1-F08-02`: `docs/openapi/veil-server-v1.json` is valid `OpenAPI` `3.1.0`, matches all 55
 /// `API_ROUTES` 1:1, documents `force`/`limit` and `400`/`401`/`403`/`404` responses, and contains
 /// strictly opaque schemas with zero filename/path fields.
 #[test]
@@ -2596,7 +2607,7 @@ fn t1_f08_02_openapi_3_1_0_exact_sync_with_api_routes_and_opaque_schemas() {
         .iter()
         .map(|(m, p)| ((*m).to_owned(), (*p).to_owned()))
         .collect();
-    assert_eq!(openapi_ops.len(), 53);
+    assert_eq!(openapi_ops.len(), 55);
     assert_eq!(
         openapi_ops, manifest_ops,
         "OpenAPI paths/methods out of sync with API_ROUTES"
@@ -5234,12 +5245,12 @@ async fn t3_13_server_half_opaque_presence_zero_filename_leakage() {
 }
 
 /// `T3-15`: Full server operational invariants end-to-end: fresh schema -> `migrate()` twice ->
-/// 53 `API_ROUTES` + `OpenAPI` 3.1.0 sync -> `MIN`/`DEFAULT`/`MAX` TTL -> expiry & opportunistic
+/// 55 `API_ROUTES` + `OpenAPI` 3.1.0 sync -> `MIN`/`DEFAULT`/`MAX` TTL -> expiry & opportunistic
 /// pruning -> rate limit `429` & window recovery.
 #[tokio::test]
 async fn t3_15_full_server_operational_invariants_end_to_end() {
     // Verify route manifest & OpenAPI parity
-    assert_eq!(API_ROUTES.len(), 53);
+    assert_eq!(API_ROUTES.len(), 55);
     let spec: Value = serde_json::from_str(
         &std::fs::read_to_string(workspace_root().join("docs/openapi/veil-server-v1.json"))
             .unwrap(),

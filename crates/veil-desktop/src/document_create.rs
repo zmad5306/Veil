@@ -40,15 +40,19 @@ use serde::{Deserialize, Serialize};
 use tauri::{Manager as _, State};
 use uuid::Uuid;
 use veil_cli::envelope_codec::{
-    RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT, manifest_resource_attr_key,
-    wrap_dek_with_workspace_key_for_server, wrap_file_dek_for_server,
+    RecipientDevicePublicKey, manifest_resource_attr_key, wrap_dek_with_workspace_key_for_server,
+    wrap_file_dek_for_server,
 };
-use veil_cli::{CapabilityAccessMode, CliError, EpochVerificationMode, LocalSession, SecretText};
+use veil_cli::{
+    BlobFreshnessCommitmentInputDto, CallerCommitmentSignerCoords, CapabilityAccessMode,
+    EpochVerificationMode, LocalSession, ResourceCommitmentPinV2, SecretText, VeilApiClient,
+    build_signed_blob_commitment, sha256_bytes, verify_create_resource_envelopes_response,
+};
 use veil_core::{DeviceId, ResourceId, WorkspaceId, is_workspace_manifest_resource_id};
 use veil_crypto::{
-    CipherSuite, DEFAULT_CHUNK_SIZE, DocumentMetadata, EncryptedWorkspaceManifest,
-    MemoryLockPolicy, OpaqueBlobName, PayloadKey, PurgeRegistry, SecretBuffer, SharedSecretHandle,
-    WorkspaceManifest, generate_symmetric_key, seal_blob_stream,
+    CipherSuite, DEFAULT_CHUNK_SIZE, DocumentMetadata, MemoryLockPolicy, OpaqueBlobName,
+    PayloadKey, PurgeRegistry, SecretBuffer, SharedSecretHandle, SignedBlobFreshnessCommitment,
+    WorkspaceManifest, generate_symmetric_key, scrub_stack_frame, seal_blob_stream,
 };
 use veil_storage::{BlobAddress, BlobId, BlobStream, StorageBackend, StorageError, WriteCondition};
 use zeroize::Zeroizing;
@@ -62,7 +66,11 @@ use crate::editor_io::{
 use crate::editor_runtime::{DocxDocument, PptxDocument, PptxSlide, XlsxDocument, XlsxSheet};
 use crate::error::DesktopError;
 use crate::ooxml::{ZIP_METHOD_DEFLATE, serialize_docx, serialize_pptx, serialize_xlsx};
-use crate::state::{DesktopAppState, ResolvedDeviceKeypair};
+use crate::state::{DesktopAppState, ResolvedDeviceKeypair, map_dpop_missing_to_vault_locked};
+use crate::verification_adapter::{
+    persist_resource_commitment_pin_blocking, read_verified_decrypted_manifest_snapshot_desktop,
+    resolve_caller_commitment_signer_coords_desktop,
+};
 use crate::workspace_browser::{MAX_TREE_DEPTH, classify_virtual_file};
 
 // ---------------------------------------------------------------------------
@@ -620,21 +628,8 @@ pub(crate) fn manifest_has_file_prefix_collision(
     false
 }
 
-/// Returns `true` ONLY when `veil-server` returned a confirmed HTTP 4xx rejection
-/// (excluding HTTP `408 Request Timeout` and HTTP `429 Too Many Requests`), meaning the server
-/// did not commit the resource/envelopes and deleting the staged `.vblob` cannot orphan committed
-/// server metadata.
-///
-/// Transport errors, timeouts (including HTTP `408`), rate-limit responses (HTTP `429`), I/O
-/// errors, serialization errors, and HTTP 5xx responses are treated as ambiguous outcomes — the
-/// staged `.vblob` MUST be preserved.
-#[must_use]
-pub(crate) const fn is_confirmed_server_rejection(err: &CliError) -> bool {
-    matches!(
-        err,
-        CliError::Server { status, .. } if *status >= 400 && *status < 500 && !matches!(*status, 408 | 429)
-    )
-}
+// Definitive server rejection classification is unified on
+// `veil_cli::CliError::is_definitive_server_rejection()` (HTTP 4xx excluding 408 and 429).
 
 // ---------------------------------------------------------------------------
 // Shared Zero-Knowledge Document Creation Pipeline
@@ -692,9 +687,13 @@ pub(crate) struct PreparedWorkspaceCreateSession {
     initial_display_purge_epoch: u64,
     initial_display_guard: Option<(Arc<DisplayProtectionManager>, u64)>,
     session_handle: SharedSecretHandle<LocalSession>,
+    caller_user_id: String,
     device_id: DeviceId,
+    dpop_api: VeilApiClient,
     resolved_keypair: ResolvedDeviceKeypair,
+    signer_coords: Option<CallerCommitmentSignerCoords>,
     mctx: UnlockedManifestContext,
+    manifest_needs_refresh: bool,
     backend: Arc<dyn StorageBackend>,
     use_restricted: bool,
     recipients: Vec<(String, String, RecipientDevicePublicKey)>,
@@ -712,7 +711,8 @@ impl PreparedWorkspaceCreateSession {
     ///    and immediately scrubs `passphrase`).
     /// 5. Unlocks workspace manifest with server-signed `CapabilityAccessMode::Editable`
     ///    (which also validates server-side TOTP step-up).
-    /// 6. Resolves the mounted blind-storage backend and optional restricted recipients.
+    /// 6. Resolves the mounted blind-storage backend, caller commitment signer coords, and
+    ///    optional restricted recipients.
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn prepare(
         state: &DesktopAppState,
@@ -732,6 +732,7 @@ impl PreparedWorkspaceCreateSession {
         let (session_handle, active_session_id, initial_switch_epoch, initial_display_purge_epoch) =
             state
                 .clone_non_expired_authenticated_session(params.expected_session_id, &op_registry)?;
+        let caller_user_id = session_handle.with_lock(|s| s.user_id.clone());
 
         // Fail closed on missing/expired TOTP step-up BEFORE unlocking keys, spawning an OS
         // file picker, reading host files, or calling remote APIs.
@@ -810,6 +811,33 @@ impl PreparedWorkspaceCreateSession {
             ));
         };
 
+        let signer_coords = if mctx.signed_mode {
+            let (_, coords) = Box::pin(resolve_caller_commitment_signer_coords_desktop(
+                state,
+                &dpop_api,
+                &session_handle,
+                &core_ws_id,
+                &device_id,
+                resolved_keypair.handle(),
+                mctx.verified_authority.as_ref(),
+                false,
+                state.now(),
+                || {
+                    state.verify_workspace_mutation_continuity(
+                        active_session_id,
+                        initial_switch_epoch,
+                        initial_display_purge_epoch,
+                        initial_display_guard.as_ref(),
+                    )?;
+                    state.ensure_fresh_step_up(active_session_id)
+                },
+            ))
+            .await?;
+            coords
+        } else {
+            None
+        };
+
         let use_restricted = params.restricted || !params.additional_recipient_users.is_empty();
         let (recipients, surviving_collaborators, _effective_require_pq) = if use_restricted {
             let empty_tracked = BTreeSet::new();
@@ -859,9 +887,13 @@ impl PreparedWorkspaceCreateSession {
             initial_display_purge_epoch,
             initial_display_guard,
             session_handle,
+            caller_user_id,
             device_id,
+            dpop_api,
             resolved_keypair,
+            signer_coords,
             mctx,
+            manifest_needs_refresh: false,
             backend,
             use_restricted,
             recipients,
@@ -883,46 +915,91 @@ impl PreparedWorkspaceCreateSession {
         state.ensure_fresh_step_up(self.active_session_id)
     }
 
-    async fn read_decrypted_manifest_snapshot(
-        &self,
+    async fn ensure_manifest_path_available(
+        &mut self,
         state: &DesktopAppState,
-    ) -> Result<WorkspaceManifest, DesktopError> {
-        self.verify_continuity(state)?;
-        let blob_obj = self.backend.get_blob(&self.mctx.manifest_addr).await?;
-        self.verify_continuity(state)?;
-        let (manifest_bytes, _) = blob_obj
-            .into_bytes_bounded(crate::state::MAX_MANIFEST_BLOB_BYTES)
+        virtual_path: &str,
+        conflict_message: &'static str,
+    ) -> Result<(), DesktopError> {
+        if self.manifest_needs_refresh {
+            self.verify_continuity(state)?;
+            let refreshed_opt = unlock_manifest_with_mode(
+                state,
+                &self.op_registry,
+                &self.session_handle,
+                &self.core_ws_id,
+                &self.storage_ws_id,
+                &self.device_id,
+                self.resolved_keypair.handle(),
+                Some(self.backend.as_ref()),
+                Some(CapabilityAccessMode::Editable),
+                EpochVerificationMode::ActiveWrite { require_pq: false },
+                || self.verify_continuity(state),
+            )
             .await?;
-        // Re-verify session & display-protection continuity after both storage `.await`s
-        // and BEFORE decrypting the manifest so a locked or display-protection-tripped
-        // session never decrypts manifest entries or leaks path-existence `Conflict`.
-        self.verify_continuity(state)?;
-        let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
-        let cloned = self.mctx.with_ephemeral_wkek_key(
-            self.resolved_keypair.handle(),
+            self.verify_continuity(state)?;
+            let Some(refreshed_mctx) = refreshed_opt else {
+                return Err(DesktopError::Config(
+                    "workspace manifest not initialized on server".to_owned(),
+                ));
+            };
+            self.mctx = refreshed_mctx;
+            if self.mctx.signed_mode {
+                let (_, coords) = resolve_caller_commitment_signer_coords_desktop(
+                    state,
+                    &self.dpop_api,
+                    &self.session_handle,
+                    &self.core_ws_id,
+                    &self.device_id,
+                    self.resolved_keypair.handle(),
+                    self.mctx.verified_authority.as_ref(),
+                    false,
+                    state.now(),
+                    || self.verify_continuity(state),
+                )
+                .await?;
+                self.signer_coords = coords;
+            } else {
+                self.signer_coords = None;
+            }
+            self.manifest_needs_refresh = false;
+        }
+
+        read_verified_decrypted_manifest_snapshot_desktop(
+            state,
+            &self.dpop_api,
+            &self.session_handle,
+            self.backend.as_ref(),
             &self.op_registry,
-            state.keystore_memory_lock_policy(),
-            |key| {
-                let manifest =
-                    encrypted.open(&self.crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)?;
-                let handle = self.op_registry.register_secret(manifest);
-                let cloned = handle.with_lock(|m| m.clone());
-                handle.purge_now();
-                Ok(cloned)
+            &self.crypto_ws_id,
+            &self.mctx,
+            self.resolved_keypair.handle(),
+            || self.verify_continuity(state),
+            |m| {
+                if manifest_has_case_insensitive_path(m, virtual_path)
+                    || manifest_has_file_prefix_collision(m, virtual_path)
+                {
+                    return Err(DesktopError::Conflict(conflict_message.to_owned()));
+                }
+                Ok(())
             },
-        )?;
-        Ok(cloned)
+        )
+        .await
     }
 
     /// Encrypts, uploads, registers, and commits a single document into the prepared
-    /// workspace. Plaintext, metadata, and DEK buffers are scrubbed on every exit path.
+    /// workspace. Plaintext, metadata, and DEK buffers are registered in a per-file
+    /// [`PurgeRegistry`] guarded by [`ScopedPurgeGuard`] so every exit path — including
+    /// non-fatal per-file batch errors — deterministically scrubs them immediately.
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn create_document(
-        &self,
+        &mut self,
         state: &DesktopAppState,
         input: CreateDocumentInput,
     ) -> Result<CreatedDocumentRecord, DesktopError> {
-        let plaintext_handle = self.op_registry.register_secret(input.plaintext);
+        let file_registry = PurgeRegistry::new();
+        let _file_purge_guard = ScopedPurgeGuard::new(file_registry.clone());
+        let plaintext_handle = file_registry.register_secret(input.plaintext);
         let effective_max = input.max_plaintext_bytes.min(MAX_UPLOAD_PLAINTEXT_BYTES);
         let plaintext_len = plaintext_handle.with_lock(|pt| {
             let len = pt.len();
@@ -936,18 +1013,14 @@ impl PreparedWorkspaceCreateSession {
 
         self.verify_continuity(state)?;
 
-        // Fail-fast duplicate & file-prefix collision check on decrypted manifest snapshot.
-        let snapshot = self.read_decrypted_manifest_snapshot(state).await?;
-        let snapshot_handle = self.op_registry.register_secret(snapshot);
-        snapshot_handle.with_lock(|m| {
-            if manifest_has_case_insensitive_path(m, &input.virtual_path)
-                || manifest_has_file_prefix_collision(m, &input.virtual_path)
-            {
-                return Err(DesktopError::Conflict(input.conflict_message.to_owned()));
-            }
-            Ok(())
-        })?;
-        snapshot_handle.purge_now();
+        // Fail-fast duplicate & file-prefix collision check on commitment-verified manifest
+        // without ever returning or holding decrypted `WorkspaceManifest` across an `.await`.
+        Box::pin(self.ensure_manifest_path_available(
+            state,
+            &input.virtual_path,
+            input.conflict_message,
+        ))
+        .await?;
 
         self.verify_continuity(state)?;
 
@@ -958,8 +1031,8 @@ impl PreparedWorkspaceCreateSession {
         let blob_addr = BlobAddress::new(self.storage_ws_id.clone(), blob_id);
         let dek_buf = generate_symmetric_key(MemoryLockPolicy::BestEffort)?;
         let dek_key = PayloadKey::from_secret_buffer(dek_buf.try_clone()?)?;
-        let dek_buf_handle = self.op_registry.register_secret(dek_buf);
-        let dek_key_handle = self.op_registry.register_secret(dek_key);
+        let dek_buf_handle = file_registry.register_secret(dek_buf);
+        let dek_key_handle = file_registry.register_secret(dek_key);
 
         let now = state.now();
         let plaintext_bytes = u64::try_from(plaintext_len).unwrap_or(u64::MAX);
@@ -972,7 +1045,7 @@ impl PreparedWorkspaceCreateSession {
             now,
         )?;
         doc_meta.plaintext_size = Some(plaintext_bytes);
-        let meta_handle = self.op_registry.register_secret(doc_meta);
+        let meta_handle = file_registry.register_secret(doc_meta);
 
         let mut ciphertext = Vec::new();
         let seal_res = plaintext_handle.with_lock(|pt| {
@@ -1004,6 +1077,7 @@ impl PreparedWorkspaceCreateSession {
             )));
         }
         let ciphertext_bytes = u64::try_from(ciphertext.len()).unwrap_or(u64::MAX);
+        let blob_sha256 = sha256_bytes(&ciphertext);
 
         let wrap_res = if self.use_restricted {
             let mut envelopes = Vec::with_capacity(self.recipients.len());
@@ -1058,8 +1132,40 @@ impl PreparedWorkspaceCreateSession {
             ))
         };
         dek_buf_handle.purge_now();
+        scrub_stack_frame();
         let (wrapped_envelopes, workspace_wrapped_dek, key_wrapping_mode, wrapped_wk_version) =
             wrap_res?;
+
+        let create_blob_commitment: Option<(
+            BlobFreshnessCommitmentInputDto,
+            SignedBlobFreshnessCommitment,
+            ResourceCommitmentPinV2,
+        )> = if let Some(coords) = self.signer_coords {
+            let signed = build_signed_blob_commitment(
+                self.resolved_keypair.handle(),
+                &self.core_ws_id,
+                &resource_id,
+                1,
+                1,
+                blob_name.as_str(),
+                blob_sha256,
+                [0u8; 32],
+                &self.caller_user_id,
+                &self.device_id,
+                coords,
+            )
+            .map_err(DesktopError::from)?;
+            let dto = BlobFreshnessCommitmentInputDto::from_signed(&signed, None);
+            let pin = ResourceCommitmentPinV2 {
+                highest_revision: 1,
+                last_blob_sha256_hex: hex::encode(blob_sha256),
+                last_commitment_authority_seq: Some(signed.authority_seq),
+                last_key_version: Some(1),
+            };
+            Some((dto, signed, pin))
+        } else {
+            None
+        };
 
         // Stage opaque `.vblob` via `IfNotExists`.
         self.verify_continuity(state)?;
@@ -1085,14 +1191,12 @@ impl PreparedWorkspaceCreateSession {
             return Err(err);
         }
 
-        // Register opaque resource + wrapped DEK(s) with `veil-server`.
-        let dpop_api =
-            state.api_client_for_keypair(&self.device_id, self.resolved_keypair.handle());
+        // Register opaque resource + wrapped DEK(s) + signed BlobFreshnessCommitment with `veil-server`.
         let create_env_res = {
-            let session_snapshot = self.session_handle.with_lock(|s| s.clone());
+            let mut session_snapshot = self.session_handle.with_lock(|s| s.clone());
             let res = if let Some(ref wwd) = workspace_wrapped_dek {
-                dpop_api
-                    .create_workspace_wrapped_resource(
+                self.dpop_api
+                    .create_workspace_wrapped_resource_with_blob_commitment(
                         &session_snapshot.access_token,
                         session_snapshot.step_up_token.as_ref(),
                         &self.core_ws_id,
@@ -1102,11 +1206,12 @@ impl PreparedWorkspaceCreateSession {
                         &[],
                         &self.device_id,
                         wwd,
+                        create_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                     )
                     .await
             } else {
-                dpop_api
-                    .create_resource_envelopes(
+                self.dpop_api
+                    .create_resource_envelopes_with_blob_commitment(
                         &session_snapshot.access_token,
                         session_snapshot.step_up_token.as_ref(),
                         &self.core_ws_id,
@@ -1116,31 +1221,69 @@ impl PreparedWorkspaceCreateSession {
                         &[],
                         &self.device_id,
                         &wrapped_envelopes,
+                        None,
+                        create_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                     )
                     .await
             };
-            drop(session_snapshot);
+            session_snapshot.purge();
             res
         };
 
-        if let Err(cli_err) = create_env_res {
-            if is_confirmed_server_rejection(&cli_err) {
-                rollback_uncommitted_blob(
-                    self.backend.as_ref(),
-                    &blob_addr,
-                    &committed_meta.version,
-                    None,
-                )
-                .await;
-            } else {
-                tracing::warn!(
-                    workspace_id = %self.core_ws_id.as_str(),
-                    resource_id = %resource_id.as_str(),
-                    opaque_blob_id = %blob_name.as_str(),
-                    "preserving staged encrypted blob after ambiguous server registration outcome"
-                );
+        let created_resp = match create_env_res {
+            Ok(resp) => resp,
+            Err(cli_err) => {
+                if cli_err.is_definitive_server_rejection() {
+                    rollback_uncommitted_blob(
+                        self.backend.as_ref(),
+                        &blob_addr,
+                        &committed_meta.version,
+                        None,
+                    )
+                    .await;
+                } else {
+                    tracing::warn!(
+                        workspace_id = %self.core_ws_id.as_str(),
+                        resource_id = %resource_id.as_str(),
+                        opaque_blob_id = %blob_name.as_str(),
+                        "preserving staged encrypted blob after ambiguous server registration outcome"
+                    );
+                }
+                return Err(map_dpop_missing_to_vault_locked(cli_err));
             }
-            return Err(cli_err.into());
+        };
+
+        if let Err(err) = verify_create_resource_envelopes_response(
+            &self.core_ws_id,
+            &resource_id,
+            &created_resp,
+            blob_name.as_str(),
+            1,
+            1,
+            &blob_sha256,
+            create_blob_commitment.as_ref().map(|(_, s, _)| s),
+        ) {
+            self.purge_now();
+            return Err(DesktopError::from(err));
+        }
+
+        if let Some((_, _, doc_pin)) = create_blob_commitment
+            && let Err(persist_err) = persist_resource_commitment_pin_blocking(
+                state.session_store(),
+                &self.core_ws_id,
+                resource_id.as_str(),
+                doc_pin,
+                None,
+                now,
+            )
+            .await
+        {
+            tracing::warn!(
+                workspace_id = %self.core_ws_id.as_str(),
+                resource_id = %resource_id.as_str(),
+                error = %persist_err,
+                "post-commit document commitment pin persistence failed"
+            );
         }
 
         // Server registration succeeded; verify continuity before updating manifest.
@@ -1148,14 +1291,32 @@ impl PreparedWorkspaceCreateSession {
         // `veil-server` already holds the committed resource envelope referencing it.
         self.verify_continuity(state)?;
 
-        let manifest_rev_res = update_workspace_manifest_with_retry(
+        let active_session_id = self.active_session_id;
+        let initial_switch_epoch = self.initial_switch_epoch;
+        let initial_display_purge_epoch = self.initial_display_purge_epoch;
+        let initial_display_guard = self.initial_display_guard.clone();
+        let use_restricted = self.use_restricted;
+        let surviving_collaborators = &self.surviving_collaborators;
+        let manifest_rev_res = Box::pin(update_workspace_manifest_with_retry(
+            state,
+            &self.dpop_api,
+            &self.session_handle,
             self.backend.as_ref(),
             &self.op_registry,
             &self.crypto_ws_id,
-            &self.mctx,
+            &mut self.mctx,
             self.resolved_keypair.handle(),
             state.keystore_memory_lock_policy(),
             now,
+            || {
+                state.verify_workspace_mutation_continuity(
+                    active_session_id,
+                    initial_switch_epoch,
+                    initial_display_purge_epoch,
+                    initial_display_guard.as_ref(),
+                )?;
+                state.ensure_fresh_step_up(active_session_id)
+            },
             |manifest| {
                 if manifest_has_case_insensitive_path(manifest, &input.virtual_path)
                     || manifest_has_file_prefix_collision(manifest, &input.virtual_path)
@@ -1167,20 +1328,21 @@ impl PreparedWorkspaceCreateSession {
                     manifest_resource_attr_key(&input.virtual_path),
                     resource_id.as_str().to_owned(),
                 );
-                if self.use_restricted && !self.surviving_collaborators.is_empty() {
-                    set_manifest_shares(
-                        manifest,
-                        resource_id.as_str(),
-                        &self.surviving_collaborators,
-                    );
+                if use_restricted && !surviving_collaborators.is_empty() {
+                    set_manifest_shares(manifest, resource_id.as_str(), surviving_collaborators);
                 }
                 Ok(())
             },
-        )
+        ))
         .await;
 
         let manifest_revision = match manifest_rev_res {
-            Ok(rev) => rev,
+            Ok(rev) => {
+                // Force a fresh server-signed CapabilityClaims unlock before any next file in
+                // a multi-file batch reads the newly committed manifest blob.
+                self.manifest_needs_refresh = true;
+                rev
+            }
             Err(err) => {
                 // `veil-server` already holds the committed resource envelope referencing
                 // `blob_addr`. Never delete the staged `.vblob` on post-registration
@@ -1477,6 +1639,8 @@ const fn is_fatal_batch_error(err: &DesktopError) -> bool {
             | DesktopError::VaultLocked(_)
             | DesktopError::CapabilityDenied(_)
             | DesktopError::SecurityPolicyViolation(_)
+            | DesktopError::SecurityVerification { .. }
+            | DesktopError::StaleRevokedSignerConfirmationRequired { .. }
     )
 }
 
@@ -1523,7 +1687,7 @@ async fn upload_paths_with_prepared_session(
 #[allow(clippy::too_many_lines)]
 async fn upload_paths_with_prepared_session_with_reader<R>(
     state: &DesktopAppState,
-    prepared: PreparedWorkspaceCreateSession,
+    mut prepared: PreparedWorkspaceCreateSession,
     normalized_folder: String,
     host_paths: Vec<PathBuf>,
     max_plaintext_bytes: usize,
@@ -1957,7 +2121,7 @@ pub async fn create_office_document_inner(
     let (_, filename, virtual_path) =
         join_folder_and_filename(&request.folder_path, &normalized_filename)?;
 
-    let prepared = PreparedWorkspaceCreateSession::prepare(
+    let mut prepared = Box::pin(PreparedWorkspaceCreateSession::prepare(
         state,
         WorkspaceCreateSessionParams {
             workspace_id: request.workspace_id,
@@ -1968,24 +2132,22 @@ pub async fn create_office_document_inner(
             restricted: request.restricted,
             additional_recipient_users: request.additional_recipient_users,
         },
-    )
+    ))
     .await?;
 
     let plaintext = generate_blank_office_bytes(request.format)?;
-    let record = prepared
-        .create_document(
-            state,
-            CreateDocumentInput {
-                virtual_path,
-                filename,
-                mime_type: request.format.mime_type().to_owned(),
-                plaintext,
-                max_plaintext_bytes: MAX_UPLOAD_PLAINTEXT_BYTES,
-                conflict_message:
-                    "a document or conflicting path already exists at the target location",
-            },
-        )
-        .await?;
+    let record = Box::pin(prepared.create_document(
+        state,
+        CreateDocumentInput {
+            virtual_path,
+            filename,
+            mime_type: request.format.mime_type().to_owned(),
+            plaintext,
+            max_plaintext_bytes: MAX_UPLOAD_PLAINTEXT_BYTES,
+            conflict_message: "a document or conflicting path already exists at the target location",
+        },
+    ))
+    .await?;
     prepared.purge_now();
 
     tracing::info!(
@@ -2279,49 +2441,68 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_server_rejection_distinguishes_4xx_from_408_5xx_and_transport() {
-        assert!(is_confirmed_server_rejection(&CliError::Server {
-            status: 400,
-            code: "BAD_REQUEST".to_owned(),
-            message: "bad".to_owned(),
-            retry_after_seconds: None,
-        }));
-        assert!(is_confirmed_server_rejection(&CliError::Server {
-            status: 403,
-            code: "FORBIDDEN".to_owned(),
-            message: "denied".to_owned(),
-            retry_after_seconds: None,
-        }));
-        assert!(is_confirmed_server_rejection(&CliError::Server {
-            status: 409,
-            code: "CONFLICT".to_owned(),
-            message: "exists".to_owned(),
-            retry_after_seconds: None,
-        }));
+    fn definitive_server_rejection_distinguishes_4xx_from_408_5xx_and_transport() {
+        use veil_cli::CliError;
+
         assert!(
-            !is_confirmed_server_rejection(&CliError::Server {
+            CliError::Server {
+                status: 400,
+                code: "BAD_REQUEST".to_owned(),
+                message: "bad".to_owned(),
+                retry_after_seconds: None,
+            }
+            .is_definitive_server_rejection()
+        );
+        assert!(
+            CliError::Server {
+                status: 403,
+                code: "FORBIDDEN".to_owned(),
+                message: "denied".to_owned(),
+                retry_after_seconds: None,
+            }
+            .is_definitive_server_rejection()
+        );
+        assert!(
+            CliError::Server {
+                status: 409,
+                code: "CONFLICT".to_owned(),
+                message: "exists".to_owned(),
+                retry_after_seconds: None,
+            }
+            .is_definitive_server_rejection()
+        );
+        assert!(
+            !CliError::Server {
                 status: 408,
                 code: "REQUEST_TIMEOUT".to_owned(),
                 message: "timeout".to_owned(),
                 retry_after_seconds: None,
-            }),
+            }
+            .is_definitive_server_rejection(),
             "HTTP 408 Request Timeout is ambiguous and must preserve staged blobs"
         );
-        assert!(!is_confirmed_server_rejection(&CliError::Server {
-            status: 500,
-            code: "INTERNAL".to_owned(),
-            message: "boom".to_owned(),
-            retry_after_seconds: None,
-        }));
-        assert!(!is_confirmed_server_rejection(&CliError::Server {
-            status: 503,
-            code: "UNAVAILABLE".to_owned(),
-            message: "retry".to_owned(),
-            retry_after_seconds: Some(5),
-        }));
-        assert!(!is_confirmed_server_rejection(&CliError::Transport(
-            "connection timed out".to_owned()
-        )));
+        assert!(
+            !CliError::Server {
+                status: 500,
+                code: "INTERNAL".to_owned(),
+                message: "boom".to_owned(),
+                retry_after_seconds: None,
+            }
+            .is_definitive_server_rejection()
+        );
+        assert!(
+            !CliError::Server {
+                status: 503,
+                code: "UNAVAILABLE".to_owned(),
+                message: "retry".to_owned(),
+                retry_after_seconds: Some(5),
+            }
+            .is_definitive_server_rejection()
+        );
+        assert!(
+            !CliError::Transport("connection timed out".to_owned())
+                .is_definitive_server_rejection()
+        );
     }
 
     #[test]
@@ -2641,6 +2822,7 @@ mod tests {
                     keystore_memory_lock_policy: MemoryLockPolicy::Required,
                     pinned_capability_key_fingerprint: None,
                     kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                    require_blob_commitments: false,
                 },
                 cli_clock,
             )
@@ -2737,6 +2919,59 @@ mod tests {
             created_at: clock.now(),
             revoked_at: None,
         };
+        let manifest_blob_name = OpaqueBlobName::random();
+        let dummy_manifest_retrieved = veil_cli::KeyEnvelopeAccessResponseDto {
+            workspace_id: core_ws_id.as_str().to_owned(),
+            resource_id: veil_cli::WORKSPACE_MANIFEST_RESOURCE_ID.to_owned(),
+            current_blob_id: manifest_blob_name.as_str().to_owned(),
+            current_key_version: 1,
+            user_id: "usr_unit".to_owned(),
+            device_id: device_id.as_str().to_owned(),
+            totp_verified: true,
+            totp_verified_at: clock.now(),
+            envelopes: vec![dummy_env.clone()],
+            workspace_wrapped_dek: None,
+            current_wk_version: Some(1),
+            wkek_epoch_status: Some("active".to_owned()),
+            wkek_stale_reason: None,
+            wkek_stale_since: None,
+            capability_claim: veil_cli::SignedCapabilityClaimDto {
+                claims: veil_cli::CapabilityClaimsDto {
+                    claim_id: Uuid::new_v4(),
+                    user_id: "usr_unit".to_owned(),
+                    device_id: device_id.as_str().to_owned(),
+                    workspace_id: core_ws_id.as_str().to_owned(),
+                    resource_id: veil_cli::WORKSPACE_MANIFEST_RESOURCE_ID.to_owned(),
+                    key_version: 1,
+                    access_mode: CapabilityAccessMode::Editable,
+                    watermark_required: false,
+                    watermark_label: None,
+                    issued_at: clock.now(),
+                    expires_at: clock.now() + chrono::Duration::minutes(5),
+                    retrieval_nonce: Some("nonce_unit".to_owned()),
+                    server_key_id: "cap_unit".to_owned(),
+                    current_blob_id: Some(manifest_blob_name.as_str().to_owned()),
+                    current_blob_sha256_hex: None,
+                    current_revision: None,
+                },
+                signature_algorithm: "ed25519".to_owned(),
+                signature_b64: String::new(),
+            },
+            active_recipient_user_ids: Vec::new(),
+            all_active_envelopes_pq_hybrid: None,
+            wkek_commitment: None,
+            current_blob_sha256_hex: None,
+            prev_blob_sha256_hex: None,
+            current_revision: None,
+            commitment_signature_algorithm: None,
+            commitment_authority_seq: None,
+            commitment_signer_user_id: None,
+            commitment_signer_root_generation: None,
+            commitment_signer_roster_seq: None,
+            commitment_signer_device_id: None,
+            commitment_signature_b64: None,
+            commitment_pq_signature_b64: None,
+        };
         let mctx = UnlockedManifestContext {
             core_ws_id: core_ws_id.clone(),
             device_id: device_id.clone(),
@@ -2744,12 +2979,17 @@ mod tests {
             wk_version: 1,
             manifest_addr: BlobAddress::new(
                 storage_ws_id.clone(),
-                BlobId::new(OpaqueBlobName::random().as_str()).unwrap(),
+                BlobId::new(manifest_blob_name.as_str()).unwrap(),
             ),
             manifest_cipher: CipherSuite::Aes256Gcm,
             strict_pq_posture: false,
+            signed_mode: false,
             verified_authority: None,
+            verified_head_commitment: None,
+            manifest_retrieved: dummy_manifest_retrieved,
         };
+        let resolved_keypair = ResolvedDeviceKeypair::from_test_handle(test_kp_handle, true);
+        let dpop_api = state.api_client_for_keypair(&device_id, resolved_keypair.handle());
         let prepared = PreparedWorkspaceCreateSession {
             op_registry,
             _purge_guard: purge_guard,
@@ -2762,9 +3002,13 @@ mod tests {
             initial_display_purge_epoch,
             initial_display_guard,
             session_handle,
+            caller_user_id: "usr_unit".to_owned(),
             device_id,
-            resolved_keypair: ResolvedDeviceKeypair::from_test_handle(test_kp_handle, true),
+            dpop_api,
+            resolved_keypair,
+            signer_coords: None,
             mctx,
+            manifest_needs_refresh: false,
             backend: Arc::new(InMemoryBlobStore::new()),
             use_restricted: false,
             recipients: Vec::new(),
@@ -2802,37 +3046,54 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_server_rejection_excludes_408_and_429_rate_limit() {
-        assert!(!is_confirmed_server_rejection(&CliError::Server {
-            status: 429,
-            code: "RATE_LIMITED".to_owned(),
-            message: "too many requests".to_owned(),
-            retry_after_seconds: Some(5),
-        }));
-        assert!(!is_confirmed_server_rejection(&CliError::Server {
-            status: 408,
-            code: "REQUEST_TIMEOUT".to_owned(),
-            message: "request timed out".to_owned(),
-            retry_after_seconds: None,
-        }));
-        assert!(!is_confirmed_server_rejection(&CliError::Server {
-            status: 503,
-            code: "SERVICE_UNAVAILABLE".to_owned(),
-            message: "upstream unavailable".to_owned(),
-            retry_after_seconds: None,
-        }));
-        assert!(is_confirmed_server_rejection(&CliError::Server {
-            status: 409,
-            code: "WKEK_EPOCH_STALE".to_owned(),
-            message: "stale workspace key".to_owned(),
-            retry_after_seconds: None,
-        }));
-        assert!(is_confirmed_server_rejection(&CliError::Server {
-            status: 403,
-            code: "CAPABILITY_DENIED".to_owned(),
-            message: "forbidden".to_owned(),
-            retry_after_seconds: None,
-        }));
+    fn definitive_server_rejection_excludes_408_and_429_rate_limit() {
+        use veil_cli::CliError;
+
+        assert!(
+            !CliError::Server {
+                status: 429,
+                code: "RATE_LIMITED".to_owned(),
+                message: "too many requests".to_owned(),
+                retry_after_seconds: Some(5),
+            }
+            .is_definitive_server_rejection()
+        );
+        assert!(
+            !CliError::Server {
+                status: 408,
+                code: "REQUEST_TIMEOUT".to_owned(),
+                message: "request timed out".to_owned(),
+                retry_after_seconds: None,
+            }
+            .is_definitive_server_rejection()
+        );
+        assert!(
+            !CliError::Server {
+                status: 503,
+                code: "SERVICE_UNAVAILABLE".to_owned(),
+                message: "upstream unavailable".to_owned(),
+                retry_after_seconds: None,
+            }
+            .is_definitive_server_rejection()
+        );
+        assert!(
+            CliError::Server {
+                status: 409,
+                code: "WKEK_EPOCH_STALE".to_owned(),
+                message: "stale workspace key".to_owned(),
+                retry_after_seconds: None,
+            }
+            .is_definitive_server_rejection()
+        );
+        assert!(
+            CliError::Server {
+                status: 403,
+                code: "CAPABILITY_DENIED".to_owned(),
+                message: "forbidden".to_owned(),
+                retry_after_seconds: None,
+            }
+            .is_definitive_server_rejection()
+        );
     }
 
     #[test]

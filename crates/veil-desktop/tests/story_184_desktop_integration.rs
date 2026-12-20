@@ -61,8 +61,8 @@ use veil_desktop::{
 };
 use veil_server::{
     AppState, Argon2Config, Clock as _, InMemoryAuditStore, InMemoryIdentityStore,
-    InMemoryKeyVaultStore, InMemoryPolicyStore, SecretBytes32, ServerConfig, TestClock,
-    build_router,
+    InMemoryKeyVaultStore, InMemoryPolicyStore, KeyVaultStore as _, SecretBytes32, ServerConfig,
+    TestClock, build_router,
 };
 use veil_storage::{
     BlobAddress, BlobMetadata, BlobObject, BlobStream, BoxFuture, NextcloudSyncBackend,
@@ -340,6 +340,7 @@ struct Actor {
 struct TestHarness {
     server_url: String,
     proxy_url: String,
+    key_vault: Arc<InMemoryKeyVaultStore>,
     counters: ProxyCounters,
     mutator: Arc<Mutex<Option<ResponseMutator>>>,
     interceptor: Arc<Mutex<Option<RequestInterceptor>>>,
@@ -377,11 +378,12 @@ impl TestHarness {
         cfg.require_device_pop = require_device_pop;
         cfg.require_pq_hybrid_kem = false;
 
+        let key_vault = Arc::new(InMemoryKeyVaultStore::new());
         let state = AppState::with_stores(
             Arc::new(cfg),
             Arc::new(InMemoryIdentityStore::new()),
             Arc::new(InMemoryPolicyStore::new()),
-            Arc::new(InMemoryKeyVaultStore::new()),
+            Arc::clone(&key_vault) as Arc<dyn veil_server::KeyVaultStore>,
             Arc::new(InMemoryAuditStore::new()),
             Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
         )
@@ -428,6 +430,7 @@ impl TestHarness {
         Self {
             server_url,
             proxy_url: format!("http://{proxy_addr}"),
+            key_vault,
             counters,
             mutator,
             interceptor,
@@ -863,6 +866,7 @@ impl TestHarness {
                     keystore_memory_lock_policy: MemoryLockPolicy::BestEffort,
                     pinned_capability_key_fingerprint: None,
                     kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                    require_blob_commitments: false,
                 },
                 self.cli_clock(),
             )
@@ -2121,10 +2125,10 @@ async fn t10_path_b_open_document_session_stale_revoked_signer_valid_and_forged_
     let crypto_ws = core_ws.to_crypto_id().unwrap();
     nc.mount_workspace(&storage_ws).await.unwrap();
     let manifest_addr = BlobAddress::new(
-        storage_ws,
+        storage_ws.clone(),
         veil_storage::BlobId::new(&manifest_resp.current_blob_id).unwrap(),
     );
-    let (raw_manifest, manifest_meta) = nc
+    let (raw_manifest, _manifest_meta) = nc
         .get_blob(&manifest_addr)
         .await
         .unwrap()
@@ -2139,8 +2143,13 @@ async fn t10_path_b_open_document_session_stale_revoked_signer_valid_and_forged_
             veil_cli::envelope_codec::WORKSPACE_MANIFEST_AAD_CONTEXT,
         )
         .unwrap();
-    // Forge/strip `key_chain` so continuity back to pinned v1 is broken!
+    // Forge/strip `key_chain` so continuity back to pinned v1 is broken, and commit it with a
+    // valid Story 4 `BlobFreshnessCommitment` so blob freshness passes and Story 3 Path B's
+    // `key_chain` continuity check catches the forgery with `WKEK_COMMITMENT_INVALID`!
     manifest.key_chain.clear();
+    let effective_ts = h.clock.now().max(manifest.created_at);
+    manifest.bump_revision(effective_ts).unwrap();
+    let forged_rev = manifest.revision;
     let forged_manifest_bytes = EncryptedWorkspaceManifest::seal(
         &crypto_ws,
         &manifest,
@@ -2151,13 +2160,96 @@ async fn t10_path_b_open_document_session_stale_revoked_signer_valid_and_forged_
     .unwrap()
     .to_bytes()
     .unwrap();
+    let forged_blob_name = veil_crypto::OpaqueBlobName::random();
+    let forged_manifest_addr = BlobAddress::new(
+        storage_ws,
+        veil_storage::BlobId::new(forged_blob_name.as_str()).unwrap(),
+    );
     nc.put_blob_atomic(
-        &manifest_addr,
-        BlobStream::from_bytes(forged_manifest_bytes),
-        WriteCondition::IfMatch(manifest_meta.version),
+        &forged_manifest_addr,
+        BlobStream::from_bytes(forged_manifest_bytes.clone()),
+        WriteCondition::IfNotExists,
     )
     .await
     .unwrap();
+    h.advance_totp();
+    let step_a = api_a
+        .totp_verify(
+            &sess_a.access_token,
+            &SecretText::new(h.totp_code(&alice.totp_secret)),
+        )
+        .await
+        .unwrap();
+    let auth_chain = api_a
+        .get_workspace_authority(&sess_a.access_token, &core_ws, None)
+        .await
+        .unwrap();
+    let latest_auth_seq = auth_chain.statements.last().unwrap().authority_seq;
+    let alice_dev_id = DeviceId::new(&alice.device_id).unwrap();
+    let roster_resp = api_a
+        .get_all_user_device_public_keys_with_roster(
+            &sess_a.access_token,
+            Some(&step_a.step_up_token),
+            &UserId::new(&alice.user_id).unwrap(),
+            Some(&core_ws),
+            None,
+            Some(&alice_dev_id),
+            None,
+        )
+        .await
+        .unwrap();
+    let latest_roster = roster_resp.roster_statements.last().unwrap();
+    let prev_sha = if manifest_resp.current_revision.is_some() {
+        veil_cli::sha256_bytes(&raw_manifest)
+    } else {
+        [0u8; 32]
+    };
+    let forged_sha = veil_cli::sha256_bytes(&forged_manifest_bytes);
+    let signed_comm = veil_cli::build_signed_blob_commitment(
+        &kp_a,
+        &core_ws,
+        &veil_core::ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap(),
+        manifest_resp.current_key_version,
+        forged_rev,
+        forged_blob_name.as_str(),
+        forged_sha,
+        prev_sha,
+        &alice.user_id,
+        &DeviceId::new(&alice.device_id).unwrap(),
+        veil_cli::CallerCommitmentSignerCoords {
+            authority_seq: latest_auth_seq,
+            signer_root_generation: latest_roster.root_generation,
+            signer_roster_seq: latest_roster.roster_seq,
+        },
+    )
+    .unwrap();
+    // Simulate a compromised server advancing the manifest pointer to the forged stale-epoch blob
+    // (HTTP POST .../commitment is now rightly blocked by M-3 `409 WKEK_EPOCH_STALE`).
+    let expected_sha = manifest_resp.current_revision.map(|_| prev_sha);
+    h.key_vault
+        .commit_resource_blob(veil_server::keys::CommitResourceBlobInput {
+            workspace_id: core_ws.clone(),
+            resource_id: veil_core::ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap(),
+            expected_blob_id: veil_storage::BlobId::new(&manifest_resp.current_blob_id).unwrap(),
+            expected_key_version: manifest_resp.current_key_version,
+            expected_blob_sha256: expected_sha,
+            expected_revision: manifest_resp.current_revision,
+            new_blob_id: veil_storage::BlobId::new(forged_blob_name.as_str()).unwrap(),
+            new_blob_sha256: forged_sha,
+            new_revision: signed_comm.revision,
+            authority_seq: signed_comm.authority_seq,
+            signer_user_id: UserId::new(&signed_comm.signer_user_id).unwrap(),
+            signer_root_generation: signed_comm.signer_root_generation,
+            signer_roster_seq: signed_comm.signer_roster_seq,
+            signer_device_id: DeviceId::new(&signed_comm.signer_device_id).unwrap(),
+            signature_algorithm: signed_comm.signature_algorithm,
+            signature: *signed_comm.signature.as_bytes(),
+            pq_signature: signed_comm.pq_signature.clone(),
+            enforce_stale_wkek: false,
+            now: h.clock.now(),
+        })
+        .await
+        .unwrap();
 
     // Opening the document MUST now fail closed with `WKEK_COMMITMENT_INVALID`!
     let err_forged = desktop_alice

@@ -443,6 +443,7 @@ impl DesktopTestHarness {
                 keystore_memory_lock_policy: veil_crypto::MemoryLockPolicy::Required,
                 pinned_capability_key_fingerprint: pinned_fp,
                 kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                require_blob_commitments: false,
             },
             clock.unwrap_or_else(|| self.cli_clock()),
         )
@@ -2262,6 +2263,7 @@ fn desktop_keystore_unlock_required_enforces_pinning_on_both_vault_and_ephemeral
                     keystore_memory_lock_policy: veil_crypto::MemoryLockPolicy::BestEffort,
                     pinned_capability_key_fingerprint: None,
                     kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                    require_blob_commitments: false,
                 },
                 harness.cli_clock(),
             )
