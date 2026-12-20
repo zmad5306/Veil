@@ -2923,6 +2923,25 @@ async fn t4_02_live_pg_compromised_db_writer_truncation_rewrite_and_mid_chain_ta
         }
     }
 
+    let (t2_full_st, t2_full_body) = send_req(
+        &srv.client,
+        &srv.base_url,
+        &srv.clock,
+        Method::GET,
+        "/v1/admin/audit-log/checkpoint",
+        Some(&admin),
+        true,
+        Some(&admin_dev),
+        None,
+    )
+    .await;
+    assert_eq!(t2_full_st, StatusCode::OK, "{t2_full_body}");
+    let full_rewrite_snap: AuditCheckpointSnapshotResponse =
+        serde_json::from_value(t2_full_body).unwrap();
+    verify_audit_checkpoint_snapshot_against_anchor(&full_rewrite_snap, &vk, None).expect(
+        "rewritten DB chain must be 100% self-valid from genesis when verified without external WORM anchor",
+    );
+
     let (t2_st, t2_body) = send_req(
         &srv.client,
         &srv.base_url,
@@ -2940,9 +2959,6 @@ async fn t4_02_live_pg_compromised_db_writer_truncation_rewrite_and_mid_chain_ta
     assert!(
         rewrite_snap.anchor_checkpoint.is_some(),
         "forged DB has a valid-looking checkpoint_id = 3"
-    );
-    verify_audit_checkpoint_snapshot_against_anchor(&rewrite_snap, &vk, None).expect(
-        "rewritten DB chain must be 100% self-valid when verified without external WORM anchor",
     );
     let err_rewrite = verify_audit_checkpoint_snapshot_against_anchor(
         &rewrite_snap,

@@ -28,8 +28,8 @@ use veil_cli::{
 use veil_core::{ResourceId, WorkspaceId};
 use veil_crypto::{
     CipherSuite, DEFAULT_CHUNK_SIZE, DocumentMetadata, MemoryLockPolicy, OpaqueBlobName,
-    PayloadKey, PurgeRegistry, SealedBlob, WorkspaceManifest, generate_symmetric_key,
-    scrub_stack_frame, seal_blob_stream,
+    PayloadKey, PurgeRegistry, SealedBlob, SignedBlobFreshnessCommitment, WorkspaceManifest,
+    generate_symmetric_key, scrub_stack_frame, seal_blob_stream,
 };
 use veil_storage::{BlobAddress, BlobId, BlobStream, StorageBackend, StorageError, WriteCondition};
 use zeroize::{Zeroize, Zeroizing};
@@ -4418,6 +4418,7 @@ pub async fn wiki_create_subpage_inner(
             .await?;
             let create_blob_commitment: Option<(
                 BlobFreshnessCommitmentInputDto,
+                SignedBlobFreshnessCommitment,
                 ResourceCommitmentPinV2,
             )> = if let Some(coords) = caller_coords {
                 let caller_user_id = session_handle.with_lock(|s| s.user_id.clone());
@@ -4442,7 +4443,7 @@ pub async fn wiki_create_subpage_inner(
                     last_commitment_authority_seq: Some(signed.authority_seq),
                     last_key_version: Some(1),
                 };
-                Some((dto, pin))
+                Some((dto, signed, pin))
             } else {
                 None
             };
@@ -4492,7 +4493,7 @@ pub async fn wiki_create_subpage_inner(
                             &[],
                             &device_id,
                             wwd,
-                            create_blob_commitment.as_ref().map(|(dto, _)| dto),
+                            create_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                         )
                         .await
                 } else {
@@ -4508,36 +4509,54 @@ pub async fn wiki_create_subpage_inner(
                             &device_id,
                             &wrapped_envelopes,
                             None,
-                            create_blob_commitment.as_ref().map(|(dto, _)| dto),
+                            create_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                         )
                         .await
                 };
                 session_snapshot.purge();
                 res
             };
-            if let Err(err) = create_env_res {
-                resolved_keypair.release_if_ephemeral();
-                if err.is_definitive_server_rejection() {
-                    rollback_uncommitted_blob(
-                        backend.as_ref(),
-                        &blob_addr,
-                        &committed_meta.version,
-                        Some(&mctx),
-                    )
-                    .await;
-                } else {
-                    mctx.purge_now();
-                    tracing::warn!(
-                        workspace_id = %core_ws_id,
-                        resource_id = %resource_id,
-                        opaque_blob_id = %blob_name,
-                        "preserving staged wiki subpage blob after ambiguous server registration outcome"
-                    );
+            let created_resp = match create_env_res {
+                Ok(resp) => resp,
+                Err(err) => {
+                    resolved_keypair.release_if_ephemeral();
+                    if err.is_definitive_server_rejection() {
+                        rollback_uncommitted_blob(
+                            backend.as_ref(),
+                            &blob_addr,
+                            &committed_meta.version,
+                            Some(&mctx),
+                        )
+                        .await;
+                    } else {
+                        mctx.purge_now();
+                        tracing::warn!(
+                            workspace_id = %core_ws_id,
+                            resource_id = %resource_id,
+                            opaque_blob_id = %blob_name,
+                            "preserving staged wiki subpage blob after ambiguous server registration outcome"
+                        );
+                    }
+                    return Err(map_dpop_missing_to_vault_locked(err));
                 }
-                return Err(map_dpop_missing_to_vault_locked(err));
+            };
+            if let Err(err) = verify_create_resource_envelopes_response(
+                &core_ws_id,
+                &resource_id,
+                &created_resp,
+                blob_name.as_str(),
+                1,
+                1,
+                &blob_sha256,
+                create_blob_commitment.as_ref().map(|(_, s, _)| s),
+            ) {
+                resolved_keypair.release_if_ephemeral();
+                mctx.purge_now();
+                session_handle.purge_now();
+                return Err(DesktopError::from(err));
             }
 
-            if let Some((_, subpage_pin)) = create_blob_commitment
+            if let Some((_, _, subpage_pin)) = create_blob_commitment
                 && let Err(persist_err) = persist_resource_commitment_pin_blocking(
                     state.session_store(),
                     &core_ws_id,

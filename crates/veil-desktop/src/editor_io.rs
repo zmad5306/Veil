@@ -61,9 +61,9 @@ use veil_cli::{
     VeilApiClient, VerificationGateError, VerifiedBlobCommitmentOutcome,
     VerifiedWorkspaceAuthorityChain, WrappedKeyEnvelopeDto, build_signed_blob_commitment,
     ephemeral_retrieve_verified, fetch_and_verify_workspace_authority, sha256_bytes,
-    verify_commit_resource_blob_response, verify_fetched_blob_commitment_sync,
-    verify_key_rotate_response, verify_opened_manifest_commitment_sync,
-    verify_recipient_devices_against_roster,
+    verify_commit_resource_blob_response, verify_create_resource_envelopes_response,
+    verify_fetched_blob_commitment_sync, verify_key_rotate_response,
+    verify_opened_manifest_commitment_sync, verify_recipient_devices_against_roster,
 };
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
@@ -7272,33 +7272,36 @@ async fn save_document_as_copy_boxed(
         || continuity.verify_editable_with_step_up(state),
     ))
     .await?;
-    let create_blob_commitment: Option<(BlobFreshnessCommitmentInputDto, ResourceCommitmentPinV2)> =
-        if let Some(coords) = caller_coords {
-            let signed = build_signed_blob_commitment(
-                resolved_keypair.handle(),
-                &core_ws_id,
-                &new_resource_id,
-                1,
-                1,
-                new_blob_name.as_str(),
-                new_blob_sha256,
-                [0u8; 32],
-                &caller_user_id,
-                &device_id,
-                coords,
-            )
-            .map_err(DesktopError::from)?;
-            let dto = BlobFreshnessCommitmentInputDto::from_signed(&signed, None);
-            let pin = ResourceCommitmentPinV2 {
-                highest_revision: 1,
-                last_blob_sha256_hex: hex::encode(new_blob_sha256),
-                last_commitment_authority_seq: Some(signed.authority_seq),
-                last_key_version: Some(1),
-            };
-            Some((dto, pin))
-        } else {
-            None
+    let create_blob_commitment: Option<(
+        BlobFreshnessCommitmentInputDto,
+        SignedBlobFreshnessCommitment,
+        ResourceCommitmentPinV2,
+    )> = if let Some(coords) = caller_coords {
+        let signed = build_signed_blob_commitment(
+            resolved_keypair.handle(),
+            &core_ws_id,
+            &new_resource_id,
+            1,
+            1,
+            new_blob_name.as_str(),
+            new_blob_sha256,
+            [0u8; 32],
+            &caller_user_id,
+            &device_id,
+            coords,
+        )
+        .map_err(DesktopError::from)?;
+        let dto = BlobFreshnessCommitmentInputDto::from_signed(&signed, None);
+        let pin = ResourceCommitmentPinV2 {
+            highest_revision: 1,
+            last_blob_sha256_hex: hex::encode(new_blob_sha256),
+            last_commitment_authority_seq: Some(signed.authority_seq),
+            last_key_version: Some(1),
         };
+        Some((dto, signed, pin))
+    } else {
+        None
+    };
 
     // .await #5: Stage opaque `.vblob` atomically via `WriteCondition::IfNotExists`.
     continuity.verify_editable_with_step_up(state)?;
@@ -7348,7 +7351,7 @@ async fn save_document_as_copy_boxed(
                     &[],
                     &device_id,
                     wwd,
-                    create_blob_commitment.as_ref().map(|(dto, _)| dto),
+                    create_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                 )
                 .await
         } else {
@@ -7364,7 +7367,7 @@ async fn save_document_as_copy_boxed(
                     &device_id,
                     &wrapped_envelopes,
                     None,
-                    create_blob_commitment.as_ref().map(|(dto, _)| dto),
+                    create_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                 )
                 .await
         };
@@ -7372,28 +7375,43 @@ async fn save_document_as_copy_boxed(
         res
     };
 
-    if let Err(cli_err) = register_res {
-        // Delete uncommitted staged blob STRICTLY on definitive 4xx server rejection (excluding 408/429).
-        if cli_err.is_definitive_server_rejection() {
-            rollback_uncommitted_blob(
-                backend.as_ref(),
-                &new_blob_addr,
-                &committed_meta.version,
-                None,
-            )
-            .await;
-        } else {
-            tracing::warn!(
-                workspace_id = %core_ws_id,
-                resource_id = %new_resource_id,
-                opaque_blob_id = %new_blob_name,
-                "preserving staged conflict-copy blob after ambiguous server registration outcome"
-            );
+    let created_resp = match register_res {
+        Ok(resp) => resp,
+        Err(cli_err) => {
+            // Delete uncommitted staged blob STRICTLY on definitive 4xx server rejection (excluding 408/429).
+            if cli_err.is_definitive_server_rejection() {
+                rollback_uncommitted_blob(
+                    backend.as_ref(),
+                    &new_blob_addr,
+                    &committed_meta.version,
+                    None,
+                )
+                .await;
+            } else {
+                tracing::warn!(
+                    workspace_id = %core_ws_id,
+                    resource_id = %new_resource_id,
+                    opaque_blob_id = %new_blob_name,
+                    "preserving staged conflict-copy blob after ambiguous server registration outcome"
+                );
+            }
+            return Err(map_dpop_missing_to_vault_locked(cli_err));
         }
-        return Err(map_dpop_missing_to_vault_locked(cli_err));
-    }
+    };
 
-    if let Some((_, new_doc_pin)) = create_blob_commitment
+    verify_create_resource_envelopes_response(
+        &core_ws_id,
+        &new_resource_id,
+        &created_resp,
+        new_blob_name.as_str(),
+        1,
+        1,
+        &new_blob_sha256,
+        create_blob_commitment.as_ref().map(|(_, s, _)| s),
+    )
+    .map_err(DesktopError::from)?;
+
+    if let Some((_, _, new_doc_pin)) = create_blob_commitment
         && let Err(persist_err) = persist_resource_commitment_pin_blocking(
             state.session_store(),
             &core_ws_id,

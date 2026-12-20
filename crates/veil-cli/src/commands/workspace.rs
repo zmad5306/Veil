@@ -43,7 +43,8 @@ use crate::commands::{
 };
 use crate::commitment::{
     CallerCommitmentSignerCoords, build_signed_blob_commitment, persist_resource_commitment_pin,
-    sha256_bytes, verify_fetched_blob_commitment, verify_key_rotate_response,
+    sha256_bytes, verify_create_resource_envelopes_response, verify_fetched_blob_commitment,
+    verify_key_rotate_response,
 };
 use crate::envelope_codec::{
     RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
@@ -459,7 +460,19 @@ async fn create_inner(
 
     let wrapped_devices = wrapped_envelopes.len();
     let (server_synced, pending_envelopes) = match publish_res {
-        Ok(_) => (true, Vec::new()),
+        Ok(created) => {
+            verify_create_resource_envelopes_response(
+                core_ws_id,
+                &manifest_res_id,
+                &created,
+                manifest_blob_name.as_str(),
+                1,
+                1,
+                &manifest_sha256,
+                signed_blob_commitment.as_ref(),
+            )?;
+            (true, Vec::new())
+        }
         Err(CliError::Server {
             status: 403,
             ref code,

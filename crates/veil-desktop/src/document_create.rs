@@ -46,13 +46,13 @@ use veil_cli::envelope_codec::{
 use veil_cli::{
     BlobFreshnessCommitmentInputDto, CallerCommitmentSignerCoords, CapabilityAccessMode,
     EpochVerificationMode, LocalSession, ResourceCommitmentPinV2, SecretText, VeilApiClient,
-    build_signed_blob_commitment, sha256_bytes,
+    build_signed_blob_commitment, sha256_bytes, verify_create_resource_envelopes_response,
 };
 use veil_core::{DeviceId, ResourceId, WorkspaceId, is_workspace_manifest_resource_id};
 use veil_crypto::{
     CipherSuite, DEFAULT_CHUNK_SIZE, DocumentMetadata, MemoryLockPolicy, OpaqueBlobName,
-    PayloadKey, PurgeRegistry, SecretBuffer, SharedSecretHandle, WorkspaceManifest,
-    generate_symmetric_key, scrub_stack_frame, seal_blob_stream,
+    PayloadKey, PurgeRegistry, SecretBuffer, SharedSecretHandle, SignedBlobFreshnessCommitment,
+    WorkspaceManifest, generate_symmetric_key, scrub_stack_frame, seal_blob_stream,
 };
 use veil_storage::{BlobAddress, BlobId, BlobStream, StorageBackend, StorageError, WriteCondition};
 use zeroize::Zeroizing;
@@ -1138,6 +1138,7 @@ impl PreparedWorkspaceCreateSession {
 
         let create_blob_commitment: Option<(
             BlobFreshnessCommitmentInputDto,
+            SignedBlobFreshnessCommitment,
             ResourceCommitmentPinV2,
         )> = if let Some(coords) = self.signer_coords {
             let signed = build_signed_blob_commitment(
@@ -1161,7 +1162,7 @@ impl PreparedWorkspaceCreateSession {
                 last_commitment_authority_seq: Some(signed.authority_seq),
                 last_key_version: Some(1),
             };
-            Some((dto, pin))
+            Some((dto, signed, pin))
         } else {
             None
         };
@@ -1205,7 +1206,7 @@ impl PreparedWorkspaceCreateSession {
                         &[],
                         &self.device_id,
                         wwd,
-                        create_blob_commitment.as_ref().map(|(dto, _)| dto),
+                        create_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                     )
                     .await
             } else {
@@ -1221,7 +1222,7 @@ impl PreparedWorkspaceCreateSession {
                         &self.device_id,
                         &wrapped_envelopes,
                         None,
-                        create_blob_commitment.as_ref().map(|(dto, _)| dto),
+                        create_blob_commitment.as_ref().map(|(dto, _, _)| dto),
                     )
                     .await
             };
@@ -1229,27 +1230,44 @@ impl PreparedWorkspaceCreateSession {
             res
         };
 
-        if let Err(cli_err) = create_env_res {
-            if cli_err.is_definitive_server_rejection() {
-                rollback_uncommitted_blob(
-                    self.backend.as_ref(),
-                    &blob_addr,
-                    &committed_meta.version,
-                    None,
-                )
-                .await;
-            } else {
-                tracing::warn!(
-                    workspace_id = %self.core_ws_id.as_str(),
-                    resource_id = %resource_id.as_str(),
-                    opaque_blob_id = %blob_name.as_str(),
-                    "preserving staged encrypted blob after ambiguous server registration outcome"
-                );
+        let created_resp = match create_env_res {
+            Ok(resp) => resp,
+            Err(cli_err) => {
+                if cli_err.is_definitive_server_rejection() {
+                    rollback_uncommitted_blob(
+                        self.backend.as_ref(),
+                        &blob_addr,
+                        &committed_meta.version,
+                        None,
+                    )
+                    .await;
+                } else {
+                    tracing::warn!(
+                        workspace_id = %self.core_ws_id.as_str(),
+                        resource_id = %resource_id.as_str(),
+                        opaque_blob_id = %blob_name.as_str(),
+                        "preserving staged encrypted blob after ambiguous server registration outcome"
+                    );
+                }
+                return Err(map_dpop_missing_to_vault_locked(cli_err));
             }
-            return Err(map_dpop_missing_to_vault_locked(cli_err));
+        };
+
+        if let Err(err) = verify_create_resource_envelopes_response(
+            &self.core_ws_id,
+            &resource_id,
+            &created_resp,
+            blob_name.as_str(),
+            1,
+            1,
+            &blob_sha256,
+            create_blob_commitment.as_ref().map(|(_, s, _)| s),
+        ) {
+            self.purge_now();
+            return Err(DesktopError::from(err));
         }
 
-        if let Some((_, doc_pin)) = create_blob_commitment
+        if let Some((_, _, doc_pin)) = create_blob_commitment
             && let Err(persist_err) = persist_resource_commitment_pin_blocking(
                 state.session_store(),
                 &self.core_ws_id,

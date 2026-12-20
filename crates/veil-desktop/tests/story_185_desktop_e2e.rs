@@ -2897,8 +2897,9 @@ async fn t2_f14_04_desktop_draft_ipc_manifest_rollback_not_swallowed() {
 
     // M-10: When a document blob is missing AND blind storage also returns `StorageError::NotFound`
     // for the workspace manifest blob, `verify_document_present_in_manifest_if_accessible` MUST
-    // fail closed on a signed pinned workspace (never silently degrading to `Unavailable`), AND
-    // MUST preserve `.vdraft` intact so recovery succeeds once storage returns!
+    // fail closed on a signed pinned workspace (returning `NotFound { blob_id: man_blob }` instead
+    // of silently degrading to `Unavailable` and falling through to `NotFound { blob_id: doc_blob }`),
+    // AND MUST preserve `.vdraft` intact so recovery succeeds once storage returns!
     let doc_disk_path = h.blob_disk_path(&ws_id, &page.opaque_blob_id);
     let doc_backup_bytes = std::fs::read(&doc_disk_path).unwrap();
     let man_disk_path = h.blob_disk_path(&ws_id, &man_blob);
@@ -2925,9 +2926,13 @@ async fn t2_f14_04_desktop_draft_ipc_manifest_rollback_not_swallowed() {
     assert!(
         matches!(
             not_found_err,
-            veil_desktop::DesktopError::Storage(veil_storage::StorageError::NotFound { .. })
+            veil_desktop::DesktopError::Storage(veil_storage::StorageError::NotFound {
+                ref blob_id,
+                ..
+            }) if blob_id == &man_blob
         ),
-        "expected StorageError::NotFound fail-closed error, got {not_found_err:?}"
+        "expected StorageError::NotFound for manifest blob {man_blob} (not doc blob {}), got {not_found_err:?}",
+        page.opaque_blob_id
     );
 
     // Put both blobs back on disk -> `.vdraft` MUST still be intact and recoverable!

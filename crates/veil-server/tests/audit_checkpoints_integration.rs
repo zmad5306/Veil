@@ -2962,8 +2962,52 @@ async fn snapshot_verifier_rejects_equivocation_missing_latest_and_unanchored_ea
             .expect_err("ATTACK H: non-positive seq=0 starting chain_entries_segment must fail");
     assert_eq!(err_h_nonempty.code, AUDIT_ROLLBACK_DETECTED_CODE);
 
-    // Positive controls: valid empty snapshot and valid unanchored snapshot with genuine
-    // anchor_checkpoint + matching anchor_head_entry_hash_hex both pass.
+    // R2-H1 negative tests: unanchored (`external_anchor == None`) snapshots MUST reject
+    // server-supplied `anchor_checkpoint` / `anchor_head_entry_hash_hex` attempting to waive
+    // full genesis verification from seq=1 / checkpoint_id=1.
+    let attack_r2_h1_tail_anchor_hash = AuditCheckpointSnapshotResponse {
+        checkpoint_verifying_key_b64: signer.verifying_key_b64(),
+        signer_key_id: signer.key_id().to_owned(),
+        head_seq: e2.seq,
+        latest_checkpoint: Some(cp2.to_dto()),
+        anchor_checkpoint: None,
+        anchor_head_entry_hash_hex: Some(hex::encode(e2.prev_hash)),
+        checkpoints: vec![cp2.to_dto()],
+        chain_entries_segment: vec![e2.clone()],
+        has_more_entries: false,
+        has_more_checkpoints: false,
+    };
+    let err_r2_h1_tail =
+        verify_audit_checkpoint_snapshot_against_anchor(&attack_r2_h1_tail_anchor_hash, vk, None)
+            .expect_err(
+                "R2-H1: unanchored tail-only snapshot with anchor_head_entry_hash_hex must fail",
+            );
+    assert_eq!(err_r2_h1_tail.code, AUDIT_ROLLBACK_DETECTED_CODE);
+
+    let attack_r2_h1_self_anchored_empty = AuditCheckpointSnapshotResponse {
+        checkpoint_verifying_key_b64: signer.verifying_key_b64(),
+        signer_key_id: signer.key_id().to_owned(),
+        head_seq: e2.seq,
+        latest_checkpoint: Some(cp2.to_dto()),
+        anchor_checkpoint: Some(cp2.to_dto()),
+        anchor_head_entry_hash_hex: Some(hex::encode(cp2.head_entry_hash)),
+        checkpoints: vec![cp2.to_dto()],
+        chain_entries_segment: Vec::new(),
+        has_more_entries: false,
+        has_more_checkpoints: false,
+    };
+    let err_r2_h1_empty = verify_audit_checkpoint_snapshot_against_anchor(
+        &attack_r2_h1_self_anchored_empty,
+        vk,
+        None,
+    )
+    .expect_err(
+        "R2-H1: unanchored empty-segment snapshot with anchor_checkpoint==latest must fail",
+    );
+    assert_eq!(err_r2_h1_empty.code, AUDIT_ROLLBACK_DETECTED_CODE);
+
+    // Positive controls: valid empty snapshot and valid unanchored full-genesis snapshot
+    // (no server-supplied anchor fields) both pass.
     let valid_empty = AuditCheckpointSnapshotResponse {
         checkpoint_verifying_key_b64: signer.verifying_key_b64(),
         signer_key_id: signer.key_id().to_owned(),
@@ -2978,20 +3022,19 @@ async fn snapshot_verifier_rejects_equivocation_missing_latest_and_unanchored_ea
     };
     verify_audit_checkpoint_snapshot_against_anchor(&valid_empty, vk, None).unwrap();
 
-    let valid_unanchored_with_anchor = AuditCheckpointSnapshotResponse {
+    let valid_unanchored_genesis = AuditCheckpointSnapshotResponse {
         checkpoint_verifying_key_b64: signer.verifying_key_b64(),
         signer_key_id: signer.key_id().to_owned(),
         head_seq: e2.seq,
         latest_checkpoint: Some(cp2.to_dto()),
-        anchor_checkpoint: Some(cp1.to_dto()),
-        anchor_head_entry_hash_hex: Some(hex::encode(cp1.head_entry_hash)),
+        anchor_checkpoint: None,
+        anchor_head_entry_hash_hex: None,
         checkpoints: vec![cp1.to_dto(), cp2.to_dto()],
         chain_entries_segment: vec![e1, e2],
         has_more_entries: false,
         has_more_checkpoints: false,
     };
-    verify_audit_checkpoint_snapshot_against_anchor(&valid_unanchored_with_anchor, vk, None)
-        .unwrap();
+    verify_audit_checkpoint_snapshot_against_anchor(&valid_unanchored_genesis, vk, None).unwrap();
 }
 
 // ---------------------------------------------------------------------------

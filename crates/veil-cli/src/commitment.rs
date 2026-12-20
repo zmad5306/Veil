@@ -1662,7 +1662,7 @@ pub async fn resolve_caller_commitment_signer_coords(
         Some(&caller_auth_rpk),
         &mut identity_pins,
         Some((store, device_id)),
-        true,
+        false,
         now,
     )?;
     pin_store.save_snapshot(&identity_pins)?;

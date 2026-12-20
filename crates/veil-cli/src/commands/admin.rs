@@ -808,125 +808,71 @@ pub fn verify_audit_checkpoint_snapshot_against_anchor(
             return Ok(());
         }
 
-        let is_full_genesis_snapshot =
-            db_anchor_field.is_none() && decoded_anchor_entry_hash.is_none();
-        if is_full_genesis_snapshot {
-            if snapshot.chain_entries_segment.is_empty() {
+        // Unanchored (`external_anchor == None`) with `head_seq > 0`:
+        // Never allow untrusted server-controlled `anchor_checkpoint` / `anchor_head_entry_hash_hex`
+        // fields to waive full genesis verification (R2-H1).
+        if db_anchor_field.is_some() || decoded_anchor_entry_hash.is_some() {
+            return Err(rollback_err(
+                "unanchored snapshot must not supply anchor_checkpoint or anchor_head_entry_hash_hex; full genesis verification from seq 1 is required",
+            ));
+        }
+        if snapshot.chain_entries_segment.is_empty() {
+            return Err(rollback_err(format!(
+                "unanchored snapshot omitted chain_entries_segment while head_seq is {}",
+                snapshot.head_seq
+            )));
+        }
+        if let Some(ref latest) = db_latest {
+            let Some(first_cp) = verified_checkpoints.first() else {
                 return Err(rollback_err(format!(
-                    "unanchored snapshot omitted chain_entries_segment while head_seq is {}",
-                    snapshot.head_seq
+                    "unanchored snapshot omitted checkpoints while latest_checkpoint is {}",
+                    latest.checkpoint_id
                 )));
-            }
-            if let Some(ref latest) = db_latest {
-                let Some(first_cp) = verified_checkpoints.first() else {
-                    return Err(rollback_err(format!(
-                        "unanchored snapshot omitted checkpoints while latest_checkpoint is {}",
-                        latest.checkpoint_id
-                    )));
-                };
-                if first_cp.checkpoint_id != 1 {
-                    return Err(rollback_err(format!(
-                        "unanchored snapshot checkpoints must start at genesis checkpoint_id 1, got {}",
-                        first_cp.checkpoint_id
-                    )));
-                }
+            };
+            if first_cp.checkpoint_id != 1 {
+                return Err(rollback_err(format!(
+                    "unanchored snapshot checkpoints must start at genesis checkpoint_id 1, got {}",
+                    first_cp.checkpoint_id
+                )));
             }
         }
 
-        if snapshot.chain_entries_segment.is_empty() {
-            match (&db_anchor_field, decoded_anchor_entry_hash) {
-                (Some(anchor), Some(_)) if anchor.head_seq == snapshot.head_seq => {}
-                (Some(anchor), _) if anchor.head_seq < snapshot.head_seq => {
+        let first = &snapshot.chain_entries_segment[0];
+        if first.seq != 1 {
+            return Err(rollback_err(format!(
+                "unanchored genesis audit chain segment must start at seq 1, got {}",
+                first.seq
+            )));
+        }
+        verify_audit_chain_segment(&snapshot.chain_entries_segment, 1, GENESIS_AUDIT_HASH)?;
+        let last = snapshot
+            .chain_entries_segment
+            .last()
+            .ok_or_else(|| rollback_err("empty audit chain segment"))?;
+        if last.seq != snapshot.head_seq {
+            return Err(rollback_err(format!(
+                "audit chain segment ends at seq {} != snapshot head_seq {}",
+                last.seq, snapshot.head_seq
+            )));
+        }
+        let entry_map: BTreeMap<i64, [u8; 32]> = snapshot
+            .chain_entries_segment
+            .iter()
+            .map(|e| (e.seq, e.entry_hash))
+            .collect();
+        for cp in verified_checkpoints.iter().chain(db_latest.iter()) {
+            if cp.head_seq >= first.seq && cp.head_seq <= last.seq {
+                let Some(seg_hash) = entry_map.get(&cp.head_seq) else {
                     return Err(rollback_err(format!(
-                        "snapshot omitted chain_entries_segment between anchor_checkpoint head_seq {} and head_seq {}",
-                        anchor.head_seq, snapshot.head_seq
+                        "audit_log segment missing entry for checkpoint {} head_seq {}",
+                        cp.checkpoint_id, cp.head_seq
                     )));
-                }
-                (Some(anchor), None) => {
+                };
+                if !constant_time_eq_digest(seg_hash, &cp.head_entry_hash) {
                     return Err(rollback_err(format!(
-                        "snapshot missing anchor_head_entry_hash_hex for anchor_checkpoint head_seq {}",
-                        anchor.head_seq
+                        "audit checkpoint {} head_entry_hash mismatches audit_log entry at seq {}",
+                        cp.checkpoint_id, cp.head_seq
                     )));
-                }
-                _ => {
-                    return Err(rollback_err(format!(
-                        "unanchored snapshot omitted chain_entries_segment without matching anchor_checkpoint at head_seq {}",
-                        snapshot.head_seq
-                    )));
-                }
-            }
-        } else {
-            let first = &snapshot.chain_entries_segment[0];
-            if first.seq < 1 {
-                return Err(rollback_err(format!(
-                    "audit chain segment starts at invalid seq {}",
-                    first.seq
-                )));
-            }
-            if is_full_genesis_snapshot && first.seq != 1 {
-                return Err(rollback_err(format!(
-                    "unanchored genesis audit chain segment must start at seq 1, got {}",
-                    first.seq
-                )));
-            }
-            let expected_prev = if first.seq == 1 {
-                if decoded_anchor_entry_hash.is_some() && db_anchor_field.is_none() {
-                    return Err(rollback_err(
-                        "unexpected anchor_head_entry_hash_hex on genesis segment without anchor_checkpoint",
-                    ));
-                }
-                GENESIS_AUDIT_HASH
-            } else if let Some(ref anchor) = db_anchor_field {
-                if anchor.head_seq.checked_add(1) != Some(first.seq) {
-                    return Err(rollback_err(format!(
-                        "audit chain segment starts at seq {}, expected anchor_checkpoint head_seq + 1 ({})",
-                        first.seq,
-                        anchor.head_seq.saturating_add(1)
-                    )));
-                }
-                anchor.head_entry_hash
-            } else if let Some(hash) = decoded_anchor_entry_hash {
-                hash
-            } else {
-                return Err(rollback_err(format!(
-                    "audit chain segment starts at seq {} > 1 without anchor_head_entry_hash_hex",
-                    first.seq
-                )));
-            };
-            verify_audit_chain_segment(&snapshot.chain_entries_segment, first.seq, expected_prev)?;
-            let last = snapshot
-                .chain_entries_segment
-                .last()
-                .ok_or_else(|| rollback_err("empty audit chain segment"))?;
-            if last.seq != snapshot.head_seq {
-                return Err(rollback_err(format!(
-                    "audit chain segment ends at seq {} != snapshot head_seq {}",
-                    last.seq, snapshot.head_seq
-                )));
-            }
-            let entry_map: BTreeMap<i64, [u8; 32]> = snapshot
-                .chain_entries_segment
-                .iter()
-                .map(|e| (e.seq, e.entry_hash))
-                .collect();
-            for cp in verified_checkpoints
-                .iter()
-                .chain(db_latest.iter())
-                .chain(db_anchor_field.iter())
-            {
-                if cp.head_seq >= first.seq && cp.head_seq <= last.seq {
-                    let Some(seg_hash) = entry_map.get(&cp.head_seq) else {
-                        return Err(rollback_err(format!(
-                            "audit_log segment missing entry for checkpoint {} head_seq {}",
-                            cp.checkpoint_id, cp.head_seq
-                        )));
-                    };
-                    if !constant_time_eq_digest(seg_hash, &cp.head_entry_hash) {
-                        return Err(rollback_err(format!(
-                            "audit checkpoint {} head_entry_hash mismatches audit_log entry at seq {}",
-                            cp.checkpoint_id, cp.head_seq
-                        )));
-                    }
                 }
             }
         }
@@ -2010,7 +1956,7 @@ mod tests {
         let mut anchored_empty_seg = valid_genesis.clone();
         anchored_empty_seg.anchor_checkpoint = Some(cp1_dto.clone());
         anchored_empty_seg.anchor_head_entry_hash_hex = Some(hex::encode(cp1.head_entry_hash));
-        anchored_empty_seg.checkpoints = vec![cp2_dto];
+        anchored_empty_seg.checkpoints = vec![cp2_dto.clone()];
         anchored_empty_seg.chain_entries_segment.clear();
         let err =
             verify_audit_checkpoint_snapshot_against_anchor(&anchored_empty_seg, &vk, Some(&cp1))
@@ -2024,10 +1970,35 @@ mod tests {
             .unwrap_err();
         assert!(err.has_error_code(ERR_AUDIT_ROLLBACK_DETECTED));
 
-        let mut incomplete_cps = valid_genesis;
+        let mut incomplete_cps = valid_genesis.clone();
         incomplete_cps.has_more_checkpoints = true;
         let err = verify_audit_checkpoint_snapshot_against_anchor(&incomplete_cps, &vk, None)
             .unwrap_err();
+        assert!(err.has_error_code(ERR_AUDIT_ROLLBACK_DETECTED));
+
+        // 7. R2-H1: Unanchored snapshot MUST reject server-supplied anchor_head_entry_hash_hex /
+        // anchor_checkpoint attempting to waive full genesis verification from seq=1.
+        let mut r2_h1_tail_anchor_hash = valid_genesis.clone();
+        r2_h1_tail_anchor_hash.anchor_head_entry_hash_hex = Some(hex::encode(
+            valid_genesis.chain_entries_segment[1].entry_hash,
+        ));
+        r2_h1_tail_anchor_hash.chain_entries_segment =
+            vec![valid_genesis.chain_entries_segment[2].clone()];
+        r2_h1_tail_anchor_hash.checkpoints = vec![cp2_dto.clone()];
+        let err =
+            verify_audit_checkpoint_snapshot_against_anchor(&r2_h1_tail_anchor_hash, &vk, None)
+                .unwrap_err();
+        assert!(err.has_error_code(ERR_AUDIT_ROLLBACK_DETECTED));
+
+        let mut r2_h1_self_anchored_empty = valid_genesis;
+        r2_h1_self_anchored_empty.anchor_checkpoint = Some(cp2_dto.clone());
+        r2_h1_self_anchored_empty.anchor_head_entry_hash_hex =
+            Some(hex::encode(cp2.head_entry_hash));
+        r2_h1_self_anchored_empty.checkpoints = vec![cp2_dto];
+        r2_h1_self_anchored_empty.chain_entries_segment.clear();
+        let err =
+            verify_audit_checkpoint_snapshot_against_anchor(&r2_h1_self_anchored_empty, &vk, None)
+                .unwrap_err();
         assert!(err.has_error_code(ERR_AUDIT_ROLLBACK_DETECTED));
     }
 }
