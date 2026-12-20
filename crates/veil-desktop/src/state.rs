@@ -136,6 +136,10 @@ pub const ENV_STORAGE_BACKEND: &str = "VEIL_STORAGE_BACKEND";
 /// (`required` / `strict` by default; `best_effort` to allow explicit unpinned fallback).
 pub const ENV_KEYSTORE_MEMORY_LOCK_POLICY: &str = "VEIL_KEYSTORE_MEMORY_LOCK_POLICY";
 
+/// Environment variable requiring signed ADR-005 §3.5.1 `BlobFreshnessCommitment` metadata
+/// on every resource read (default `false` during migration; fails closed when `true`).
+pub const ENV_REQUIRE_BLOB_COMMITMENTS: &str = "VEIL_REQUIRE_BLOB_COMMITMENTS";
+
 /// Zeroizing [`GoogleDriveTokenProvider`] wrapper backed by [`BearerToken`] so Google Drive
 /// bearer credentials get ASCII-graphic validation, `ZeroizeOnDrop`, and redacted `Debug`.
 #[derive(Clone)]
@@ -1260,6 +1264,10 @@ pub struct DesktopRuntimeConfig {
     pub pinned_capability_key_fingerprint: Option<String>,
     /// Argon2id parameters used for keystore operations.
     pub kdf_params: KdfParams,
+    /// When `true`, reject any resource read lacking a signed `BlobFreshnessCommitment`
+    /// (even when no local pin exists yet). Parsed from `VEIL_REQUIRE_BLOB_COMMITMENTS`
+    /// (default `false`).
+    pub require_blob_commitments: bool,
 }
 
 impl DesktopRuntimeConfig {
@@ -1307,6 +1315,8 @@ impl DesktopRuntimeConfig {
         let storage_backend = StorageBackendConfig::from_env_os_lookup(&lookup, sync_root.clone())?;
         let sandbox_cfg = SandboxSecurityConfig::from_env_os_lookup(&lookup)?;
         let keystore_memory_lock_policy = parse_keystore_memory_lock_policy(&lookup)?;
+        let require_blob_commitments =
+            parse_env_bool(&lookup, ENV_REQUIRE_BLOB_COMMITMENTS, false)?;
 
         Ok(Self {
             server_url,
@@ -1318,6 +1328,7 @@ impl DesktopRuntimeConfig {
             keystore_memory_lock_policy,
             pinned_capability_key_fingerprint,
             kdf_params: KdfParams::owasp_recommended(),
+            require_blob_commitments,
         })
     }
 }
@@ -1680,6 +1691,7 @@ pub struct DesktopAppState {
     /// `active_documents`. Never acquired by `lock_session`/`logout`/exit/purge hooks
     /// and NEVER held across `.await`.
     login_commit_lock: Mutex<()>,
+    require_blob_commitments: std::sync::atomic::AtomicBool,
 }
 
 impl fmt::Debug for DesktopAppState {
@@ -1732,6 +1744,8 @@ impl DesktopAppState {
         let sandbox_posture = Arc::new(SandboxPostureManager::new(SandboxSecurityConfig {
             enforcement: config.sandbox_enforcement,
         }));
+        let require_blob_commitments =
+            std::sync::atomic::AtomicBool::new(config.require_blob_commitments);
 
         Ok(Self {
             config,
@@ -1757,7 +1771,22 @@ impl DesktopAppState {
             login_generation: std::sync::atomic::AtomicU64::new(0),
             logout_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             login_commit_lock: Mutex::new(()),
+            require_blob_commitments,
         })
+    }
+
+    /// Returns whether strict ADR-005 §3.5.1 signed `BlobFreshnessCommitment` enforcement
+    /// is enabled for every resource read (`VEIL_REQUIRE_BLOB_COMMITMENTS`).
+    #[must_use]
+    pub fn require_blob_commitments(&self) -> bool {
+        self.require_blob_commitments
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Updates strict client-side `BlobFreshnessCommitment` enforcement at runtime.
+    pub fn set_require_blob_commitments(&self, require: bool) {
+        self.require_blob_commitments
+            .store(require, std::sync::atomic::Ordering::Release);
     }
 
     /// Returns the shared handle-anchored [`EncryptedDraftStore`] owned by this desktop state.
@@ -3956,6 +3985,75 @@ impl DesktopAppState {
                 return Err(DesktopError::Storage(err));
             }
         };
+
+        // ADR-005 §3.5.3: Verify fetched document ciphertext SHA-256, blob_id, monotonic pin,
+        // single-step fork detection, writer role, historical signer roster, and Ed25519 signature
+        // STRICTLY BEFORE unwrapping DEK or calling `SealedBlob::open`!
+        let (doc_commitment_outcome, _) =
+            match crate::verification_adapter::verify_fetched_blob_commitment_desktop(
+                self,
+                &dpop_api,
+                &session_handle,
+                &core_ws_id,
+                &resource_id,
+                &ciphertext_bytes,
+                &retrieved.current_blob_id,
+                blob_meta.id.as_str(),
+                &retrieved,
+                None,
+                None,
+                false,
+                || {
+                    if !self.is_authenticated_session(expected_session_id)
+                        || resolved_keypair.handle().is_purged()
+                    {
+                        return Err(DesktopError::SessionLocked(
+                            "desktop session locked, logged out, or switched during document open"
+                                .to_owned(),
+                        ));
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    resolved_keypair.release_if_ephemeral();
+                    return Err(err);
+                }
+            };
+
+        if let Some(doc_pin) = doc_commitment_outcome.verified_commitment_pin {
+            if !self.is_authenticated_session(expected_session_id) {
+                resolved_keypair.release_if_ephemeral();
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked, logged out, or switched during document open"
+                        .to_owned(),
+                ));
+            }
+            let persist_res =
+                crate::verification_adapter::persist_resource_commitment_pin_blocking(
+                    &self.store,
+                    &core_ws_id,
+                    resource_id.as_str(),
+                    doc_pin,
+                    None,
+                    self.now(),
+                )
+                .await;
+            if !self.is_authenticated_session(expected_session_id) {
+                resolved_keypair.release_if_ephemeral();
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked, logged out, or switched during document open"
+                        .to_owned(),
+                ));
+            }
+            if let Err(err) = persist_res {
+                resolved_keypair.release_if_ephemeral();
+                return Err(err);
+            }
+        }
 
         let desktop_unwrapped = match crate::verification_adapter::unwrap_document_dek_desktop(
             self,
@@ -8854,6 +8952,7 @@ mod tests {
             keystore_memory_lock_policy: MemoryLockPolicy::Required,
             pinned_capability_key_fingerprint: None,
             kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+            require_blob_commitments: false,
         })
         .unwrap()
     }
@@ -9768,6 +9867,7 @@ mod tests {
             keystore_memory_lock_policy: MemoryLockPolicy::Required,
             pinned_capability_key_fingerprint: None,
             kdf_params: KdfParams::owasp_recommended(),
+            require_blob_commitments: false,
         };
         assert!(matches!(
             DesktopAppState::new(non_loopback_cfg),
@@ -9993,6 +10093,7 @@ mod tests {
                 keystore_memory_lock_policy: MemoryLockPolicy::Required,
                 pinned_capability_key_fingerprint: None,
                 kdf_params: KdfParams::owasp_recommended(),
+                require_blob_commitments: false,
             };
             let direct_err = DesktopAppState::new(direct_cfg).unwrap_err().to_string();
             assert!(
@@ -10020,6 +10121,7 @@ mod tests {
             keystore_memory_lock_policy: MemoryLockPolicy::Required,
             pinned_capability_key_fingerprint: None,
             kdf_params: KdfParams::owasp_recommended(),
+            require_blob_commitments: false,
         };
         assert!(DesktopAppState::new(direct_srv_cfg).is_err());
 
@@ -10335,6 +10437,7 @@ mod tests {
             keystore_memory_lock_policy: MemoryLockPolicy::Required,
             pinned_capability_key_fingerprint: None,
             kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+            require_blob_commitments: false,
         };
         let state = DesktopAppState::with_clock(cfg, clock).unwrap();
 
@@ -11687,6 +11790,7 @@ mod tests {
             sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
             pinned_capability_key_fingerprint: None,
             kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+            require_blob_commitments: false,
             keystore_memory_lock_policy: MemoryLockPolicy::BestEffort,
         };
         let state = Arc::new(DesktopAppState::with_clock(cfg, clock).unwrap());
@@ -12715,6 +12819,9 @@ mod tests {
                             expires_at: now + chrono::Duration::seconds(120),
                             server_key_id: key_id,
                             retrieval_nonce: Some(nonce),
+                            current_blob_id: None,
+                            current_blob_sha256_hex: None,
+                            current_revision: None,
                         };
                         let signing_bytes = claims.canonical_signing_bytes().unwrap();
                         let kp = Ed25519KeyPair::from_seed_unchecked(&cfg.cap_seed).unwrap();
@@ -13105,6 +13212,7 @@ mod tests {
             keystore_memory_lock_policy: MemoryLockPolicy::Required,
             pinned_capability_key_fingerprint: None,
             kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+            require_blob_commitments: false,
         };
         let state = Arc::new(DesktopAppState::with_clock(cfg, clock).unwrap());
 

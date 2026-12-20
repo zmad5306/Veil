@@ -71,8 +71,8 @@ use veil_desktop::{
 };
 use veil_server::{
     AppState, Argon2Config, Clock as _, InMemoryAuditStore, InMemoryIdentityStore,
-    InMemoryKeyVaultStore, InMemoryPolicyStore, SecretBytes32, ServerConfig, TestClock,
-    build_router,
+    InMemoryKeyVaultStore, InMemoryPolicyStore, KeyVaultStore as _, SecretBytes32, ServerConfig,
+    TestClock, build_router,
 };
 use veil_storage::{
     BlobAddress, BlobMetadata, BlobObject, BlobStream, BoxFuture, NextcloudSyncBackend,
@@ -374,6 +374,7 @@ struct Actor {
 struct TestHarness {
     server_url: String,
     proxy_url: String,
+    key_vault: Arc<InMemoryKeyVaultStore>,
     counters: ProxyCounters,
     mutator: Arc<Mutex<Option<ResponseMutator>>>,
     one_shot_hook: Arc<Mutex<Option<OneShotHttpHook>>>,
@@ -406,11 +407,12 @@ impl TestHarness {
         cfg.require_device_pop = true;
         cfg.require_pq_hybrid_kem = false;
 
+        let key_vault = Arc::new(InMemoryKeyVaultStore::new());
         let state = AppState::with_stores(
             Arc::new(cfg),
             Arc::new(InMemoryIdentityStore::new()),
             Arc::new(InMemoryPolicyStore::new()),
-            Arc::new(InMemoryKeyVaultStore::new()),
+            Arc::clone(&key_vault) as Arc<dyn veil_server::KeyVaultStore>,
             Arc::new(InMemoryAuditStore::new()),
             Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
         )
@@ -454,6 +456,7 @@ impl TestHarness {
         Self {
             server_url,
             proxy_url: format!("http://{proxy_addr}"),
+            key_vault,
             counters,
             mutator,
             one_shot_hook,
@@ -979,6 +982,7 @@ impl TestHarness {
                     keystore_memory_lock_policy: MemoryLockPolicy::BestEffort,
                     pinned_capability_key_fingerprint: None,
                     kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                    require_blob_commitments: false,
                 },
                 self.cli_clock(),
             )
@@ -1044,7 +1048,15 @@ impl TestHarness {
             .unwrap();
     }
 
-    async fn forge_v2_manifest_key_chain(&self, actor: &Actor, ws_id: &str) -> Vec<u8> {
+    /// Commits a v2 manifest with a forged `key_chain` using a valid signed
+    /// `BlobFreshnessCommitment` (returning the original honest `WorkspaceManifest` so step 5(b)
+    /// can restore it at the next revision), ensuring Story 4 blob freshness passes while
+    /// Story 3 Path B catches the forged `key_chain` with `WKEK_COMMITMENT_INVALID`.
+    async fn commit_forged_v2_manifest_key_chain(
+        &self,
+        actor: &Actor,
+        ws_id: &str,
+    ) -> WorkspaceManifest {
         let store = SessionStore::new(actor.config_dir.clone());
         let sess = store.load_for_server(&self.proxy_url).unwrap();
         let mut api = VeilApiClient::new(&self.server_url)
@@ -1111,19 +1123,45 @@ impl TestHarness {
                 )
             })
             .unwrap();
-        kp.purge_now();
 
         let crypto_ws = ws_core.to_crypto_id().unwrap();
+        let storage_ws = ws_core.to_storage_id().unwrap();
+        let nc = NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(
+            self.sync_root.path(),
+        ))
+        .unwrap();
+        nc.mount_workspace(&storage_ws).await.unwrap();
+        let old_addr = BlobAddress::new(
+            storage_ws.clone(),
+            veil_storage::BlobId::new(&retrieved.current_blob_id).unwrap(),
+        );
+        let (raw_honest, _) = nc
+            .get_blob(&old_addr)
+            .await
+            .unwrap()
+            .into_bytes_bounded(8 * 1024 * 1024)
+            .await
+            .unwrap();
+        let pk2 = PayloadKey::from_secret_buffer(real_wkek2.try_clone().unwrap()).unwrap();
+        let honest_manifest = EncryptedWorkspaceManifest::from_bytes(&raw_honest)
+            .unwrap()
+            .open(
+                &crypto_ws,
+                &pk2,
+                veil_cli::envelope_codec::WORKSPACE_MANIFEST_AAD_CONTEXT,
+            )
+            .unwrap();
+
         let fake_wkek1 = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
         let fake_link =
             WrappedWorkspaceKeyLink::wrap(&fake_wkek1, &real_wkek2, ws_id, 1, 2, cipher2).unwrap();
-        let now_ts = self.clock.now();
-        let mut forged =
-            WorkspaceManifest::new(crypto_ws.clone(), "Forged KeyChain", 2, now_ts, now_ts)
-                .unwrap();
+        let mut forged = honest_manifest.clone();
+        forged.key_chain.clear();
         forged.record_wkek_link(fake_link).unwrap();
-        let pk2 = PayloadKey::from_secret_buffer(real_wkek2).unwrap();
-        EncryptedWorkspaceManifest::seal(
+        let effective_ts = self.clock.now().max(forged.created_at);
+        forged.bump_revision(effective_ts).unwrap();
+        let forged_rev = forged.revision;
+        let forged_bytes = EncryptedWorkspaceManifest::seal(
             &crypto_ws,
             &forged,
             cipher2,
@@ -1132,7 +1170,278 @@ impl TestHarness {
         )
         .unwrap()
         .to_bytes()
+        .unwrap();
+
+        let forged_blob_name = veil_crypto::OpaqueBlobName::random();
+        let forged_addr = BlobAddress::new(
+            storage_ws,
+            veil_storage::BlobId::new(forged_blob_name.as_str()).unwrap(),
+        );
+        nc.put_blob_atomic(
+            &forged_addr,
+            BlobStream::from_bytes(forged_bytes.clone()),
+            WriteCondition::IfNotExists,
+        )
+        .await
+        .unwrap();
+
+        let auth_chain = api
+            .get_workspace_authority(&sess.access_token, &ws_core, None)
+            .await
+            .unwrap();
+        let latest_auth_seq = auth_chain.statements.last().unwrap().authority_seq;
+        let roster_resp = api
+            .get_historical_signer_roster(
+                &sess.access_token,
+                &ws_core,
+                &UserId::new(&actor.user_id).unwrap(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let latest_roster = roster_resp.statements.last().unwrap();
+        let prev_sha = if retrieved.current_revision.is_some() {
+            veil_cli::sha256_bytes(&raw_honest)
+        } else {
+            [0u8; 32]
+        };
+        let forged_sha = veil_cli::sha256_bytes(&forged_bytes);
+        let signed_comm = veil_cli::build_signed_blob_commitment(
+            &kp,
+            &ws_core,
+            &manifest_res,
+            retrieved.current_key_version,
+            forged_rev,
+            forged_blob_name.as_str(),
+            forged_sha,
+            prev_sha,
+            &actor.user_id,
+            &dev_id,
+            veil_cli::CallerCommitmentSignerCoords {
+                authority_seq: latest_auth_seq,
+                signer_root_generation: latest_roster.root_generation,
+                signer_roster_seq: latest_roster.roster_seq,
+            },
+        )
+        .unwrap();
+        // Simulate a compromised server advancing the manifest pointer to the forged stale-epoch blob
+        // (HTTP POST .../commitment is now rightly blocked by M-3 `409 WKEK_EPOCH_STALE`).
+        let expected_sha = retrieved.current_revision.map(|_| prev_sha);
+        self.key_vault
+            .commit_resource_blob(veil_server::keys::CommitResourceBlobInput {
+                workspace_id: ws_core.clone(),
+                resource_id: manifest_res.clone(),
+                expected_blob_id: veil_storage::BlobId::new(&retrieved.current_blob_id).unwrap(),
+                expected_key_version: retrieved.current_key_version,
+                expected_blob_sha256: expected_sha,
+                expected_revision: retrieved.current_revision,
+                new_blob_id: veil_storage::BlobId::new(forged_blob_name.as_str()).unwrap(),
+                new_blob_sha256: forged_sha,
+                new_revision: signed_comm.revision,
+                authority_seq: signed_comm.authority_seq,
+                signer_user_id: UserId::new(&signed_comm.signer_user_id).unwrap(),
+                signer_root_generation: signed_comm.signer_root_generation,
+                signer_roster_seq: signed_comm.signer_roster_seq,
+                signer_device_id: DeviceId::new(&signed_comm.signer_device_id).unwrap(),
+                signature_algorithm: signed_comm.signature_algorithm,
+                signature: *signed_comm.signature.as_bytes(),
+                pq_signature: signed_comm.pq_signature.clone(),
+                enforce_stale_wkek: false,
+                now: self.clock.now(),
+            })
+            .await
+            .unwrap();
+        kp.purge_now();
+
+        honest_manifest
+    }
+
+    async fn restore_honest_v2_manifest_signed(
+        &self,
+        actor: &Actor,
+        ws_id: &str,
+        mut honest_manifest: WorkspaceManifest,
+    ) {
+        let store = SessionStore::new(actor.config_dir.clone());
+        let sess = store.load_for_server(&self.proxy_url).unwrap();
+        let mut api = VeilApiClient::new(&self.server_url)
+            .unwrap()
+            .with_clock(self.cli_clock());
+        let ks = EncryptedDeviceKeystore::load(
+            &store.device_keystore_path(&DeviceId::new(&actor.device_id).unwrap()),
+        )
+        .unwrap();
+        let reg = PurgeRegistry::new();
+        let kp = reg.register_secret(
+            ks.unlock(&SecretText::new(&actor.dev_passphrase), &reg)
+                .unwrap(),
+        );
+        api.set_dpop_signer(DeviceId::new(&actor.device_id).unwrap(), kp.clone());
+        self.advance_totp();
+        let step_code = self.totp_code(&actor.totp_secret);
+        let step_resp = api
+            .totp_verify(&sess.access_token, &SecretText::new(&step_code))
+            .await
+            .unwrap();
+        let ws_core = WorkspaceId::new(ws_id).unwrap();
+        let manifest_res = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap();
+        let dev_id = DeviceId::new(&actor.device_id).unwrap();
+        let exch = api
+            .create_exchange_session(
+                &sess.access_token,
+                Some(&step_resp.step_up_token),
+                &ws_core,
+                &manifest_res,
+                &dev_id,
+                None,
+            )
+            .await
+            .unwrap();
+        let retrieved = api
+            .retrieve_key_envelopes(
+                &sess.access_token,
+                Some(&step_resp.step_up_token),
+                &ws_core,
+                &manifest_res,
+                &dev_id,
+                exch.exchange_session_id,
+                &exch.retrieval_nonce,
+                None,
+            )
+            .await
+            .unwrap();
+        let env = veil_cli::envelope_codec::find_active_device_envelope(
+            &retrieved.envelopes,
+            &actor.device_id,
+            2,
+        )
+        .unwrap();
+        let (real_wkek2, cipher2) = kp
+            .with_lock(|k| {
+                veil_cli::envelope_codec::unwrap_workspace_key_from_server(
+                    env,
+                    k,
+                    ws_id,
+                    &actor.device_id,
+                    2,
+                    MemoryLockPolicy::BestEffort,
+                )
+            })
+            .unwrap();
+        let pk2 = PayloadKey::from_secret_buffer(real_wkek2).unwrap();
+        let crypto_ws = ws_core.to_crypto_id().unwrap();
+        let storage_ws = ws_core.to_storage_id().unwrap();
+        let nc = NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(
+            self.sync_root.path(),
+        ))
+        .unwrap();
+        nc.mount_workspace(&storage_ws).await.unwrap();
+        let current_addr = BlobAddress::new(
+            storage_ws.clone(),
+            veil_storage::BlobId::new(&retrieved.current_blob_id).unwrap(),
+        );
+        let (raw_current, _) = nc
+            .get_blob(&current_addr)
+            .await
+            .unwrap()
+            .into_bytes_bounded(8 * 1024 * 1024)
+            .await
+            .unwrap();
+
+        let next_rev = retrieved
+            .current_revision
+            .unwrap_or(honest_manifest.revision)
+            + 1;
+        while honest_manifest.revision < next_rev {
+            let effective_ts = self.clock.now().max(honest_manifest.created_at);
+            honest_manifest.bump_revision(effective_ts).unwrap();
+        }
+        let restored_bytes = EncryptedWorkspaceManifest::seal(
+            &crypto_ws,
+            &honest_manifest,
+            cipher2,
+            &pk2,
+            veil_cli::envelope_codec::WORKSPACE_MANIFEST_AAD_CONTEXT,
+        )
         .unwrap()
+        .to_bytes()
+        .unwrap();
+        let restored_blob_name = veil_crypto::OpaqueBlobName::random();
+        let restored_addr = BlobAddress::new(
+            storage_ws,
+            veil_storage::BlobId::new(restored_blob_name.as_str()).unwrap(),
+        );
+        nc.put_blob_atomic(
+            &restored_addr,
+            BlobStream::from_bytes(restored_bytes.clone()),
+            WriteCondition::IfNotExists,
+        )
+        .await
+        .unwrap();
+
+        let auth_chain = api
+            .get_workspace_authority(&sess.access_token, &ws_core, None)
+            .await
+            .unwrap();
+        let latest_auth_seq = auth_chain.statements.last().unwrap().authority_seq;
+        let roster_resp = api
+            .get_historical_signer_roster(
+                &sess.access_token,
+                &ws_core,
+                &UserId::new(&actor.user_id).unwrap(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let latest_roster = roster_resp.statements.last().unwrap();
+        let prev_sha = veil_cli::sha256_bytes(&raw_current);
+        let restored_sha = veil_cli::sha256_bytes(&restored_bytes);
+        let signed_comm = veil_cli::build_signed_blob_commitment(
+            &kp,
+            &ws_core,
+            &manifest_res,
+            retrieved.current_key_version,
+            honest_manifest.revision,
+            restored_blob_name.as_str(),
+            restored_sha,
+            prev_sha,
+            &actor.user_id,
+            &dev_id,
+            veil_cli::CallerCommitmentSignerCoords {
+                authority_seq: latest_auth_seq,
+                signer_root_generation: latest_roster.root_generation,
+                signer_roster_seq: latest_roster.roster_seq,
+            },
+        )
+        .unwrap();
+        let expected_sha = retrieved.current_revision.map(|_| prev_sha);
+        self.key_vault
+            .commit_resource_blob(veil_server::keys::CommitResourceBlobInput {
+                workspace_id: ws_core.clone(),
+                resource_id: manifest_res.clone(),
+                expected_blob_id: veil_storage::BlobId::new(&retrieved.current_blob_id).unwrap(),
+                expected_key_version: retrieved.current_key_version,
+                expected_blob_sha256: expected_sha,
+                expected_revision: retrieved.current_revision,
+                new_blob_id: veil_storage::BlobId::new(restored_blob_name.as_str()).unwrap(),
+                new_blob_sha256: restored_sha,
+                new_revision: signed_comm.revision,
+                authority_seq: signed_comm.authority_seq,
+                signer_user_id: UserId::new(&signed_comm.signer_user_id).unwrap(),
+                signer_root_generation: signed_comm.signer_root_generation,
+                signer_roster_seq: signed_comm.signer_roster_seq,
+                signer_device_id: DeviceId::new(&signed_comm.signer_device_id).unwrap(),
+                signature_algorithm: signed_comm.signature_algorithm,
+                signature: *signed_comm.signature.as_bytes(),
+                pq_signature: signed_comm.pq_signature.clone(),
+                enforce_stale_wkek: false,
+                now: self.clock.now(),
+            })
+            .await
+            .unwrap();
+        kp.purge_now();
     }
 }
 
@@ -3471,16 +3780,10 @@ async fn t3_29_f21_f23_desktop_all_write_paths_gate_and_historical_vs_forged_act
     h.clear_mutator();
 
     // 5. Honest stale state:
-    //    (a) Forged key_chain in v2 manifest causes Bob's Path B open_document_session to fail closed WKEK_COMMITMENT_INVALID
-    let manifest_path = h
-        .sync_root
-        .path()
-        .join("Veil")
-        .join(&ws_id)
-        .join(&latest_v2_manifest_blob_id);
-    let honest_manifest_bytes = std::fs::read(&manifest_path).unwrap();
-    let forged_manifest_bytes = h.forge_v2_manifest_key_chain(&bob, &ws_id).await;
-    std::fs::write(&manifest_path, &forged_manifest_bytes).unwrap();
+    //    (a) Forged key_chain in v2 manifest (committed with a valid Story 4 BlobFreshnessCommitment
+    //        so blob freshness passes) causes Bob's Path B open_document_session to fail closed WKEK_COMMITMENT_INVALID
+    let _ = &latest_v2_manifest_blob_id;
+    let honest_manifest = h.commit_forged_v2_manifest_key_chain(&bob, &ws_id).await;
 
     let e_forged_open = desktop_bob
         .open_document_session(OpenDocumentSessionRequest {
@@ -3493,8 +3796,9 @@ async fn t3_29_f21_f23_desktop_all_write_paths_gate_and_historical_vs_forged_act
         .unwrap_err();
     assert_eq!(e_forged_open.ipc_code(), ERR_WKEK_COMMITMENT_INVALID);
 
-    //    (b) Restore honest manifest -> Bob's Path B open_document_session SUCCEEDS while writes fail WKEK_EPOCH_STALE!
-    std::fs::write(&manifest_path, &honest_manifest_bytes).unwrap();
+    //    (b) Restore honest manifest at next revision -> Bob's Path B open_document_session SUCCEEDS while writes fail WKEK_EPOCH_STALE!
+    h.restore_honest_v2_manifest_signed(&bob, &ws_id, honest_manifest)
+        .await;
     let read_v2 = desktop_bob
         .open_document_session(OpenDocumentSessionRequest {
             workspace_id: ws_id.clone(),

@@ -812,6 +812,17 @@ async fn seed_uncommitted_manifest(
             wkek_epoch_status: veil_server::keys::WkekEpochStatus::Active,
             wkek_stale_reason: None,
             wkek_stale_since: None,
+            current_blob_sha256: None,
+            prev_blob_sha256: None,
+            current_revision: 1,
+            commitment_authority_seq: None,
+            commitment_signer_user_id: None,
+            commitment_signer_root_generation: None,
+            commitment_signer_roster_seq: None,
+            commitment_signer_device_id: None,
+            commitment_signature_algorithm: None,
+            commitment_signature: None,
+            commitment_pq_signature: None,
         })
         .await
         .unwrap();
@@ -1118,6 +1129,7 @@ fn assert_error_code(resp: &Value, expected: &str) {
 fn walk_verify_openapi_refs(
     node: &Value,
     schemas: &serde_json::Map<String, Value>,
+    responses: Option<&serde_json::Map<String, Value>>,
     broken: &mut Vec<String>,
 ) {
     match node {
@@ -1127,17 +1139,21 @@ fn walk_verify_openapi_refs(
                     if !schemas.contains_key(name) {
                         broken.push(ref_str.clone());
                     }
+                } else if let Some(name) = ref_str.strip_prefix("#/components/responses/") {
+                    if !responses.is_some_and(|r| r.contains_key(name)) {
+                        broken.push(ref_str.clone());
+                    }
                 } else {
                     broken.push(ref_str.clone());
                 }
             }
             for v in map.values() {
-                walk_verify_openapi_refs(v, schemas, broken);
+                walk_verify_openapi_refs(v, schemas, responses, broken);
             }
         }
         Value::Array(arr) => {
             for item in arr {
-                walk_verify_openapi_refs(item, schemas, broken);
+                walk_verify_openapi_refs(item, schemas, responses, broken);
             }
         }
         _ => {}
@@ -1923,6 +1939,17 @@ async fn t1_f13_standalone_post_wkek_commitment_persists_and_retrieves() {
             wkek_epoch_status: veil_server::keys::WkekEpochStatus::Active,
             wkek_stale_reason: None,
             wkek_stale_since: None,
+            current_blob_sha256: None,
+            prev_blob_sha256: None,
+            current_revision: 1,
+            commitment_authority_seq: None,
+            commitment_signer_user_id: None,
+            commitment_signer_root_generation: None,
+            commitment_signer_roster_seq: None,
+            commitment_signer_device_id: None,
+            commitment_signature_algorithm: None,
+            commitment_signature: None,
+            commitment_pq_signature: None,
         })
         .await
         .unwrap();
@@ -3028,7 +3055,7 @@ async fn t1_f16_manifest_share_allows_classical_wrap_under_mixed_classical_commi
 fn t1_f17_openapi_3_1_exact_1_to_1_api_routes_parity_and_zero_broken_refs() {
     let spec: Value = serde_json::from_str(OPENAPI_SPEC_STR).expect("parse OpenAPI JSON");
     assert_eq!(spec["openapi"], "3.1.0");
-    assert_eq!(API_ROUTES.len(), 49);
+    assert_eq!(API_ROUTES.len(), 51);
 
     let code_routes: BTreeSet<(String, String)> = API_ROUTES
         .iter()
@@ -3053,8 +3080,11 @@ fn t1_f17_openapi_3_1_exact_1_to_1_api_routes_parity_and_zero_broken_refs() {
 
     // Zero broken local $refs.
     let schemas = spec["components"]["schemas"].as_object().unwrap();
+    let responses = spec["components"]
+        .get("responses")
+        .and_then(Value::as_object);
     let mut broken = Vec::new();
-    walk_verify_openapi_refs(&spec, schemas, &mut broken);
+    walk_verify_openapi_refs(&spec, schemas, responses, &mut broken);
     assert!(broken.is_empty(), "broken OpenAPI $refs: {broken:?}");
 }
 
@@ -5235,6 +5265,9 @@ fn t2_f17_openapi_all_error_responses_reference_error_envelope() {
     let mut error_response_count = 0usize;
     let mut envelope_ref_count = 0usize;
 
+    let component_responses = spec["components"]
+        .get("responses")
+        .and_then(Value::as_object);
     for (path, path_item) in paths {
         let item = path_item.as_object().unwrap();
         for (method, op) in item {
@@ -5242,9 +5275,27 @@ fn t2_f17_openapi_all_error_responses_reference_error_envelope() {
                 continue;
             }
             let responses = op["responses"].as_object().unwrap();
-            for (code, resp) in responses {
+            for (code, raw_resp) in responses {
                 if code.starts_with('4') || code.starts_with('5') {
                     error_response_count += 1;
+                    let resp = if let Some(ref_str) = raw_resp.get("$ref").and_then(Value::as_str) {
+                        let name = ref_str
+                            .strip_prefix("#/components/responses/")
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "{method} {path} error {code} invalid response $ref: {ref_str}"
+                                )
+                            });
+                        component_responses
+                            .and_then(|m| m.get(name))
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "{method} {path} error {code} missing component response {name}"
+                                )
+                            })
+                    } else {
+                        raw_resp
+                    };
                     assert!(
                         resp.get("description")
                             .and_then(Value::as_str)
@@ -6063,7 +6114,7 @@ async fn t3_17_f13_f12_atomic_manifest_attach_standalone_post_and_retrieve_embed
 fn t3_18_f17_openapi_3_1_full_story3_route_param_error_parity() {
     let spec: Value = serde_json::from_str(OPENAPI_SPEC_STR).unwrap();
     assert_eq!(spec["openapi"], "3.1.0");
-    assert_eq!(API_ROUTES.len(), 49);
+    assert_eq!(API_ROUTES.len(), 51);
 
     // All 8 Story 3 routes exist in BOTH API_ROUTES and OpenAPI paths.
     let expected_story3 = [
@@ -7013,7 +7064,7 @@ async fn t4_10_offboarded_admin_historical_read_continuity_and_anti_oracle() {
 async fn t4_15_dual_backend_parity_and_openapi_3_1_conformance() {
     let spec: Value = serde_json::from_str(OPENAPI_SPEC_STR).unwrap();
     assert_eq!(spec["openapi"], "3.1.0");
-    assert_eq!(API_ROUTES.len(), 49);
+    assert_eq!(API_ROUTES.len(), 51);
 
     let server = Story184TestServer::spawn(ServerOpts {
         require_signed_rosters: true,

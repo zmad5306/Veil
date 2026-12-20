@@ -571,6 +571,7 @@ enum ManifestDocumentPresence {
 /// manifest access ([`is_manifest_access_unavailable_error`]). All transient/auth/TOTP/lock/policy
 /// errors propagate fail-closed WITHOUT wiping `.vdraft`.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 async fn verify_document_present_in_manifest_if_accessible(
     state: &DesktopAppState,
     op_registry: &PurgeRegistry,
@@ -609,6 +610,25 @@ async fn verify_document_present_in_manifest_if_accessible(
         Ok(resp) => resp,
         Err(CliError::Server { status: 404, .. }) => {
             session_handle.purge_now();
+            // H-7: Close manifest-404 stripping attack — fail closed whenever local
+            // WorkspaceStateStore already pins any signed authority or WKEK commitment.
+            let (local_ws, _) =
+                crate::verification_adapter::load_workspace_and_identity_pins_blocking(
+                    state.session_store(),
+                    core_ws_id,
+                )
+                .await?;
+            if local_ws
+                .as_ref()
+                .is_some_and(|w| w.security_pin.has_any_signed_pin())
+            {
+                return Err(DesktopError::security_verification(
+                    veil_cli::ERR_WKEK_COMMITMENT_INVALID,
+                    format!(
+                        "server returned HTTP 404 for workspace manifest `{core_ws_id}`, conflicting with locally pinned signed workspace state"
+                    ),
+                ));
+            }
             return Ok(ManifestDocumentPresence::Unavailable);
         }
         Err(err) => {
@@ -676,7 +696,22 @@ async fn verify_document_present_in_manifest_if_accessible(
 
     match presence_res {
         Ok(presence) => Ok(presence),
-        Err(DesktopError::Storage(StorageError::NotFound { .. })) => {
+        Err(err @ DesktopError::Storage(StorageError::NotFound { .. })) => {
+            // M-10: Never allow a blind-storage operator returning `NotFound` for the manifest
+            // blob to silently downgrade a locally pinned signed workspace to `Unavailable`!
+            let (local_ws, _) =
+                crate::verification_adapter::load_workspace_and_identity_pins_blocking(
+                    state.session_store(),
+                    core_ws_id,
+                )
+                .await?;
+            if local_ws
+                .as_ref()
+                .is_some_and(|w| w.security_pin.has_any_signed_pin())
+                || state.require_blob_commitments()
+            {
+                return Err(err);
+            }
             Ok(ManifestDocumentPresence::Unavailable)
         }
         Err(err) if is_manifest_access_unavailable_error(&err) => {
@@ -2044,7 +2079,7 @@ pub async fn restore_document_draft_inner(
 
     // If an in-place session diverged from the live server document (e.g. concurrent remote edit
     // or stale `ViewOnly` session), transition cleanly onto the verified `live_doc_id` so the
-    // returned session matches `live_doc` and subsequent explicit Save succeeds with `IfMatch`.
+    // returned session matches `live_doc` and subsequent explicit Save succeeds via commitment CAS.
     let in_place_diverged = existing_session_summary.as_ref().is_some_and(|existing| {
         existing.access_mode != CapabilityAccessMode::Editable
             || existing.opaque_blob_id != live_doc.opaque_blob_id
@@ -2901,5 +2936,47 @@ mod tests {
         assert!(!dbg.contains("SecretBoardAcquisition"));
         assert!(!dbg.contains("/Executive/Confidential/"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn story4_errors_fail_closed_in_manifest_unavailable_and_draft_revocation_classifiers() {
+        use veil_cli::{
+            ERR_AUDIT_ANCHORING_UNAVAILABLE, ERR_BLOB_ROLLBACK_DETECTED, ERR_COMMITMENT_CONFLICT,
+            ERR_MANIFEST_ROLLBACK_DETECTED,
+        };
+
+        let cases = [
+            DesktopError::security_verification(ERR_BLOB_ROLLBACK_DETECTED, "blob rollback"),
+            DesktopError::security_verification(
+                ERR_MANIFEST_ROLLBACK_DETECTED,
+                "manifest rollback",
+            ),
+            DesktopError::Server {
+                status: 409,
+                code: ERR_COMMITMENT_CONFLICT.to_owned(),
+                message: "commitment conflict".to_owned(),
+                retry_after_seconds: None,
+            },
+            DesktopError::Server {
+                status: 503,
+                code: ERR_AUDIT_ANCHORING_UNAVAILABLE.to_owned(),
+                message: "audit anchoring unavailable".to_owned(),
+                retry_after_seconds: None,
+            },
+        ];
+
+        for err in &cases {
+            assert!(
+                !is_manifest_access_unavailable_error(err),
+                "Story 4 error `{}` must NEVER be degraded as manifest unavailable",
+                err.ipc_code()
+            );
+            assert_eq!(
+                classify_restore_revocation_error(err),
+                None,
+                "Story 4 error `{}` must NEVER be misclassified as draft revocation (would wipe user draft!)",
+                err.ipc_code()
+            );
+        }
     }
 }

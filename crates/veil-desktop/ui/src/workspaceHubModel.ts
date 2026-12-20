@@ -11,10 +11,12 @@
 import { describeCryptoPosture } from "./desktopSecurityGuards.ts";
 import type { FileIconKind } from "./icons.ts";
 import {
+  BLOB_ROLLBACK_DETECTED_ERROR_MESSAGE,
   DEVICE_ROSTER_EQUIVOCATION_ERROR_MESSAGE,
   DEVICE_ROSTER_ROLLBACK_ERROR_MESSAGE,
   DEVICE_ROSTER_UNVERIFIED_ERROR_MESSAGE,
   IDENTITY_KEY_MISMATCH_ERROR_MESSAGE,
+  MANIFEST_ROLLBACK_DETECTED_ERROR_MESSAGE,
   PQ_HYBRID_KEM_REQUIRED_ERROR_MESSAGE,
   SIGNED_AUTHORITY_REQUIRED_ERROR_MESSAGE,
   WKEK_COMMITMENT_INVALID_ERROR_MESSAGE,
@@ -1431,6 +1433,22 @@ export function buildVerificationIntegrityAlert(
         message: DEVICE_ROSTER_EQUIVOCATION_ERROR_MESSAGE,
         actionLabel: "Review Devices",
         actionKind: "open_devices_settings",
+      };
+    case "BLOB_ROLLBACK_DETECTED":
+      return {
+        id: "workspace_integrity_alert",
+        severity: "error",
+        message: BLOB_ROLLBACK_DETECTED_ERROR_MESSAGE,
+        actionLabel: "Open Settings",
+        actionKind: "open_settings",
+      };
+    case "MANIFEST_ROLLBACK_DETECTED":
+      return {
+        id: "workspace_integrity_alert",
+        severity: "error",
+        message: MANIFEST_ROLLBACK_DETECTED_ERROR_MESSAGE,
+        actionLabel: "Open Settings",
+        actionKind: "open_settings",
       };
     default:
       return null;

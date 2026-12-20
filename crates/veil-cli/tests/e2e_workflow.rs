@@ -1166,6 +1166,30 @@ async fn full_three_tier_alice_bob_lifecycle_rotation_sharing_and_revocation() {
     assert_eq!(bob_revoked_err.http_status(), Some(403));
     assert_eq!(bob_revoked_err.server_code(), Some("NO_ROLE_ASSIGNMENT"));
 
+    // Revoking Bob marks the workspace WKEK epoch stale; Alice rotates WKEK before writing the manifest.
+    harness.advance_totp_window();
+    let wkek_rot_code = harness.generate_totp_code(&alice.totp_secret);
+    let mut wkek_rot_in =
+        ScriptedSecretInput::from_stdin_lines([&alice.passphrase, &wkek_rot_code]);
+    let wkek_rot_out = harness
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "rotate-wkek",
+                "--workspace-id",
+                &workspace_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut wkek_rot_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(wkek_rot_out["new_wk_version"], 2);
+
     let plaintext_v4 = b"REVISION FOUR: REVOKED COLLABORATOR PRUNED AUTOMATICALLY";
     let input_v4 = harness.work_dir.path().join("Q4_Term_Sheet_v4.docx");
     fs::write(&input_v4, plaintext_v4).unwrap();
