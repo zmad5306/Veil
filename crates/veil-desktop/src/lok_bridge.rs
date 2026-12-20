@@ -430,6 +430,14 @@ pub struct LokOpenDocumentRequest {
     /// the new document opens successfully.
     #[serde(default = "default_true")]
     pub close_previous_sessions: bool,
+    /// When `true`, explicitly requests a `ViewOnly` read-only open without acquiring an edit
+    /// lease or starting a renewal heartbeat; all LOK input/mutation/save calls fail closed.
+    #[serde(default)]
+    pub read_only: bool,
+    /// When `true` ("Edit Anyway"), opens editable without acquiring or stealing another
+    /// collaborator's edit lease and without starting a renewal heartbeat.
+    #[serde(default)]
+    pub skip_edit_lease: bool,
 }
 
 impl fmt::Debug for LokOpenDocumentRequest {
@@ -445,6 +453,8 @@ impl fmt::Debug for LokOpenDocumentRequest {
             )
             .field("expected_session_id", &self.expected_session_id)
             .field("close_previous_sessions", &self.close_previous_sessions)
+            .field("read_only", &self.read_only)
+            .field("skip_edit_lease", &self.skip_edit_lease)
             .finish()
     }
 }
@@ -1692,6 +1702,7 @@ impl SpawnedSupervisor {
         document_session_id: Uuid,
         owner_session_id: Uuid,
         format: LokDocumentFormat,
+        read_only: bool,
         initial_dirty: bool,
         base_plaintext_sha256: [u8; 32],
     ) -> Option<(ActiveLokSession, DocumentMetadata, Vec<LokCallbackEvent>)> {
@@ -1700,6 +1711,7 @@ impl SpawnedSupervisor {
             document_session_id,
             owner_session_id,
             format,
+            read_only,
             session_epoch: 0,
             sandbox_tier: inner.actual_sandbox_tier,
             worker_pid: inner.worker_pid,
@@ -2922,6 +2934,7 @@ struct ActiveLokSession {
     document_session_id: Uuid,
     owner_session_id: Uuid,
     format: LokDocumentFormat,
+    read_only: bool,
     session_epoch: u64,
     sandbox_tier: SandboxConfinementTier,
     worker_pid: Option<u32>,
@@ -3614,6 +3627,7 @@ impl LokBridgeManager {
         document_session_id: Uuid,
         expected_session_id: Option<Uuid>,
         require_fresh_watermark_ttl: bool,
+        require_editable: bool,
     ) -> Result<CheckedOutLokSession, DesktopError> {
         if let Err(err) = state.ensure_display_capture_protection_for_document_access() {
             let _ = self.shutdown_all_for_purge("display_protection_denied");
@@ -3624,9 +3638,9 @@ impl LokBridgeManager {
             return Err(err);
         }
 
-        let checked_out = {
+        let (checked_out, session_read_only) = {
             let mut guard = lock_unpoisoned(&self.inner);
-            let (cmd_queue, owner_session_id, format, session_epoch) = {
+            let (cmd_queue, owner_session_id, format, session_epoch, read_only) = {
                 let session = guard
                     .sessions
                     .get(&document_session_id)
@@ -3634,24 +3648,34 @@ impl LokBridgeManager {
                 if !session.active.load(Ordering::SeqCst) {
                     return Err(DesktopError::DocumentSessionNotFound(document_session_id));
                 }
+                // Fail closed BEFORE touching or killing a healthy read-only LOK viewer tab!
+                if require_editable && session.read_only {
+                    return Err(DesktopError::CapabilityDenied(
+                        "document session is view-only; editing or saving is forbidden".to_owned(),
+                    ));
+                }
                 (
                     session.cmd_queue.clone(),
                     session.owner_session_id,
                     session.format,
                     session.session_epoch,
+                    session.read_only,
                 )
             };
             guard.last_active_doc_id = Some(document_session_id);
-            CheckedOutLokSession {
-                cmd_queue,
-                format,
-                token: LokSessionOpToken {
-                    doc_id: document_session_id,
-                    owner_session_id,
-                    session_epoch,
-                    global_teardown_epoch: self.teardown_epoch.load(Ordering::SeqCst),
+            (
+                CheckedOutLokSession {
+                    cmd_queue,
+                    format,
+                    token: LokSessionOpToken {
+                        doc_id: document_session_id,
+                        owner_session_id,
+                        session_epoch,
+                        global_teardown_epoch: self.teardown_epoch.load(Ordering::SeqCst),
+                    },
                 },
-            }
+                read_only,
+            )
         };
 
         let owner_session_id = checked_out.token.owner_session_id;
@@ -3664,9 +3688,11 @@ impl LokBridgeManager {
             ));
         }
 
-        if let Err(err) = state
-            .verify_authenticated_session_continuity(owner_session_id, Some(document_session_id))
-        {
+        if let Err(err) = state.verify_authenticated_document_session_continuity(
+            owner_session_id,
+            Some(document_session_id),
+            require_editable || !session_read_only,
+        ) {
             let _ = self.force_kill_document(document_session_id, "session_continuity_failed");
             return Err(err);
         }
@@ -3693,6 +3719,7 @@ impl LokBridgeManager {
             && session.session_epoch == token.session_epoch
             && session.owner_session_id == token.owner_session_id
             && session.active.load(Ordering::SeqCst)
+            && !session.read_only
         {
             session.dirty = true;
             session.edit_revision = session.edit_revision.saturating_add(1);
@@ -3711,22 +3738,29 @@ impl LokBridgeManager {
         token: LokSessionOpToken,
         events: Vec<LokCallbackEvent>,
     ) -> Result<usize, DesktopError> {
-        let still_same_session = {
+        let session_read_only = {
             let guard = lock_unpoisoned(&self.inner);
-            self.teardown_epoch.load(Ordering::SeqCst) == token.global_teardown_epoch
-                && guard.sessions.get(&token.doc_id).is_some_and(|s| {
-                    s.session_epoch == token.session_epoch
-                        && s.owner_session_id == token.owner_session_id
-                        && s.active.load(Ordering::SeqCst)
-                })
+            if self.teardown_epoch.load(Ordering::SeqCst) != token.global_teardown_epoch {
+                return Err(DesktopError::DocumentSessionNotFound(token.doc_id));
+            }
+            let Some(session) = guard.sessions.get(&token.doc_id) else {
+                return Err(DesktopError::DocumentSessionNotFound(token.doc_id));
+            };
+            if session.session_epoch != token.session_epoch
+                || session.owner_session_id != token.owner_session_id
+                || !session.active.load(Ordering::SeqCst)
+            {
+                return Err(DesktopError::DocumentSessionNotFound(token.doc_id));
+            }
+            session.read_only
         };
-        if !still_same_session {
-            return Err(DesktopError::DocumentSessionNotFound(token.doc_id));
-        }
 
         state.ensure_display_capture_protection_for_document_access()?;
-        state
-            .verify_authenticated_session_continuity(token.owner_session_id, Some(token.doc_id))?;
+        state.verify_authenticated_document_session_continuity(
+            token.owner_session_id,
+            Some(token.doc_id),
+            !session_read_only,
+        )?;
         state.watermark_state().ensure_document_watermark_verified(
             state,
             token.doc_id,
@@ -3741,7 +3775,7 @@ impl LokBridgeManager {
                     if command == ".uno:ModifiedStatus" && value.eq_ignore_ascii_case("true")
             )
         });
-        if modified_reported {
+        if modified_reported && !session_read_only {
             self.mark_document_dirty(token);
         }
 
@@ -3789,6 +3823,8 @@ impl LokBridgeManager {
             passphrase: None,
             expected_session_id,
             close_previous_sessions: false,
+            read_only: false,
+            skip_edit_lease: false,
         };
         self.open_document_internal(
             state,
@@ -3853,13 +3889,21 @@ impl LokBridgeManager {
             }
         };
 
-        // Step 1: Acquire or open the Rust-side Editable ActiveDocumentSession.
+        if override_plaintext.is_some() && request.read_only {
+            return Err(DesktopError::CapabilityDenied(
+                "cannot restore an editable draft into a read-only LibreOfficeKit session"
+                    .to_owned(),
+            ));
+        }
+
+        // Step 1: Acquire or open the Rust-side ActiveDocumentSession.
         let (doc_summary, opened_fresh_doc_session) = if let Some(existing_doc_id) =
             request.document_session_id
         {
-            state.verify_authenticated_session_continuity(
+            state.verify_authenticated_document_session_continuity(
                 active_session_id,
                 Some(existing_doc_id),
+                !request.read_only,
             )?;
             let (_sess_id, summary) = state.document_session_summary(existing_doc_id)?;
             (summary, false)
@@ -3874,23 +3918,36 @@ impl LokBridgeManager {
                     "resource_id is required when opening a LibreOfficeKit document".to_owned(),
                 )
             })?;
+            let requested_mode = if request.read_only {
+                CapabilityAccessMode::ViewOnly
+            } else {
+                CapabilityAccessMode::Editable
+            };
             let open_req = OpenDocumentSessionRequest {
                 workspace_id,
                 resource_id,
                 device_id: request.device_id,
                 passphrase: request.passphrase,
+                read_only: request.read_only,
+                skip_edit_lease: request.skip_edit_lease,
             };
             let summary = state
-                .open_document_session_with_mode(open_req, Some(CapabilityAccessMode::Editable))
+                .open_document_session_with_mode(open_req, Some(requested_mode))
                 .await?;
             (summary, true)
         };
 
+        let is_read_only =
+            request.read_only || doc_summary.access_mode != CapabilityAccessMode::Editable;
         let doc_id = doc_summary.document_session_id;
         let mut fresh_doc_guard =
             FreshDocSessionGuard::new(state, doc_id, opened_fresh_doc_session);
 
-        state.verify_authenticated_session_continuity(active_session_id, Some(doc_id))?;
+        state.verify_authenticated_document_session_continuity(
+            active_session_id,
+            Some(doc_id),
+            !is_read_only,
+        )?;
 
         // Reject non-OOXML formats (.txt, .md, .pdf, images) fail-closed.
         let editable_format =
@@ -3930,15 +3987,20 @@ impl LokBridgeManager {
             slice.len()
         } else {
             let (_summary_peek, _owner_peek, _doc_reg_peek, len) = state
-                .with_editable_document_plaintext(doc_id, Some(active_session_id), |_, bytes| {
-                    if bytes.len() > MAX_DOCUMENT_BYTES {
-                        return Err(DesktopError::InvalidInput(format!(
-                            "document size ({} bytes) exceeds LibreOfficeKit maximum ({MAX_DOCUMENT_BYTES} bytes)",
-                            bytes.len()
-                        )));
-                    }
-                    Ok(bytes.len())
-                })?;
+                .with_document_plaintext_for_editor(
+                    doc_id,
+                    Some(active_session_id),
+                    is_read_only,
+                    |_, bytes| {
+                        if bytes.len() > MAX_DOCUMENT_BYTES {
+                            return Err(DesktopError::InvalidInput(format!(
+                                "document size ({} bytes) exceeds LibreOfficeKit maximum ({MAX_DOCUMENT_BYTES} bytes)",
+                                bytes.len()
+                            )));
+                        }
+                        Ok(bytes.len())
+                    },
+                )?;
             len
         };
         let bytes_len_u64 = u64::try_from(bytes_len).unwrap_or(u64::MAX);
@@ -4006,22 +4068,27 @@ impl LokBridgeManager {
         // Step 3c: ONLY AFTER pending reservation is acquired, copy decrypted bytes
         // into `Zeroizing<Vec<u8>>` and compute `base_plaintext_sha256` of the live document.
         let (_summary_copy, owner_session_id, doc_registry, (doc_bytes, base_plaintext_sha256)) =
-            state.with_editable_document_plaintext(doc_id, Some(active_session_id), |_, bytes| {
-                let live_sha: [u8; 32] = Sha256::digest(bytes).into();
-                if let Some(recovered) = override_plaintext {
-                    let slice = recovered.try_as_slice()?;
-                    validate_recovered_lok_bytes(cfg.launch_mode, lok_format, slice)?;
-                    Ok((Zeroizing::new(slice.to_vec()), live_sha))
-                } else {
-                    if bytes.len() > MAX_DOCUMENT_BYTES {
-                        return Err(DesktopError::InvalidInput(format!(
-                            "document size ({} bytes) exceeds LibreOfficeKit maximum ({MAX_DOCUMENT_BYTES} bytes)",
-                            bytes.len()
-                        )));
+            state.with_document_plaintext_for_editor(
+                doc_id,
+                Some(active_session_id),
+                is_read_only,
+                |_, bytes| {
+                    let live_sha: [u8; 32] = Sha256::digest(bytes).into();
+                    if let Some(recovered) = override_plaintext {
+                        let slice = recovered.try_as_slice()?;
+                        validate_recovered_lok_bytes(cfg.launch_mode, lok_format, slice)?;
+                        Ok((Zeroizing::new(slice.to_vec()), live_sha))
+                    } else {
+                        if bytes.len() > MAX_DOCUMENT_BYTES {
+                            return Err(DesktopError::InvalidInput(format!(
+                                "document size ({} bytes) exceeds LibreOfficeKit maximum ({MAX_DOCUMENT_BYTES} bytes)",
+                                bytes.len()
+                            )));
+                        }
+                        Ok((Zeroizing::new(bytes.to_vec()), live_sha))
                     }
-                    Ok((Zeroizing::new(bytes.to_vec()), live_sha))
-                }
-            })?;
+                },
+            )?;
         if cancel_flag.load(Ordering::SeqCst) {
             return Err(DesktopError::SessionLocked(
                 "LibreOfficeKit document open cancelled before spawning worker".to_owned(),
@@ -4054,7 +4121,8 @@ impl LokBridgeManager {
                 doc_id,
                 owner_session_id,
                 lok_format,
-                initial_dirty,
+                is_read_only,
+                initial_dirty && !is_read_only,
                 base_plaintext_sha256,
             )
             .ok_or_else(|| {
@@ -4076,7 +4144,11 @@ impl LokBridgeManager {
         if let Err(err) = state
             .ensure_display_capture_protection_for_document_access()
             .and_then(|()| {
-                state.verify_authenticated_session_continuity(owner_session_id, Some(doc_id))
+                state.verify_authenticated_document_session_continuity(
+                    owner_session_id,
+                    Some(doc_id),
+                    !is_read_only,
+                )
             })
             .and_then(|()| {
                 state.watermark_state().ensure_document_watermark_verified(
@@ -4273,6 +4345,7 @@ impl LokBridgeManager {
             request.document_session_id,
             request.expected_session_id,
             false,
+            false,
         )?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -4327,6 +4400,7 @@ impl LokBridgeManager {
             request.document_session_id,
             request.expected_session_id,
             false,
+            false,
         )?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -4365,6 +4439,7 @@ impl LokBridgeManager {
             request.document_session_id,
             request.expected_session_id,
             false,
+            true,
         )?;
         let is_mutating_key = request.event_type == LokKeyEventType::KeyInput;
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -4400,6 +4475,7 @@ impl LokBridgeManager {
             request.document_session_id,
             request.expected_session_id,
             false,
+            true,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
         checked.cmd_queue.try_enqueue(SupervisorCmd::PostMouse {
@@ -4451,6 +4527,7 @@ impl LokBridgeManager {
             request.document_session_id,
             request.expected_session_id,
             false,
+            true,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
         checked
@@ -4490,6 +4567,7 @@ impl LokBridgeManager {
             request.document_session_id,
             request.expected_session_id,
             false,
+            false,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
         checked.cmd_queue.try_enqueue(SupervisorCmd::SetPart {
@@ -4521,6 +4599,7 @@ impl LokBridgeManager {
             request.document_session_id,
             request.expected_session_id,
             false,
+            true,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
         checked
@@ -4567,6 +4646,7 @@ impl LokBridgeManager {
             request.document_session_id,
             request.expected_session_id,
             false,
+            false,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
         checked
@@ -4601,6 +4681,7 @@ impl LokBridgeManager {
             request.document_session_id,
             request.expected_session_id,
             false,
+            true,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
         checked.cmd_queue.try_enqueue(SupervisorCmd::SelectText {
@@ -4632,6 +4713,7 @@ impl LokBridgeManager {
             request.document_session_id,
             request.expected_session_id,
             false,
+            true,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
         checked
@@ -4659,6 +4741,7 @@ impl LokBridgeManager {
             state,
             request.document_session_id,
             request.expected_session_id,
+            false,
             false,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -4689,8 +4772,13 @@ impl LokBridgeManager {
         let doc_id = request.document_session_id;
         let close_after_save = request.close_after_save;
 
-        let checked =
-            self.verify_and_checkout_session(state, doc_id, request.expected_session_id, false)?;
+        let checked = self.verify_and_checkout_session(
+            state,
+            doc_id,
+            request.expected_session_id,
+            false,
+            true,
+        )?;
         let saved_edit_revision = {
             let guard = lock_unpoisoned(&self.inner);
             guard
@@ -4783,6 +4871,7 @@ impl LokBridgeManager {
             document_session_id,
             expected_session_id,
             false,
+            true,
         )?;
         Ok(())
     }
@@ -4851,6 +4940,7 @@ impl LokBridgeManager {
             document_session_id,
             expected_session_id,
             false,
+            true,
         )?;
         let (dirty, edit_revision, base_plaintext_sha256) = {
             let guard = lock_unpoisoned(&self.inner);
@@ -4934,6 +5024,7 @@ impl LokBridgeManager {
             document_session_id,
             expected_session_id,
             false,
+            true,
         )?;
         let edit_revision = {
             let guard = lock_unpoisoned(&self.inner);
@@ -5142,6 +5233,7 @@ impl LokBridgeManager {
             state,
             document_session_id,
             expected_session_id,
+            true,
             true,
         )?;
         let sandbox_tier = {
@@ -6923,6 +7015,7 @@ mod tests {
                     document_session_id: doc_id,
                     owner_session_id: owner_sid,
                     format: LokDocumentFormat::Docx,
+                    read_only: false,
                     session_epoch: 1,
                     sandbox_tier: SandboxConfinementTier::OsPipeOnly,
                     worker_pid: None,
@@ -7024,6 +7117,7 @@ mod tests {
                     document_session_id: doc_id,
                     owner_session_id: owner_sid,
                     format: LokDocumentFormat::Xlsx,
+                    read_only: false,
                     session_epoch: 7,
                     sandbox_tier: SandboxConfinementTier::OsPipeOnly,
                     worker_pid: None,
@@ -7124,6 +7218,7 @@ mod tests {
                 document_session_id: doc_id,
                 owner_session_id: owner_sid,
                 format: LokDocumentFormat::Docx,
+                read_only: false,
                 session_epoch: 1,
                 sandbox_tier: SandboxConfinementTier::OsPipeOnly,
                 worker_pid: None,

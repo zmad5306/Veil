@@ -675,6 +675,8 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
             resource_id: resource_id.clone(),
             device_id: None,
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -717,6 +719,8 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
             resource_id: resource_id.clone(),
             device_id: None,
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -735,6 +739,8 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
             resource_id: resource_id.clone(),
             device_id: None,
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -760,6 +766,8 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
             resource_id,
             device_id: None,
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -897,6 +905,8 @@ async fn view_only_capability_and_pinned_ed25519_verification_fail_closed() {
             resource_id: resource_id.clone(),
             device_id: None,
             passphrase: Some(SecretText::new("Bob2Passphrase!2026")),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -923,6 +933,8 @@ async fn view_only_capability_and_pinned_ed25519_verification_fail_closed() {
             resource_id: resource_id.clone(),
             device_id: None,
             passphrase: Some(SecretText::new("Bob2Passphrase!2026")),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -948,6 +960,8 @@ async fn view_only_capability_and_pinned_ed25519_verification_fail_closed() {
             resource_id,
             device_id: None,
             passphrase: Some(SecretText::new("Bob2Passphrase!2026")),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1115,6 +1129,8 @@ async fn concurrent_session_switch_and_lock_races_fail_closed() {
                 resource_id: res_b,
                 device_id: Some("dev_race_alice".to_owned()),
                 passphrase: Some(SecretText::new("RaceAliceKey!2026")),
+                read_only: false,
+                skip_edit_lease: false,
             })
             .await
     });
@@ -1297,6 +1313,8 @@ async fn wave2_unlock_vault_once_preserves_across_step_up_and_purges_on_teardown
             resource_id: resource_id.clone(),
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -1347,6 +1365,8 @@ async fn wave2_unlock_vault_once_preserves_across_step_up_and_purges_on_teardown
             resource_id: resource_id.clone(),
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1358,6 +1378,8 @@ async fn wave2_unlock_vault_once_preserves_across_step_up_and_purges_on_teardown
             resource_id: resource_id.clone(),
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1662,6 +1684,8 @@ async fn wave3_multi_tab_concurrent_mixed_documents_single_close_and_global_purg
                 passphrase: None,
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1679,6 +1703,8 @@ async fn wave3_multi_tab_concurrent_mixed_documents_single_close_and_global_purg
                 passphrase: None,
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1691,6 +1717,8 @@ async fn wave3_multi_tab_concurrent_mixed_documents_single_close_and_global_purg
             resource_id: pdf_res,
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -2212,6 +2240,8 @@ fn desktop_keystore_unlock_required_enforces_pinning_on_both_vault_and_ephemeral
                         resource_id: res_id.clone(),
                         device_id: Some(device_id.to_owned()),
                         passphrase: Some(SecretText::new(passphrase)),
+                        read_only: false,
+                        skip_edit_lease: false,
                     })
                     .await
                     .unwrap_err();
@@ -2261,6 +2291,8 @@ fn desktop_keystore_unlock_required_enforces_pinning_on_both_vault_and_ephemeral
                         resource_id: res_id.clone(),
                         device_id: Some(device_id.to_owned()),
                         passphrase: Some(SecretText::new(passphrase)),
+                        read_only: false,
+                        skip_edit_lease: false,
                     })
                     .await
                     .unwrap();

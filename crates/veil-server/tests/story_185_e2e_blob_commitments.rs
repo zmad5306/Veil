@@ -6227,15 +6227,15 @@ fn t1_f10_01_openapi_3_1_0_and_api_routes_51_exact_parity() {
     assert_eq!(spec["openapi"].as_str(), Some("3.1.0"));
     assert_eq!(
         API_ROUTES.len(),
-        51,
-        "API_ROUTES must have exactly 51 routes"
+        55,
+        "API_ROUTES must have exactly 55 routes"
     );
 
     let code_routes: BTreeSet<(String, String)> = API_ROUTES
         .iter()
         .map(|(m, p)| (m.to_ascii_uppercase(), (*p).to_owned()))
         .collect();
-    assert_eq!(code_routes.len(), 51);
+    assert_eq!(code_routes.len(), 55);
 
     let mut spec_routes = BTreeSet::new();
     for (path, methods_val) in spec["paths"].as_object().unwrap() {

@@ -2084,8 +2084,8 @@ fn story_184_openapi_3_1_matches_all_49_api_routes_and_story_3_schemas() {
     assert_eq!(spec["openapi"], "3.1.0");
     assert_eq!(
         API_ROUTES.len(),
-        51,
-        "expected 51 total routes (49 existing + 2 ADR-005 Story 4 routes)"
+        55,
+        "expected 55 total routes (49 existing + 2 ADR-005 Story 4 routes + 4 edit-lease routes)"
     );
 
     let paths = spec["paths"].as_object().expect("paths object");
@@ -2255,7 +2255,7 @@ async fn story_184_pg_migration_0012_idempotency_constraints_and_full_e2e_parity
         .fetch_one(&pool)
         .await
         .expect("count applied migrations");
-    assert!(applied_count >= 13);
+    assert_eq!(applied_count, 14);
 
     // 2. Spawn live HTTP server backed by real PostgreSQL 16 stores!
     let cfg = Arc::new(test_config(false, false));

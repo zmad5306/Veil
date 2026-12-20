@@ -1937,6 +1937,8 @@ async fn t1_desktop_rotate_workspace_wkek_also_succeeds_for_admin_role() {
             resource_id: v1_doc_id,
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1949,6 +1951,8 @@ async fn t1_desktop_rotate_workspace_wkek_also_succeeds_for_admin_role() {
             resource_id: v2_doc.resource_id,
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -2593,6 +2597,8 @@ async fn t2_desktop_self_device_revocation_deterministically_purges_vault_and_lo
             resource_id: doc_res_id,
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -3419,6 +3425,8 @@ async fn t3_desktop_full_revoke_browse_stale_gate_preserved_read_rotate_resume_c
             resource_id: existing_md_res_id.clone(),
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -3440,6 +3448,8 @@ async fn t3_desktop_full_revoke_browse_stale_gate_preserved_read_rotate_resume_c
                 passphrase: None,
                 expected_session_id: Some(sid_bob),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3744,6 +3754,8 @@ async fn t3_desktop_paginated_multi_device_member_roster_rotate_workspace_wkek()
             resource_id: post_rot_doc.resource_id,
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -3898,6 +3910,8 @@ async fn t3_desktop_strict_dpop_ram_vault_lifecycle_across_all_story_183_command
             resource_id: created.resource_id,
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -4123,6 +4137,8 @@ async fn t4_desktop_owner_revokes_stolen_laptop_and_refreshes_keys_while_viewer_
             resource_id: pre_rev_doc_id.clone(),
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -4203,6 +4219,8 @@ async fn t4_desktop_owner_revokes_stolen_laptop_and_refreshes_keys_while_viewer_
             resource_id: pre_rev_doc_id,
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -4215,6 +4233,8 @@ async fn t4_desktop_owner_revokes_stolen_laptop_and_refreshes_keys_while_viewer_
             resource_id: bob_new_doc.resource_id,
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -4310,6 +4330,8 @@ async fn t4_desktop_self_revocation_emergency_lockout_and_surviving_device_recov
             resource_id: doc_id,
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -4404,6 +4426,8 @@ async fn t4_desktop_self_revocation_emergency_lockout_and_surviving_device_recov
             resource_id: bob_doc.resource_id,
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -4626,6 +4650,8 @@ async fn t4_desktop_strict_pq_migration_across_hybrid_and_legacy_desktop_devices
             resource_id: v1_doc_id,
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();

@@ -1638,6 +1638,8 @@ async fn t1_file_and_folder_subtree_rename_and_resource_attr_continuity() {
                 passphrase: None,
                 expected_session_id: Some(fx.session_id),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3924,6 +3926,8 @@ async fn t3_lifecycle_empty_folder_create_doc_open_rename_ancestor_save_move_del
                 passphrase: None,
                 expected_session_id: Some(fx.session_id),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4089,6 +4093,8 @@ async fn t3_lifecycle_empty_folder_create_doc_open_rename_ancestor_save_move_del
                 passphrase: None,
                 expected_session_id: Some(fx.session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await

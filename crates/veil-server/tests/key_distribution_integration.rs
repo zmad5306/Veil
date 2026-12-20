@@ -738,6 +738,76 @@ impl KeyVaultStore for SpyKeyVaultStore {
     ) -> Result<OpaqueResourceRecord, ServerError> {
         self.inner.commit_resource_blob(input).await
     }
+
+    async fn acquire_edit_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        holder_user_id: &UserId,
+        holder_device_id: &DeviceId,
+        holder_session_id: uuid::Uuid,
+        ttl_secs: u64,
+        now: DateTime<Utc>,
+    ) -> Result<veil_server::AcquireEditLeaseResult, ServerError> {
+        self.inner
+            .acquire_edit_lease(
+                workspace_id,
+                resource_id,
+                holder_user_id,
+                holder_device_id,
+                holder_session_id,
+                ttl_secs,
+                now,
+            )
+            .await
+    }
+
+    async fn release_edit_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        caller_user_id: &UserId,
+        caller_device_id: &DeviceId,
+        caller_session_id: uuid::Uuid,
+        force: bool,
+        step_up_assertion_id: Option<uuid::Uuid>,
+        now: DateTime<Utc>,
+    ) -> Result<veil_server::ReleaseEditLeaseResult, ServerError> {
+        self.inner
+            .release_edit_lease(
+                workspace_id,
+                resource_id,
+                caller_user_id,
+                caller_device_id,
+                caller_session_id,
+                force,
+                step_up_assertion_id,
+                now,
+            )
+            .await
+    }
+
+    async fn get_edit_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        now: DateTime<Utc>,
+    ) -> Result<Option<veil_server::EditLeaseView>, ServerError> {
+        self.inner
+            .get_edit_lease(workspace_id, resource_id, now)
+            .await
+    }
+
+    async fn list_workspace_edit_leases(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<veil_server::WorkspaceEditLeaseList, ServerError> {
+        self.inner
+            .list_workspace_edit_leases(workspace_id, limit, now)
+            .await
+    }
 }
 
 struct Actor {

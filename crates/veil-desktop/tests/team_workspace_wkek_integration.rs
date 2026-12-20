@@ -678,6 +678,8 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
             resource_id: wiki_sub.resource_id.clone(),
             device_id: Some(user_c.device_id.clone()),
             passphrase: Some(SecretText::new(user_c.passphrase.clone())),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -741,6 +743,8 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
                 resource_id: res_id.clone(),
                 device_id: Some(user_a.device_id.clone()),
                 passphrase: Some(SecretText::new(user_a.passphrase.clone())),
+                read_only: false,
+                skip_edit_lease: false,
             })
             .await
             .unwrap_err();
@@ -757,6 +761,8 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
             resource_id: team_txt_res.clone(),
             device_id: Some(user_d.device_id.clone()),
             passphrase: Some(SecretText::new(user_d.passphrase.clone())),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -776,6 +782,8 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
                 passphrase: Some(SecretText::new(user_d.passphrase.clone())),
                 expected_session_id: Some(sid_d),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -845,6 +853,8 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
                 passphrase: Some(SecretText::new(user_c.passphrase.clone())),
                 expected_session_id: Some(sid_c),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -928,6 +938,8 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
             resource_id: team_txt_res.clone(),
             device_id: Some(user_b.device_id.clone()),
             passphrase: Some(SecretText::new(user_b.passphrase.clone())),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1030,6 +1042,8 @@ async fn m4_signoff_cleanups_session_state_expiry_and_editor_io_watermark_fail_c
                 passphrase: Some(SecretText::new(owner.passphrase.clone())),
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1066,6 +1080,8 @@ async fn m4_signoff_cleanups_session_state_expiry_and_editor_io_watermark_fail_c
                 passphrase: Some(SecretText::new(owner.passphrase.clone())),
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1277,6 +1293,8 @@ async fn restricted_save_preserves_device_key_wrapped_and_editor_cannot_promote_
                 passphrase: Some(SecretText::new(owner_b.passphrase.clone())),
                 expected_session_id: Some(sid_b),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1363,6 +1381,8 @@ async fn restricted_save_preserves_device_key_wrapped_and_editor_cannot_promote_
             resource_id: restr_res_id.clone(),
             device_id: Some(editor_c.device_id.clone()),
             passphrase: Some(SecretText::new(editor_c.passphrase.clone())),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1386,6 +1406,8 @@ async fn restricted_save_preserves_device_key_wrapped_and_editor_cannot_promote_
             resource_id: restr_res_id.clone(),
             device_id: Some(editor_a.device_id.clone()),
             passphrase: Some(SecretText::new(editor_a.passphrase.clone())),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -2746,6 +2768,8 @@ async fn desktop_rotate_wkek_handles_409_strict_pq_roster_incomplete_and_5xx_sta
             resource_id: v1_doc_res_id,
             device_id: None,
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .expect("Editor Bob must open historical v1 doc after WKEK v1->v2 rotation");

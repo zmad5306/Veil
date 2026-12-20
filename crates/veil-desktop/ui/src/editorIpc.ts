@@ -117,6 +117,7 @@ export type EditorEditOperation =
 export interface EditorOpenSessionRequest {
   document_session_id: string;
   expected_session_id?: string;
+  read_only?: boolean;
 }
 
 export interface EditorGetBufferRequest {

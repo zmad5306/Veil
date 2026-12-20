@@ -1054,6 +1054,8 @@ async fn t1_desktop_signed_create_save_branch_b_rotate_and_crud_emit_fresh_blobs
                 passphrase: None,
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1309,6 +1311,8 @@ async fn t2_desktop_tampered_doc_blob_and_stale_doc_rollback_fail_closed_before_
                 passphrase: None,
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1367,6 +1371,8 @@ async fn t2_desktop_tampered_doc_blob_and_stale_doc_rollback_fail_closed_before_
             resource_id: wiki.resource_id.clone(),
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -1450,6 +1456,8 @@ async fn t2_desktop_tampered_doc_blob_and_stale_doc_rollback_fail_closed_before_
             resource_id: wiki.resource_id.clone(),
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -1728,6 +1736,8 @@ async fn t3_desktop_tampered_manifest_and_manifest_rollback_fail_closed_across_b
             resource_id: restricted_doc.resource_id,
             device_id: Some(alice.device_id),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -1780,6 +1790,8 @@ async fn t4_desktop_ambiguous_5xx_408_429_preserves_staged_blobs_while_definitiv
                 passphrase: None,
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1906,6 +1918,8 @@ async fn t4_desktop_ambiguous_5xx_408_429_preserves_staged_blobs_while_definitiv
             resource_id: wiki.resource_id.clone(),
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1977,6 +1991,8 @@ async fn t5_desktop_force_overwrite_branch_b_after_peer_branch_b_save_keeps_ipc_
                 passphrase: None,
                 expected_session_id: Some(sid_a),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1992,6 +2008,8 @@ async fn t5_desktop_force_overwrite_branch_b_after_peer_branch_b_save_keeps_ipc_
                 passphrase: None,
                 expected_session_id: Some(sid_b),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2212,6 +2230,8 @@ async fn t6_desktop_wiki_promote_leaf_crash_safe_no_if_match_and_preserves_commi
             resource_id: leaf2.resource_id,
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -2222,6 +2242,8 @@ async fn t6_desktop_wiki_promote_leaf_crash_safe_no_if_match_and_preserves_commi
             resource_id: promoted.resource_id,
             device_id: Some(alice.device_id),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -2283,6 +2305,8 @@ async fn t7_single_step_fork_rejected_on_read_and_save_document() {
                 passphrase: None,
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2334,6 +2358,8 @@ async fn t7_single_step_fork_rejected_on_read_and_save_document() {
             resource_id: wiki.resource_id.clone(),
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -2588,6 +2614,8 @@ async fn t8_colluding_server_plus_viewer_commitment_forgery_rejected() {
             resource_id: wiki.resource_id.clone(),
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -2655,6 +2683,8 @@ async fn t8_colluding_server_plus_viewer_commitment_forgery_rejected() {
             resource_id: wiki.resource_id.clone(),
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -2766,6 +2796,8 @@ async fn t9_offboarded_and_revoked_writer_verifies_via_historical_signers() {
                 passphrase: None,
                 expected_session_id: Some(sid_b),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2865,6 +2897,8 @@ async fn t9_offboarded_and_revoked_writer_verifies_via_historical_signers() {
             resource_id: bob_wiki.resource_id.clone(),
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();

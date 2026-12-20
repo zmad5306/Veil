@@ -1530,6 +1530,8 @@ async fn t1_f21_desktop_office_wiki_editor_save_pass_prepublish_gate_on_verified
                 passphrase: None,
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1575,6 +1577,8 @@ async fn t1_f21_desktop_office_wiki_editor_save_pass_prepublish_gate_on_verified
             resource_id: wiki.resource_id,
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1758,6 +1762,8 @@ async fn t1_f23_desktop_approve_paired_device_activates_device_and_grants_worksp
             resource_id: created.resource_id,
             device_id: Some(actor_b.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -2406,6 +2412,8 @@ async fn t2_f21_desktop_forged_wkek_and_revoked_active_signer_abort_all_write_pa
                 passphrase: None,
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3524,6 +3532,8 @@ async fn t3_29_f21_f23_desktop_all_write_paths_gate_and_historical_vs_forged_act
                 passphrase: None,
                 expected_session_id: Some(session_bob),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3791,6 +3801,8 @@ async fn t3_29_f21_f23_desktop_all_write_paths_gate_and_historical_vs_forged_act
             resource_id: v2_doc.resource_id.clone(),
             device_id: Some(bob.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -3805,6 +3817,8 @@ async fn t3_29_f21_f23_desktop_all_write_paths_gate_and_historical_vs_forged_act
             resource_id: v2_doc.resource_id.clone(),
             device_id: Some(bob.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -3896,6 +3910,8 @@ async fn t3_29_f21_f23_desktop_all_write_paths_gate_and_historical_vs_forged_act
             resource_id: v3_wiki.resource_id,
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();

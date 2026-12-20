@@ -736,6 +736,14 @@ pub struct EditorIoOpenRequest {
     /// and their in-memory I/O channels on document switch.
     #[serde(default = "default_true")]
     pub close_previous_editor_sessions: bool,
+    /// When `true`, explicitly requests a `ViewOnly` read-only open without acquiring an edit
+    /// lease or starting a renewal heartbeat; all edit/save/draft mutations fail closed.
+    #[serde(default)]
+    pub read_only: bool,
+    /// When `true` ("Edit Anyway"), opens editable without acquiring or stealing another
+    /// collaborator's edit lease and without starting a renewal heartbeat.
+    #[serde(default)]
+    pub skip_edit_lease: bool,
 }
 
 impl fmt::Debug for EditorIoOpenRequest {
@@ -753,6 +761,8 @@ impl fmt::Debug for EditorIoOpenRequest {
                 "close_previous_editor_sessions",
                 &self.close_previous_editor_sessions,
             )
+            .field("read_only", &self.read_only)
+            .field("skip_edit_lease", &self.skip_edit_lease)
             .finish()
     }
 }
@@ -978,6 +988,38 @@ impl ActiveIoChannel {
 impl Drop for ActiveIoChannel {
     fn drop(&mut self) {
         let _ = self.purge_and_close();
+    }
+}
+
+/// RAII drop guard ensuring a freshly opened `ActiveDocumentSession` is closed
+/// if `EditorIoService::open_editable_document` fails or is asynchronously
+/// cancelled (dropped at any `.await`) prior to returning.
+struct FreshDocSessionGuard<'a> {
+    state: &'a DesktopAppState,
+    doc_id: Uuid,
+    armed: bool,
+}
+
+impl<'a> FreshDocSessionGuard<'a> {
+    fn new(state: &'a DesktopAppState, doc_id: Uuid) -> Self {
+        Self {
+            state,
+            doc_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for FreshDocSessionGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let _ = self.state.close_document_session(self.doc_id);
+        }
     }
 }
 
@@ -1252,22 +1294,34 @@ impl EditorIoService {
         // and decrypt strictly into swap-pinned ZeroizingPlaintext in DesktopAppState.
         // Note: Previous editor sessions are closed AFTER this new open validates so failed opens
         // (e.g., wrong passphrase, ViewOnly, or .pdf) never destroy unsaved edits in an open doc.
+        let requested_mode = if request.read_only {
+            CapabilityAccessMode::ViewOnly
+        } else {
+            CapabilityAccessMode::Editable
+        };
+        let require_editable = !request.read_only;
         let open_req = OpenDocumentSessionRequest {
             workspace_id: request.workspace_id,
             resource_id: request.resource_id,
             device_id: request.device_id,
             passphrase: request.passphrase,
+            read_only: request.read_only,
+            skip_edit_lease: request.skip_edit_lease,
         };
         let doc_summary = state
-            .open_document_session_with_mode(open_req, Some(CapabilityAccessMode::Editable))
+            .open_document_session_with_mode(open_req, Some(requested_mode))
             .await?;
         let doc_id = doc_summary.document_session_id;
+        let mut fresh_doc_guard = FreshDocSessionGuard::new(state, doc_id);
 
         // Re-verify session continuity after async open.
-        if let Err(err) =
-            state.verify_authenticated_session_continuity(active_session_id, Some(doc_id))
-        {
+        if let Err(err) = state.verify_authenticated_document_session_continuity(
+            active_session_id,
+            Some(doc_id),
+            require_editable,
+        ) {
             let _ = state.close_document_session(doc_id);
+            fresh_doc_guard.disarm();
             return Err(err);
         }
 
@@ -1277,6 +1331,7 @@ impl EditorIoService {
             EditableDocumentFormat::detect(&doc_summary.original_filename, &doc_summary.mime_hint)
         {
             let _ = state.close_document_session(doc_id);
+            fresh_doc_guard.disarm();
             return Err(err);
         }
 
@@ -1296,6 +1351,7 @@ impl EditorIoService {
             Ok(spec) => {
                 if doc_summary.watermark_required && !spec.server_verified {
                     let _ = state.close_document_session(doc_id);
+                    fresh_doc_guard.disarm();
                     return Err(DesktopError::SecurityPolicyViolation(
                         "mandatory watermark verification did not complete against server; aborting editable document open"
                             .to_owned(),
@@ -1305,15 +1361,19 @@ impl EditorIoService {
             }
             Err(err) => {
                 let _ = state.close_document_session(doc_id);
+                fresh_doc_guard.disarm();
                 return Err(err);
             }
         };
 
         // Re-verify session continuity after async watermark verification.
-        if let Err(err) =
-            state.verify_authenticated_session_continuity(active_session_id, Some(doc_id))
-        {
+        if let Err(err) = state.verify_authenticated_document_session_continuity(
+            active_session_id,
+            Some(doc_id),
+            require_editable,
+        ) {
             let _ = state.close_document_session(doc_id);
+            fresh_doc_guard.disarm();
             return Err(err);
         }
 
@@ -1322,17 +1382,23 @@ impl EditorIoService {
         // into EditorRuntimeManager.
         let max_bytes = editor.config().max_document_bytes;
         let (_summary, owner_session_id, doc_registry, staged_plaintext) = match state
-            .with_editable_document_plaintext(doc_id, Some(active_session_id), |_, plaintext| {
-                if plaintext.len() > max_bytes {
-                    return Err(DesktopError::InvalidInput(format!(
-                        "document exceeds maximum editable size of {max_bytes} bytes"
-                    )));
-                }
-                Ok(Zeroizing::new(plaintext.to_vec()))
-            }) {
+            .with_document_plaintext_for_editor(
+                doc_id,
+                Some(active_session_id),
+                request.read_only,
+                |_, plaintext| {
+                    if plaintext.len() > max_bytes {
+                        return Err(DesktopError::InvalidInput(format!(
+                            "document exceeds maximum editable size of {max_bytes} bytes"
+                        )));
+                    }
+                    Ok(Zeroizing::new(plaintext.to_vec()))
+                },
+            ) {
             Ok(tuple) => tuple,
             Err(err) => {
                 let _ = state.close_document_session(doc_id);
+                fresh_doc_guard.disarm();
                 return Err(err);
             }
         };
@@ -1342,6 +1408,7 @@ impl EditorIoService {
             Ok(tok) => tok,
             Err(err) => {
                 let _ = state.close_document_session(doc_id);
+                fresh_doc_guard.disarm();
                 return Err(err.into());
             }
         };
@@ -1356,6 +1423,7 @@ impl EditorIoService {
                 Err(err) => {
                     let _ = channel_registry.on_file_close();
                     let _ = state.close_document_session(doc_id);
+                    fresh_doc_guard.disarm();
                     return Err(err.into());
                 }
             };
@@ -1386,6 +1454,7 @@ impl EditorIoService {
                 Ok(Err(err)) | Err(err) => {
                     let _ = channel_registry.on_file_close();
                     let _ = state.close_document_session(doc_id);
+                    fresh_doc_guard.disarm();
                     return Err(err);
                 }
             }
@@ -1394,25 +1463,29 @@ impl EditorIoService {
         let bytes_streamed = u64::try_from(delivered_plaintext.len()).unwrap_or(u64::MAX);
 
         // Re-verify session continuity after async OS pipe streaming.
-        if let Err(err) =
-            state.verify_authenticated_session_continuity(owner_session_id, Some(doc_id))
-        {
+        if let Err(err) = state.verify_authenticated_document_session_continuity(
+            owner_session_id,
+            Some(doc_id),
+            require_editable,
+        ) {
             drop(delivered_plaintext);
             let mut pair = live_pipe_pair;
             pair.parent.close();
             pair.child.close();
             let _ = channel_registry.on_file_close();
             let _ = state.close_document_session(doc_id);
+            fresh_doc_guard.disarm();
             return Err(err);
         }
 
         // Step 3: Deliver pipe-transferred plaintext bytes directly into EditorRuntimeManager
         // (consuming and zeroizing `delivered_plaintext` without retaining a stale duplicate copy).
-        let mut buffer = match editor.open_session_from_streamed_bytes(
+        let mut buffer = match editor.open_session_from_streamed_bytes_with_mode(
             state,
             doc_id,
             Some(owner_session_id),
             delivered_plaintext,
+            request.read_only,
         ) {
             Ok(buf) => buf,
             Err(err) => {
@@ -1421,6 +1494,7 @@ impl EditorIoService {
                 pair.child.close();
                 let _ = channel_registry.on_file_close();
                 let _ = state.close_document_session(doc_id);
+                fresh_doc_guard.disarm();
                 return Err(err);
             }
         };
@@ -1484,14 +1558,19 @@ impl EditorIoService {
         });
 
         // Final TOCTOU continuity check after channel registration.
-        if let Err(err) =
-            state.verify_authenticated_session_continuity(owner_session_id, Some(doc_id))
-        {
+        if let Err(err) = state.verify_authenticated_document_session_continuity(
+            owner_session_id,
+            Some(doc_id),
+            require_editable,
+        ) {
             let _ = self.close_channel(doc_id);
             let _ = editor.close_session(doc_id);
             let _ = state.close_document_session(doc_id);
+            fresh_doc_guard.disarm();
             return Err(err);
         }
+
+        fresh_doc_guard.disarm();
 
         tracing::info!(
             document_session_id = %doc_id,
@@ -10192,6 +10271,8 @@ mod tests {
             passphrase: Some(SecretText::new("SuperSecretOpenPassphrase!1")),
             expected_session_id: None,
             close_previous_editor_sessions: true,
+            read_only: false,
+            skip_edit_lease: false,
         };
         let open_dbg = format!("{open_req:?}");
         assert!(!open_dbg.contains("SuperSecretOpenPassphrase"));

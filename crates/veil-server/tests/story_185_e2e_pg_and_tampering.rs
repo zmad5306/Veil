@@ -1290,7 +1290,7 @@ async fn t1_f03_02_live_pg_migration_0001_to_0013_fresh_isolated_schema() {
             .fetch_all(&iso.pool)
             .await
             .unwrap();
-    assert_eq!(rows.len(), 13, "expected 13 embedded migrations applied");
+    assert_eq!(rows.len(), 14, "expected 14 embedded migrations applied");
     assert_eq!(rows[12].0, 13);
     assert!(
         rows[12].1.contains("0013"),

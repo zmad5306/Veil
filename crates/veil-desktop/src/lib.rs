@@ -24,6 +24,7 @@ pub mod display_protection;
 pub mod document_create;
 pub mod draft_ipc;
 pub mod draft_store;
+pub mod edit_lease;
 pub mod editor_io;
 pub mod editor_runtime;
 pub mod error;
@@ -80,6 +81,15 @@ pub use crate::draft_store::{
     MAX_DRAFT_DIR_SCAN_ENTRIES, MAX_DRAFT_FUTURE_CLOCK_SKEW_SECONDS, MAX_DRAFT_HEADER_SCAN_BYTES,
     OPAQUE_DRAFT_ID_PREFIX, OpenedDraft, SealedDraft, derive_opaque_draft_id,
     is_valid_opaque_draft_id, recipient_public_key_for_device,
+};
+pub use crate::edit_lease::{
+    AcquireDocumentEditLeaseRequest, DEFAULT_EDIT_LEASE_HEARTBEAT_INTERVAL, DocumentEditLeaseDto,
+    LEASE_HEARTBEAT_REQUEST_TIMEOUT, LEASE_RELEASE_TIMEOUT, ListWorkspaceEditLeasesRequest,
+    MAX_EDIT_LEASE_HEARTBEAT_INTERVAL, MAX_WORKSPACE_EDIT_LEASES_LIMIT,
+    MIN_EDIT_LEASE_HEARTBEAT_INTERVAL, OPEN_EDIT_LEASE_TIMEOUT, ReleaseDocumentEditLeaseRequest,
+    ReleaseDocumentEditLeaseResponseDto, WINDOW_CLOSE_LEASE_RELEASE_TIMEOUT,
+    WorkspaceEditLeaseEntryDto, WorkspaceEditLeasesDto, acquire_document_edit_lease_inner,
+    list_workspace_edit_leases_inner, release_document_edit_lease_inner,
 };
 pub use crate::editor_io::{
     ChannelPurgeObserver, DEFAULT_ANONYMOUS_PIPE_TIMEOUT, EditorIoChannelMetricsDto,
@@ -384,6 +394,10 @@ pub fn build_app_with_display_protection(
             ipc::save_document_as_copy,
             ipc::reload_document_session,
             ipc::force_overwrite_document_session,
+            // Zero-knowledge advisory edit leases & presence (#194)
+            edit_lease::acquire_document_edit_lease,
+            edit_lease::release_document_edit_lease,
+            edit_lease::list_workspace_edit_leases,
         ])
         .on_window_event(move |window, event| match event {
             WindowEvent::Focused(true)

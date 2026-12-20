@@ -38,6 +38,13 @@ pub const DEFAULT_MAX_DPOP_NONCES_PER_DEVICE: usize = 4_096;
 /// Maximum buffered request body size read by [`require_device_pop`] (matches Axum's 2 MiB default).
 pub const DEFAULT_DPOP_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
+/// Optional per-route request body cap honored by [`require_device_pop`].
+///
+/// Always clamped to [`DEFAULT_DPOP_MAX_BODY_BYTES`] so route overrides can only
+/// tighten the `DPoP` body-buffering limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DpopMaxBodyBytes(pub usize);
+
 /// Verified device proof-of-possession context injected into request extensions
 /// by [`require_device_pop`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -606,12 +613,18 @@ pub async fn require_device_pop(
         .cloned()
         .ok_or(ServerError::SessionInvalid)?;
 
+    let max_body_bytes = request
+        .extensions()
+        .get::<DpopMaxBodyBytes>()
+        .map_or(DEFAULT_DPOP_MAX_BODY_BYTES, |limit| {
+            limit.0.min(DEFAULT_DPOP_MAX_BODY_BYTES)
+        });
     let (parts, body) = request.into_parts();
-    let body_bytes = axum::body::to_bytes(body, DEFAULT_DPOP_MAX_BODY_BYTES)
+    let body_bytes = axum::body::to_bytes(body, max_body_bytes)
         .await
         .map_err(|err| {
             ServerError::PayloadTooLarge(format!(
-                "request body exceeded maximum allowed size of {DEFAULT_DPOP_MAX_BODY_BYTES} bytes: {err}"
+                "request body exceeded maximum allowed size of {max_body_bytes} bytes: {err}"
             ))
         })?;
 

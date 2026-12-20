@@ -2136,11 +2136,11 @@ async fn checkpoint_endpoint_auth_query_verifier_and_openapi_51_parity() {
         AUDIT_ROLLBACK_DETECTED_CODE
     );
 
-    // OpenAPI 3.1.0 51/51 parity & schema check.
+    // OpenAPI 3.1.0 55/55 parity & schema check.
     assert!(!OPENAPI_SPEC_STR.contains("DPOP_SIGNATURE_INVALID"));
     let spec: Value = serde_json::from_str(OPENAPI_SPEC_STR).unwrap();
     assert_eq!(spec["openapi"], "3.1.0");
-    assert_eq!(API_ROUTES.len(), 51);
+    assert_eq!(API_ROUTES.len(), 55);
     let paths = spec["paths"].as_object().unwrap();
     let mut spec_routes = BTreeSet::new();
     for (p, item) in paths {

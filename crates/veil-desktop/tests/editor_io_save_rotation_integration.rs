@@ -728,6 +728,8 @@ async fn scenario_1_in_memory_open_edit_save_close_writes_zero_plaintext_to_disk
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1162,6 +1164,8 @@ async fn scenario_3_atomic_save_generates_unique_csprng_nonces_and_roundtrips() 
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1334,6 +1338,8 @@ async fn scenario_3_atomic_save_generates_unique_csprng_nonces_and_roundtrips() 
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1528,6 +1534,8 @@ async fn scenario_4_key_rotation_advances_key_version_updates_manifest_and_rolls
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1782,6 +1790,8 @@ async fn scenario_4_key_rotation_advances_key_version_updates_manifest_and_rolls
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1875,6 +1885,8 @@ async fn scenario_5_optimistic_concurrency_conflict_preserves_remote_ciphertext_
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2117,6 +2129,8 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
                 passphrase: Some(SecretText::new(bob_pass)),
                 expected_session_id: Some(bob_session),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2138,6 +2152,8 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
             resource_id: txt_a_res.clone(),
             device_id: Some("dev_bob_s6".to_owned()),
             passphrase: Some(SecretText::new(bob_pass)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -2187,6 +2203,8 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(alice_session),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2202,6 +2220,8 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
             resource_id: pdf_res,
             device_id: Some("dev_alice_s6".to_owned()),
             passphrase: Some(SecretText::new(alice_pass)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -2237,6 +2257,8 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(alice_session),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2277,6 +2299,8 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(alice_session),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2314,6 +2338,8 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(alice_session),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2365,6 +2391,8 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(alice_session_2),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2699,6 +2727,8 @@ async fn scenario_7_multi_user_key_rotation_preserves_owner_and_alternating_coll
                 passphrase: Some(SecretText::new(bob_pass)),
                 expected_session_id: Some(bob_sess),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2749,6 +2779,8 @@ async fn scenario_7_multi_user_key_rotation_preserves_owner_and_alternating_coll
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(alice_sess),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2804,6 +2836,8 @@ async fn scenario_7_multi_user_key_rotation_preserves_owner_and_alternating_coll
                 passphrase: Some(SecretText::new(bob_pass)),
                 expected_session_id: Some(bob_sess),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2823,6 +2857,8 @@ async fn scenario_7_multi_user_key_rotation_preserves_owner_and_alternating_coll
             resource_id: res_id,
             device_id: Some("dev_charlie_s7".to_owned()),
             passphrase: Some(SecretText::new(charlie_pass)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -2930,6 +2966,8 @@ async fn scenario_8_lock_session_mid_rotation_after_put_blob_atomic_rolls_back_w
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3033,6 +3071,8 @@ async fn scenario_8_lock_session_mid_rotation_after_put_blob_atomic_rolls_back_w
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_2),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3125,6 +3165,8 @@ async fn scenario_9_post_rotation_manifest_update_failure_syncs_local_editor_ses
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3332,6 +3374,8 @@ async fn scenario_10_concurrent_standard_save_mid_rotation_rolls_back_and_surfac
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3544,6 +3588,8 @@ async fn scenario_11_failed_open_preserves_unsaved_editor_session_and_clock_skew
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3573,6 +3619,8 @@ async fn scenario_11_failed_open_preserves_unsaved_editor_session_and_clock_skew
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3593,6 +3641,8 @@ async fn scenario_11_failed_open_preserves_unsaved_editor_session_and_clock_skew
                 passphrase: Some(SecretText::new("WrongPassphrase!00")),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3672,6 +3722,8 @@ async fn scenario_11_failed_open_preserves_unsaved_editor_session_and_clock_skew
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(skewed_sess),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4097,6 +4149,8 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
             resource_id: res_id.clone(),
             device_id: Some("dev_charlie_s12".to_owned()),
             passphrase: Some(SecretText::new(charlie_pass)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -4117,6 +4171,8 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
                 passphrase: Some(SecretText::new(bob_pass)),
                 expected_session_id: Some(bob_sess),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4163,6 +4219,8 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
             resource_id: res_id.clone(),
             device_id: Some("dev_charlie_s12".to_owned()),
             passphrase: Some(SecretText::new(charlie_pass)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -4183,6 +4241,8 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(alice_sess),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4206,6 +4266,8 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
                 passphrase: Some(SecretText::new(bob_pass)),
                 expected_session_id: Some(bob_sess),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4515,6 +4577,8 @@ async fn scenario_13_key_rotating_save_fails_closed_on_http_403_and_prunes_only_
                 passphrase: Some(SecretText::new(dave_pass)),
                 expected_session_id: Some(dave_sess),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4598,6 +4662,8 @@ async fn scenario_13_key_rotating_save_fails_closed_on_http_403_and_prunes_only_
                 passphrase: Some(SecretText::new(bob_pass)),
                 expected_session_id: Some(bob_403_sess),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4672,6 +4738,8 @@ async fn scenario_13_key_rotating_save_fails_closed_on_http_403_and_prunes_only_
             resource_id: res_id.clone(),
             device_id: Some("dev_alice_s13".to_owned()),
             passphrase: Some(SecretText::new(alice_pass)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -4717,6 +4785,8 @@ async fn scenario_13_key_rotating_save_fails_closed_on_http_403_and_prunes_only_
                 passphrase: Some(SecretText::new(bob_pass)),
                 expected_session_id: Some(bob_404_sess),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4916,6 +4986,8 @@ async fn scenario_14_editor_io_open_enforces_mandatory_watermark_before_plaintex
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(sess),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4949,6 +5021,8 @@ async fn scenario_14_editor_io_open_enforces_mandatory_watermark_before_plaintex
                 passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(sess),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -5233,6 +5307,8 @@ async fn scenario_15_watermark_exact_access_expiry_and_midflight_fail_closed_fal
             resource_id: res_opt.clone(),
             device_id: Some("dev_alice_s15".to_owned()),
             passphrase: Some(SecretText::new(alice_pass)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -5276,6 +5352,8 @@ async fn scenario_15_watermark_exact_access_expiry_and_midflight_fail_closed_fal
             resource_id: res_opt.clone(),
             device_id: Some("dev_alice_s15".to_owned()),
             passphrase: Some(SecretText::new(alice_pass)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -5366,6 +5444,8 @@ async fn scenario_15_watermark_exact_access_expiry_and_midflight_fail_closed_fal
             resource_id: res_opt,
             device_id: Some("dev_alice_s15".to_owned()),
             passphrase: Some(SecretText::new(alice_pass)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -5615,6 +5695,8 @@ async fn scenario_16_watermark_exact_claim_expiry_before_access_expiry() {
             resource_id: res_id.clone(),
             device_id: Some("dev_alice_s16".to_owned()),
             passphrase: Some(SecretText::new(alice_pass)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -5624,6 +5706,8 @@ async fn scenario_16_watermark_exact_claim_expiry_before_access_expiry() {
             resource_id: res_id,
             device_id: Some("dev_alice_s16".to_owned()),
             passphrase: Some(SecretText::new(alice_pass)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();

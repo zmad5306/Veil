@@ -1187,6 +1187,8 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
             resource_id: pdf_resource_id.clone(),
             passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
             device_id: Some(alice_device.to_owned()),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .expect_err("open_document_session must fail closed before window is protected");
@@ -1207,6 +1209,8 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
                 device_id: Some(alice_device.to_owned()),
                 expected_session_id: Some(expected_session_id),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1248,6 +1252,8 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
             resource_id: pdf_resource_id.clone(),
             passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
             device_id: Some(alice_device.to_owned()),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .expect("open PDF document succeeds when display protection is verified");
@@ -1303,6 +1309,8 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
                 device_id: Some(alice_device.to_owned()),
                 expected_session_id: Some(expected_session_id),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1446,6 +1454,7 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
             EditorOpenSessionRequest {
                 document_session_id: editable_doc_id,
                 expected_session_id: Some(expected_session_id),
+                read_only: false,
             },
         ),
         Err(DesktopError::SecurityPolicyViolation(_))
@@ -1464,6 +1473,8 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
             resource_id: pdf_resource_id,
             passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
             device_id: Some(alice_device.to_owned()),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .expect("open_document_session recovers after verified display protection");
@@ -1614,6 +1625,8 @@ async fn open_document_session_closes_async_toctou_across_await_on_failure_and_p
                 resource_id: res_a,
                 passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
                 device_id: Some(alice_device.to_owned()),
+                read_only: false,
+                skip_edit_lease: false,
             })
             .await
     });
@@ -1658,6 +1671,8 @@ async fn open_document_session_closes_async_toctou_across_await_on_failure_and_p
                 resource_id: res_b,
                 passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
                 device_id: Some(alice_device.to_owned()),
+                read_only: false,
+                skip_edit_lease: false,
             })
             .await
     });

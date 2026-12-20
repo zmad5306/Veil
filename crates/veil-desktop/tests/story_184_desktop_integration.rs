@@ -2051,6 +2051,8 @@ async fn t10_path_b_open_document_session_stale_revoked_signer_valid_and_forged_
             resource_id: created.resource_id.clone(),
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -2256,6 +2258,8 @@ async fn t10_path_b_open_document_session_stale_revoked_signer_valid_and_forged_
             resource_id: created.resource_id,
             device_id: Some(alice.device_id),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -2782,6 +2786,8 @@ async fn t13_r1_h7_manifest_404_stripping_and_branch_a_strict_pq_enforcement() {
                 passphrase: None,
                 expected_session_id: Some(sid_alice),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2867,6 +2873,8 @@ async fn t13_r1_h7_manifest_404_stripping_and_branch_a_strict_pq_enforcement() {
                 passphrase: None,
                 expected_session_id: Some(sid_bob),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await

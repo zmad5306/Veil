@@ -230,6 +230,7 @@ export class LokEditorController {
   private watermarkError: string | null = null;
   private watermarkTamperLocked = false;
   private displayProtectionBlocked = false;
+  private readOnly = false;
   private isDirty = false;
   private saveBusy = false;
   private openingBusy = false;
@@ -885,7 +886,8 @@ export class LokEditorController {
       this.activeWatermarkSpec = opened.watermark_spec;
       this.watermarkError = null;
       this.watermarkTamperLocked = false;
-      this.isDirty = Boolean(options?.initialDirty);
+      this.readOnly = doc.access_mode !== "editable";
+      this.isDirty = this.readOnly ? false : Boolean(options?.initialDirty);
       this.saveBusy = false;
       this.sessionMountFailed = false;
       this.conflictActive = false;
@@ -905,8 +907,13 @@ export class LokEditorController {
 
       // Update persistent card UI
       this.cardEl.classList.remove("lok-card-hidden");
+      if (this.readOnly) {
+        this.canvasViewportEl.classList.add("lok-canvas-readonly");
+      } else {
+        this.canvasViewportEl.classList.remove("lok-canvas-readonly");
+      }
       setHidden(this.fallbackBannerEl, true);
-      setHidden(this.saveControlsEl, false);
+      setHidden(this.saveControlsEl, this.readOnly);
       setHidden(this.ribbon.ribbonEl, false);
       setHidden(this.stageFrameEl, false);
       this.conflictBannerEl.replaceChildren();
@@ -934,6 +941,7 @@ export class LokEditorController {
         opened.metadata.parts,
         opened.metadata.active_part,
       );
+      this.ribbon.setReadOnly(this.readOnly);
       this.ribbon.setDisabled(false);
       this.ribbon.setZoom(this.zoom);
 
@@ -1030,7 +1038,9 @@ export class LokEditorController {
       // initial cursor, Calc A1 formula/address, and ribbon toggle states render immediately.
       this.replayInitialEvents(opened.initial_events, seq, docId);
 
-      this.startCaretBlinkTimer();
+      if (!this.readOnly) {
+        this.startCaretBlinkTimer();
+      }
       await this.renderVisibleTiles();
       if (
         seq !== this.loadSequence ||
@@ -1071,6 +1081,7 @@ export class LokEditorController {
         this.openingBusy = false;
         if (
           openSucceeded &&
+          !this.readOnly &&
           !this.watermarkTamperLocked &&
           !this.sessionMountFailed &&
           !this.isBusy()
@@ -1105,6 +1116,11 @@ export class LokEditorController {
     this.watermarkBadgeEl.textContent = "Verifying Watermark";
     this.dirtyBadgeEl.textContent = "Saved";
     this.dirtyBadgeEl.classList.remove("lok-dirty-pill-unsaved");
+    this.dirtyBadgeEl.classList.remove("lok-dirty-pill-readonly");
+    if (typeof this.dirtyBadgeEl.removeAttribute === "function") {
+      this.dirtyBadgeEl.removeAttribute("data-lok-readonly");
+    }
+    this.canvasViewportEl.classList.remove("lok-canvas-readonly");
     this.saveStatusEl.textContent = "";
     this.setDraftStatus(null);
     this.conflictBannerEl.replaceChildren();
@@ -1122,6 +1138,7 @@ export class LokEditorController {
     this.activeWatermarkSpec = null;
     this.watermarkError = null;
     this.watermarkTamperLocked = false;
+    this.readOnly = false;
     this.isDirty = false;
     this.saveBusy = false;
     this.openingBusy = false;
@@ -1141,6 +1158,10 @@ export class LokEditorController {
     this.cardEl.classList.add("lok-card-hidden");
     this.opts.onViewportPurged?.(reason);
     return telemetry;
+  }
+
+  public isReadOnly(): boolean {
+    return this.readOnly;
   }
 
   /**
@@ -1291,6 +1312,9 @@ export class LokEditorController {
     command: string,
     argumentsJson?: string,
   ): Promise<void> {
+    if (this.readOnly) {
+      return;
+    }
     if (isBlockedUnoCommandClient(command)) {
       this.showDlpAlert(
         "This action is disabled by your organization's security policy.",
@@ -1344,6 +1368,9 @@ export class LokEditorController {
     cellAddress: string | undefined,
     formula: string,
   ): Promise<void> {
+    if (this.readOnly) {
+      return;
+    }
     const docId = this.activeDocument?.document_session_id;
     if (!docId || !this.isWatermarkGatePassing()) {
       return;
@@ -1622,7 +1649,7 @@ export class LokEditorController {
       return;
     }
     ctx.clearRect(0, 0, this.overlayCanvasEl.width, this.overlayCanvasEl.height);
-    if (!this.isWatermarkGatePassing()) {
+    if (this.readOnly || !this.isWatermarkGatePassing()) {
       return;
     }
     const dpr = this.getEffectiveDpr();
@@ -1659,6 +1686,7 @@ export class LokEditorController {
 
   public triggerSave(rotateKey = false): boolean {
     if (
+      this.readOnly ||
       this.isBusy() ||
       this.sessionMountFailed ||
       !this.activeDocument ||
@@ -1672,6 +1700,7 @@ export class LokEditorController {
 
   public async saveDocumentAsync(rotateKey = false): Promise<boolean> {
     if (
+      this.readOnly ||
       this.isBusy() ||
       this.sessionMountFailed ||
       !this.activeDocument ||
@@ -1881,6 +1910,7 @@ export class LokEditorController {
 
   private async handleSave(rotateKey: boolean): Promise<boolean> {
     if (
+      this.readOnly ||
       this.isBusy() ||
       this.sessionMountFailed ||
       !this.activeDocument ||
@@ -2008,6 +2038,7 @@ export class LokEditorController {
       ) {
         this.saveBusy = false;
         if (
+          !this.readOnly &&
           !this.watermarkTamperLocked &&
           !this.sessionMountFailed &&
           !this.isBusy()
@@ -2024,12 +2055,19 @@ export class LokEditorController {
   private bindInputAndClipboardHandlers(): void {
     // Keyboard + IME input on canvas viewport
     this.canvasViewportEl.addEventListener("compositionstart", () => {
+      if (this.readOnly) {
+        return;
+      }
       this.isComposing = true;
     });
 
     this.canvasViewportEl.addEventListener(
       "compositionend",
       (evt: Event) => {
+        if (this.readOnly) {
+          this.isComposing = false;
+          return;
+        }
         this.isComposing = false;
         const compEvt = evt as CompositionEvent;
         const text = compEvt.data ?? "";
@@ -2064,6 +2102,68 @@ export class LokEditorController {
       }
 
       if (this.handleDlpOrClipboardShortcut(evt, true)) {
+        return;
+      }
+
+      if (this.readOnly) {
+        const blocked = classifyBlockedShortcut(evt, this.cardEl, true);
+        if (blocked !== null) {
+          evt.preventDefault();
+          evt.stopImmediatePropagation?.();
+          this.handledDlpKeyEvents.add(evt);
+          this.showDlpAlert("This shortcut is disabled for protected documents.");
+          return;
+        }
+        if (isReservedTabWorkspaceShortcutKey(evt)) {
+          evt.preventDefault?.();
+          return;
+        }
+        const key = evt.key ?? "";
+        if (key === "Tab" || key === "Escape") {
+          return;
+        }
+        const maxX = this.getMaxScrollXCss();
+        const maxY = this.getMaxScrollYCss();
+        const { height: viewportH } = this.getViewportCssSize();
+        const pageStep = Math.max(120, Math.round(viewportH * 0.85));
+        let nextX = this.scrollXCss;
+        let nextY = this.scrollYCss;
+        let handledScroll = true;
+        if (key === "ArrowDown") {
+          nextY = Math.min(maxY, this.scrollYCss + 48);
+        } else if (key === "ArrowUp") {
+          nextY = Math.max(0, this.scrollYCss - 48);
+        } else if (key === "ArrowRight") {
+          nextX = Math.min(maxX, this.scrollXCss + 48);
+        } else if (key === "ArrowLeft") {
+          nextX = Math.max(0, this.scrollXCss - 48);
+        } else if (key === "PageDown") {
+          nextY = Math.min(maxY, this.scrollYCss + pageStep);
+        } else if (key === "PageUp") {
+          nextY = Math.max(0, this.scrollYCss - pageStep);
+        } else if (key === " ") {
+          nextY = evt.shiftKey
+            ? Math.max(0, this.scrollYCss - pageStep)
+            : Math.min(maxY, this.scrollYCss + pageStep);
+        } else if (key === "Home") {
+          nextY = 0;
+        } else if (key === "End") {
+          nextY = maxY;
+        } else {
+          handledScroll = false;
+        }
+        if (handledScroll) {
+          evt.preventDefault();
+          if (nextX !== this.scrollXCss || nextY !== this.scrollYCss) {
+            this.scrollXCss = nextX;
+            this.scrollYCss = nextY;
+            this.hScrollEl.value = String(Math.round(this.scrollXCss));
+            this.vScrollEl.value = String(Math.round(this.scrollYCss));
+            this.updateWriterPageReadout();
+            this.paintOverlay();
+            void this.renderVisibleTiles();
+          }
+        }
         return;
       }
 
@@ -2133,7 +2233,12 @@ export class LokEditorController {
     });
 
     this.canvasViewportEl.addEventListener("keyup", (evt: KeyboardEvent) => {
-      if (this.isComposing || evt.isComposing || !this.isWatermarkGatePassing()) {
+      if (
+        this.readOnly ||
+        this.isComposing ||
+        evt.isComposing ||
+        !this.isWatermarkGatePassing()
+      ) {
         return;
       }
       // Never forward key_up for blocked DLP shortcuts (F12, Ctrl+S, Ctrl+P, Ctrl+C/X, etc.),
@@ -2182,6 +2287,14 @@ export class LokEditorController {
       }
       evt.preventDefault();
       evt.stopImmediatePropagation();
+      if (this.readOnly) {
+        this.showDlpAlert(
+          kind === "copy"
+            ? "System clipboard access is disabled for protected documents."
+            : "This document is open in read-only mode.",
+        );
+        return;
+      }
       const insideStage = this.isNodeInsideStageFrame(evt.target);
       if (insideStage) {
         const uno =
@@ -2244,6 +2357,9 @@ export class LokEditorController {
       }
       evt.preventDefault?.();
       this.focusCanvas();
+      if (this.readOnly) {
+        return;
+      }
       this.isPointerDragging = true;
       const { xTwips, yTwips } = this.pointerEventToTwips(evt);
       const count = evt.detail >= 2 ? 2 : 1;
@@ -2259,7 +2375,11 @@ export class LokEditorController {
 
     this.canvasViewportEl.addEventListener("mouseup", (evt: MouseEvent) => {
       this.isPointerDragging = false;
-      if (!this.isWatermarkGatePassing() || !this.activeDocument) {
+      if (
+        this.readOnly ||
+        !this.isWatermarkGatePassing() ||
+        !this.activeDocument
+      ) {
         return;
       }
       const { xTwips, yTwips } = this.pointerEventToTwips(evt);
@@ -2275,6 +2395,7 @@ export class LokEditorController {
 
     this.canvasViewportEl.addEventListener("mousemove", (evt: MouseEvent) => {
       if (
+        this.readOnly ||
         !this.isPointerDragging ||
         !this.isWatermarkGatePassing() ||
         !this.activeDocument
@@ -2365,13 +2486,14 @@ export class LokEditorController {
   private async postCommittedText(text: string): Promise<void> {
     const seq = this.loadSequence;
     const docId = this.activeDocument?.document_session_id;
-    if (!docId || !this.isWatermarkGatePassing()) {
+    if (this.readOnly || !docId || !this.isWatermarkGatePassing()) {
       return;
     }
     for (const ch of Array.from(text)) {
       const cp = ch.codePointAt(0);
       if (cp !== undefined && cp >= 0x20) {
         if (
+          this.readOnly ||
           seq !== this.loadSequence ||
           this.activeDocument?.document_session_id !== docId ||
           !this.isWatermarkGatePassing()
@@ -2380,6 +2502,7 @@ export class LokEditorController {
         }
         await this.postKeyEvent("key_input", cp, 0, seq, docId);
         if (
+          this.readOnly ||
           seq !== this.loadSequence ||
           this.activeDocument?.document_session_id !== docId ||
           !this.isWatermarkGatePassing()
@@ -2401,6 +2524,7 @@ export class LokEditorController {
     const seq = expectedSeq ?? this.loadSequence;
     const docId = expectedDocId ?? this.activeDocument?.document_session_id;
     if (
+      this.readOnly ||
       !docId ||
       seq !== this.loadSequence ||
       this.activeDocument?.document_session_id !== docId ||
@@ -2452,7 +2576,7 @@ export class LokEditorController {
   ): Promise<void> {
     const seq = this.loadSequence;
     const docId = this.activeDocument?.document_session_id;
-    if (!docId || !this.isWatermarkGatePassing()) {
+    if (this.readOnly || !docId || !this.isWatermarkGatePassing()) {
       return;
     }
     try {
@@ -2500,12 +2624,20 @@ export class LokEditorController {
       }
       switch (item.event) {
         case EVENT_LOK_CURSOR: {
+          if (this.readOnly) {
+            this.cursorRectTwips = null;
+            break;
+          }
           const evt = payload as unknown as LokCursorEvent;
           this.cursorRectTwips = evt.rect_twips ?? null;
           this.caretVisible = true;
           break;
         }
         case EVENT_LOK_SELECTION: {
+          if (this.readOnly) {
+            this.selectionRectsTwips = [];
+            break;
+          }
           const evt = payload as unknown as LokSelectionEvent;
           this.selectionRectsTwips = Array.isArray(evt.rects_twips)
             ? evt.rects_twips
@@ -2601,13 +2733,13 @@ export class LokEditorController {
         void this.renderVisibleTiles();
       }),
       this.ipc.listenCursor((evt) => {
-        if (!matchesActive(evt.document_session_id)) return;
+        if (!matchesActive(evt.document_session_id) || this.readOnly) return;
         this.cursorRectTwips = evt.rect_twips ?? null;
         this.caretVisible = true;
         this.paintOverlay();
       }),
       this.ipc.listenSelection((evt) => {
-        if (!matchesActive(evt.document_session_id)) return;
+        if (!matchesActive(evt.document_session_id) || this.readOnly) return;
         this.selectionRectsTwips = Array.isArray(evt.rects_twips)
           ? evt.rects_twips
           : [];
@@ -2774,7 +2906,9 @@ export class LokEditorController {
 
     if (blocked === "save") {
       blockAndMark();
-      if (this.activeDocument && this.isWatermarkGatePassing()) {
+      if (this.readOnly) {
+        this.showDlpAlert("This document is open in read-only mode.");
+      } else if (this.activeDocument && this.isWatermarkGatePassing()) {
         void this.handleSave(false);
       } else {
         this.showDlpAlert(
@@ -2805,7 +2939,11 @@ export class LokEditorController {
             (key === "insert" || code === "Insert"))));
     if (isCopyShortcut) {
       blockAndMark();
-      if (insideStageFrame) {
+      if (this.readOnly) {
+        this.showDlpAlert(
+          "System clipboard access is disabled for protected documents.",
+        );
+      } else if (insideStageFrame) {
         this.showDlpAlert(
           "Copy is limited to this document; system clipboard access is disabled.",
         );
@@ -2829,7 +2967,9 @@ export class LokEditorController {
             (key === "delete" || code === "Delete"))));
     if (isCutShortcut) {
       blockAndMark();
-      if (insideStageFrame) {
+      if (this.readOnly) {
+        this.showDlpAlert("This document is open in read-only mode.");
+      } else if (insideStageFrame) {
         this.showDlpAlert(
           "Cut is limited to this document; system clipboard access is disabled.",
         );
@@ -2852,7 +2992,9 @@ export class LokEditorController {
           (key === "insert" || code === "Insert")));
     if (isPasteShortcut) {
       blockAndMark();
-      if (insideStageFrame) {
+      if (this.readOnly) {
+        this.showDlpAlert("This document is open in read-only mode.");
+      } else if (insideStageFrame) {
         this.showDlpAlert(
           "Paste is limited to this document; system clipboard access is disabled.",
         );
@@ -3141,6 +3283,9 @@ export class LokEditorController {
   }
 
   private markDirty(): void {
+    if (this.readOnly) {
+      return;
+    }
     if (!this.isDirty) {
       this.isDirty = true;
       this.updateDirtyBadge();
@@ -3154,6 +3299,17 @@ export class LokEditorController {
   }
 
   private updateDirtyBadge(): void {
+    if (this.readOnly) {
+      this.dirtyBadgeEl.textContent = "Read-Only";
+      this.dirtyBadgeEl.classList.remove("lok-dirty-pill-unsaved");
+      this.dirtyBadgeEl.classList.add("lok-dirty-pill-readonly");
+      this.dirtyBadgeEl.setAttribute("data-lok-readonly", "true");
+      return;
+    }
+    this.dirtyBadgeEl.classList.remove("lok-dirty-pill-readonly");
+    if (typeof this.dirtyBadgeEl.removeAttribute === "function") {
+      this.dirtyBadgeEl.removeAttribute("data-lok-readonly");
+    }
     this.dirtyBadgeEl.textContent = this.isDirty ? "Unsaved Changes" : "Saved";
     if (this.isDirty) {
       this.dirtyBadgeEl.classList.add("lok-dirty-pill-unsaved");
@@ -3163,8 +3319,9 @@ export class LokEditorController {
   }
 
   private setSaveControlsDisabled(disabled: boolean): void {
-    this.saveBtn.disabled = disabled;
-    this.saveRotateBtn.disabled = disabled;
+    const effectiveDisabled = disabled || this.readOnly;
+    this.saveBtn.disabled = effectiveDisabled;
+    this.saveRotateBtn.disabled = effectiveDisabled;
   }
 
   private showDlpAlert(message: string): void {

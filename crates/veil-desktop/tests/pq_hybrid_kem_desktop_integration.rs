@@ -706,6 +706,8 @@ async fn desktop_pq_hybrid_v2_and_v1_posture_open_edit_save_wiki_and_tamper_reje
                 passphrase: Some(SecretText::new(user_a.passphrase.clone())),
                 expected_session_id: Some(sid_a),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -836,6 +838,8 @@ async fn desktop_pq_hybrid_v2_and_v1_posture_open_edit_save_wiki_and_tamper_reje
             resource_id: team_res_id.clone(),
             device_id: Some(user_c_legacy.device_id.clone()),
             passphrase: Some(SecretText::new(user_c_legacy.passphrase.clone())),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1209,6 +1213,8 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
                 passphrase: Some(SecretText::new(user.passphrase.clone())),
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await

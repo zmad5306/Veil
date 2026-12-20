@@ -2210,7 +2210,7 @@ fn m2_openapi_3_1_documents_commitment_endpoint_and_schemas() {
     assert!(!OPENAPI_SPEC_STR.contains("DPOP_SIGNATURE_INVALID"));
     let spec: Value = serde_json::from_str(OPENAPI_SPEC_STR).unwrap();
     assert_eq!(spec["openapi"], "3.1.0");
-    assert_eq!(API_ROUTES.len(), 51);
+    assert_eq!(API_ROUTES.len(), 55);
 
     let paths = spec["paths"].as_object().unwrap();
     let mut spec_routes = BTreeSet::new();
@@ -2339,7 +2339,7 @@ async fn m2_live_pg_migration_0013_constraints_parity_and_concurrent_cas_zero_de
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert!(applied_count >= 13);
+    assert_eq!(applied_count, 14);
 
     let mig13_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM _veil_schema_migrations WHERE version = 13 AND name = '0013_blob_commitments_and_audit_checkpoints')",

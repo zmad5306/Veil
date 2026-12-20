@@ -777,6 +777,8 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
                 passphrase: Some(SecretText::new(owner_pass.to_owned())),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -888,6 +890,8 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
                 passphrase: Some(SecretText::new(owner_pass.to_owned())),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -940,6 +944,8 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
                 passphrase: Some(SecretText::new(owner_pass.to_owned())),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1109,6 +1115,8 @@ async fn view_only_markdown_and_security_gates_fail_closed_with_zero_writes() {
                 passphrase: Some(SecretText::new(viewer_pass.to_owned())),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await;
@@ -1164,6 +1172,8 @@ async fn view_only_markdown_and_security_gates_fail_closed_with_zero_writes() {
             resource_id: doc_res.clone(),
             device_id: Some("dev_viewer_vo".to_owned()),
             passphrase: Some(SecretText::new(viewer_pass.to_owned())),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1413,6 +1423,8 @@ async fn wiki_works_agnostically_on_in_memory_storage_backend_and_enforces_expir
                 passphrase: Some(SecretText::new(owner_pass.to_owned())),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1565,6 +1577,8 @@ async fn wiki_ipc_rejects_double_slash_parent_and_spoofed_view_only_mime_or_magi
                 resource_id: res_id,
                 device_id: Some("dev_hardening_owner".to_owned()),
                 passphrase: Some(SecretText::new(owner_pass.to_owned())),
+                read_only: false,
+                skip_edit_lease: false,
             })
             .await
             .unwrap();
@@ -1606,6 +1620,8 @@ async fn wiki_ipc_rejects_double_slash_parent_and_spoofed_view_only_mime_or_magi
                 passphrase: Some(SecretText::new(owner_pass.to_owned())),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await;
@@ -1626,6 +1642,8 @@ async fn wiki_ipc_rejects_double_slash_parent_and_spoofed_view_only_mime_or_magi
                 passphrase: Some(SecretText::new(owner_pass.to_owned())),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2130,6 +2148,8 @@ async fn wiki_leaf_promotion_does_not_resurrect_revoked_parent_collaborator() {
             resource_id: promoted.resource_id.clone(),
             passphrase: Some(SecretText::new(bob_pass.to_owned())),
             device_id: Some("dev_promo_bob".to_owned()),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .expect("active collaborator Bob must be able to open promoted subpage");
@@ -2142,6 +2162,8 @@ async fn wiki_leaf_promotion_does_not_resurrect_revoked_parent_collaborator() {
             resource_id: promoted.resource_id.clone(),
             passphrase: Some(SecretText::new(charlie_pass.to_owned())),
             device_id: Some("dev_promo_charlie".to_owned()),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .expect_err("revoked collaborator Charlie MUST NOT be resurrected on promoted subpage");
@@ -2293,6 +2315,8 @@ async fn wiki_leaf_promotion_succeeds_for_non_admin_editor_on_shared_page() {
             resource_id: parent_res_id.clone(),
             passphrase: Some(SecretText::new(alice_pass.to_owned())),
             device_id: Some("dev_edpromo_alice".to_owned()),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .expect("Owner Alice retains access to promoted parent Readme.md");
@@ -2305,6 +2329,8 @@ async fn wiki_leaf_promotion_succeeds_for_non_admin_editor_on_shared_page() {
             resource_id: promoted.resource_id.clone(),
             passphrase: Some(SecretText::new(bob_pass.to_owned())),
             device_id: Some("dev_edpromo_bob".to_owned()),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .expect("Editor Bob can open newly created subpage");

@@ -13,10 +13,10 @@ pub mod error;
 
 pub use config::ClientEnvironmentConfig;
 pub use domain::{
-    DEVICE_KEY_ALGORITHM_X25519, DEVICE_KEY_ALGORITHM_X25519_MLKEM768, DeviceId,
-    DeviceKeyAlgorithm, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, ResourceId, UserId,
-    WORKSPACE_MANIFEST_RESOURCE_ID, WorkspaceId, WorkspaceWrappedDekDescriptor,
-    WrappedKeyEnvelopeDescriptor, is_workspace_manifest_resource_id,
+    DEFAULT_EDIT_LEASE_TTL_SECS, DEVICE_KEY_ALGORITHM_X25519, DEVICE_KEY_ALGORITHM_X25519_MLKEM768,
+    DeviceId, DeviceKeyAlgorithm, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, MAX_EDIT_LEASE_TTL_SECS,
+    MIN_EDIT_LEASE_TTL_SECS, ResourceId, UserId, WORKSPACE_MANIFEST_RESOURCE_ID, WorkspaceId,
+    WorkspaceWrappedDekDescriptor, WrappedKeyEnvelopeDescriptor, is_workspace_manifest_resource_id,
 };
 pub use dpop::{
     DEVICE_ID_HEADER, DEVICE_SELF_POP_FORMAT_VERSION, DEVICE_SELF_POP_KEM_ALG_X25519,

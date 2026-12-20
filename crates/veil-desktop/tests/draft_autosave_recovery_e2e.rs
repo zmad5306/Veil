@@ -755,6 +755,8 @@ async fn e2e_basic_editor_autosave_crash_recovery_restore_and_save_cleanup() {
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1073,6 +1075,8 @@ async fn e2e_lok_mock_pipe_autosave_crash_recovery_restore_and_save_cleanup() {
                 passphrase: None,
                 expected_session_id: Some(sid),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1149,6 +1153,8 @@ async fn e2e_lok_mock_pipe_autosave_crash_recovery_restore_and_save_cleanup() {
                 passphrase: None,
                 expected_session_id: Some(sid),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1262,6 +1268,8 @@ async fn e2e_lok_mock_pipe_autosave_crash_recovery_restore_and_save_cleanup() {
                 passphrase: None,
                 expected_session_id: Some(sid2),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1404,6 +1412,8 @@ async fn e2e_markdown_wiki_autosave_crash_recovery_restore_and_save_cleanup() {
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1653,6 +1663,8 @@ async fn e2e_fail_closed_revocation_downgrade_deleted_doc_and_totp_403_preservat
                 device_id: Some(carol.device_id.clone()),
                 expected_session_id: Some(carol_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1705,6 +1717,8 @@ async fn e2e_fail_closed_revocation_downgrade_deleted_doc_and_totp_403_preservat
                     device_id: Some(bob.device_id.clone()),
                     expected_session_id: Some(bob_sid),
                     close_previous_editor_sessions: true,
+                    read_only: false,
+                    skip_edit_lease: false,
                 },
             )
             .await
@@ -2077,6 +2091,8 @@ async fn e2e_concurrent_remote_edit_sets_live_version_changed_true() {
                     device_id: Some(alice.device_id.clone()),
                     expected_session_id: Some(alice_sid),
                     close_previous_editor_sessions: true,
+                    read_only: false,
+                    skip_edit_lease: false,
                 },
             )
             .await
@@ -2131,6 +2147,8 @@ async fn e2e_concurrent_remote_edit_sets_live_version_changed_true() {
                     device_id: Some(bob.device_id.clone()),
                     expected_session_id: Some(bob_sid),
                     close_previous_editor_sessions: true,
+                    read_only: false,
+                    skip_edit_lease: false,
                 },
             )
             .await
@@ -2377,6 +2395,8 @@ async fn e2e_lifecycle_hooks_logout_locked_delete_folder_idle_lock_discard_and_t
                     device_id: Some(alice.device_id.clone()),
                     expected_session_id: Some(alice_sid),
                     close_previous_editor_sessions: true,
+                    read_only: false,
+                    skip_edit_lease: false,
                 },
             )
             .await
@@ -2507,6 +2527,8 @@ async fn e2e_lifecycle_hooks_logout_locked_delete_folder_idle_lock_discard_and_t
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2559,6 +2581,8 @@ async fn e2e_lifecycle_hooks_logout_locked_delete_folder_idle_lock_discard_and_t
                 device_id: Some(bob.device_id.clone()),
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2719,6 +2743,8 @@ async fn e2e_security_guards_expected_session_id_display_protection_and_v3_v2_v1
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3127,6 +3153,8 @@ async fn e2e_regression_manifest_503_fail_closed_and_viewonly_inplace_revocation
                 device_id: Some(bob.device_id.clone()),
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3172,6 +3200,8 @@ async fn e2e_regression_manifest_503_fail_closed_and_viewonly_inplace_revocation
                 device_id: Some(bob.device_id.clone()),
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3407,6 +3437,8 @@ async fn e2e_regression_manifest_503_fail_closed_and_viewonly_inplace_revocation
             resource_id: res_downgrade.clone(),
             device_id: Some(bob.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -3551,6 +3583,8 @@ async fn e2e_regression_inplace_dp_trip_purge_and_lok_watermark_ttl_refresh() {
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(sid),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3792,6 +3826,8 @@ async fn e2e_regression_cross_device_spoofing_and_multi_session_dedup() {
                 device_id: Some(dev2_id.to_owned()),
                 expected_session_id: Some(dev2_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3884,6 +3920,8 @@ async fn e2e_regression_cross_device_spoofing_and_multi_session_dedup() {
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(dev1_sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3901,6 +3939,8 @@ async fn e2e_regression_cross_device_spoofing_and_multi_session_dedup() {
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(dev1_sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4053,6 +4093,8 @@ async fn e2e_regression_editor_mismatch_wiki_clean_sync_and_diverged_inplace_res
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4175,6 +4217,8 @@ async fn e2e_regression_editor_mismatch_wiki_clean_sync_and_diverged_inplace_res
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4260,6 +4304,8 @@ async fn e2e_regression_editor_mismatch_wiki_clean_sync_and_diverged_inplace_res
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4330,6 +4376,8 @@ async fn e2e_regression_editor_mismatch_wiki_clean_sync_and_diverged_inplace_res
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(alice_sid),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4407,6 +4455,8 @@ async fn e2e_regression_editor_mismatch_wiki_clean_sync_and_diverged_inplace_res
                 device_id: Some(bob.device_id.clone()),
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4458,6 +4508,8 @@ async fn e2e_regression_editor_mismatch_wiki_clean_sync_and_diverged_inplace_res
                 device_id: Some(bob.device_id.clone()),
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4706,6 +4758,8 @@ async fn e2e_h1_post_logout_race_leaves_zero_zombie_vdrafts() {
                     device_id: Some(alice.device_id.clone()),
                     expected_session_id: Some(cur_sid),
                     close_previous_editor_sessions: false,
+                    read_only: false,
+                    skip_edit_lease: false,
                 },
             )
             .await
@@ -4834,6 +4888,8 @@ async fn e2e_h3_storage_not_found_concurrent_rotation_preserves_draft_then_retri
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4884,6 +4940,8 @@ async fn e2e_h3_storage_not_found_concurrent_rotation_preserves_draft_then_retri
                 device_id: Some(bob.device_id.clone()),
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -5055,6 +5113,8 @@ async fn e2e_h3_storage_not_found_concurrent_rotation_preserves_draft_then_retri
             resource_id: res_id.clone(),
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -5206,6 +5266,8 @@ async fn e2e_m1_stale_autosave_racing_full_save_does_not_resurrect_vdraft() {
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -5375,6 +5437,8 @@ async fn e2e_m4_clean_autosave_skips_lok_export_and_rejects_pdf_markdown_magic()
                 passphrase: None,
                 expected_session_id: Some(sid),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -5443,6 +5507,8 @@ async fn e2e_m4_clean_autosave_skips_lok_export_and_rejects_pdf_markdown_magic()
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -5567,6 +5633,8 @@ async fn e2e_h4_h5_corrupted_empty_lok_draft_preserves_active_session_and_reaps_
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -5591,6 +5659,8 @@ async fn e2e_h4_h5_corrupted_empty_lok_draft_preserves_active_session_and_reaps_
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -5765,6 +5835,8 @@ async fn e2e_m2_session_switch_during_restore_returns_session_locked_without_wip
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(direct_sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -6012,6 +6084,8 @@ async fn e2e_h2_m5_pre_lock_flush_prioritizes_basic_and_markdown_before_lok() {
                 passphrase: None,
                 expected_session_id: Some(sid),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -6044,6 +6118,8 @@ async fn e2e_h2_m5_pre_lock_flush_prioritizes_basic_and_markdown_before_lok() {
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -6073,6 +6149,8 @@ async fn e2e_h2_m5_pre_lock_flush_prioritizes_basic_and_markdown_before_lok() {
                 device_id: Some(alice.device_id.clone()),
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await

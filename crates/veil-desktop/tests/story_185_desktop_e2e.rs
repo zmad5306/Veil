@@ -1401,6 +1401,8 @@ async fn t1_f11_01_to_04_desktop_save_force_overwrite_manifest_cas_workspace_man
                 passphrase: None,
                 expected_session_id: Some(stack_a.session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1417,6 +1419,8 @@ async fn t1_f11_01_to_04_desktop_save_force_overwrite_manifest_cas_workspace_man
                 passphrase: None,
                 expected_session_id: Some(stack_b.session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1575,6 +1579,8 @@ async fn t2_f11_02_desktop_preserve_staged_blob_on_408_429_500_503() {
                 passphrase: None,
                 expected_session_id: Some(stack.session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1696,6 +1702,8 @@ async fn t2_f11_03_desktop_delete_staged_blob_on_definitive_403_400_409() {
                 passphrase: None,
                 expected_session_id: Some(stack.session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1817,6 +1825,8 @@ async fn t2_f11_04_desktop_fixed_unconditional_rollback_sites_preserve_on_ambigu
                 passphrase: None,
                 expected_session_id: Some(stack.session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2252,6 +2262,8 @@ async fn t1_f12_05_desktop_spawn_blocking_pin_persistence_survives_full_state_re
                     passphrase: None,
                     expected_session_id: Some(stack1.session_id),
                     close_previous_editor_sessions: true,
+                    read_only: false,
+                    skip_edit_lease: false,
                 },
             )
             .await
@@ -2343,6 +2355,8 @@ async fn t1_f12_05_desktop_spawn_blocking_pin_persistence_survives_full_state_re
             resource_id: res_id,
             device_id: Some(alice.device_id),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -2400,6 +2414,8 @@ async fn t1_f14_03_04_05_desktop_all_read_sites_and_verification_gate_happy_path
             resource_id: page.resource_id.clone(),
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -2415,6 +2431,8 @@ async fn t1_f14_03_04_05_desktop_all_read_sites_and_verification_gate_happy_path
                 passphrase: None,
                 expected_session_id: Some(stack.session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2518,6 +2536,8 @@ async fn t2_f14_01_desktop_reload_document_session_stale_blob_rejected_and_buffe
                 passphrase: None,
                 expected_session_id: Some(stack.session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2609,6 +2629,8 @@ async fn t2_f14_02_desktop_save_as_copy_and_force_overwrite_stale_manifest_and_r
                 passphrase: None,
                 expected_session_id: Some(stack.session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2846,6 +2868,8 @@ async fn t2_f14_04_desktop_draft_ipc_manifest_rollback_not_swallowed() {
                 passphrase: None,
                 expected_session_id: Some(stack.session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3106,6 +3130,8 @@ async fn t3_01_desktop_blind_storage_stale_blob_replay_and_wrong_blob_id_metadat
                 passphrase: None,
                 expected_session_id: Some(stack.session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3156,6 +3182,8 @@ async fn t3_01_desktop_blind_storage_stale_blob_replay_and_wrong_blob_id_metadat
             resource_id: page.resource_id.clone(),
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -3174,6 +3202,8 @@ async fn t3_01_desktop_blind_storage_stale_blob_replay_and_wrong_blob_id_metadat
             resource_id: page.resource_id.clone(),
             device_id: Some(alice.device_id),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -3317,6 +3347,8 @@ async fn t3_03_desktop_single_step_fork_detection() {
                 passphrase: None,
                 expected_session_id: Some(stack.session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3427,6 +3459,8 @@ async fn t3_03_desktop_single_step_fork_detection() {
             resource_id: page.resource_id,
             device_id: Some(alice.device_id),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -3509,6 +3543,8 @@ async fn t3_04_desktop_colluding_server_viewer_commitment_forgery_rejected() {
             resource_id: page.resource_id,
             device_id: Some(alice.device_id),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -3620,6 +3656,8 @@ async fn t3_06_desktop_offboarded_revoked_writer_read_continuity_and_pre_revoked
             resource_id: bob_doc.resource_id.clone(),
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -3631,6 +3669,8 @@ async fn t3_06_desktop_offboarded_revoked_writer_read_continuity_and_pre_revoked
             resource_id: bob_doc.resource_id.clone(),
             device_id: Some(charlie.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -3677,6 +3717,8 @@ async fn t3_06_desktop_offboarded_revoked_writer_read_continuity_and_pre_revoked
             resource_id: bob_doc.resource_id,
             device_id: Some(alice.device_id),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -3762,6 +3804,8 @@ async fn t3_07_desktop_promote_leaf_mid_flight_crash_and_step_e4_failure_zero_if
             resource_id: leaf_a.resource_id,
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -4234,6 +4278,8 @@ async fn t3_12_desktop_rust_serialized_ipc_error_dto_matches_s6_ui_fixtures() {
             resource_id: page.resource_id,
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap_err();
@@ -4378,6 +4424,8 @@ async fn t4_01_desktop_multi_user_collaborative_lifecycle_zero_if_match_monotoni
                 passphrase: None,
                 expected_session_id: Some(stack_o.session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4394,6 +4442,8 @@ async fn t4_01_desktop_multi_user_collaborative_lifecycle_zero_if_match_monotoni
                 passphrase: None,
                 expected_session_id: Some(stack_b.session_id),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4670,6 +4720,8 @@ async fn t4_04_desktop_zero_downtime_require_blob_commitments_rollout() {
             resource_id: doc1.resource_id,
             device_id: Some(alice.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -4680,6 +4732,8 @@ async fn t4_04_desktop_zero_downtime_require_blob_commitments_rollout() {
             resource_id: doc2.resource_id,
             device_id: Some(alice.device_id),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();

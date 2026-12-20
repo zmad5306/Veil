@@ -1069,6 +1069,8 @@ async fn workspace_switch_lock_logout_window_close_and_exit_purge_watchers_and_d
             resource_id: res_a.clone(),
             device_id: None,
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1110,6 +1112,8 @@ async fn workspace_switch_lock_logout_window_close_and_exit_purge_watchers_and_d
             resource_id: res_a.clone(),
             device_id: None,
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1821,6 +1825,8 @@ async fn open_document_session_completing_during_browse_workspace_switch_is_purg
                     resource_id: res_a,
                     device_id: None,
                     passphrase: Some(SecretText::new(passphrase)),
+                    read_only: false,
+                    skip_edit_lease: false,
                 })
                 .await
         })
@@ -1869,6 +1875,8 @@ async fn open_document_session_completing_during_browse_workspace_switch_is_purg
             resource_id: res_a.clone(),
             device_id: None,
             passphrase: Some(SecretText::new(passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -2427,6 +2435,8 @@ async fn logout_purges_sync_watcher_before_remote_http_completes() {
             resource_id: res_id,
             device_id: None,
             passphrase: Some(SecretText::new(passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -2556,6 +2566,8 @@ async fn open_document_session_completing_after_switch_workspace_none_is_rejecte
                     resource_id: res_a,
                     device_id: None,
                     passphrase: Some(SecretText::new(passphrase)),
+                    read_only: false,
+                    skip_edit_lease: false,
                 })
                 .await
         })
@@ -2706,6 +2718,8 @@ async fn open_document_session_completing_after_browse_workspace_b_is_rejected_a
                     resource_id: res_a,
                     device_id: None,
                     passphrase: Some(SecretText::new(passphrase)),
+                    read_only: false,
+                    skip_edit_lease: false,
                 })
                 .await
         })

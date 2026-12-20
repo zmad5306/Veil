@@ -1007,6 +1007,8 @@ async fn e2e_save_document_as_copy_all_editors_collisions_restricted_and_draft_p
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1023,6 +1025,8 @@ async fn e2e_save_document_as_copy_all_editors_collisions_restricted_and_draft_p
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1200,6 +1204,8 @@ async fn e2e_save_document_as_copy_all_editors_collisions_restricted_and_draft_p
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1241,6 +1247,8 @@ async fn e2e_save_document_as_copy_all_editors_collisions_restricted_and_draft_p
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1275,6 +1283,8 @@ async fn e2e_save_document_as_copy_all_editors_collisions_restricted_and_draft_p
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1319,6 +1329,8 @@ async fn e2e_save_document_as_copy_all_editors_collisions_restricted_and_draft_p
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1405,6 +1417,8 @@ async fn e2e_save_document_as_copy_all_editors_collisions_restricted_and_draft_p
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1438,6 +1452,8 @@ async fn e2e_save_document_as_copy_all_editors_collisions_restricted_and_draft_p
             resource_id: restricted_copy.resource_id.clone(),
             device_id: Some(bob.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await;
     assert!(bob_denied.is_err());
@@ -1532,6 +1548,8 @@ async fn e2e_reload_document_session_all_editors_same_key_rotation_and_lok_corru
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1548,6 +1566,8 @@ async fn e2e_reload_document_session_all_editors_same_key_rotation_and_lok_corru
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1726,6 +1746,8 @@ async fn e2e_reload_document_session_all_editors_same_key_rotation_and_lok_corru
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1742,6 +1764,8 @@ async fn e2e_reload_document_session_all_editors_same_key_rotation_and_lok_corru
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1845,6 +1869,8 @@ async fn e2e_reload_document_session_all_editors_same_key_rotation_and_lok_corru
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -1863,6 +1889,8 @@ async fn e2e_reload_document_session_all_editors_same_key_rotation_and_lok_corru
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2007,6 +2035,8 @@ async fn e2e_reload_document_session_all_editors_same_key_rotation_and_lok_corru
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2116,6 +2146,8 @@ async fn e2e_reload_document_session_all_editors_same_key_rotation_and_lok_corru
                 passphrase: None,
                 expected_session_id: Some(z_sid),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2229,6 +2261,8 @@ async fn e2e_force_overwrite_branch_b_all_editors_and_third_writer_race() {
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2245,6 +2279,8 @@ async fn e2e_force_overwrite_branch_b_all_editors_and_third_writer_race() {
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2348,6 +2384,8 @@ async fn e2e_force_overwrite_branch_b_all_editors_and_third_writer_race() {
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2389,6 +2427,8 @@ async fn e2e_force_overwrite_branch_b_all_editors_and_third_writer_race() {
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2405,6 +2445,8 @@ async fn e2e_force_overwrite_branch_b_all_editors_and_third_writer_race() {
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2493,6 +2535,8 @@ async fn e2e_force_overwrite_branch_b_all_editors_and_third_writer_race() {
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2511,6 +2555,8 @@ async fn e2e_force_overwrite_branch_b_all_editors_and_third_writer_race() {
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2608,6 +2654,8 @@ async fn e2e_force_overwrite_branch_b_all_editors_and_third_writer_race() {
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2728,6 +2776,8 @@ async fn e2e_force_overwrite_branch_b_all_editors_and_third_writer_race() {
                 passphrase: None,
                 expected_session_id: Some(alice_race_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2780,6 +2830,8 @@ async fn e2e_force_overwrite_branch_b_all_editors_and_third_writer_race() {
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2863,6 +2915,8 @@ async fn e2e_force_overwrite_branch_a_remote_key_rotation_and_wk_version_advance
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -2879,6 +2933,8 @@ async fn e2e_force_overwrite_branch_a_remote_key_rotation_and_wk_version_advance
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3045,6 +3101,8 @@ async fn e2e_force_overwrite_branch_a_remote_key_rotation_and_wk_version_advance
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3141,6 +3199,8 @@ async fn e2e_security_negative_cases_and_wkek_epoch_stale_fail_closed_rollback()
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3320,6 +3380,8 @@ async fn e2e_security_negative_cases_and_wkek_epoch_stale_fail_closed_rollback()
             resource_id: res_id.clone(),
             device_id: Some(viewer.device_id.clone()),
             passphrase: None,
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -3396,6 +3458,8 @@ async fn e2e_security_negative_cases_and_wkek_epoch_stale_fail_closed_rollback()
                 passphrase: Some(SecretText::new(alice.passphrase.clone())),
                 expected_session_id: Some(locked_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3492,6 +3556,8 @@ async fn e2e_security_negative_cases_and_wkek_epoch_stale_fail_closed_rollback()
                 passphrase: None,
                 expected_session_id: Some(dp_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3732,6 +3798,8 @@ async fn e2e_security_negative_cases_and_wkek_epoch_stale_fail_closed_rollback()
                 passphrase: None,
                 expected_session_id: Some(rb_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3857,6 +3925,8 @@ async fn e2e_reload_watermarked_document_updates_claim_and_label_for_basic_and_l
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3875,6 +3945,8 @@ async fn e2e_reload_watermarked_document_updates_claim_and_label_for_basic_and_l
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3906,6 +3978,8 @@ async fn e2e_reload_watermarked_document_updates_claim_and_label_for_basic_and_l
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -3956,6 +4030,8 @@ async fn e2e_reload_watermarked_document_updates_claim_and_label_for_basic_and_l
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_sessions: false,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4229,6 +4305,8 @@ async fn e2e_reload_watermarked_document_updates_claim_and_label_for_basic_and_l
                 passphrase: None,
                 expected_session_id: Some(esc_sid),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4426,6 +4504,8 @@ async fn e2e_server_403_dpop_totp_account_codes_preserved_verbatim_across_all_th
                 passphrase: None,
                 expected_session_id: Some(proxy_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4662,6 +4742,8 @@ async fn e2e_restricted_share_only_collaborator_force_overwrite_and_remote_renam
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4678,6 +4760,8 @@ async fn e2e_restricted_share_only_collaborator_force_overwrite_and_remote_renam
                 passphrase: None,
                 expected_session_id: Some(carol_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -4891,6 +4975,8 @@ async fn e2e_restricted_share_only_collaborator_force_overwrite_and_remote_renam
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -5052,6 +5138,8 @@ async fn e2e_round1_branch_a_wiki_and_mock_lok_plus_wiki_landing_page_copies() {
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -5068,6 +5156,8 @@ async fn e2e_round1_branch_a_wiki_and_mock_lok_plus_wiki_landing_page_copies() {
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -5204,6 +5294,8 @@ async fn e2e_round1_branch_a_wiki_and_mock_lok_plus_wiki_landing_page_copies() {
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -5222,6 +5314,8 @@ async fn e2e_round1_branch_a_wiki_and_mock_lok_plus_wiki_landing_page_copies() {
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -5384,6 +5478,8 @@ async fn e2e_round1_branch_a_wiki_and_mock_lok_plus_wiki_landing_page_copies() {
                     passphrase: None,
                     expected_session_id: Some(alice_sid),
                     close_previous_editor_sessions: true,
+                    read_only: false,
+                    skip_edit_lease: false,
                 },
             )
             .await
@@ -5425,6 +5521,8 @@ async fn e2e_round1_branch_a_wiki_and_mock_lok_plus_wiki_landing_page_copies() {
                     passphrase: None,
                     expected_session_id: Some(alice_sid),
                     close_previous_editor_sessions: true,
+                    read_only: false,
+                    skip_edit_lease: false,
                 },
             )
             .await
@@ -5517,6 +5615,8 @@ async fn e2e_round1_manifest_deletion_revocation_format_transition_watermark_esc
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -5740,6 +5840,8 @@ async fn e2e_round1_manifest_deletion_revocation_format_transition_watermark_esc
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -5841,6 +5943,8 @@ async fn e2e_round1_manifest_deletion_revocation_format_transition_watermark_esc
                 passphrase: None,
                 expected_session_id: Some(bob_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -5928,6 +6032,8 @@ async fn e2e_round1_manifest_deletion_revocation_format_transition_watermark_esc
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await
@@ -5997,6 +6103,8 @@ async fn e2e_round1_manifest_deletion_revocation_format_transition_watermark_esc
                 passphrase: None,
                 expected_session_id: Some(alice_sid),
                 close_previous_editor_sessions: true,
+                read_only: false,
+                skip_edit_lease: false,
             },
         )
         .await

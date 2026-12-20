@@ -63,6 +63,13 @@ pub const DEFAULT_AUTH_RATE_LIMIT_MAX_REQUESTS: u32 = 30;
 /// Default per-source authentication rate-limit window duration in seconds.
 pub const DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECS: i64 = 60;
 
+/// Default per-(user, device) rate-limit ceiling for document edit-lease endpoints per window.
+/// Generous enough for ~45s heartbeats across multiple tabs plus Workspace Hub presence polling.
+pub const DEFAULT_EDIT_LEASE_RATE_LIMIT_MAX_REQUESTS: u32 = 120;
+
+/// Default per-(user, device) edit-lease rate-limit window duration in seconds.
+pub const DEFAULT_EDIT_LEASE_RATE_LIMIT_WINDOW_SECS: i64 = 60;
+
 /// Maximum permitted duration in seconds (365 days) for configured TTL and
 /// rate-limit window environment variables so `chrono::TimeDelta` and
 /// `DateTime<Utc>` arithmetic cannot overflow or panic at runtime.
@@ -385,6 +392,10 @@ pub struct ServerConfig {
     pub auth_rate_limit_max_requests: u32,
     /// Per-source authentication rate-limit window in seconds (`VEIL_AUTH_RATE_LIMIT_WINDOW_SECS`).
     pub auth_rate_limit_window_secs: i64,
+    /// Per-(user, device) edit-lease rate limit per window (`VEIL_EDIT_LEASE_RATE_LIMIT_MAX_REQUESTS`).
+    pub edit_lease_rate_limit_max_requests: u32,
+    /// Per-(user, device) edit-lease rate-limit window in seconds (`VEIL_EDIT_LEASE_RATE_LIMIT_WINDOW_SECS`).
+    pub edit_lease_rate_limit_window_secs: i64,
     /// Pending TOTP enrollment confirmation TTL in seconds (`VEIL_TOTP_PENDING_ENROLLMENT_TTL_SECS`).
     pub totp_pending_enrollment_ttl_secs: i64,
     /// Maximum active (unrevoked, unexpired) sessions per user (`VEIL_MAX_ACTIVE_SESSIONS_PER_USER`).
@@ -596,6 +607,16 @@ impl ServerConfig {
             lookup("VEIL_AUTH_RATE_LIMIT_WINDOW_SECS").as_deref(),
             DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECS,
         )?;
+        let edit_lease_rate_limit_max_requests = parse_positive_u32(
+            "VEIL_EDIT_LEASE_RATE_LIMIT_MAX_REQUESTS",
+            lookup("VEIL_EDIT_LEASE_RATE_LIMIT_MAX_REQUESTS").as_deref(),
+            DEFAULT_EDIT_LEASE_RATE_LIMIT_MAX_REQUESTS,
+        )?;
+        let edit_lease_rate_limit_window_secs = parse_positive_i64(
+            "VEIL_EDIT_LEASE_RATE_LIMIT_WINDOW_SECS",
+            lookup("VEIL_EDIT_LEASE_RATE_LIMIT_WINDOW_SECS").as_deref(),
+            DEFAULT_EDIT_LEASE_RATE_LIMIT_WINDOW_SECS,
+        )?;
         let totp_pending_enrollment_ttl_secs = parse_positive_i64(
             "VEIL_TOTP_PENDING_ENROLLMENT_TTL_SECS",
             lookup("VEIL_TOTP_PENDING_ENROLLMENT_TTL_SECS").as_deref(),
@@ -746,6 +767,8 @@ impl ServerConfig {
             argon2_queue_wait_ms,
             auth_rate_limit_max_requests,
             auth_rate_limit_window_secs,
+            edit_lease_rate_limit_max_requests,
+            edit_lease_rate_limit_window_secs,
             totp_pending_enrollment_ttl_secs,
             max_active_sessions_per_user,
             max_retained_sessions_per_user,
@@ -1342,6 +1365,14 @@ impl fmt::Debug for ServerConfig {
                 &self.auth_rate_limit_window_secs,
             )
             .field(
+                "edit_lease_rate_limit_max_requests",
+                &self.edit_lease_rate_limit_max_requests,
+            )
+            .field(
+                "edit_lease_rate_limit_window_secs",
+                &self.edit_lease_rate_limit_window_secs,
+            )
+            .field(
                 "totp_pending_enrollment_ttl_secs",
                 &self.totp_pending_enrollment_ttl_secs,
             )
@@ -1478,6 +1509,14 @@ mod tests {
             DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECS
         );
         assert_eq!(
+            cfg.edit_lease_rate_limit_max_requests,
+            DEFAULT_EDIT_LEASE_RATE_LIMIT_MAX_REQUESTS
+        );
+        assert_eq!(
+            cfg.edit_lease_rate_limit_window_secs,
+            DEFAULT_EDIT_LEASE_RATE_LIMIT_WINDOW_SECS
+        );
+        assert_eq!(
             cfg.totp_pending_enrollment_ttl_secs,
             DEFAULT_TOTP_PENDING_ENROLLMENT_TTL_SECS
         );
@@ -1511,6 +1550,8 @@ mod tests {
             "VEIL_ARGON2_MAX_CONCURRENCY",
             "VEIL_AUTH_RATE_LIMIT_MAX_REQUESTS",
             "VEIL_AUTH_RATE_LIMIT_WINDOW_SECS",
+            "VEIL_EDIT_LEASE_RATE_LIMIT_MAX_REQUESTS",
+            "VEIL_EDIT_LEASE_RATE_LIMIT_WINDOW_SECS",
             "VEIL_TOTP_PENDING_ENROLLMENT_TTL_SECS",
             "VEIL_MAX_ACTIVE_SESSIONS_PER_USER",
             "VEIL_MAX_RETAINED_SESSIONS_PER_USER",

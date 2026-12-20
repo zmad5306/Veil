@@ -811,6 +811,8 @@ async fn view_only_binary_ipc_delivers_exact_raw_bytes_for_pdf_png_jpeg_webp_wit
                 resource_id: (*resource_id).to_owned(),
                 device_id: Some(alice_device.to_owned()),
                 passphrase: Some(SecretText::new(alice_passphrase)),
+                read_only: false,
+                skip_edit_lease: false,
             })
             .await
             .unwrap();
@@ -1041,6 +1043,8 @@ async fn view_only_rejects_unsupported_formats_and_spoofed_magic_bytes() {
                 resource_id,
                 device_id: Some(alice_device.to_owned()),
                 passphrase: Some(SecretText::new(alice_passphrase)),
+                read_only: false,
+                skip_edit_lease: false,
             })
             .await
             .unwrap();
@@ -1172,6 +1176,8 @@ async fn view_only_enforces_session_continuity_expiry_and_purge_registry_hooks()
             resource_id: pdf_res.clone(),
             device_id: Some(alice_device.to_owned()),
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1217,6 +1223,8 @@ async fn view_only_enforces_session_continuity_expiry_and_purge_registry_hooks()
             resource_id: pdf_res.clone(),
             device_id: Some(alice_device.to_owned()),
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1250,6 +1258,8 @@ async fn view_only_enforces_session_continuity_expiry_and_purge_registry_hooks()
             resource_id: pdf_res.clone(),
             device_id: Some(alice_device.to_owned()),
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1278,6 +1288,8 @@ async fn view_only_enforces_session_continuity_expiry_and_purge_registry_hooks()
             resource_id: pdf_res.clone(),
             device_id: Some(alice_device.to_owned()),
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1306,6 +1318,8 @@ async fn view_only_enforces_session_continuity_expiry_and_purge_registry_hooks()
             resource_id: pdf_res,
             device_id: Some(alice_device.to_owned()),
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1403,6 +1417,8 @@ async fn view_only_rejects_oversized_payload_and_keeps_viewer_state_clean_under_
             resource_id: pdf_res.clone(),
             device_id: Some(alice_device.to_owned()),
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1604,6 +1620,8 @@ async fn mandatory_watermark_enforced_in_fetch_view_only_payload_and_fail_closed
             resource_id: pdf_a,
             device_id: Some(alice_device.to_owned()),
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1615,6 +1633,8 @@ async fn mandatory_watermark_enforced_in_fetch_view_only_payload_and_fail_closed
             resource_id: pdf_b,
             device_id: Some(alice_device.to_owned()),
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1861,6 +1881,8 @@ async fn viewer_state_clears_per_document_on_direct_close_and_workspace_switch()
             resource_id: pdf1.clone(),
             device_id: Some(alice_device.to_owned()),
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1870,6 +1892,8 @@ async fn viewer_state_clears_per_document_on_direct_close_and_workspace_switch()
             resource_id: pdf2,
             device_id: Some(alice_device.to_owned()),
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();
@@ -1911,6 +1935,8 @@ async fn viewer_state_clears_per_document_on_direct_close_and_workspace_switch()
             resource_id: pdf1,
             device_id: Some(alice_device.to_owned()),
             passphrase: Some(SecretText::new(alice_passphrase)),
+            read_only: false,
+            skip_edit_lease: false,
         })
         .await
         .unwrap();

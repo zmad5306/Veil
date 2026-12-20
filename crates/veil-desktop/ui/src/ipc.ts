@@ -105,6 +105,58 @@ export interface DesktopSecurityPostureDto {
   details: string;
 }
 
+export interface DocumentEditLeaseDto {
+  acquired: boolean;
+  workspace_id: string;
+  resource_id: string;
+  holder_user_id: string;
+  is_self: boolean;
+  acquired_at: string;
+  expires_at: string;
+}
+
+export interface WorkspaceEditLeaseEntryDto {
+  resource_id: string;
+  holder_user_id: string;
+  is_self: boolean;
+  acquired_at: string;
+  expires_at: string;
+}
+
+export interface WorkspaceEditLeasesDto {
+  workspace_id: string;
+  leases: WorkspaceEditLeaseEntryDto[];
+  truncated: boolean;
+}
+
+export interface AcquireDocumentEditLeaseRequest {
+  workspace_id: string;
+  resource_id: string;
+  ttl_secs?: number;
+  expected_session_id?: string;
+}
+
+export interface ReleaseDocumentEditLeaseRequest {
+  workspace_id: string;
+  resource_id: string;
+  force?: boolean;
+  expected_session_id?: string;
+}
+
+export interface ReleaseDocumentEditLeaseResponseDto {
+  released: boolean;
+  forced: boolean;
+  workspace_id: string;
+  resource_id: string;
+  previous_holder_user_id?: string;
+}
+
+export interface ListWorkspaceEditLeasesRequest {
+  workspace_id: string;
+  limit?: number;
+  expected_session_id?: string;
+}
+
 export interface OpenDocumentSessionDto {
   document_session_id: string;
   workspace_id: string;
@@ -129,6 +181,7 @@ export interface OpenDocumentSessionDto {
   claim_expires_at: string;
   key_wrapping_mode?: string;
   wk_version?: number;
+  edit_lease?: DocumentEditLeaseDto;
 }
 
 export interface SessionStateDto {
@@ -218,6 +271,8 @@ export interface OpenDocumentSessionRequest {
   resource_id: string;
   device_id?: string;
   passphrase?: string;
+  read_only?: boolean;
+  skip_edit_lease?: boolean;
 }
 
 export interface CloseDocumentSessionRequest {
@@ -936,6 +991,33 @@ export function forceOverwriteDocumentSession(
       request,
     },
   );
+}
+
+export function acquireDocumentEditLease(
+  request: AcquireDocumentEditLeaseRequest,
+): Promise<DocumentEditLeaseDto> {
+  return invoke<DocumentEditLeaseDto>("acquire_document_edit_lease", {
+    request,
+  });
+}
+
+export function releaseDocumentEditLease(
+  request: ReleaseDocumentEditLeaseRequest,
+): Promise<ReleaseDocumentEditLeaseResponseDto> {
+  return invoke<ReleaseDocumentEditLeaseResponseDto>(
+    "release_document_edit_lease",
+    {
+      request,
+    },
+  );
+}
+
+export function listWorkspaceEditLeases(
+  request: ListWorkspaceEditLeasesRequest,
+): Promise<WorkspaceEditLeasesDto> {
+  return invoke<WorkspaceEditLeasesDto>("list_workspace_edit_leases", {
+    request,
+  });
 }
 
 export function setWindowFullscreen(
