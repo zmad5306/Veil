@@ -332,6 +332,7 @@
 /* List View Table */
 .hub-file-table {
   width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: 0.86rem;
 }
@@ -347,8 +348,20 @@
   border-bottom: 1px solid var(--border);
 }
 
+.hub-col-modified {
+  width: 152px;
+}
+
+.hub-col-size {
+  width: 78px;
+}
+
+.hub-col-access {
+  width: 92px;
+}
+
 .hub-col-actions {
-  width: 120px;
+  width: 112px;
 }
 
 .hub-file-row {
@@ -370,6 +383,10 @@
   vertical-align: middle;
 }
 
+.hub-cell-name {
+  overflow: hidden;
+}
+
 .hub-name-wrap {
   display: flex;
   align-items: center;
@@ -381,6 +398,7 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
+  overflow: hidden;
 }
 
 .hub-item-name-btn {
@@ -414,6 +432,8 @@
   color: var(--muted);
   font-size: 0.82rem;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .hub-access-pill {
@@ -464,8 +484,7 @@
 }
 
 .hub-lease-pill {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
   padding: 1px 7px;
   border-radius: var(--radius-pill);
   font-size: 0.7rem;
@@ -473,10 +492,11 @@
   background: var(--purple-soft);
   border: 1px solid var(--purple-border);
   color: var(--purple-text);
-  max-width: 220px;
+  max-width: 200px;
+  flex-shrink: 1;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .hub-grid-card-lease {
@@ -605,6 +625,8 @@
 
 /* Collapsible Right-Hand Details Inspector Drawer */
 .hub-details-host {
+  position: relative;
+  z-index: 2;
   flex: 0 0 var(--drawer-width);
   width: var(--drawer-width);
   border-left: 1px solid var(--border);
