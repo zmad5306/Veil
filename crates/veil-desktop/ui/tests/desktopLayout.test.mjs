@@ -80,3 +80,76 @@ test("tauri.conf.json main window title matches Veil branding", () => {
   );
   assert.equal(tauriConf.app.windows[0].title, "Veil");
 });
+
+test("watermarkOverlay.css and markdownWiki.css prevent programmatic scroll-container shift on the watermark host during live Wiki editing", () => {
+  const watermarkCss = fs.readFileSync(
+    path.join(UI_SRC_DIR, "watermarkOverlay.css"),
+    "utf8",
+  );
+  const wikiCss = fs.readFileSync(
+    path.join(UI_SRC_DIR, "markdownWiki.css"),
+    "utf8",
+  );
+
+  // `overflow: clip` prevents browsers from programmatically scrolling the
+  // watermark host when a child textarea receives focus, avoiding false-positive
+  // watermark geometry tamper lockouts.
+  assert.match(
+    watermarkCss,
+    /\.veil-watermark-host\s*\{[^}]*overflow:\s*clip\s*;/,
+    ".veil-watermark-host must declare overflow: clip so focusing descendants cannot shift scrollTop",
+  );
+  assert.match(
+    wikiCss,
+    /\.wiki-surface-frame\s*\{[^}]*overflow:\s*clip\s*;/,
+    ".wiki-surface-frame must declare overflow: clip",
+  );
+  assert.match(
+    wikiCss,
+    /\.wiki-surface-content\s*\{[^}]*min-height:\s*0\s*;[^}]*overflow:\s*hidden\s*;/,
+    ".wiki-surface-content must constrain flex height internally",
+  );
+  assert.match(
+    wikiCss,
+    /\.wiki-body-grid\s*\{[^}]*min-height:\s*0\s*;[^}]*overflow:\s*hidden\s*;/,
+    ".wiki-body-grid must constrain flex height internally",
+  );
+  assert.match(
+    wikiCss,
+    /\.wiki-editor-textarea\s*\{[^}]*overflow-y:\s*auto\s*;/,
+    ".wiki-editor-textarea must own vertical scrolling inside the constrained wiki pane",
+  );
+});
+
+test("workspaceBrowser.css constrains .hub-file-table with table-layout: fixed so wide rows never overlap .hub-details-host", () => {
+  const css = fs.readFileSync(
+    path.join(UI_SRC_DIR, "workspaceBrowser.css"),
+    "utf8",
+  );
+
+  assert.match(
+    css,
+    /\.hub-file-table\s*\{[^}]*table-layout:\s*fixed\s*;/,
+    ".hub-file-table must use table-layout: fixed to keep columns inside .hub-files-pane",
+  );
+  assert.match(
+    css,
+    /\.hub-cell-name\s*\{[^}]*overflow:\s*hidden\s*;/,
+    ".hub-cell-name must clip overflow so long filenames and edit-lease pills cannot spill across columns",
+  );
+  assert.match(
+    css,
+    /\.hub-details-host\s*\{[^}]*z-index:\s*2\s*;/,
+    ".hub-details-host must establish a clean stacking context above .hub-files-pane",
+  );
+});
+
+test("styles.css styles both .hub-modal-header and .hub-modal-head with header padding and divider border", () => {
+  const css = fs.readFileSync(path.join(UI_SRC_DIR, "styles.css"), "utf8");
+
+  assert.match(
+    css,
+    /\.hub-modal-header\s*,\s*\.hub-modal-head\s*\{[^}]*padding:\s*16px\s+20px\s*;[^}]*border-bottom:\s*1px\s+solid\s+var\(--border\)\s*;/,
+    "styles.css must style .hub-modal-head alongside .hub-modal-header so Edit Lease, Conflict, Draft, and Tab modals have consistent header padding",
+  );
+});

@@ -917,7 +917,8 @@ body {
   overflow: hidden;
 }
 
-.hub-modal-header {
+.hub-modal-header,
+.hub-modal-head {
   display: flex;
   align-items: center;
   justify-content: space-between;

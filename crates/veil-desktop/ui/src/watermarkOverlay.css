@@ -10,6 +10,7 @@
 .veil-watermark-host {
   position: relative;
   overflow: hidden;
+  overflow: clip;
   isolation: isolate;
 }
 
