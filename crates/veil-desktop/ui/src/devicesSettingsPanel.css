@@ -123,8 +123,6 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 280px;
-  overflow-y: auto;
 }
 
 .devices-row {

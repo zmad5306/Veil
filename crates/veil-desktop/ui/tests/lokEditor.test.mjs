@@ -3320,4 +3320,89 @@ test("27. In-place tile invalidation avoids clearRect flash while zoom/purge cle
   }
 });
 
+test("28. LOK viewport resyncs canvas backing dimensions on ResizeObserver / window resize (prevents Split View horizontal squishing) and disconnects on purge", async () => {
+  const restore = installMockDomGlobals();
+  const prevRO = globalThis.ResizeObserver;
+  const observers = [];
+  class MockResizeObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.observed = [];
+      this.disconnected = false;
+      observers.push(this);
+    }
+    observe(el) {
+      this.observed.push(el);
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+    trigger() {
+      if (!this.disconnected) {
+        this.cb([]);
+      }
+    }
+  }
+  globalThis.ResizeObserver = MockResizeObserver;
+
+  let ctrl = null;
+  try {
+    const bus = createEventBusIpcMock({ docType: "text" });
+    ctrl = new LokEditorController({ ipc: bus.ipc });
+    const openResp = makeSampleOpenResponse("text", "docx", {
+      docId: "doc-split-resize",
+    });
+    const ok = await ctrl.openOpenedDocument(openResp, "sess-1");
+    assert.equal(ok, true);
+
+    const viewport = ctrl
+      .getWatermarkHostElement()
+      .querySelectorAll((n) => n.classList.contains("lok-canvas-viewport"))[0];
+    const tileCanvas = ctrl.getTileCanvas();
+    const overlayCanvas = ctrl
+      .getWatermarkHostElement()
+      .querySelectorAll((n) => n.className.includes("lok-overlay-canvas"))[0];
+
+    assert.equal(observers.length, 1, "openOpenedDocument must observe canvasViewportEl with ResizeObserver");
+    assert.equal(observers[0].observed[0], viewport);
+    const initialW = tileCanvas.width;
+    assert.ok(initialW > 600, `expected wide initial canvas width, got ${initialW}`);
+
+    // Simulate Split View toggling on: viewport narrows from wide pane to 540px CSS width.
+    const dpr = globalThis.window?.devicePixelRatio || 1;
+    const expectedNarrowBackingW = Math.round(540 * dpr);
+    viewport.clientWidth = 540;
+    viewport.clientHeight = 520;
+    observers[0].trigger();
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(
+      tileCanvas.width,
+      expectedNarrowBackingW,
+      "tileCanvas backing width must resync immediately when viewport narrows (Split View)",
+    );
+    assert.equal(
+      overlayCanvas.width,
+      expectedNarrowBackingW,
+      "overlayCanvas backing width must stay matched to tileCanvas width",
+    );
+
+    // Background-tab zero dimensions MUST be ignored so hidden tabs never clobber canvas size.
+    viewport.clientWidth = 0;
+    viewport.clientHeight = 0;
+    observers[0].trigger();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(tileCanvas.width, expectedNarrowBackingW, "hidden 0x0 viewport must be ignored");
+
+    // Purge/close must disconnect ResizeObserver deterministically.
+    ctrl.purgeLocalOnly("test_cleanup");
+    assert.equal(observers[0].disconnected, true, "purgeLocalOnly must disconnect ResizeObserver");
+  } finally {
+    ctrl?.purgeLocalOnly("test_cleanup");
+    globalThis.ResizeObserver = prevRO;
+    restore();
+  }
+});
+
+
 

@@ -153,3 +153,22 @@ test("styles.css styles both .hub-modal-header and .hub-modal-head with header p
     "styles.css must style .hub-modal-head alongside .hub-modal-header so Edit Lease, Conflict, Draft, and Tab modals have consistent header padding",
   );
 });
+
+test("devicesSettingsPanel.css delegates scrolling to .hub-modal-body without nested inner scrollbars on .devices-list", () => {
+  const css = fs.readFileSync(
+    path.join(UI_SRC_DIR, "devicesSettingsPanel.css"),
+    "utf8",
+  );
+  const blockMatch = css.match(/\.devices-list\s*\{([^}]*)\}/);
+  assert.ok(blockMatch, ".devices-list rule must exist in devicesSettingsPanel.css");
+  assert.doesNotMatch(
+    blockMatch[1],
+    /max-height\s*:/,
+    ".devices-list must not cap max-height inside .hub-modal-body (causes double scrollbars and clipped device cards when inline SAS pairing expands on Windows)",
+  );
+  assert.doesNotMatch(
+    blockMatch[1],
+    /overflow-y\s*:\s*auto/,
+    ".devices-list must not declare an inner overflow-y: auto scroll container",
+  );
+});

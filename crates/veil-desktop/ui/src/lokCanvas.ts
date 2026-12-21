@@ -275,6 +275,8 @@ export class LokEditorController {
   private windowDlpKeyCleanup: (() => void) | null = null;
   private printCleanup: (() => void) | null = null;
   private unloadCleanup: (() => void) | null = null;
+  private viewportResizeCleanup: (() => void) | null = null;
+  private viewportResizeRafId: number | null = null;
 
   constructor(options: LokEditorControllerOptions = {}) {
     this.opts = options;
@@ -3065,6 +3067,64 @@ export class LokEditorController {
       this.purgeLocalOnly("window_unload");
     };
 
+    const scheduleViewportResizeSync = (): void => {
+      if (!this.activeDocument || !this.activeMetadata) {
+        return;
+      }
+      if (
+        this.canvasViewportEl.clientWidth <= 0 ||
+        this.canvasViewportEl.clientHeight <= 0
+      ) {
+        return;
+      }
+      const runSync = (): void => {
+        this.viewportResizeRafId = null;
+        if (
+          !this.activeDocument ||
+          !this.activeMetadata ||
+          !this.isWatermarkGatePassing()
+        ) {
+          return;
+        }
+        if (
+          this.canvasViewportEl.clientWidth <= 0 ||
+          this.canvasViewportEl.clientHeight <= 0
+        ) {
+          return;
+        }
+        const { backingWidth, backingHeight } = this.getEffectiveCanvasMetrics();
+        if (
+          this.tileCanvasEl.width === backingWidth &&
+          this.tileCanvasEl.height === backingHeight
+        ) {
+          return;
+        }
+        this.updateScrollRanges();
+        void this.renderVisibleTiles();
+      };
+
+      if (typeof requestAnimationFrame === "function") {
+        if (this.viewportResizeRafId !== null) {
+          return;
+        }
+        this.viewportResizeRafId = requestAnimationFrame(runSync);
+      } else {
+        runSync();
+      }
+    };
+
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver === "function") {
+      resizeObserver = new ResizeObserver(() => {
+        scheduleViewportResizeSync();
+      });
+      try {
+        resizeObserver.observe(this.canvasViewportEl);
+      } catch {
+        resizeObserver = null;
+      }
+    }
+
     window.addEventListener("keydown", onWindowKeyDown, true);
     window.addEventListener("pagehide", onUnload);
     window.addEventListener("unload", onUnload);
@@ -3075,6 +3135,23 @@ export class LokEditorController {
     this.unloadCleanup = () => {
       window.removeEventListener("pagehide", onUnload);
       window.removeEventListener("unload", onUnload);
+    };
+    this.viewportResizeCleanup = () => {
+      if (resizeObserver) {
+        try {
+          resizeObserver.disconnect();
+        } catch {
+          // Ignore ResizeObserver teardown errors.
+        }
+        resizeObserver = null;
+      }
+      if (
+        this.viewportResizeRafId !== null &&
+        typeof cancelAnimationFrame === "function"
+      ) {
+        cancelAnimationFrame(this.viewportResizeRafId);
+      }
+      this.viewportResizeRafId = null;
     };
 
     if (this.opts.printDlpCoordinator) {
@@ -3163,6 +3240,10 @@ export class LokEditorController {
     if (this.unloadCleanup) {
       this.unloadCleanup();
       this.unloadCleanup = null;
+    }
+    if (this.viewportResizeCleanup) {
+      this.viewportResizeCleanup();
+      this.viewportResizeCleanup = null;
     }
   }
 
