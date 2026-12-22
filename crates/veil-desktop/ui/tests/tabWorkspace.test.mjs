@@ -2328,6 +2328,35 @@ test("[CLEANUP 3] EditorViewportController.renderCard renders strictly 1 red Clo
   }
 });
 
+test("View-Only DLP viewer tabs display 'View only' badge even when workspace owner/editor holds editable capability", () => {
+  const dom = installFakeDom();
+  try {
+    const mgr = new TabWorkspaceManager({
+      onStateChanged: () => {},
+      onCloseTabConfirmed: () => {},
+    });
+
+    const pdfDesc = makeTabDesc("doc-pdf-owner", "Zero_Knowledge_Brief.pdf", {
+      kind: "viewer",
+      accessMode: "editable",
+    });
+    const pdfRefs = mgr.createDocumentTabPane(pdfDesc, document.createElement("div"));
+    mgr.openOrFocusTab(pdfDesc, pdfRefs.paneEl);
+
+    assert.equal(pdfRefs.dirtyBadgeEl.textContent, "View only");
+    assert.equal(
+      pdfRefs.dirtyBadgeEl.getAttribute("data-tab-dirty-state"),
+      "view_only",
+    );
+    assert.ok(
+      pdfRefs.dirtyBadgeEl.className.includes("doc-badge-view-only"),
+      "viewer tabs must use doc-badge-view-only rather than Saved",
+    );
+  } finally {
+    dom.restore();
+  }
+});
+
 
 
 
