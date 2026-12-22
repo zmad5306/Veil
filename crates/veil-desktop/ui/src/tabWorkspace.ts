@@ -823,7 +823,7 @@ export class TabWorkspaceManager {
         refs.paneEl.removeAttribute("data-tab-read-only");
       }
     };
-    if (tab.accessMode === "view_only") {
+    if (tab.accessMode === "view_only" || tab.kind === "viewer") {
       if (tab.openedReadOnly || tab.kind !== "viewer") {
         refs.dirtyBadgeEl.textContent = "Read-Only";
         refs.dirtyBadgeEl.className = "doc-tab-badge doc-badge-read-only";

@@ -172,3 +172,39 @@ test("devicesSettingsPanel.css delegates scrolling to .hub-modal-body without ne
     ".devices-list must not declare an inner overflow-y: auto scroll container",
   );
 });
+
+test("shareModal.css pads .share-modal-footer with a top divider because footer sits directly under .hub-modal", () => {
+  const css = fs.readFileSync(path.join(UI_SRC_DIR, "shareModal.css"), "utf8");
+  const blockMatch = css.match(/\.share-modal-footer\s*\{([^}]*)\}/);
+  assert.ok(blockMatch, ".share-modal-footer rule must exist in shareModal.css");
+  assert.match(
+    blockMatch[1],
+    /padding:\s*12px\s+20px\s+16px\s*;/,
+    ".share-modal-footer must declare explicit padding so the Close button does not sit flush against the modal edge",
+  );
+  assert.match(
+    blockMatch[1],
+    /border-top:\s*1px\s+solid\s+var\(--border\)\s*;/,
+    ".share-modal-footer must include a subtle divider border above the footer actions",
+  );
+});
+
+test("tabWorkspace.css keeps Split View pane headers responsive so filenames and status badges never clip behind search", () => {
+  const css = fs.readFileSync(path.join(UI_SRC_DIR, "tabWorkspace.css"), "utf8");
+
+  assert.match(
+    css,
+    /\.doc-tab-header-left\s*\{[^}]*overflow:\s*hidden\s*;/,
+    ".doc-tab-header-left must clip overflow so title text truncates cleanly",
+  );
+  assert.match(
+    css,
+    /\.doc-split-container\.doc-split-active\s+\.doc-tab-header-left\s*\{[^}]*flex:\s*1\s+1\s+140px\s*;/,
+    "Split View pane headers must reserve flex-basis space for the document title and status badge",
+  );
+  assert.match(
+    css,
+    /\.doc-split-container\.doc-split-active\s+\.doc-tab-header-center\s*\{[^}]*flex:\s*0\s+1\s+130px\s*;/,
+    "Split View pane headers must compact the in-document search bar so the Saved/View-only badge is never clipped",
+  );
+});

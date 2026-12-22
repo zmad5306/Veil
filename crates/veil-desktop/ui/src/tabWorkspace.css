@@ -391,6 +391,7 @@
 
 .doc-tab-header-left {
   flex: 1 1 0;
+  overflow: hidden;
 }
 
 .doc-tab-header-center {
@@ -399,6 +400,21 @@
 
 .doc-tab-header-right {
   flex: 0 0 auto;
+}
+
+/* Split View narrow-pane header sizing so filename + status badge never clip behind search */
+.doc-split-container.doc-split-active .doc-tab-header {
+  gap: 8px;
+  padding: 0 10px;
+}
+
+.doc-split-container.doc-split-active .doc-tab-header-left {
+  flex: 1 1 140px;
+}
+
+.doc-split-container.doc-split-active .doc-tab-header-center {
+  flex: 0 1 130px;
+  min-width: 84px;
 }
 
 .doc-tab-title {
