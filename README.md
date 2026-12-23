@@ -140,6 +140,8 @@ Veil stores **only** opaque workspace directories (`ws_<uuid>`) and AEAD-encrypt
 
 See the [Linux Feature Showcase](docs/linux-showcase.md), [macOS Feature Showcase](docs/macos-showcase.md), and [Windows Feature Showcase](docs/windows-showcase.md) for visual walkthroughs of Veil running locally on Linux, macOS, and Windows (step-by-step Sign-In Wizard, mandatory & Just-in-Time TOTP MFA, Post-Quantum Hybrid KEM, redesigned Workspace Hub with ambient Security & Settings, single-window tabbed multi-document workspace & Split View, sandboxed LibreOfficeKit editing with DEK rotation, Collectives Markdown Wiki, view-only DLP canvas rendering, dynamic watermarks, calm Lock Screen memory purge, and native OS isolation).
 
+For a deep dive into how Veil structures, issues, manages, and revokes cryptographic keys across clients, `veil-server`, and blind storage, see the [Cryptographic Key Architecture Guide](docs/security/key-architecture.md) and the offline [Interactive Key Architecture Explorer](docs/security/key-architecture.html).
+
 ## Safety & Lint Policy
 
 - Workspace `[workspace.lints]` denies `unsafe_code`, `unsafe_op_in_unsafe_fn`, `clippy::undocumented_unsafe_blocks`, `clippy::multiple_unsafe_ops_per_block`, `clippy::unwrap_used`, `clippy::expect_used`, `clippy::panic`, and `clippy::dbg_macro` in production code (tests allow ergonomic assertions via `clippy.toml`).

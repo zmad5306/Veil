@@ -1,0 +1,978 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Veil — Zero-Knowledge &amp; ADR-005 Key Architecture Explorer</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --background: #f8fafc;
+      --card: #ffffff;
+      --border: #e2e8f0;
+      --card-border: #e2e8f0;
+      --foreground: #0f172a;
+      --muted-foreground: #475569;
+      --primary: #1d4ed8;
+      --primary-foreground: #ffffff;
+      --success: #15803d;
+      --warning: #b45309;
+      --error: #b91c1c;
+      --chart-1: #0284c7;
+      --chart-2: #7c3aed;
+      --chart-3: #0f766e;
+      --chart-5: #64748b;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --background: #0b1120;
+        --card: #111827;
+        --border: #1f2937;
+        --card-border: #273244;
+        --foreground: #f1f5f9;
+        --muted-foreground: #94a3b8;
+        --primary: #3b82f6;
+        --primary-foreground: #ffffff;
+        --success: #4ade80;
+        --warning: #fbbf24;
+        --error: #f87171;
+        --chart-1: #38bdf8;
+        --chart-2: #a78bfa;
+        --chart-3: #2dd4bf;
+        --chart-5: #94a3b8;
+      }
+    }
+
+    :root[data-theme="dark"] {
+      --background: #0b1120;
+      --card: #111827;
+      --border: #1f2937;
+      --card-border: #273244;
+      --foreground: #f1f5f9;
+      --muted-foreground: #94a3b8;
+      --primary: #3b82f6;
+      --primary-foreground: #ffffff;
+      --success: #4ade80;
+      --warning: #fbbf24;
+      --error: #f87171;
+      --chart-1: #38bdf8;
+      --chart-2: #a78bfa;
+      --chart-3: #2dd4bf;
+      --chart-5: #94a3b8;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+      background: var(--background);
+      color: var(--foreground);
+      line-height: 1.5;
+      font-size: 14px;
+      -webkit-font-smoothing: antialiased;
+    }
+    code, .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+    .page {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 24px 20px 40px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+    }
+    .subcard {
+      background: var(--background);
+      border: 1px solid var(--card-border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .header-top {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+    }
+    .eyebrow {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--muted-foreground);
+    }
+    h1 {
+      margin: 4px 0 6px;
+      font-size: 22px;
+      line-height: 1.25;
+    }
+    h2 {
+      margin: 0 0 4px;
+      font-size: 16px;
+    }
+    h3 {
+      margin: 0;
+      font-size: 14px;
+    }
+    p { margin: 0; }
+    .muted { color: var(--muted-foreground); }
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .badge {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--card-border);
+      background: var(--background);
+      white-space: nowrap;
+    }
+    .tabs {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      white-space: nowrap;
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid var(--card-border);
+    }
+    .btn {
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 500;
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--card-border);
+      background: var(--background);
+      color: var(--foreground);
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--primary); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn[aria-selected="true"],
+    .btn[aria-pressed="true"],
+    .btn-primary {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .btn-sm { font-size: 12px; padding: 6px 12px; }
+    .hidden { display: none !important; }
+    .split-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+    .two-col {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .four-col {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .five-col {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 1024px) {
+      .split-grid, .two-col { grid-template-columns: 1fr; }
+      .four-col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .five-col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 640px) {
+      .four-col, .five-col { grid-template-columns: 1fr; }
+    }
+    .bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--card-border);
+      margin-bottom: 14px;
+    }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--muted-foreground);
+    }
+    .legend-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+      display: inline-block;
+      margin-right: 5px;
+      vertical-align: middle;
+    }
+    .svg-wrap { width: 100%; overflow-x: auto; }
+    svg#hierarchy-svg { width: 100%; min-width: 720px; height: auto; user-select: none; }
+    .key-node { cursor: pointer; }
+    .key-node:hover { filter: brightness(1.06); }
+    .key-node.active-node rect.node-box { stroke-width: 2.6; }
+    .stack { display: flex; flex-direction: column; gap: 12px; }
+    .dl-label {
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted-foreground);
+      margin-bottom: 4px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--card-border);
+      vertical-align: top;
+    }
+    th {
+      font-size: 12px;
+      color: var(--muted-foreground);
+      font-weight: 600;
+    }
+    .step-card {
+      text-align: left;
+      cursor: pointer;
+      background: var(--background);
+      color: var(--foreground);
+      border: 1px solid var(--card-border);
+      border-radius: 8px;
+      padding: 12px;
+      transition: border-color 0.14s ease, box-shadow 0.14s ease;
+    }
+    .step-card[data-active="true"] {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 1px var(--primary);
+    }
+    .stepper-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: var(--background);
+      border: 1px solid var(--card-border);
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+
+    <!-- Header -->
+    <header class="card">
+      <div class="header-top">
+        <div style="max-width: 760px;">
+          <div class="eyebrow">Veil Security Architecture &middot; ADR-003 (PQ Hybrid) + ADR-005 (Active Adversary)</div>
+          <h1>Cryptographic Key Structure, Issuance, Management &amp; Revocation</h1>
+          <p class="muted">
+            Interactive deep dive into every key in Veil: where it is generated, how it wraps other keys, what protects it at rest and in RAM, what the server can and cannot see, and what happens the instant a device or collaborator is revoked.
+          </p>
+        </div>
+        <div class="badges">
+          <span class="badge mono">X25519 + ML-KEM-768</span>
+          <span class="badge mono">Ed25519 DPoP &amp; Rosters</span>
+          <span class="badge mono">AES-256-GCM / ChaCha20</span>
+          <button id="theme-toggle" class="btn btn-sm" type="button" title="Toggle light or dark theme">Toggle Theme</button>
+        </div>
+      </div>
+
+      <nav class="tabs" role="tablist">
+        <button class="btn" role="tab" aria-selected="true" data-tab="structure">1. Key Hierarchy &amp; Wrapping</button>
+        <button class="btn" role="tab" aria-selected="false" data-tab="issuance">2. Key Issuance &amp; Pairing</button>
+        <button class="btn" role="tab" aria-selected="false" data-tab="management">3. Management &amp; Trust Boundaries</button>
+        <button class="btn" role="tab" aria-selected="false" data-tab="revocation">4. Revocation &amp; Stale-WKEK Cascade</button>
+      </nav>
+    </header>
+
+    <!-- TAB 1: KEY HIERARCHY -->
+    <section id="panel-structure" class="split-grid">
+      <div class="card">
+        <div class="bar">
+          <div>
+            <h2>Interactive Key &amp; Trust Hierarchy</h2>
+            <p class="muted" style="font-size: 12px;">Click any box to inspect exact algorithm, storage location, protection gate, and threat model.</p>
+          </div>
+          <div class="legend">
+            <span><span class="legend-dot" style="background: var(--chart-1);"></span>Human Gate / KDF</span>
+            <span><span class="legend-dot" style="background: var(--chart-2);"></span>Identity / Signing</span>
+            <span><span class="legend-dot" style="background: var(--chart-3);"></span>Encryption Keys</span>
+            <span><span class="legend-dot" style="background: var(--chart-5);"></span>Server-Only (Zero Decryption)</span>
+          </div>
+        </div>
+
+        <div class="svg-wrap">
+          <svg id="hierarchy-svg" viewBox="0 0 880 650" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="arrow-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground)" />
+              </marker>
+              <marker id="arrow-sign" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--chart-2)" />
+              </marker>
+              <marker id="arrow-wrap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--chart-3)" />
+              </marker>
+            </defs>
+
+            <!-- Zone Backgrounds -->
+            <rect x="10" y="10" width="600" height="630" rx="12" fill="var(--background)" stroke="var(--card-border)" stroke-width="1.2" stroke-dasharray="5 4" />
+            <text x="26" y="34" font-size="12" font-weight="700" fill="var(--foreground)">CLIENT TRUST BOUNDARY (Swap-Pinned Rust RAM &amp; Local Encrypted Vault)</text>
+            <text x="26" y="50" font-size="12" fill="var(--muted-foreground)">Private keys, WKEK, DEK, and plaintext NEVER leave this box</text>
+
+            <rect x="626" y="10" width="244" height="395" rx="12" fill="var(--background)" stroke="var(--card-border)" stroke-width="1.2" stroke-dasharray="5 4" />
+            <text x="642" y="34" font-size="12" font-weight="700" fill="var(--foreground)">VEIL SERVER (Zero-Knowledge)</text>
+            <text x="642" y="50" font-size="12" fill="var(--muted-foreground)">Public keys, wrapped envelopes &amp; logs</text>
+
+            <rect x="626" y="420" width="244" height="220" rx="12" fill="var(--background)" stroke="var(--card-border)" stroke-width="1.2" stroke-dasharray="5 4" />
+            <text x="642" y="444" font-size="12" font-weight="700" fill="var(--foreground)">BLIND STORAGE &amp; WORM</text>
+            <text x="642" y="460" font-size="12" fill="var(--muted-foreground)">S3 / Nextcloud / GDrive / OneDrive</text>
+
+            <!-- Connectors -->
+            <line x1="150" y1="128" x2="150" y2="168" stroke="var(--muted-foreground)" stroke-width="1.6" marker-end="url(#arrow-solid)" />
+            <text x="158" y="152" font-size="12" fill="var(--muted-foreground)">Argon2id</text>
+
+            <line x1="450" y1="128" x2="450" y2="168" stroke="var(--muted-foreground)" stroke-width="1.6" marker-end="url(#arrow-solid)" />
+            <text x="458" y="152" font-size="12" fill="var(--muted-foreground)">Argon2id</text>
+
+            <path d="M 272 212 L 308 212" stroke="var(--chart-2)" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-sign)" />
+            <text x="275" y="203" font-size="12" fill="var(--chart-2)">signs</text>
+
+            <path d="M 150 264 L 150 315 L 222 315" fill="none" stroke="var(--chart-2)" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-sign)" />
+            <text x="28" y="297" font-size="12" fill="var(--chart-2)">Signs Authority &amp; Roster</text>
+
+            <path d="M 410 278 L 410 310 L 385 310 L 385 330" fill="none" stroke="var(--chart-3)" stroke-width="1.8" marker-end="url(#arrow-wrap)" />
+            <text x="418" y="304" font-size="12" fill="var(--chart-3)">PQ KEM unwraps</text>
+
+            <path d="M 590 218 L 642 218" fill="none" stroke="var(--chart-2)" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrow-sign)" />
+            <text x="595" y="208" font-size="12" fill="var(--chart-2)">DPoP</text>
+
+            <path d="M 275 418 L 135 456" fill="none" stroke="var(--chart-3)" stroke-width="1.8" marker-end="url(#arrow-wrap)" />
+            <text x="122" y="438" font-size="12" fill="var(--chart-3)">encrypts</text>
+
+            <path d="M 335 418 L 335 456" fill="none" stroke="var(--chart-3)" stroke-width="1.8" marker-end="url(#arrow-wrap)" />
+            <text x="342" y="442" font-size="12" fill="var(--chart-3)">wraps O(1)</text>
+
+            <path d="M 540 278 L 540 456" fill="none" stroke="var(--chart-3)" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrow-wrap)" />
+            <text x="546" y="388" font-size="12" fill="var(--chart-3)">wraps</text>
+
+            <path d="M 435 508 L 642 508" fill="none" stroke="var(--chart-3)" stroke-width="1.8" marker-end="url(#arrow-wrap)" />
+            <text x="502" y="499" font-size="12" fill="var(--chart-3)">AEAD .vblob</text>
+
+            <path d="M 135 552 L 135 595 L 642 595" fill="none" stroke="var(--chart-3)" stroke-width="1.6" marker-end="url(#arrow-wrap)" />
+            <text x="315" y="586" font-size="12" fill="var(--chart-3)">Opaque encrypted manifest blob (zero plaintext paths)</text>
+
+            <line x1="748" y1="382" x2="748" y2="546" stroke="var(--chart-5)" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrow-solid)" />
+
+            <!-- Nodes -->
+            <g class="key-node" data-node="root_pass">
+              <rect class="node-box" x="28" y="68" width="244" height="60" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.8" />
+              <text x="42" y="92" font-size="13" font-weight="700" fill="var(--foreground)">Root Passphrase</text>
+              <text x="42" y="112" font-size="12" fill="var(--muted-foreground)">High-security gate (rarely unlocked)</text>
+            </g>
+
+            <g class="key-node" data-node="vault_pass">
+              <rect class="node-box" x="308" y="68" width="282" height="60" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.8" />
+              <text x="322" y="92" font-size="13" font-weight="700" fill="var(--foreground)">Login + TOTP MFA + Vault Passphrase</text>
+              <text x="322" y="112" font-size="12" fill="var(--muted-foreground)">Unlocked once/session + 5m JIT TOTP</text>
+            </g>
+
+            <g class="key-node" data-node="rsk">
+              <rect class="node-box" x="28" y="170" width="244" height="94" rx="8" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.8" />
+              <text x="42" y="194" font-size="13" font-weight="700" fill="var(--foreground)">Account Root Key (RSK_u)</text>
+              <text x="42" y="213" font-size="12" fill="var(--muted-foreground)">Ed25519 Identity Anchor</text>
+              <text x="42" y="232" font-size="12" fill="var(--muted-foreground)">&bull; Signs DeviceRosterStatement</text>
+              <text x="42" y="249" font-size="12" fill="var(--muted-foreground)">&bull; Signs WorkspaceAuthority</text>
+            </g>
+
+            <g class="key-node active-node" data-node="keystore_v3">
+              <rect class="node-box" x="308" y="170" width="282" height="108" rx="8" fill="var(--card)" stroke="var(--chart-2)" stroke-width="2.5" />
+              <text x="322" y="194" font-size="13" font-weight="700" fill="var(--foreground)">Device Keystore v3 (128B / 1 Page)</text>
+              <text x="322" y="214" font-size="12" fill="var(--muted-foreground)">1. X25519 (32B) + ML-KEM-768 (64B)</text>
+              <text x="322" y="232" font-size="12" fill="var(--muted-foreground)">2. Ed25519 DSK_d (32B): DPoP, WKEK</text>
+              <text x="322" y="250" font-size="12" fill="var(--muted-foreground)">   &amp; BlobFreshnessCommitment signing</text>
+              <text x="322" y="268" font-size="12" fill="var(--chart-2)">mlock + MADV_DONTDUMP + Zeroize</text>
+            </g>
+
+            <g class="key-node" data-node="wkek">
+              <rect class="node-box" x="224" y="332" width="256" height="86" rx="8" fill="var(--card)" stroke="var(--chart-3)" stroke-width="1.8" />
+              <text x="238" y="356" font-size="13" font-weight="700" fill="var(--foreground)">Workspace Key (WKEK_v)</text>
+              <text x="238" y="375" font-size="12" fill="var(--muted-foreground)">256-bit symmetric epoch key</text>
+              <text x="238" y="393" font-size="12" fill="var(--muted-foreground)">Bound by signed WkekEpochCommitment</text>
+              <text x="238" y="409" font-size="12" fill="var(--muted-foreground)">Rotates to v+1 on any revocation</text>
+            </g>
+
+            <g class="key-node" data-node="manifest">
+              <rect class="node-box" x="28" y="458" width="194" height="94" rx="8" fill="var(--card)" stroke="var(--chart-3)" stroke-width="1.8" />
+              <text x="40" y="482" font-size="13" font-weight="700" fill="var(--foreground)">WorkspaceManifest</text>
+              <text x="40" y="501" font-size="12" fill="var(--muted-foreground)">Folder tree &amp; filenames</text>
+              <text x="40" y="519" font-size="12" fill="var(--muted-foreground)">AEAD under WKEK_v</text>
+              <text x="40" y="537" font-size="12" fill="var(--muted-foreground)">CAS + Freshness Pin</text>
+            </g>
+
+            <g class="key-node" data-node="dek">
+              <rect class="node-box" x="236" y="458" width="200" height="94" rx="8" fill="var(--card)" stroke="var(--chart-3)" stroke-width="1.8" />
+              <text x="248" y="482" font-size="13" font-weight="700" fill="var(--foreground)">Document DEK (256-bit)</text>
+              <text x="248" y="501" font-size="12" fill="var(--muted-foreground)">Fresh per file / key rotate</text>
+              <text x="248" y="519" font-size="12" fill="var(--muted-foreground)">Team: wrapped by WKEK</text>
+              <text x="248" y="537" font-size="12" fill="var(--muted-foreground)">Restricted: per-device PQ</text>
+            </g>
+
+            <g class="key-node" data-node="draft">
+              <rect class="node-box" x="450" y="458" width="144" height="94" rx="8" fill="var(--card)" stroke="var(--chart-3)" stroke-width="1.8" />
+              <text x="460" y="482" font-size="13" font-weight="700" fill="var(--foreground)">Draft DEK</text>
+              <text x="460" y="501" font-size="12" fill="var(--muted-foreground)">Local .vdraft</text>
+              <text x="460" y="519" font-size="12" fill="var(--muted-foreground)">Device PQ KEM</text>
+              <text x="460" y="537" font-size="12" fill="var(--muted-foreground)">Never synced</text>
+            </g>
+
+            <g class="key-node" data-node="server_envelopes">
+              <rect class="node-box" x="642" y="68" width="212" height="106" rx="8" fill="var(--card)" stroke="var(--chart-5)" stroke-width="1.8" />
+              <text x="654" y="92" font-size="13" font-weight="700" fill="var(--foreground)">PostgreSQL Vault Store</text>
+              <text x="654" y="111" font-size="12" fill="var(--muted-foreground)">&bull; Public keys &amp; rosters</text>
+              <text x="654" y="129" font-size="12" fill="var(--muted-foreground)">&bull; Wrapped WKEK/DEK</text>
+              <text x="654" y="147" font-size="12" fill="var(--muted-foreground)">&bull; Signed commitments</text>
+              <text x="654" y="164" font-size="12" fill="var(--muted-foreground)">&bull; Zero plaintext keys</text>
+            </g>
+
+            <g class="key-node" data-node="cap_sk">
+              <rect class="node-box" x="642" y="190" width="212" height="88" rx="8" fill="var(--card)" stroke="var(--chart-5)" stroke-width="1.8" />
+              <text x="654" y="214" font-size="13" font-weight="700" fill="var(--foreground)">Capability Key (CAP_SK)</text>
+              <text x="654" y="233" font-size="12" fill="var(--muted-foreground)">Ed25519 (pinned by client)</text>
+              <text x="654" y="251" font-size="12" fill="var(--muted-foreground)">Signs Editable / ViewOnly</text>
+              <text x="654" y="268" font-size="12" fill="var(--muted-foreground)">&amp; DPoP device binding</text>
+            </g>
+
+            <g class="key-node" data-node="audit_sk">
+              <rect class="node-box" x="642" y="294" width="212" height="90" rx="8" fill="var(--card)" stroke="var(--chart-5)" stroke-width="1.8" />
+              <text x="654" y="318" font-size="13" font-weight="700" fill="var(--foreground)">Audit Key (AUDIT_SK)</text>
+              <text x="654" y="337" font-size="12" fill="var(--muted-foreground)">Distinct Ed25519 key</text>
+              <text x="654" y="355" font-size="12" fill="var(--muted-foreground)">Signs audit hash-chain</text>
+              <text x="654" y="372" font-size="12" fill="var(--muted-foreground)">checkpoints to WORM</text>
+            </g>
+
+            <g class="key-node" data-node="blind_storage">
+              <rect class="node-box" x="642" y="476" width="212" height="146" rx="8" fill="var(--card)" stroke="var(--chart-5)" stroke-width="1.8" />
+              <text x="654" y="500" font-size="13" font-weight="700" fill="var(--foreground)">Opaque Ciphertext Blobs</text>
+              <text x="654" y="519" font-size="12" fill="var(--muted-foreground)">&bull; blob_&lt;uuid&gt;.vblob</text>
+              <text x="654" y="537" font-size="12" fill="var(--muted-foreground)">&bull; Immutable IfNotExists</text>
+              <text x="654" y="555" font-size="12" fill="var(--muted-foreground)">&bull; Verified pre-decrypt</text>
+              <text x="654" y="575" font-size="12" font-weight="700" fill="var(--foreground)">External WORM / Witness</text>
+              <text x="654" y="594" font-size="12" fill="var(--muted-foreground)">&bull; S3 Object Lock audit</text>
+              <text x="654" y="611" font-size="12" fill="var(--muted-foreground)">  checkpoints (anti-rewrite)</text>
+            </g>
+          </svg>
+        </div>
+      </div>
+
+      <aside class="card stack">
+        <div class="bar" style="margin-bottom: 0;">
+          <span id="insp-badge" class="badge" style="font-weight: 600;">Device Layer</span>
+          <span id="insp-file" class="mono muted" style="font-size: 12px;">keystore.rs</span>
+        </div>
+        <div>
+          <h2 id="insp-title">Device Keystore v3</h2>
+          <p id="insp-summary" class="muted" style="margin-top: 4px;"></p>
+        </div>
+        <div class="subcard">
+          <div class="dl-label">Algorithms &amp; Size</div>
+          <div id="insp-alg" class="mono" style="font-size: 12px;"></div>
+        </div>
+        <div class="subcard">
+          <div class="dl-label">Where It Lives &amp; How It's Protected</div>
+          <div id="insp-storage"></div>
+        </div>
+        <div class="subcard">
+          <div class="dl-label">What It Wraps or Signs</div>
+          <div id="insp-role"></div>
+        </div>
+        <div class="subcard">
+          <div class="dl-label">Attack Defeated</div>
+          <div id="insp-threat"></div>
+        </div>
+      </aside>
+    </section>
+
+    <!-- TAB 2: ISSUANCE -->
+    <section id="panel-issuance" class="card hidden">
+      <div class="bar">
+        <div>
+          <h2>How Keys Are Issued (100% Client-Side Generation)</h2>
+          <p class="muted" style="font-size: 13px;">
+            <strong>Core rule:</strong> The server NEVER generates, mints, or sees any private key, WKEK, or DEK. Every secret key is born inside client CSPRNG memory and only public keys or wrapped ciphertexts leave the device.
+          </p>
+        </div>
+        <div class="badges">
+          <button class="btn btn-sm" aria-pressed="true" data-issuance="enroll">A. New Account &amp; First Device</button>
+          <button class="btn btn-sm" aria-pressed="false" data-issuance="pair">B. Pairing a 2nd Device (SAS)</button>
+          <button class="btn btn-sm" aria-pressed="false" data-issuance="workspace">C. Creating a Workspace &amp; Doc</button>
+        </div>
+      </div>
+      <div id="issuance-content" class="stack"></div>
+    </section>
+
+    <!-- TAB 3: MANAGEMENT -->
+    <section id="panel-management" class="two-col hidden">
+      <div class="card stack">
+        <h2>How Keys Are Managed Day-to-Day</h2>
+        <div class="subcard">
+          <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <strong>1. Unlock Once Per Session (Zero Repeated Passphrase Prompts)</strong>
+            <span class="mono muted" style="font-size:12px;">1 pinned OS page</span>
+          </div>
+          <p class="muted">Step 3 of the Sign-In Wizard unlocks Keystore v3 once via Argon2id into a single 128-byte swap-pinned Rust <code>SecretBuffer</code> (<code>mlock</code>/<code>VirtualLock</code> + <code>MADV_DONTDUMP</code>). All 3 device private keys stay in that single page until Lock, Idle Timeout, Logout, or App Exit.</p>
+        </div>
+        <div class="subcard">
+          <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <strong>2. Automatic Per-Request DPoP Proof</strong>
+            <span class="mono muted" style="font-size:12px;">Ed25519 DSK_d</span>
+          </div>
+          <p class="muted">Every authenticated HTTP call is automatically signed by <code>DSK_d</code> in RAM (<code>X-Veil-DPoP</code> header covering HTTP method, canonical URL/query, body SHA-256, Bearer hash, timestamp &plusmn;60s, and single-use nonce). A stolen Bearer token is useless without the physical device's private key.</p>
+        </div>
+        <div class="subcard">
+          <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <strong>3. Just-in-Time (JIT) 5-Minute TOTP Step-Up</strong>
+            <span class="mono muted" style="font-size:12px;">RFC 6238</span>
+          </div>
+          <p class="muted">Normal reading and saving only need the active session + DPoP. High-impact actions (sharing a doc, rotating keys, approving/removing devices, admin audit checks) pop a focused 6-digit TOTP dialog that authorizes elevated mutations for 5 minutes.</p>
+        </div>
+        <div class="subcard">
+          <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <strong>4. Monotonic Client-Side Pinning (Anti-Rollback / Anti-Equivocation)</strong>
+            <span class="mono muted" style="font-size:12px;">0600 local store</span>
+          </div>
+          <p class="muted">Before decrypting ANY manifest or document, the client verifies: (a) the writer's <code>DeviceRosterStatement</code> against <code>IdentityPinStore</code>, (b) <code>WorkspaceAuthorityStatement</code> + <code>WkekEpochCommitment</code>, and (c) <code>BlobFreshnessCommitment</code> against local monotonic pins in <code>WorkspaceStateStore</code>. Tampered or replayed blobs fail closed BEFORE decryption.</p>
+        </div>
+        <div class="subcard">
+          <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <strong>5. Save vs. Save &amp; Rotate Key</strong>
+            <span class="mono muted" style="font-size:12px;">IfNotExists CAS</span>
+          </div>
+          <p class="muted">Every save writes a <strong>brand-new random opaque blob</strong> (<code>WriteCondition::IfNotExists</code>) with fresh 96-bit CSPRNG nonces and atomically commits <code>revision + 1</code> via <code>POST .../commitment</code>. <strong>Save &amp; Rotate Key</strong> additionally generates a brand-new 256-bit DEK, re-wraps for surviving recipients via <code>POST /v1/keys/rotate</code>, and retires old envelopes.</p>
+        </div>
+      </div>
+
+      <div class="card stack">
+        <div>
+          <h2>Zero-Knowledge Trust Boundary: Who Sees What?</h2>
+          <p class="muted" style="margin-top:4px;">Even if an attacker compromises PostgreSQL, the orchestration API, AND S3/Nextcloud/Google Drive simultaneously, they cannot decrypt documents or forge trusted identities without being caught by client pins.</p>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Asset</th>
+                <th>Client RAM / Vault</th>
+                <th>Veil Server (PG)</th>
+                <th>Blind Storage</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Vault &amp; Root Passphrases</strong></td><td style="color:var(--success);font-weight:600;">Transient KDF only</td><td class="muted">Never sent</td><td class="muted">Never sent</td></tr>
+              <tr><td><strong>RSK_u &amp; Device Private Keys</strong></td><td style="color:var(--success);font-weight:600;">Encrypted + mlock</td><td class="muted">Public keys only</td><td class="muted">Never sent</td></tr>
+              <tr><td><strong>WKEK_v &amp; Document DEKs</strong></td><td style="color:var(--success);font-weight:600;">Unwrapped in RAM</td><td>Ciphertext envelopes</td><td class="muted">Never sent</td></tr>
+              <tr><td><strong>Filenames &amp; Folder Tree</strong></td><td style="color:var(--success);font-weight:600;">Decrypted manifest</td><td class="muted">Opaque UUIDs only</td><td>Encrypted .vblob</td></tr>
+              <tr><td><strong>Document Plaintext</strong></td><td style="color:var(--success);font-weight:600;">Swap-pinned RAM</td><td class="muted">Never touches server</td><td>AEAD .vblob</td></tr>
+              <tr><td><strong>Local Drafts (.vdraft)</strong></td><td style="color:var(--success);font-weight:600;">Device-PQ encrypted</td><td class="muted">Never uploaded</td><td class="muted">Never uploaded</td></tr>
+              <tr><td><strong>Signed Rosters &amp; Commitments</strong></td><td style="color:var(--success);font-weight:600;">Verified + Pinned</td><td>Stored &amp; served</td><td class="muted">Audit ckpts in WORM</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="subcard">
+          <div class="dl-label" style="color:var(--chart-2);">Why Two Wrapping Modes for Documents?</div>
+          <p class="muted">
+            <strong>Team-Pool Mode (default):</strong> Each document's DEK is wrapped once under <code>WKEK_v</code>. Adding a new team member or device only requires wrapping <strong>1 key</strong> (<code>WKEK_v</code>) instead of re-encrypting 10,000 files (<code>O(1)</code> onboarding).<br/><br/>
+            <strong>Restricted Mode (<code>--restricted</code> / Direct Share):</strong> The document's DEK bypasses <code>WKEK_v</code> and is wrapped directly to the specific recipients' Hybrid PQ device public keys — so other workspace members cannot unwrap it.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: REVOCATION -->
+    <section id="panel-revocation" class="card stack hidden">
+      <div class="bar" style="margin-bottom: 0;">
+        <div>
+          <h2>How Keys Are Revoked (Step-by-Step Cascade)</h2>
+          <p class="muted" style="font-size: 13px;">Choose a revocation scenario and step through the exact cryptographic and server enforcement sequence.</p>
+        </div>
+        <div class="badges">
+          <button class="btn btn-sm" aria-pressed="true" data-revoke="device">1. Lost/Stolen Laptop (Device)</button>
+          <button class="btn btn-sm" aria-pressed="false" data-revoke="member">2. Employee Offboarding (Member)</button>
+          <button class="btn btn-sm" aria-pressed="false" data-revoke="share">3. Revoke Direct Share (Doc)</button>
+        </div>
+      </div>
+
+      <div class="stepper-bar">
+        <div>
+          <strong id="rev-scenario-title">Scenario 1: Lost/Stolen Laptop</strong>
+          <span class="muted"> &middot; </span>
+          <span id="rev-step-counter" class="mono muted" style="font-size:12px;">Step 1 of 5</span>
+        </div>
+        <div class="badges">
+          <button id="rev-prev" class="btn btn-sm" type="button">&larr; Prev</button>
+          <button id="rev-next" class="btn btn-sm btn-primary" type="button">Next Step &rarr;</button>
+        </div>
+      </div>
+
+      <div id="rev-status-bar" class="four-col"></div>
+      <div id="rev-steps" class="five-col"></div>
+      <div id="rev-detail" class="subcard"></div>
+
+      <div class="subcard">
+        <div class="dl-label" style="color: var(--warning);">Honest Zero-Knowledge Boundary (Important for Architects)</div>
+        <p class="muted">
+          Revocation immediately terminates API sessions (<code>401</code>), blocks new uploads under the old epoch (<code>409 WKEK_EPOCH_STALE</code>), and guarantees <strong>post-compromise forward secrecy</strong> for every newly created or rotated document under <code>WKEK(v+1)</code>. However, if a revoked device <em>already</em> downloaded and copied old ciphertext blobs + <code>WKEK(v)</code> before revocation, no cryptographic system can erase bits already exfiltrated — running <code>rotate-all</code> re-encrypts existing team documents under fresh DEKs so future edits are also cut off.
+        </p>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    // Theme toggle
+    document.getElementById("theme-toggle").addEventListener("click", () => {
+      const root = document.documentElement;
+      const cur = root.getAttribute("data-theme");
+      if (cur === "dark") {
+        root.setAttribute("data-theme", "light");
+      } else if (cur === "light") {
+        root.setAttribute("data-theme", "dark");
+      } else {
+        const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        root.setAttribute("data-theme", prefersDark ? "light" : "dark");
+      }
+    });
+
+    const NODES = {
+      root_pass: {
+        badge: "Human Gate · Rare Use",
+        file: "crates/veil-cli/src/root_identity.rs",
+        title: "Account Root Passphrase",
+        summary: "A separate high-security passphrase used ONLY to unlock your Account Root Key (RSK_u) for rare governance actions — approving/revoking devices or changing workspace roles.",
+        alg: "Argon2id (per-root 32-byte random salt) -> 256-bit wrapping key -> AEAD",
+        storage: "Memorized / password manager. NEVER sent to veil-server, NEVER stored on disk, and NEVER cached across regular login sessions.",
+        role: "Unlocks encrypted RSK_u strictly for the milliseconds needed to sign a DeviceRosterStatement or WorkspaceAuthorityStatement, then immediately scrubs RAM.",
+        threat: "Compromising a user's day-to-day login session or vault unlock cannot silently enroll a rogue device or promote an attacker to workspace Owner."
+      },
+      vault_pass: {
+        badge: "Human Gate · Session Unlock",
+        file: "crates/veil-desktop/src/state.rs",
+        title: "Login Password + TOTP MFA + Local Vault Passphrase",
+        summary: "Three distinct factors protect access: Login Password + RFC 6238 TOTP authenticate you to veil-server; your Local Vault Passphrase decrypts your device's Keystore v3 strictly client-side.",
+        alg: "Server auth: Argon2id + TOTP (5-min JIT step-up) | Vault unlock: local Argon2id + AES-256-GCM",
+        storage: "Vault passphrase NEVER leaves the device. Short-lived Bearer + 5-min step-up tokens live strictly in swap-pinned Rust RAM.",
+        role: "Gates both server session issuance (auth + TOTP) and local unlocking of Device Keystore v3 once per session.",
+        threat: "Defeats credential stuffing, server DB password dumps (zero vault decryption capability), and unattended terminal misuse (5-min JIT step-up + idle auto-lock)."
+      },
+      rsk: {
+        badge: "Layer 1 · Root Identity",
+        file: "crates/veil-crypto/src/signing.rs",
+        title: "Account Root Signing Key (RSK_u / RPK_u)",
+        summary: "Your long-lived cryptographic identity root (versioned by root_generation). Every collaborator pins your public RPK_u locally so a compromised server can never forge your devices or roles.",
+        alg: "Ed25519 (32-byte seed -> 32-byte RPK_u), algorithm-agile for future Ed25519 + ML-DSA-65",
+        storage: "Encrypted locally in root_keystore under Root Passphrase; public RPK_u stored on veil-server and pinned (TOFU) in peers' IdentityPinStore.",
+        role: "Signs two critical governance chains: (1) DeviceRosterStatement (authoritative list of your approved devices) and (2) WorkspaceAuthorityStatement (workspace owners/admins/members + immutable genesis_wk_version).",
+        threat: "Defeats a malicious or compromised server attempting to inject a shadow attacker device into your account or spoof workspace admin permissions."
+      },
+      keystore_v3: {
+        badge: "Layer 2 · Device Vault (1 Page)",
+        file: "crates/veil-cli/src/keystore.rs",
+        title: "Device Keystore v3 (X25519 + ML-KEM-768 + Ed25519)",
+        summary: "Each enrolled device generates its own private keypair bundle sealed into a single 128-byte plaintext block (occupying exactly 1 mlock-pinned OS page in RAM when unlocked).",
+        alg: "[0..32] X25519 scalar || [32..96] FIPS 203 ML-KEM-768 (d||z) seed || [96..128] Ed25519 DSK_d seed",
+        storage: "Sealed on disk under Argon2id(Vault Passphrase) + AES-256-GCM with domain-separated v3 AAD binding all 3 public keys (tampering any public key fails decryption). Unlocked in 1 swap-pinned MADV_DONTDUMP page.",
+        role: "Hybrid X25519 + ML-KEM-768 unwraps WKEKs, restricted DEKs, and .vdraft keys. Ed25519 DSK_d signs per-request DPoP proofs, WkekEpochCommitments, and BlobFreshnessCommitments.",
+        threat: "Defeats harvest-now-decrypt-later quantum attacks (ML-KEM-768), stolen Bearer token replay (DPoP), memory swap/core-dump leakage (mlock + MADV_DONTDUMP), and silent key downgrade."
+      },
+      wkek: {
+        badge: "Layer 3 · Workspace Key",
+        file: "crates/veil-cli/src/commands/workspace.rs",
+        title: "Workspace Key Encryption Key (WKEK_v)",
+        summary: "A 256-bit symmetric key per workspace epoch (wk_version = 1, 2, ...). Enables O(1) team onboarding and fast atomic key rotation when any member or device is revoked.",
+        alg: "256-bit CSPRNG symmetric key; wrapped per active device via Hybrid X25519 + ML-KEM-768 -> HKDF-SHA256 -> AES-256-GCM",
+        storage: "Plaintext exists ONLY transiently in swap-pinned client RAM. Server stores per-device wrapped envelopes + signed WkekEpochCommitment (binding key commitment hash + recipient device list hash).",
+        role: "Directly AEAD-encrypts WorkspaceManifest (folders & filenames) and wraps every Team-Pool Document DEK in the workspace.",
+        threat: "Prevents a malicious server from silently substituting a rogue WKEK or omitting a recipient device (caught by WkekEpochCommitment), and cuts off revoked devices via wk_version -> wk_version + 1."
+      },
+      manifest: {
+        badge: "Layer 4a · Encrypted Metadata",
+        file: "crates/veil-crypto/src/manifest.rs",
+        title: "Encrypted WorkspaceManifest",
+        summary: "Holds the entire nested folder hierarchy, human-readable filenames, virtual paths, and document metadata — completely invisible to both veil-server and blind storage.",
+        alg: "AEAD (AES-256-GCM / ChaCha20-Poly1305) under WKEK_v + signed BlobFreshnessCommitment",
+        storage: "Stored as an immutable opaque blob_<uuid>.vblob in blind storage (written strictly via IfNotExists, never overwritten in place). Latest revision & hash pinned locally in WorkspaceStateStore.",
+        role: "Maps human paths (e.g. /Board/Q4_Memo.docx) to opaque resource_id + blob_id pointers while defending against blind-storage manifest rollback or fork attacks.",
+        threat: "Zero metadata leakage to server or storage providers; signed BlobFreshnessCommitment + local monotonic pins catch stale manifest replay before decryption."
+      },
+      dek: {
+        badge: "Layer 4b · File Key",
+        file: "crates/veil-crypto/src/lib.rs",
+        title: "Document Data Encryption Key (DEK)",
+        summary: "A fresh 256-bit CSPRNG key generated client-side for every document (and regenerated on Save & Rotate Key or Direct-Share removal).",
+        alg: "256-bit CSPRNG key -> chunked streaming AEAD (AES-256-GCM or ChaCha20-Poly1305) with fresh 96-bit nonces per save",
+        storage: "Wrapped on veil-server in one of two modes: (1) Team-Pool: wrapped once under WKEK_v, or (2) Restricted/Direct-Share: wrapped directly to specific recipient devices' Hybrid PQ public keys.",
+        role: "Encrypts the document's metadata header and payload chunks into an immutable opaque .vblob; paired with a DSK_d-signed BlobFreshnessCommitment (sha256, prev_sha256, revision, key_version).",
+        threat: "Limits blast radius to a single document, enables instant cryptographic revocation of direct shares via DEK rotation, and prevents silent blob substitution or rollback."
+      },
+      draft: {
+        badge: "Layer 5 · Local Recovery",
+        file: "crates/veil-crypto/src/draft.rs",
+        title: "Post-Quantum SealedDraft (.vdraft)",
+        summary: "Quietly autosaves unsaved edits every 10 seconds strictly locally so crashes never lose work — while preserving 100% zero-plaintext-on-disk guarantees.",
+        alg: "Fresh 256-bit per-snapshot Draft DEK wrapped to local device's Hybrid X25519 + ML-KEM-768 public key; domain-separated AEAD stages (0x01/0x02/0x03)",
+        storage: "Local disk only (mode 0600, atomic write, O_NOFOLLOW). NEVER uploaded to veil-server or blind storage. Automatically deleted on save, discard, or live access revocation.",
+        role: "Allows crash recovery strictly on the exact device that authored the draft, ONLY after re-verifying live server Editable authorization and manifest presence.",
+        threat: "Zero plaintext swap/temp files on disk; draft ciphertexts cannot be transplanted as workspace documents due to strict domain separation; revoked users cannot recover old drafts."
+      },
+      server_envelopes: {
+        badge: "Server · Untrusted for Secrecy",
+        file: "crates/veil-server/src/store.rs",
+        title: "PostgreSQL Orchestration & Envelope Store",
+        summary: "Stores accounts, sessions bound to device_id, public keys, signed governance statements, wrapped key envelopes, soft edit leases, and the append-only audit log (migrations 0001..=0014).",
+        alg: "Zero decryption keys stored; enforces atomic CAS on revisions, DPoP nonce uniqueness, and stale-WKEK lockouts",
+        storage: "PostgreSQL 16 (with strict L1..L5 lock ordering to prevent deadlocks).",
+        role: "Coordinates key distribution, enforces RBAC/ABAC + DPoP + WKEK_EPOCH_STALE gates, and distributes public keys & signed proofs to clients.",
+        threat: "A full PostgreSQL dump yields zero plaintext filenames, zero document contents, zero private keys, and zero unwrapped WKEKs/DEKs."
+      },
+      cap_sk: {
+        badge: "Server · Policy Enforcement",
+        file: "crates/veil-server/src/capability.rs",
+        title: "Server Capability Signing Key (CAP_SK)",
+        summary: "Signs short-lived SignedCapabilityClaims returned when opening a document (encoding Editable vs ViewOnly mode, watermark text, and active commitment pointer).",
+        alg: "Ed25519 (public key pinned by Desktop/CLI clients)",
+        storage: "Server environment secret (strictly isolated from AUDIT_SK). Holds ZERO decryption power.",
+        role: "Prevents local tamper/MITM downgrade of DLP rules (e.g. trying to strip View-Only lockdown or disable dynamic watermarks).",
+        threat: "Ensures Desktop enforces server-mandated View-Only DLP and forensic watermarks fail-closed, without giving the server any access to plaintext."
+      },
+      audit_sk: {
+        badge: "Server · Audit Integrity",
+        file: "crates/veil-server/src/audit_checkpoint.rs",
+        title: "Audit Checkpoint Signing Key (AUDIT_SK)",
+        summary: "A dedicated Ed25519 key (strictly distinct from CAP_SK) that signs periodic checkpoints over PostgreSQL's hash-chained audit_log and pushes them to external immutable WORM storage.",
+        alg: "Ed25519 SignedAuditCheckpoint over SHA-256 audit_log hash chain",
+        storage: "Server secret key; signed checkpoints replicated asynchronously to S3 Object Lock WORM (If-None-Match: *) or external witness webhook.",
+        role: "Pauses server mutations with HTTP 503 if external WORM anchoring fails past the grace window (fail-closed mode). Admins verify offline with `veil-cli admin audit-checkpoint verify`.",
+        threat: "Even a DBA with full root access to PostgreSQL cannot silently truncate, rewrite, or alter historical audit rows without triggering AUDIT_ROLLBACK_DETECTED against the WORM copy."
+      },
+      blind_storage: {
+        badge: "External · Untrusted Storage",
+        file: "crates/veil-storage/src/backend.rs",
+        title: "Blind Storage & External S3 WORM",
+        summary: "Pluggable commodity storage (Nextcloud Local/WebDAV, S3, Google Drive, OneDrive) holding exclusively opaque encrypted blobs, plus optional S3 Object Lock WORM for audit checkpoints.",
+        alg: "Immutable writes via WriteCondition::IfNotExists (zero in-place IfMatch overwrites)",
+        storage: "Files named purely blob_<uuid>.vblob with random nonces and AEAD ciphertext.",
+        role: "Stores encrypted manifests and documents without ever knowing filenames, folder structure, or plaintext. Clients verify SHA-256 + signed BlobFreshnessCommitment BEFORE decrypting.",
+        threat: "Defeats cloud provider snooping, subpoena/breach of S3/Google Drive, and active blind-storage rollback, truncation, or single-step fork attacks."
+      }
+    };
+
+    function selectNode(id) {
+      const data = NODES[id];
+      if (!data) return;
+      document.querySelectorAll(".key-node").forEach((el) => {
+        el.classList.toggle("active-node", el.dataset.node === id);
+      });
+      document.getElementById("insp-badge").textContent = data.badge;
+      document.getElementById("insp-file").textContent = data.file;
+      document.getElementById("insp-title").textContent = data.title;
+      document.getElementById("insp-summary").textContent = data.summary;
+      document.getElementById("insp-alg").textContent = data.alg;
+      document.getElementById("insp-storage").textContent = data.storage;
+      document.getElementById("insp-role").textContent = data.role;
+      document.getElementById("insp-threat").textContent = data.threat;
+    }
+
+    document.querySelectorAll(".key-node").forEach((el) => {
+      el.addEventListener("click", () => selectNode(el.dataset.node));
+    });
+    selectNode("keystore_v3");
+
+    const ISSUANCE_FLOWS = {
+      enroll: {
+        subtitle: "First-time setup: generating Keystore v3 and bootstrapping Account Root Identity (RSK_u) with zero server key custody.",
+        steps: [
+          { num: "01", actor: "Client + Server", title: "Authenticate & Enroll Mandatory TOTP", detail: "User signs in with email + Argon2id password and completes RFC 6238 TOTP MFA enrollment. Server issues a short-lived session token in RAM." },
+          { num: "02", actor: "Client RAM (CSPRNG)", title: "Generate Device Keystore v3 Locally", detail: "Client generates 128 bytes of entropy inside 1 swap-pinned SecretBuffer: 32B X25519 scalar + 64B FIPS 203 ML-KEM-768 seed + 32B Ed25519 DSK_d seed, then seals it on disk under Argon2id(Vault Passphrase) + AES-256-GCM." },
+          { num: "03", actor: "Client -> Server", title: "Publish Public Keys + Self-PoP Proof", detail: "Client calls POST /v1/devices/enroll sending ONLY public keys (X25519, 1,184B ML-KEM-768, Ed25519 DPK_d) plus an Ed25519 self-proof-of-possession signature proving it holds DSK_d. Server binds sessions.device_id and activates the one-way DPoP ratchet." },
+          { num: "04", actor: "Client RAM (Root Gate)", title: "Bootstrap Account Root Key (RSK_u) & Roster #1", detail: "Client generates Ed25519 RSK_u sealed under the separate Root Passphrase, uploads RPK_u (root_generation = 1), and signs DeviceRosterStatement[seq=1] listing this device as Active. Peers will pin RPK_u (TOFU) on first verification." }
+        ]
+      },
+      pair: {
+        subtitle: "Adding a 2nd laptop/device safely: the server cannot silently sneak a rogue device into your account because only your existing device (holding RSK_u) can sign the updated roster.",
+        steps: [
+          { num: "01", actor: "New Device (B)", title: "Generate Local v3 Keystore & Enroll as Pending", detail: "Device B authenticates, generates its own X25519 + ML-KEM-768 + Ed25519 DSK_B locally, and registers its public keys with veil-server. Because Account Root Identity is active, Device B enters status = pending_approval (cannot receive WKEKs yet)." },
+          { num: "02", actor: "Out-of-Band Verification", title: "Compare 32-Char Crockford Base32 SAS Code", detail: "Device B computes and displays a human-readable 32-character SAS code hashing (RPK_u || device_id || X25519_pub || ML-KEM-768_pub || DPK_B). You visually compare it against Settings -> Devices on your already-trusted Device A." },
+          { num: "03", actor: "Trusted Device (A)", title: "Approve with Root Passphrase -> Sign Roster #(seq+1)", detail: "On Device A, you enter the SAS code + Root Passphrase. Device A unlocks RSK_u for milliseconds, verifies the SAS matches Device B's exact public keys, signs DeviceRosterStatement[seq+1] including Device B, publishes it, and scrubs RSK_u." },
+          { num: "04", actor: "Trusted Device (A) -> Server", title: "Wrap Active WKEK_v for Device B", detail: "Device A unwraps each workspace's current WKEK_v in RAM, wraps it to Device B's newly verified X25519 + ML-KEM-768 public key, signs an updated WkekEpochCommitment, and uploads the envelope. Device B can now unlock all workspaces!" }
+        ]
+      },
+      workspace: {
+        subtitle: "Creating a workspace and uploading a document: every symmetric key is born in client RAM and bound to cryptographic freshness commitments.",
+        steps: [
+          { num: "01", actor: "Owner Client RAM", title: "Mint WKEK_1 & Sign Workspace Authority", detail: "Owner generates a fresh 256-bit CSPRNG WKEK_1, signs WorkspaceAuthorityStatement[seq=1] with RSK_u (declaring owners/admins/members + immutable genesis_wk_version = 1), wraps WKEK_1 to every verified member device via Hybrid PQ KEM, and signs WkekEpochCommitment[1] with DSK_d." },
+          { num: "02", actor: "Owner Client -> Storage", title: "Encrypt & Commit Initial WorkspaceManifest", detail: "Client encrypts the initial folder/file manifest under WKEK_1, uploads blob_<uuid>.vblob to blind storage with WriteCondition::IfNotExists, and commits rev=1 with a DSK_d-signed BlobFreshnessCommitment." },
+          { num: "03", actor: "Writer Client RAM", title: "Generate Per-Document DEK & Stage Ciphertext", detail: "For a new document, client generates a fresh 256-bit DEK, streams plaintext through chunked AEAD (fresh 96-bit nonces), computes ciphertext SHA-256, and uploads an immutable blob_<uuid>.vblob (IfNotExists) to blind storage." },
+          { num: "04", actor: "Writer Client -> Server", title: "Wrap DEK + Commit Freshness & Update Manifest", detail: "Client wraps DEK under WKEK_v (Team-Pool) or per-recipient PQ keys (Restricted), signs BlobFreshnessCommitment(rev=1, sha256) with DSK_d, registers with veil-server, updates local WorkspaceStateStore pin, and CAS-updates WorkspaceManifest." }
+        ]
+      }
+    };
+
+    function renderIssuance(key) {
+      const flow = ISSUANCE_FLOWS[key];
+      document.querySelectorAll("[data-issuance]").forEach((btn) => {
+        btn.setAttribute("aria-pressed", btn.dataset.issuance === key ? "true" : "false");
+      });
+      document.getElementById("issuance-content").innerHTML = `
+        <p class="muted">${flow.subtitle}</p>
+        <div class="four-col">
+          ${flow.steps.map((s) => `
+            <div class="subcard stack" style="gap:8px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                <span class="badge mono" style="font-weight:700;">Step ${s.num}</span>
+                <span class="muted" style="font-size:12px;">${s.actor}</span>
+              </div>
+              <h3>${s.title}</h3>
+              <p class="muted" style="font-size:13px;">${s.detail}</p>
+            </div>
+          `).join("")}
+        </div>
+      `;
+    }
+    document.querySelectorAll("[data-issuance]").forEach((btn) => {
+      btn.addEventListener("click", () => renderIssuance(btn.dataset.issuance));
+    });
+    renderIssuance("enroll");
+
+    const REVOKE_SCENARIOS = {
+      device: {
+        title: "Scenario 1: Lost/Stolen Laptop (Device Revocation)",
+        steps: [
+          { label: "1. Trigger Revocation", status: { session: "Active (Risk)", wkek: "v1 · Active", uploads: "Allowed", attacker: "Has Device B" }, headline: "User or Admin revokes lost Device B", body: "From Settings -> Devices (with JIT TOTP + Root Passphrase signing DeviceRosterStatement[seq+1]) or via Admin emergency revoke, the client instructs veil-server to revoke Device B's key." },
+          { label: "2. Instant Session Kill", status: { session: "Killed (401)", wkek: "v1 -> STALE", uploads: "Blocked (409)", attacker: "Locked Out of API" }, headline: "Atomic PostgreSQL transaction revokes sessions & marks WKEK stale", body: "Inside a single atomic transaction (respecting strict PG lock ordering), veil-server marks Device B revoked, deletes/revokes every session bound to sessions.device_id = Device B, and flips every workspace containing Device B to wkek_epoch_status = 'stale'." },
+          { label: "3. Stale-WKEK Guardrail", status: { session: "Killed (401)", wkek: "v1 · STALE", uploads: "409 Blocked", attacker: "No New Envelopes" }, headline: "Server blocks new team uploads & shares until keys rotate", body: "Any attempt to publish a new team-pool document or share under WKEK v1 fails closed with HTTP 409 WKEK_EPOCH_STALE. Desktop immediately shifts the ambient shield to amber 'Attention' and shows the guided Refresh Workspace Keys banner." },
+          { label: "4. Rotate WKEK (v1 -> v2)", status: { session: "Killed (401)", wkek: "v2 · Active", uploads: "Resumed (v2)", attacker: "Excluded from v2" }, headline: "Owner/Admin clicks Refresh Workspace Keys (rotate-wkek)", body: "Owner's client fetches and verifies every member's signed DeviceRosterStatement (confirming Device B is revoked), generates a fresh 256-bit WKEK v2 in RAM, wraps WKEK v2 ONLY for surviving verified active devices, signs WkekEpochCommitment[v2], and atomically activates epoch v2." },
+          { label: "5. Post-Compromise Safety", status: { session: "Killed (401)", wkek: "v2 · Active", uploads: "Protected (v2)", attacker: "Zero Access to New" }, headline: "Forward secrecy restored (+ optional rotate-all for existing docs)", body: "All new uploads and shares now wrap DEKs under WKEK v2 — cryptographically unreadable by Device B even if an attacker later compromised the server or storage. Existing documents stay seamlessly readable to surviving team members (and rotate-all can eagerly re-wrap old docs under fresh DEKs)." }
+        ]
+      },
+      member: {
+        title: "Scenario 2: Employee Offboarding (Member Removal)",
+        steps: [
+          { label: "1. Update Authority", status: { role: "Active Member", wkek: "v1 · Active", authority: "seq N", access: "Full Workspace" }, headline: "Workspace Owner removes departing employee", body: "Owner unlocks RSK_u with Root Passphrase and signs WorkspaceAuthorityStatement[seq N+1] omitting the departing user. This signed proof ensures even a compromised server cannot re-add them." },
+          { label: "2. Atomic Role & Envelope Purge", status: { role: "Revoked (403)", wkek: "v1 -> STALE", authority: "seq N+1", access: "API Blocked" }, headline: "Server strips role, deletes manifest envelopes & marks WKEK stale", body: "veil-server verifies the signed WorkspaceAuthorityStatement, revokes the user's workspace role, deletes their manifest/WKEK envelopes, kills active edit leases, and flips the workspace to WKEK_EPOCH_STALE." },
+          { label: "3. Drafts Self-Wipe on Client", status: { role: "Revoked (403)", wkek: "v1 · STALE", authority: "seq N+1", access: "Drafts Wiped" }, headline: "Departing user's Desktop app fails live check & wipes local drafts", body: "On the departing employee's next API call or draft recovery attempt, veil-server returns 403. Veil Desktop immediately purges RAM, closes tabs, and deletes local .vdraft files for that workspace." },
+          { label: "4. Rotate WKEK (v1 -> v2)", status: { role: "Revoked (403)", wkek: "v2 · Active", authority: "seq N+1", access: "Excluded from v2" }, headline: "Owner runs Refresh Workspace Keys for remaining members", body: "Owner generates WKEK v2, wraps it exclusively for the verified active devices of members listed in WorkspaceAuthorityStatement[seq N+1], and commits WkekEpochCommitment[v2] linked to authority_seq = N+1." },
+          { label: "5. Historical Writer Continuity", status: { role: "Revoked (403)", wkek: "v2 · Active", authority: "seq N+1", access: "Cut Off" }, headline: "Past documents authored by the employee stay verifiable", body: "Because ADR-005 preserves historical roster/authority snapshots, remaining teammates can still cryptographically verify documents the former employee legitimately wrote BEFORE their revocation — while rejecting any forged signature dated after revocation." }
+        ]
+      },
+      share: {
+        title: "Scenario 3: Revoking a Direct-Share Recipient on a Restricted Document",
+        steps: [
+          { label: "1. Click Remove", status: { dek: "DEK v1", recipients: "Owner + Auditor", blob: "blob_old", auditor: "Can View" }, headline: "Owner opens Share Modal and clicks Remove on external auditor", body: "Because this document uses Restricted / Direct-Share mode (its DEK is wrapped per-device rather than under WKEK), revoking one recipient requires rotating that single document's DEK." },
+          { label: "2. Verify Surviving Rosters", status: { dek: "DEK v1", recipients: "Owner Only", blob: "blob_old", auditor: "Being Removed" }, headline: "Client verifies surviving recipients' signed device rosters", body: "Owner's Desktop client fetches the surviving authorized users' DeviceRosterStatements and verifies every recipient public key against local IdentityPinStore before wrapping any new key material." },
+          { label: "3. Fresh DEK v2 + Re-Encrypt", status: { dek: "DEK v2 (New)", recipients: "Owner Only", blob: "blob_new", auditor: "No DEK v2 Key" }, headline: "Client generates fresh 256-bit DEK v2 and stages new .vblob", body: "Strictly inside swap-pinned RAM, client decrypts the doc with DEK v1, generates brand-new DEK v2, re-encrypts with fresh nonces into a new immutable blob_new (WriteCondition::IfNotExists), and wraps DEK v2 ONLY for surviving devices." },
+          { label: "4. Atomic Key Rotate", status: { dek: "DEK v2", recipients: "Owner Only", blob: "blob_new", auditor: "403 + No Key" }, headline: "POST /v1/keys/rotate commits DEK v2 & removes auditor's envelope", body: "Client submits the new envelopes + signed BlobFreshnessCommitment(rev+1, key_version=2) to POST /v1/keys/rotate. Server atomically deletes the auditor's old DEK v1 envelope and promotes blob_new." },
+          { label: "5. Cleanup Old Blob", status: { dek: "DEK v2", recipients: "Owner Only", blob: "blob_new", auditor: "Cryptographically Cut Off" }, headline: "Superseded blob_old pruned & local pins updated", body: "After server confirmation, client updates WorkspaceManifest via CAS, advances local WorkspaceStateStore pin, and deletes superseded blob_old from blind storage. The external auditor can no longer fetch or decrypt future versions." }
+        ]
+      }
+    };
+
+    let currentRevokeKey = "device";
+    let currentRevokeStep = 0;
+
+    function renderRevocation() {
+      const sc = REVOKE_SCENARIOS[currentRevokeKey];
+      const step = sc.steps[currentRevokeStep];
+      document.querySelectorAll("[data-revoke]").forEach((btn) => {
+        btn.setAttribute("aria-pressed", btn.dataset.revoke === currentRevokeKey ? "true" : "false");
+      });
+      document.getElementById("rev-scenario-title").textContent = sc.title;
+      document.getElementById("rev-step-counter").textContent = `Step ${currentRevokeStep + 1} of ${sc.steps.length}`;
+      document.getElementById("rev-prev").disabled = currentRevokeStep === 0;
+      document.getElementById("rev-next").disabled = currentRevokeStep === sc.steps.length - 1;
+
+      document.getElementById("rev-status-bar").innerHTML = Object.entries(step.status).map(([k, v]) => `
+        <div class="subcard" style="padding:10px 12px;">
+          <div class="dl-label" style="margin-bottom:2px;">${k}</div>
+          <div class="mono" style="font-weight:600;font-size:13px;">${v}</div>
+        </div>
+      `).join("");
+
+      const stepsGrid = document.getElementById("rev-steps");
+      stepsGrid.innerHTML = sc.steps.map((s, idx) => `
+        <button class="step-card" type="button" data-active="${idx === currentRevokeStep}" data-step-idx="${idx}">
+          <div style="font-size:12px;font-weight:700;">${s.label}</div>
+          <div class="muted" style="font-size:12px;margin-top:4px;">${s.headline}</div>
+        </button>
+      `).join("");
+
+      stepsGrid.querySelectorAll("[data-step-idx]").forEach((el) => {
+        el.addEventListener("click", () => {
+          currentRevokeStep = Number(el.dataset.stepIdx);
+          renderRevocation();
+        });
+      });
+
+      document.getElementById("rev-detail").innerHTML = `
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">
+          <span class="badge mono" style="font-weight:700;">Step ${currentRevokeStep + 1}</span>
+          <h3>${step.headline}</h3>
+        </div>
+        <p class="muted">${step.body}</p>
+      `;
+    }
+
+    document.querySelectorAll("[data-revoke]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        currentRevokeKey = btn.dataset.revoke;
+        currentRevokeStep = 0;
+        renderRevocation();
+      });
+    });
+    document.getElementById("rev-prev").addEventListener("click", () => {
+      if (currentRevokeStep > 0) { currentRevokeStep--; renderRevocation(); }
+    });
+    document.getElementById("rev-next").addEventListener("click", () => {
+      if (currentRevokeStep < REVOKE_SCENARIOS[currentRevokeKey].steps.length - 1) { currentRevokeStep++; renderRevocation(); }
+    });
+    renderRevocation();
+
+    const TABS = ["structure", "issuance", "management", "revocation"];
+    document.querySelectorAll(".tab-btn, [role='tab']").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.tab;
+        document.querySelectorAll("[role='tab']").forEach((b) => {
+          b.setAttribute("aria-selected", b.dataset.tab === target ? "true" : "false");
+        });
+        TABS.forEach((t) => {
+          document.getElementById(`panel-${t}`).classList.toggle("hidden", t !== target);
+        });
+      });
+    });
+  </script>
+</body>
+</html>
